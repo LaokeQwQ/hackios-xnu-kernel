@@ -57,7 +57,8 @@ battery_power_report_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg
 		const struct battery_power_row *row = &battery_power.rows[i];
 
 		used += scnprintf(text + used, POWER_REPORT_SIZE - used, "%llu %llu %d %d %d %d %d %u %u %u %u\n",
-		    row->uptime_ms, row->utc_ms, row->usb_uv, row->usb_ua, row->battery_uv, row->battery_ua,
+		    (unsigned long long)row->uptime_ms, (unsigned long long)row->utc_ms,
+		    row->usb_uv, row->usb_ua, row->battery_uv, row->battery_ua,
 		    row->temp_centi, row->soc, row->shown, row->external, row->status);
 	}
 	lck_mtx_unlock(&battery_power_lock);
@@ -103,3 +104,6 @@ battery_power_sample(uint64_t asked, unsigned soc, const struct annibale_battery
 	}
 	lck_mtx_unlock(&battery_power_lock);
 }
+
+#include "annibale_battery_usage.inc"
+#include "annibale_display_usage.inc"

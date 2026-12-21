@@ -1,19 +1,12 @@
-/* A minimal "AppleSMC" service for a platform with no System Management Controller.
+/* A minimal "AppleSMC" service for a platform without an SMC.
  *
- * iOS daemons take the AppleSMC service for granted: batteryintelligenced reads its
- * key table through the user client and crashes building a dictionary when the
- * lookup misses (IOServiceGetMatchingService(IOServiceMatching("AppleSMC")) returns
- * 0, its smcKeys property stays nil, and @{@"smcData": nil} is an
- * NSInvalidArgumentException -- 37 useraborts in one boot of
- * kernel-12377-say16-ubo15). IOServiceMatching is a class match, so the service
- * class below is named AppleSMC. Its user client answers every key query with
- * kSMCKeyNotFound: an empty but valid key table. Callers that handle a missing
- * SMC key then see the same result as on hardware whose SMC lacks that key.
+ * IOServiceMatching("AppleSMC") matches the class name. Expose an empty
+ * key table to iOS clients: named keys are absent, but even index zero is
+ * out of range. Enumerators waiting for the latter result can otherwise
+ * keep requesting indices indefinitely (cf. VirtualSMC 03ff310).
  *
- * The status byte lives at offset 0x28 of the 0xA8-byte SMCParamStruct this
- * protocol uses; 0x84 is kSMCKeyNotFound. Method selectors follow AppleSMCFamily's
- * user client: 0 is the open handshake, 1 is close, 2 is the struct call that
- * carries every key op (read, write, index, info -- all answered "not found").
+ * Selector 2 uses the 0xA8-byte SMCParamStruct. Its data8 command follows
+ * the result and status bytes; it is distinct from the IOKit selector.
  */
 
 #include <IOKit/IOService.h>
@@ -22,9 +15,12 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/OSByteOrder.h>
 
-#define ANN_SMC_STRUCT_SIZE  0xA8
-#define ANN_SMC_STATUS_OFF   0x28
-#define ANN_SMC_KEY_NOTFOUND 0x84
+#define ANN_SMC_STRUCT_SIZE   0xA8
+#define ANN_SMC_RESULT_OFF    0x28
+#define ANN_SMC_COMMAND_OFF   0x2A
+#define ANN_SMC_GET_BY_INDEX  8
+#define ANN_SMC_KEY_NOTFOUND  0x84
+#define ANN_SMC_INDEX_RANGE   0xB8
 
 class AppleSMCUserClient : public IOUserClient
 {
@@ -45,16 +41,19 @@ AppleSMCUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments 
 	case 0: /* kSMCUserClientOpen */
 	case 1: /* kSMCUserClientClose */
 		return kIOReturnSuccess;
-	case 2: /* kSMCHandleYPCEvent: the 0xA8-byte SMCParamStruct call */
+	case 2: { /* kSMCHandleYPCEvent */
 		if (args->structureInput == NULL || args->structureOutput == NULL ||
 		    args->structureInputSize != ANN_SMC_STRUCT_SIZE ||
 		    args->structureOutputSize < ANN_SMC_STRUCT_SIZE) {
 			return kIOReturnBadArgument;
 		}
-		memcpy(args->structureOutput, args->structureInput, ANN_SMC_STRUCT_SIZE);
-		((uint8_t *)args->structureOutput)[ANN_SMC_STATUS_OFF] = ANN_SMC_KEY_NOTFOUND;
+		uint8_t *reply = static_cast<uint8_t *>(args->structureOutput);
+		memcpy(reply, args->structureInput, ANN_SMC_STRUCT_SIZE);
+		reply[ANN_SMC_RESULT_OFF] = reply[ANN_SMC_COMMAND_OFF] == ANN_SMC_GET_BY_INDEX ?
+		    ANN_SMC_INDEX_RANGE : ANN_SMC_KEY_NOTFOUND;
 		args->structureOutputSize = ANN_SMC_STRUCT_SIZE;
 		return kIOReturnSuccess;
+	}
 	default:
 		return kIOReturnUnsupported;
 	}

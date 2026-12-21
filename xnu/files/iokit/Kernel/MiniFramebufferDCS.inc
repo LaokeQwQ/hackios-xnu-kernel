@@ -8,7 +8,7 @@
  *   3  2, then one write 51 03 5A, read back after 100 ms; when the panel already read 0x35a, also
  *      0x200 and 0x35a again, so that the read-back tells a write that took effect from one that did not
  *   4  2, then every value iOS asks for: at most one write per refresh (120 Hz), the last value always
- *      written; the first DCS_CHECKS times the requests stop for 300 ms the panel is read back
+ *      written; read back the first DCS_CHECKS bursts after 300 ms of quiet, unless auto-paused
  * The first thing that is not as expected (DSI0 laid out otherwise, the controller busy or erroring,
  * no DMA_DONE, INTF1's frames stopped) ends the commands for the rest of the boot: a panel driver chip
  * that hangs comes back only with a restart. A read that gets no answer only ends the reads. Only
@@ -489,7 +489,10 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 	int32_t read;
 
 	IOLockLock(dcs.lock);
-	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
+	/* A late diagnostic read must not undo an automatic screen-off pause.
+	 * The next brightness write can schedule a fresh check with the same budget. */
+	bool paused = gFBIdleProbe == 3 && __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
+	if (!paused && dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
 	    flip_resume_probe_locked("dcs-read", true)) {
 		dcs.checks++;
 		read = dcs_read(0x52);

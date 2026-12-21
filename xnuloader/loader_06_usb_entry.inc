@@ -1175,17 +1175,15 @@ efi_main(efi_handle image, efi_system_table *st)
 	 * the same (a failed power-off ends in the fallback); else, with a computer on USB, fall back
 	 * to Fastboot. */
 	if (menu_choice == MENU_CHOICE_IOS && have_payload && !pi.usb_mode) {
-		kernel_return_intent = 0;
 		run_kernel(0, 0);
 		if (kernel_return_intent == LOADER_INTENT_RESTART) {
 			reboot();
 		} else if (kernel_return_intent == LOADER_INTENT_POWEROFF) {
-			int64_t status;
-
-			flush_log();
-			status = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
-			print("PSCI SYSTEM_OFF returned %d\n", (uint64_t)status);
+			/* Even a zero return means that the firmware did not power off. */
+			int64_t status = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+			print("PSCI SYSTEM_OFF returned 0x%x\n", (uint64_t)status);
 			set_result("poweroff-failed", (uint64_t)status, 0);
+			stage_poweroff_failure(usb_connected);
 		}
 		/* The Fastboot fallback is there for a computer to read the staged kernel log. Only a
 		 * cable that was in before the kernel started gives a working link: one plugged in while

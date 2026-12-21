@@ -124,6 +124,8 @@ static void usb_poll_command(void)
 static void *USB = &live;
 static int usb_start(void) { return 1; }
 static void flush_log(void) {}
+/* The shutdown test exercises real terminal staging; this harness only tracks residency. */
+static void __attribute__((unused)) stage_poweroff_failure(int connected) { (void)connected; }
 static void usb_command_loop(void) { command_loops++; longjmp(entry_return, 1); }
 static uint64_t next_intent;
 static int run_kernel(int cp, uint64_t n) { (void)cp; (void)n; kernels++; kernel_return_intent = next_intent; return 1; }

@@ -77,11 +77,17 @@ struct annibale_battery_state {
 	int32_t present;                /* 1 if there is a battery */
 	int32_t external;               /* 1 if a charger or a computer is on the USB port */
 	int32_t status;                 /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
-	int32_t charge_uah, full_uah, design_uah, cycles;      /* 0 when not known (yet) */
+	int32_t charge_uah, full_uah, design_uah, cycles;      /* unknown: -1 for charge_uah/cycles, 0 for full_uah/design_uah */
 	int32_t usb_type;               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 a computer's port, 2 a charger, ... */
 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */
 };
 void annibale_battery_report(const struct annibale_battery_state *state);
+/* Non-blocking display diagnostics. Totals return observed milliseconds, 0 if unknown. */
+uint32_t annibale_discharge_totals(uint32_t *uah, uint32_t *uwh);
+uint32_t annibale_display_totals(uint32_t *on_ms);
+int annibale_battery_soh(void);
+int annibale_battery_cycle_count(void);
+void annibale_display_request(int state); /* selector 12: 1 on, 0 off, -1 unknown */
 void annibale_net_init(void);            /* en0, if there is something to carry its frames: sys/annibale_net.h */
 void annibale_bt_probe_init(void);       /* boot-arg bt_probe=1: the control sockets BlueTool looks for, answered with a log only */
 void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor, 2 a report, 3 the ceiling (bsd/dev/annibale_cpufreq.c) */

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -18,6 +19,10 @@ STUBS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+
+#if defined(__linux__)
+typedef int64_t user_ssize_t;
+#endif
 
 #define WTX_HASH 16
 #define WTX_MAXLEV 4
@@ -145,7 +150,7 @@ struct apfs_mount {
 
 struct apfs_node {
     struct apfs_mount *an_mount;
-    uint64_t an_id;
+    unsigned long long an_id; /* Darwin uint64_t in the write diagnostics */
     uint64_t an_size;
     uint64_t an_wseq;
     struct apfs_inode an_ino;
@@ -448,7 +453,7 @@ def main():
         binary = c_file.with_suffix("")
         c_file.write_text(STUBS + "\n" + prod + "\n" + TESTS)
         subprocess.run([
-            os.environ.get("CC", "cc"),
+            *shlex.split(os.environ.get("CC", "cc")),
             "-std=c11", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror",
             str(c_file), "-o", str(binary),

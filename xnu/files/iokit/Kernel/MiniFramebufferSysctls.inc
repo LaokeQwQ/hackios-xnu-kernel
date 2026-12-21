@@ -6,7 +6,12 @@ static int
 fb_overlay_control SYSCTL_HANDLER_ARGS
 {
 	IOMobileFramebuffer *owner = gFBInstance;
-	int value = owner != NULL && owner->fOverlay.enabled;
+	int value = 0;
+	if (owner != NULL) {
+		IOLockLock(owner->fLock);
+		value = owner->fOverlay.power_page ? 2 : (int)owner->fOverlay.enabled;
+		IOLockUnlock(owner->fLock);
+	}
 	int changed = 0;
 	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
 
@@ -17,13 +22,13 @@ fb_overlay_control SYSCTL_HANDLER_ARGS
 		return ENOTSUP;
 	}
 	IOLockLock(owner->fLock);
-	owner->overlaySetEnabled(value != 0);
+	error = owner->overlaySetMode(value);
 	IOLockUnlock(owner->fLock);
-	return 0;
+	return error;
 }
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_overlay, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, fb_overlay_control, "I", "Draw the framebuffer performance overlay");
+    NULL, 0, fb_overlay_control, "I", "0 off, 1 performance, 2 observed battery discharge and display requests");
 
 
 static int

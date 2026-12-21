@@ -2,6 +2,7 @@
 """Read ordinary H4 event fragments through the boot-time receiver and the production event parser."""
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 
@@ -124,9 +125,11 @@ parts = [STUBS, function(source, "static uint64_t\nhci_deadline("),
          function(source, "static void\nreport_rom_events("), TEST]
 with tempfile.TemporaryDirectory() as directory:
     cfile = Path(directory) / "startup.c"
-    binary = cfile.with_suffix("")
+    binary = cfile.with_suffix(".exe" if os.name == "nt" else "")
     cfile.write_text("\n".join(parts))
-    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+    cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
+    san = [] if os.name == "nt" else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *san,
                     str(cfile), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print("H4 startup event reassembly and the following command response passed")

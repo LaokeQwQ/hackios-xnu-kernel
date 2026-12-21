@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Compile battery sampling/publication and check temperature, failures, recovery, the charger state and limits."""
 import argparse
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 40
+CASES = 49
 
 
 def function(source, name):
@@ -56,9 +59,14 @@ def build(revision):
 #include <string>
 #include <map>
 #include <vector>
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOCFUnserialize.h>
+#else
+#define NSEC_PER_SEC 1000000000ULL
+#define bzero(p, n) memset((p), 0, (n))
+#endif
 ''' + struct + r'''
 static std::map<std::string, uint32_t> properties;
 static std::map<std::string, bool> flags;
@@ -101,6 +109,7 @@ struct OSDictionary : OSObject {
     size_t count() const { return numbers.size() + datas.size() + children.size(); }
 };
 static std::map<std::string, OSDictionary> dict_properties;
+static bool published_dictionaries;
 static OSObject false_object, true_object;
 #define kOSBooleanFalse (&false_object)
 #define kOSBooleanTrue (&true_object)
@@ -125,9 +134,14 @@ public:
     void setPSProperty(const OSSymbol *key, OSNumber *n) { properties[key->value] = n->value; }
     void setBatteryInstalled(bool) {} void setExternalConnected(bool v) { flags["ExternalConnected"] = v; }
     void setExternalChargeCapable(bool) {} void setIsCharging(bool v) { flags["IsCharging"] = v; }
-    void setCurrentCapacity(unsigned) {} void setMaxCapacity(unsigned) {}
-    void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned) {}
-    void updateStatus() {}
+    void setCurrentCapacity(unsigned value) { properties["CurrentCapacity"] = value; }
+    void setMaxCapacity(unsigned value) { properties["MaxCapacity"] = value; }
+    void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned value) {
+        properties["CycleCount"] = value;
+    }
+    void updateStatus() {
+        published_dictionaries = dict_properties.count("BatteryData") && dict_properties.count("ChargerData");
+    }
 };
 ''' + "\nvoid\n" + function(iokit, "AnnibaleBattery::number")
     code += "\nstatic unsigned\n" + function(iokit, "family_code")
@@ -174,6 +188,7 @@ static int battery_trace;
 #ifdef HAS_POWER_CAPTURE
 static int battery_power_capture;
 static void battery_power_sample(uint64_t, unsigned, const annibale_battery_state *) {}
+static void battery_usage_sample(const annibale_battery_state *) {}
 #endif
 static uint32_t trace_refused;
 static const uint8_t trace_registers[TRACE_REGISTERS] = {0x0a, 0x14, 0x30, 0x32};
@@ -186,12 +201,22 @@ static uint16_t readings[8] = {60, 3900, (uint16_t)-200, 2981, 3600, 6000, 6000,
 static unsigned completed = 8, reads, restores, charging_calls, word_reads;
 static unsigned glitch[8];          /* reads of the gauge's word i that come as 0xffff before its value */
 static uint32_t gauge_ffff;
+static unsigned soh_reads, soh_glitches;
+static uint16_t soh_word = 92;
+static bool soh_ack = true;
 static bool qbg_ok;
 static uint16_t qbg_soc = 65, qbg_mv = 4100;
 static uint32_t rd(unsigned, unsigned off) { return off == 4 ? 1 : 0; }
 static void wr(unsigned, unsigned, uint32_t) { restores++; }
 static void line(unsigned, bool) {}
 static bool read_word(uint8_t reg, uint16_t *value) {
+    if (reg == 0x2e) {
+        assert(reads == 8);
+        soh_reads++;
+        *value = soh_word;
+        if (soh_glitches) { soh_glitches--; *value = 0xffff; }
+        return soh_ack;
+    }
     const uint8_t expected[] = {0x2c, 0x08, 0x0c, 0x06, 0x10, 0x12, 0x3c, 0x2a};
     unsigned i = reads;
     if (reads > 0 && reg == expected[reads - 1]) {
@@ -251,7 +276,9 @@ static int record_tx(const void *data, uint32_t len) {
     code += "\nstatic unsigned\n" + function(battery, "charge_band_for")
     code += "\nstatic void\n" + function(battery, "charge_limits_for")
     code += "\nstatic void\n" + function(battery, "pmic_glink_write_limits")
-    code += "\nstatic void\n" + function(battery, "pmic_glink_poll_and_control")
+    # This C source mixes an enum constant and an unsigned count; match the C conversion in C++.
+    code += "\nstatic void\n" + function(battery, "pmic_glink_poll_and_control").replace(
+        "? MCA_KEPT : queries", "? (unsigned)MCA_KEPT : queries")
     code += "\nvoid\n" + function(battery, "annibale_pmic_glink_rx")
     code += "\nstatic bool\n" + function(battery, "mca_since")
     code += "\nstatic bool\n" + function(battery, "mca_recent")
@@ -260,7 +287,11 @@ static int record_tx(const void *data, uint32_t len) {
     code += "\nstatic bool\n" + function(battery, "usb_host_link")
     code += "\nstatic bool\n" + function(battery, "external_power")
     code += "\nstatic int32_t\n" + function(battery, "charge_status")
-    code += "\nstatic bool\n" + function(battery, "gauge_word")
+    if '#include "annibale_battery_gauge.inc"' in battery:
+        code += "\n#undef SYSCTL_INT\n#define SYSCTL_INT(...)\n"
+        code += source("xnu/files/bsd/dev/annibale/annibale_battery_gauge.inc", revision)
+    else:
+        code += "\nstatic int battery_soh_percent = -1;\nstatic bool\n" + function(battery, "gauge_word")
     code += "\nstatic bool\n" + function(battery, "sample").replace("pmic_glink_poll_and_control(",
                                                                     "stub_poll_and_control(")
     torch = (ROOT / "xnu/files/bsd/dev/annibale/annibale_torch.c").read_text()
@@ -277,6 +308,7 @@ static void dark_locked() { lit = false; }
     code += r'''
 static int32_t iokit_temperature() {
     assert(properties.count("Temperature") == 1);
+    #ifdef __APPLE__
     char xml[100];
     snprintf(xml, sizeof(xml), "<integer size=\"32\">0x%x</integer>", properties["Temperature"]);
     CFStringRef error = nullptr;
@@ -285,6 +317,9 @@ static int32_t iokit_temperature() {
     int result = 0;
     assert(CFNumberGetValue((CFNumberRef)number, kCFNumberIntType, &result));
     CFRelease(number); return result;
+    #else
+    return (int32_t)properties.at("Temperature");
+    #endif
 }
 static void check_sample(int32_t expected, int degrees) {
     reads = restores = 0;
@@ -358,6 +393,12 @@ int main(int argc, char **argv) {
     {
         AnnibaleBattery boot;
         boot.placeholders();
+        if (which == 41) {
+            assert(published_dictionaries);
+            assert(!properties.count("CycleCount") && !dict_properties.at("BatteryData").numbers.count("CycleCount"));
+            assert(!properties.count("CurrentCapacity") && !properties.count("DesignCapacity"));
+            return 0;
+        }
         assert(dict_properties.count("BatteryData") == 1 && dict_properties["BatteryData"].count() > 0);
         assert(dict_properties.count("ChargerData") == 1 && dict_properties["ChargerData"].count() > 0);
         auto &lt_boot = dict_properties["BatteryData"].children["LifetimeData"];
@@ -392,9 +433,9 @@ int main(int argc, char **argv) {
         completed = which == 13 ? 4 : 6; qbg_ok = true;
         readings[3] = 2681; check_sample(-505, -5);
         assert(published.percent_hundredths == (which == 13 ? 6800 : 6200));
-        assert(published.voltage_uv == 4100000 && published.cycles == 0 && published.design_uah == 0);
+        assert(published.voltage_uv == 4100000 && published.cycles == -1 && published.design_uah == 0);
         assert(published.full_uah == (which == 13 ? 0 : 6000000));
-        assert(published.charge_uah == (which == 13 ? 0 : 3600000));
+        assert(published.charge_uah == (which == 13 ? -1 : 3600000));
         completed = 8; check_sample(-505, -5);
         assert(dict_properties["BatteryData"].numbers["CycleCount"] == 10);
         completed = 4; check_sample(-505, -5);
@@ -749,6 +790,97 @@ int main(int argc, char **argv) {
         check_charger(0, 2, 62, false, 2500, 3000);
         fake_now += NSEC_PER_SEC; replies = {};                              /* nothing answered: the last VBUS */
         check_charger(1, 3, 62, false);
+    } else if (which == 42) {
+        /* A complete, genuinely zero word must replace an older positive value. */
+        readings[6] = 7100; readings[7] = 86; check_sample(2495, 25);
+        assert(properties.at("DesignCapacity") == 7100 && properties.at("CycleCount") == 86);
+        assert(properties.at("AppleRawMaxCapacity") == 6000 && properties.at("NominalChargeCapacity") == 6000);
+        assert(properties.at("AppleRawCurrentCapacity") == 3600 && battery_cycles == 86);
+        readings[7] = 0; readings[4] = 0; readings[0] = 0; check_sample(2495, 25);
+        assert(properties.at("CycleCount") == 0 && battery_cycles == 0);
+        assert(dict_properties.at("BatteryData").numbers.at("CycleCount") == 0);
+        assert(properties.at("AppleRawCurrentCapacity") == 0);
+        assert(properties.at("MaxCapacity") == 100 && properties.at("CurrentCapacity") == published.percent_hundredths / 100u);
+        assert(battery_full_uah == 6000000 && battery_design_uah == 7100000);
+        qbg_ok = true; completed = 4; check_sample(2495, 25);
+        assert(battery_cycles == 0 && properties.at("CycleCount") == 0);
+    } else if (which == 43) {
+        /* Partial reads neither invent a cycle nor overwrite the last measured raw values. */
+        assert(battery_cycles == -1 && battery_full_uah == 0 && battery_design_uah == 0);
+        qbg_ok = true; completed = 4; check_sample(2495, 25);
+        assert(battery_cycles == -1 && battery_full_uah == 0 && battery_design_uah == 0);
+        assert(!properties.count("CycleCount") && !properties.count("AppleRawCurrentCapacity"));
+        assert(!properties.count("DesignCapacity") && !properties.count("NominalChargeCapacity"));
+        completed = 5; readings[4] = 0; check_sample(2495, 25);
+        assert(properties.count("AppleRawCurrentCapacity") && properties.at("AppleRawCurrentCapacity") == 0);
+        assert(!properties.count("AppleRawMaxCapacity") && !properties.count("CycleCount"));
+        completed = 8; readings[4] = 4200; readings[7] = 91; check_sample(2495, 25);
+        completed = 4; check_sample(2495, 25);
+        assert(properties.at("AppleRawCurrentCapacity") == 4200 && properties.at("CycleCount") == 91);
+        assert(battery_cycles == 91 && dict_properties.at("BatteryData").numbers.at("CycleCount") == 91);
+    } else if (which == 44) {
+        /* The gauge SOH is not either capacity, the UI percentage or an inferred ratio. */
+        assert(battery_soh_percent == -1);
+        soh_word = 0; readings[6] = 7100;
+        check_charger(0, 2, 62, false);
+        assert(soh_reads == 1 && battery_soh_percent == 0);
+        assert(properties.at("DesignCapacity") == 7100 && properties.at("AppleRawMaxCapacity") == 6000);
+        assert(properties.at("CurrentCapacity") == 62 && properties.at("MaxCapacity") == 100);
+        soh_word = 100;
+        fake_now += 3599 * NSEC_PER_SEC; check_charger(0, 2, 62, false);
+        assert(soh_reads == 1 && battery_soh_percent == 0);
+        fake_now += NSEC_PER_SEC; check_charger(0, 2, 62, false);
+        assert(soh_reads == 2 && battery_soh_percent == 100);
+    } else if (which == 45) {
+        /* An optional NACK or bad word cannot discard a complete primary reading. */
+        soh_ack = false; soh_word = 0; check_charger(0, 2, 62, false);
+        assert(soh_reads == 1 && battery_soh_percent == -1);
+        soh_ack = true; soh_word = 101;
+        fake_now += 60 * NSEC_PER_SEC; check_charger(0, 2, 62, false);
+        assert(soh_reads == 2 && battery_soh_percent == -1);
+        soh_word = 0x0101;  /* the high byte is part of the word */
+        fake_now += 120 * NSEC_PER_SEC; check_charger(0, 2, 62, false);
+        assert(soh_reads == 3 && battery_soh_percent == -1);
+        soh_word = 87;
+        fake_now += 240 * NSEC_PER_SEC; check_charger(0, 2, 62, false);
+        assert(soh_reads == 4 && battery_soh_percent == 87);
+    } else if (which == 46) {
+        /* Use the normal one-retry rule. A failed refresh invalidates the previous SOH. */
+        soh_glitches = 1; check_sample(2495, 25);
+        assert(soh_reads == 2 && gauge_ffff == 1 && battery_soh_percent == 92);
+        soh_glitches = 2;
+        fake_now += 3600 * NSEC_PER_SEC; check_sample(2495, 25);
+        assert(soh_reads == 4 && gauge_ffff == 2 && battery_soh_percent == -1);
+        fake_now += 60 * NSEC_PER_SEC; check_sample(2495, 25);
+        assert(soh_reads == 5 && battery_soh_percent == 92);
+    } else if (which == 47) {
+        qbg_ok = true; completed = 7; check_sample(2495, 25);
+        assert(soh_reads == 0 && battery_soh_percent == -1);
+        completed = 8; readings[3] = 0; check_failure();
+        assert(soh_reads == 0 && battery_soh_percent == -1);
+        readings[3] = 2981; check_sample(2495, 25);
+        assert(soh_reads == 1 && battery_soh_percent == 92);
+        fake_now += 3600 * NSEC_PER_SEC; completed = 4; check_sample(2495, 25);
+        assert(soh_reads == 1 && battery_soh_percent == -1);
+        completed = 8; check_sample(2495, 25);
+        assert(soh_reads == 2 && battery_soh_percent == 92);
+    } else if (which == 48) {
+        /* No retry before each deadline; saturate and reset after recovery. */
+        soh_ack = false;
+        check_sample(2495, 25);
+        for (unsigned delay : {60u, 120u, 240u, 480u, 960u, 1920u, 3600u, 3600u}) {
+            unsigned before = soh_reads;
+            fake_now += (delay - 1) * NSEC_PER_SEC; check_sample(2495, 25);
+            assert(soh_reads == before && battery_soh_percent == -1);
+            fake_now += NSEC_PER_SEC; check_sample(2495, 25);
+            assert(soh_reads == before + 1 && battery_soh_percent == -1);
+        }
+        soh_ack = true; fake_now += 3600 * NSEC_PER_SEC; check_sample(2495, 25);
+        assert(battery_soh_percent == 92);
+        soh_ack = false; fake_now += 3600 * NSEC_PER_SEC; check_sample(2495, 25);
+        assert(battery_soh_percent == -1);
+        soh_ack = true; fake_now += 60 * NSEC_PER_SEC; check_sample(2495, 25);
+        assert(battery_soh_percent == 92);
     } else {
         /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);
@@ -773,8 +905,12 @@ def main():
         path = Path(directory)
         cpp, exe = path / "check.cpp", path / "check"
         cpp.write_text(build(args.revision))
-        subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", str(cpp),
-                        "-framework", "CoreFoundation", "-framework", "IOKit", "-o", str(exe)], check=True)
+        frameworks = ["-framework", "CoreFoundation", "-framework", "IOKit"] if sys.platform == "darwin" else []
+        if not frameworks:
+            print("Non-Darwin: checking signed temperature bits only, not IOCFUnserialize.")
+        cxx = shlex.split(os.environ.get("CXX", "c++"))
+        subprocess.run([*cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
+                        str(cpp), *frameworks, "-o", str(exe)], check=True)
         for case in range(CASES):
             result = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
             if result.returncode:

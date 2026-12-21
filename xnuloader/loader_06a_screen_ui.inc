@@ -1002,6 +1002,25 @@ slot_flash_boot_image(char slot, uint64_t bytes)
 	return NULL;
 }
 
+/* Returning to the menu loader does not by itself establish a panic. */
+static const char *
+ui_fallback_title(const char *status)
+{
+	if (boot_fallback_stay) {
+		return "BACK FROM IOS - STATUS AND KERNEL LOG";
+	}
+	if (starts_with(status, "poweroff-failed ")) {
+		return kernel_resources_held ? "POWER OFF FAILED - RESOURCES HELD" : "POWER OFF FAILED - PSCI RETURNED";
+	}
+	if (starts_with(status, "returned-held ")) {
+		return "XNU RETURNED HELD - CHECK KERNEL LOG";
+	}
+	if (starts_with(status, "returned ")) {
+		return "XNU RETURNED - CHECK KERNEL LOG";
+	}
+	return "KERNEL FAULT / HUNG - FASTBOOT RECOVERY";
+}
+
 static void
 ui_draw_fault_banner(const char *status_line, const char *klog, uint64_t klog_len)
 {
@@ -1021,8 +1040,7 @@ ui_draw_fault_banner(const char *status_line, const char *klog, uint64_t klog_le
 	ui_round_rect(card_x, top_y, card_w, card_h, 36, 3, UI_FAULT_BG, UI_FAULT_BORDER, UI_BG);
 	ui_round_rect(card_x + 20, top_y + 20, card_w - 40, 68, 22, 0, UI_FAULT_HDR_BG, UI_FAULT_HDR_BG, UI_FAULT_BG);
 
-	const char *hdr = boot_fallback_stay ? "BACK FROM IOS - STATUS AND KERNEL LOG" :
-	    "KERNEL FAULT / HUNG - FASTBOOT RECOVERY";
+	const char *hdr = ui_fallback_title(status_line);
 	int hw = ui_measure_text_ex(hdr, 44, UI_AMOUNT_SCALE, 0);
 	ui_draw_text_ex(((int)SCREEN.width - hw) / 2, top_y + 38, hdr, UI_AMOUNT_SCALE, 44, UI_RED, UI_FAULT_HDR_BG, 0, 1);
 

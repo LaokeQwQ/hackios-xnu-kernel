@@ -2,6 +2,7 @@
 """Host ASan+UBSan unit test for the framebuffer performance overlay renderer and pixel mirror."""
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -244,14 +245,52 @@ static void test_render(void) {
     delete[] pixels;
 }
 
+static void test_usage(void) {
+    fb_overlay_render_input in = {};
+    fb_usage_text t;
+    in.power_page = true;
+    in.usage = {-1, -1, 0, 0, 0, 0, 0};
+    fb_usage_format(&t, &in.usage);
+    assert(!strcmp(t.soh, "--") && !strcmp(t.cycles, "--"));
+    assert(!strcmp(t.mah, "--") && !strcmp(t.mwh, "--") && !strcmp(t.sampled, "--"));
+    assert(!strcmp(t.on, "--") && !strcmp(t.known, "--"));
+    in.usage = {0, 0, 0, 0, 1500, 0, 60000};
+    fb_usage_format(&t, &in.usage);
+    assert(!strcmp(t.soh, "0%") && !strcmp(t.cycles, "0") && !strcmp(t.mah, "0"));
+    assert(!strcmp(t.on, "00:00:00") && !strcmp(t.known, "00:01:00"));
+    assert(!strcmp(t.sampled, "00:00:01"));
+    in.usage = {100, 65535, 786432000u, 3932160000u, 86400000, 86399999, 86400000};
+    fb_usage_format(&t, &in.usage);
+    assert(!strcmp(t.soh, "100%") && !strcmp(t.cycles, "65535"));
+    assert(!strcmp(t.mah, "786432") && !strcmp(t.mwh, "3932160"));
+    assert(!strcmp(t.on, "23:59:59") && !strcmp(t.known, "24:00:00"));
+    assert(!strcmp(t.sampled, "24:00:00"));
+    for (const char *p = "SOHCYCLESONREQUESTOFMAHOUTMWHOUTSAMPLED0123456789:%-"; *p; p++)
+        assert(fb_overlay_glyph(*p) != nullptr);
+    const size_t n = FB_OVERLAY_WIDTH * FB_OVERLAY_HEIGHT;
+    uint32_t *px = new uint32_t[n + 2]();
+    px[0] = px[n+1] = 0xdeadbeef;
+    fb_overlay_render(px + 1, FB_OVERLAY_WIDTH, FB_OVERLAY_HEIGHT, &in);
+    assert(px[0] == 0xdeadbeef && px[n+1] == px[0]);
+    assert(count_where(px + 1, 18, 38, 126, 68, true, false, true) > 200);
+    assert(count_where(px + 1, 276, 35, 420, 57, false, false, true) > 200);
+    assert(count_where(px + 1, 137, 116, 268, 140, false, false, true) > 200);
+    delete[] px;
+    in.usage = {101, 65536, 1499, 2500, 2000, 10, 9};
+    fb_usage_format(&t, &in.usage);
+    assert(!strcmp(t.soh, "--") && !strcmp(t.cycles, "--") && !strcmp(t.on, "--"));
+    assert(!strcmp(t.mah, "1") && !strcmp(t.mwh, "3"));
+}
+
 int main(void) {
+    test_usage();
     test_frame_stats();
     test_frame_window_and_pauses();
     test_opaque_blend();
     test_mirror_clipping();
     test_layout_rotation();
     test_render();
-    puts("MiniFramebufferOverlay host test: frame statistics, mirror clipping, rotation layout, and renderer passed");
+    puts("MiniFramebufferOverlay host test: power page, frame statistics, mirror clipping, rotation and renderer passed");
     return 0;
 }
 '''
@@ -260,13 +299,15 @@ int main(void) {
 def main():
     with tempfile.TemporaryDirectory(prefix="fb-overlay-test-") as tmp:
         src = os.path.join(tmp, "overlay.cpp")
-        exe = os.path.join(tmp, "overlay")
+        exe = os.path.join(tmp, "overlay.exe" if os.name == "nt" else "overlay")
         with open(src, "w", encoding="utf-8") as f:
             f.write(HARNESS)
         cmd = [
-            "clang++", "-std=c++17", "-O1", "-g",
+            *shlex.split(os.environ.get("CXX", "g++" if os.name == "nt" else "clang++")),
+            "-std=c++17", "-O1", "-g",
             "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            *([] if os.name == "nt" else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]),
+            "-fno-omit-frame-pointer",
             f"-I{KERNEL_DIR}", src, "-o", exe,
         ]
         subprocess.run(cmd, check=True)

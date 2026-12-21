@@ -25,6 +25,8 @@ struct fb_overlay_render_input {
 	int32_t battery_c;
 	uint32_t chart_fps_x100[FB_OVERLAY_RENDER_FRAMES];
 	uint32_t chart_count;
+	bool power_page;
+	struct fb_usage_snapshot usage;
 };
 
 
@@ -176,6 +178,16 @@ static const char *fb_overlay_glyph_R[] = { "11110", "10001", "10001", "11110", 
 static const char *fb_overlay_glyph_S[] = { "01111", "10000", "10000", "01110", "00001", "00001", "11110" };
 static const char *fb_overlay_glyph_T[] = { "11111", "00100", "00100", "00100", "00100", "00100", "00100" };
 static const char *fb_overlay_glyph_U[] = { "10001", "10001", "10001", "10001", "10001", "10001", "01110" };
+static const char *fb_overlay_glyph_D[] = { "11110", "10001", "10001", "10001", "10001", "10001", "11110" };
+static const char *fb_overlay_glyph_H[] = { "10001", "10001", "10001", "11111", "10001", "10001", "10001" };
+static const char *fb_overlay_glyph_I[] = { "11111", "00100", "00100", "00100", "00100", "00100", "11111" };
+static const char *fb_overlay_glyph_L[] = { "10000", "10000", "10000", "10000", "10000", "10000", "11111" };
+static const char *fb_overlay_glyph_N[] = { "10001", "11001", "11001", "10101", "10011", "10011", "10001" };
+static const char *fb_overlay_glyph_O[] = { "01110", "10001", "10001", "10001", "10001", "10001", "01110" };
+static const char *fb_overlay_glyph_Q[] = { "01110", "10001", "10001", "10001", "10101", "10010", "01101" };
+static const char *fb_overlay_glyph_W[] = { "10001", "10001", "10001", "10101", "10101", "11011", "10001" };
+static const char *fb_overlay_glyph_Y[] = { "10001", "10001", "01010", "00100", "00100", "00100", "00100" };
+static const char *fb_overlay_glyph_colon[] = { "00000", "01100", "01100", "00000", "01100", "01100", "00000" };
 static const char *fb_overlay_glyph_percent[] = { "11001", "11010", "00010", "00100", "01000", "01011", "10011" };
 static const char *fb_overlay_glyph_dot[] = { "00000", "00000", "00000", "00000", "00000", "01100", "01100" };
 static const char *fb_overlay_glyph_minus[] = { "00000", "00000", "00000", "11111", "00000", "00000", "00000" };
@@ -187,6 +199,16 @@ struct fb_overlay_glyph_entry {
 };
 
 static const struct fb_overlay_glyph_entry fb_overlay_glyphs[] = {
+	{ 'D', fb_overlay_glyph_D },
+	{ 'H', fb_overlay_glyph_H },
+	{ 'I', fb_overlay_glyph_I },
+	{ 'L', fb_overlay_glyph_L },
+	{ 'N', fb_overlay_glyph_N },
+	{ 'O', fb_overlay_glyph_O },
+	{ 'Q', fb_overlay_glyph_Q },
+	{ 'W', fb_overlay_glyph_W },
+	{ 'Y', fb_overlay_glyph_Y },
+	{ ':', fb_overlay_glyph_colon },
 	{ '0', fb_overlay_glyph_0 }, { '1', fb_overlay_glyph_1 },
 	{ '2', fb_overlay_glyph_2 }, { '3', fb_overlay_glyph_3 },
 	{ '4', fb_overlay_glyph_4 }, { '5', fb_overlay_glyph_5 },
@@ -391,17 +413,86 @@ fb_overlay_render_card_bg(uint32_t *out, uint32_t width, uint32_t height)
 }
 
 static void
+fb_usage_time(char *text, size_t size, uint32_t ms, uint32_t coverage)
+{
+	if (!coverage || ms > coverage || coverage > 86400000u) {
+		snprintf(text, size, "--");
+		return;
+	}
+	uint32_t seconds = ms / 1000;
+	snprintf(text, size, "%02u:%02u:%02u", seconds / 3600, (seconds / 60) % 60, seconds % 60);
+}
+
+struct fb_usage_text {
+	char soh[16], cycles[16], on[16], known[16], sampled[16], mah[16], mwh[16];
+};
+
+static void
+fb_usage_format(struct fb_usage_text *text, const struct fb_usage_snapshot *u)
+{
+	if (u->soh >= 0 && u->soh <= 100) {
+		snprintf(text->soh, sizeof(text->soh), "%d%%", u->soh);
+	} else {
+		snprintf(text->soh, sizeof(text->soh), "--");
+	}
+	if (u->cycles >= 0 && u->cycles <= 65535) {
+		snprintf(text->cycles, sizeof(text->cycles), "%d", u->cycles);
+	} else {
+		snprintf(text->cycles, sizeof(text->cycles), "--");
+	}
+	fb_usage_time(text->on, sizeof(text->on), u->on_ms, u->known_ms);
+	fb_usage_time(text->known, sizeof(text->known), u->known_ms, u->known_ms);
+	fb_usage_time(text->sampled, sizeof(text->sampled), u->covered_ms, u->covered_ms);
+	if (u->covered_ms && u->covered_ms <= 86400000u) {
+		snprintf(text->mah, sizeof(text->mah), "%u", (unsigned)((u->uah + 500ull) / 1000));
+		snprintf(text->mwh, sizeof(text->mwh), "%u", (unsigned)((u->uwh + 500ull) / 1000));
+	} else {
+		snprintf(text->mah, sizeof(text->mah), "--");
+		snprintf(text->mwh, sizeof(text->mwh), "--");
+	}
+}
+
+/* Same 440 x 150 card and both scanout shadows as the FPS page. Display
+ * requests and measured discharge can have different observation windows. */
+static void
+fb_overlay_render_usage(uint32_t *out, uint32_t width, uint32_t height, const struct fb_usage_snapshot *u)
+{
+	struct fb_usage_text value;
+	fb_usage_format(&value, u);
+	const uint32_t muted = 0xabbdd0, primary = 0xf3f7ff, teal = 0x70e6c6;
+	fb_overlay_text(out, width, height, 18, 13, 2, "SOH", muted, 245);
+	fb_overlay_text(out, width, height, 18, 38, 4, value.soh, teal, 255);
+	fb_overlay_text(out, width, height, 137, 13, 2, "CYCLES", muted, 245);
+	fb_overlay_text(out, width, height, 137, 38, 4, value.cycles, primary, 255);
+	fb_overlay_text(out, width, height, 276, 13, 2, "ON REQUEST", muted, 245);
+	fb_overlay_text(out, width, height, 276, 35, 3, value.on, primary, 255);
+	fb_overlay_text(out, width, height, 276, 62, 2, "OF", muted, 225);
+	fb_overlay_text(out, width, height, 312, 62, 2, value.known, muted, 225);
+	fb_overlay_fill_rect(out, width, height, 18, 83, 404, 1, fb_overlay_premultiply(muted, 85));
+	fb_overlay_text(out, width, height, 18, 93, 2, "MAH OUT", muted, 245);
+	fb_overlay_text(out, width, height, 18, 116, 3, value.mah, teal, 255);
+	fb_overlay_text(out, width, height, 137, 93, 2, "MWH OUT", muted, 245);
+	fb_overlay_text(out, width, height, 137, 116, 3, value.mwh, primary, 255);
+	fb_overlay_text(out, width, height, 276, 93, 2, "SAMPLED", muted, 245);
+	fb_overlay_text(out, width, height, 276, 116, 3, value.sampled, primary, 255);
+}
+
+static void
 fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
     const struct fb_overlay_render_input *input)
 {
-	char fps_text[12], temp_text[32], line[16], detail[16];
-	char cpu_temp[8], gpu_temp[8], battery_temp[8];
+	char fps_text[12], temp_text[56], line[20], detail[24];
+	char cpu_temp[16], gpu_temp[16], battery_temp[16];
 	static const int32_t columns[3] = { 18, 160, 302 };
 
 	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_HEIGHT) {
 		return;
 	}
 	fb_overlay_render_card_bg(out, width, height);
+	if (input->power_page) {
+		fb_overlay_render_usage(out, width, height, &input->usage);
+		return;
+	}
 
 	snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50) / 100);
 	fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);

@@ -118,6 +118,9 @@ static vm_offset_t tsens_base[TSENS_GROUPS];
 static uint64_t touch_at;                       /* mach_absolute_time() of the last touch; 0: none yet */
 static uint64_t wi_boost_until, wi_overrun_until, wi_last_wake;
 static uint32_t ui_quantum_expiries;
+#define WI_WAKE_BOOST    1u
+#define WI_WAKE_CEILING  2u
+static uint32_t wi_wake_targets;
 static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_abs, wi_run_gap_abs;
 /*
  * The last two frames of each interactive kind of work interval (render server, client, HID
@@ -507,9 +510,45 @@ perf_go(uint32_t d, uint32_t i, uint64_t now, uint64_t *then, uint32_t boosts)
 }
 
 static uint32_t
+batt_level_limit(uint32_t d)
+{
+	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+
+	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
+}
+
+/*
+ * Only the governor owns the live SCMI and thermal state. Publish one word
+ * after initialization and after each tick, including refusals and cooling.
+ * A callback needs no sensor read or per-domain walk. Blocked boosts still
+ * extend their timers, so regular ticks and GPU work see them as before.
+ */
+static void
+perfctl_publish_wake_targets(void)
+{
+	uint32_t targets = 0;
+
+	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+		const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+		if (!pd->ours || !pd->known || pd->refused) {
+			continue;
+		}
+		uint32_t cap = batt_level_limit(d);
+		uint32_t limit = MIN(pd->limit, cap);
+
+		if (pd->now < limit) {
+			targets |= WI_WAKE_CEILING;
+			if (pd->now < pd->boost) {
+				targets |= WI_WAKE_BOOST;
+			}
+		}
+	}
+	os_atomic_store(&wi_wake_targets, targets, relaxed);
+}
+
+static uint32_t
 batt_thermal_cap(uint32_t d)
 {
-	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	int batt_c = annibale_battery_temperature();
 	uint8_t next = batt_thermal_state;
 
@@ -528,7 +567,7 @@ batt_thermal_cap(uint32_t d)
 			tell("cpufreq: battery %d C -> thermal cap state %u\n", batt_c, next);
 		}
 	}
-	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
+	return batt_level_limit(d);
 }
 
 /* The level the governor wants for domain d, given its busiest core's thousandths busy. */
@@ -874,6 +913,9 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				perf_go(d, want, now, &level_since[d], boosts);
 			}
 		}
+		if (governing) {
+			perfctl_publish_wake_targets();
+		}
 		absolutetime_to_nanoseconds(span, &ns);
 		report_ns += ns;
 		then = now;
@@ -897,22 +939,10 @@ atomic_max_u64(uint64_t *slot, uint64_t val)
 static void
 perfctl_maybe_wake(uint64_t now, bool need_ceiling)
 {
-	bool under = false;
 	uint64_t last;
+	uint32_t target = need_ceiling ? WI_WAKE_CEILING : WI_WAKE_BOOST;
 
-	if (!governing) {
-		return;
-	}
-	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
-		uint32_t target = need_ceiling ? perf_domain[d].ceiling : perf_domain[d].boost;
-
-		if (perf_domain[d].ours && perf_domain[d].known &&
-		    perf_domain[d].now < MIN(target, perf_domain[d].limit)) {
-			under = true;
-			break;
-		}
-	}
-	if (!under) {
+	if (!governing || !(os_atomic_load(&wi_wake_targets, relaxed) & target)) {
 		return;
 	}
 	last = os_atomic_load(&wi_last_wake, relaxed);
@@ -1113,6 +1143,7 @@ annibale_cpufreq_init(void)
 	nanoseconds_to_absolutetime(50ULL * NSEC_PER_MSEC, &wi_run_gap_abs);
 	governing = mode == 1 || mode == 3;
 	if (governing) {
+		perfctl_publish_wake_targets();
 		sched_perfcontrol_register_callbacks(&annibale_perfctl_cbs, 0);
 	}
 	if (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {

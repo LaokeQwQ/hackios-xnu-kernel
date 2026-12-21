@@ -8,8 +8,8 @@
  * not pass here, and neither does "the link is up": those go through bsd/sys/annibale_net.h,
  * which the station side calls itself.
  *
- * Between the two stands bsd/dev/annibale_sta.c: one thread, on which every call into the station
- * side is made, one at a time, and what the last scan heard, kept for whoever asks.
+ * Between the two stands bsd/dev/annibale_sta.c: one worker for the long-running calls,
+ * read-side callbacks pinned across detach, and a copy of what the last scan heard.
  *
  * Nothing but C's own types here: the station side is not compiled as XNU's code.
  */
@@ -66,14 +66,17 @@ struct annibale_sta_state {
 #define ANNIBALE_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */
 #define ANNIBALE_STA_CHANNEL_RADAR       2u      /* ... and has to look out for radar */
 
+/* channels(): retry after a domain update, never publish a half-updated table. */
+#define ANNIBALE_STA_CHANNELS_UPDATING ((unsigned)-1)
+
 struct annibale_sta_channel {
 	uint16_t frequency;                     /* MHz */
 	uint16_t flags;
 };
 
 /*
- * What the station side supplies. All but state() are called on one thread, one at a time, and
- * may take as long as the thing takes: scan() returns when the scan is over, join() when frames
+ * The station worker runs one long operation at a time. state(), channels() and powersave()
+ * can also run on the caller's thread. scan() returns when the scan is over, join() when frames
  * can pass or it is known why not. Each gives 0 or an errno.
  */
 struct annibale_sta_ops {
@@ -83,7 +86,7 @@ struct annibale_sta_ops {
 	int (*join)(const struct annibale_sta_join *what);
 	int (*leave)(void);
 	void (*state)(struct annibale_sta_state *state);         /* on any thread; does not sleep */
-	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* what the radio may tune to */
+	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* locked read; count or ANNIBALE_STA_CHANNELS_UPDATING */
 	int (*powersave)(bool on);
 	int (*awdl_listen)(unsigned frequency); /* initial social channel, MHz */
 	uint8_t address[6];

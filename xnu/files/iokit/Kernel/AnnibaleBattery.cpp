@@ -46,7 +46,7 @@ struct annibale_battery_state {
 	int32_t current_ua;             /* more than 0 while the battery takes charge */
 	int32_t temperature_hundredths;
 	int32_t present, external, status;
-	int32_t charge_uah, full_uah, design_uah, cycles;
+	int32_t charge_uah, full_uah, design_uah, cycles;  /* -1 for unavailable charge_uah or cycles */
 	int32_t usb_type;
 	int32_t usb_voltage_uv, usb_current_ua;
 };
@@ -166,7 +166,7 @@ AnnibaleBattery::dicts(int32_t cycles)
 	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
 		uint32_t cycleCount = cycles > 0 ? (uint32_t) cycles : 0u;
 		uint32_t teqZero = 0u;
-		if (cycles > 0) {
+		if (cycles >= 0) {
 			set_u32(battData, "CycleCount", cycleCount);
 		}
 		set_u32(lifetime, "TotalOperatingTime", 0u);
@@ -186,7 +186,9 @@ AnnibaleBattery::dicts(int32_t cycles)
 void
 AnnibaleBattery::placeholders(void)
 {
-	dicts(0);
+	dicts(-1);
+	/* setPSProperty stages the dictionaries; publish them before clients match. */
+	updateStatus();
 }
 
 void
@@ -216,7 +218,7 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 	setAmperage(b->current_ua / 1000);
 	number("InstantAmperage", b->current_ua / 1000);
 	number("Temperature", b->temperature_hundredths);
-	if (b->charge_uah > 0) {
+	if (b->charge_uah >= 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
 	if (b->full_uah > 0) {
@@ -226,7 +228,7 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 	if (b->design_uah > 0) {
 		number("DesignCapacity", b->design_uah / 1000);
 	}
-	if (b->cycles > 0) {
+	if (b->cycles >= 0) {
 		setCycleCount((unsigned) b->cycles);
 		dicts(b->cycles);
 	}
@@ -281,7 +283,6 @@ make_service(void)
 		OSSafeReleaseNULL(made);
 		return NULL;
 	}
-	made->placeholders();       /* the dictionaries are there before anybody finds the service */
 	if (!made->attach(platform)) {
 		made->release();
 		return NULL;
@@ -292,6 +293,7 @@ make_service(void)
 		made->release();
 		return NULL;
 	}
+	made->placeholders();
 	made->registerService();
 	return made;
 }

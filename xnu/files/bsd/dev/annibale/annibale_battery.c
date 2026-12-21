@@ -917,26 +917,7 @@ charge_status(bool external, int32_t chgr, int32_t current_ua, int percent)
 	return percent >= 100 ? 4 : 3;  /* FULL, NOT_CHARGING */
 }
 
-/*
- * One of the gauge's words, read once more when it comes as 0xffff: now and then a read of these pins
- * returns sixteen high data bits from a gauge that acknowledged. Of the words read here only Current(),
- * AverageCurrent() and CycleCount() can be 0xffff (SLUUBO7 13.1).
- */
-static bool
-gauge_word(uint8_t reg, uint16_t *value)
-{
-	if (!read_word(reg, value)) {
-		return false;
-	}
-	if (*value != 0xffff) {
-		return true;
-	}
-	gauge_ffff++;
-	return read_word(reg, value);
-}
-
-/* RemainingCapacity(), FullChargeCapacity() and DesignCapacity() are 0..32767 mAh (SLUUBO7 13.1). */
-#define GAUGE_MAH_MAX           32767
+#include "annibale_battery_gauge.inc"
 
 /*
  * The battery thread samples every SAMPLE_MS, and SAMPLE_SOON_MS after a sample that found a change
@@ -980,6 +961,7 @@ sample(void)
 			}
 		}
 	}
+	gauge_health(values, count == sizeof(registers) && (!battery_trace || traced_ok));
 	line(SDA, true);
 	line(SCL, true);
 	for (unsigned pin = 0; pin < 2; pin++) {
@@ -1000,9 +982,7 @@ sample(void)
 			return false;
 		}
 	}
-	if (values[0] > 100 || values[1] < 2500 || values[1] > 5000 ||
-	    (has_temperature && (values[3] < 2331 || values[3] > 3582)) ||
-	    values[4] > GAUGE_MAH_MAX || values[5] > GAUGE_MAH_MAX || values[6] > GAUGE_MAH_MAX) {
+	if (!gauge_values_valid(values, has_temperature)) {
 		printf("battery: BQ27Z561 invalid sample: SOC=%u voltage=%u temperature=%u RM=%u FCC=%u DC=%u\n",
 		    values[0], values[1], values[3], values[4], values[5], values[6]);
 		return false;
@@ -1070,10 +1050,11 @@ sample(void)
 		state.usb_current_ua = state.usb_type == 6 ? 3000000 :
 		    (host_link && state.current_ua <= CHARGE_FLOW_UA ? 500000 : 2000000);
 	}
-	state.charge_uah = values[4] * 1000;
+	state.charge_uah = count > 4 ? values[4] * 1000 : -1;
 	state.full_uah = values[5] * 1000;
 	state.design_uah = values[6] * 1000;
-	state.cycles = values[7];
+	state.cycles = count > 7 ? values[7] : -1;
+	battery_usage_sample(count == sizeof(registers) ? &state : NULL);
 	annibale_battery_report(&state);
 	if (os_atomic_load(&battery_power_capture, relaxed)) {
 		battery_power_sample(asked, values[0], &state);
@@ -1183,6 +1164,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			bool sampled = sample();
 
 			if (!sampled) {
+				battery_usage_sample(NULL);
 				bus_reinit();
 				sampled = sample();
 			}

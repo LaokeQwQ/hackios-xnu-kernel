@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan tests for annibale_adsp_ipcrtr.inc, annibale_sensors_scan.inc, and annibale_sensors_ssc.inc."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -175,6 +177,7 @@ static bool env_read_regs(unsigned addr, uint8_t *raw, size_t len) {
         assert(len == 6);
         raw[0] = 7;
         raw[2] = 64;
+        raw[4] = 13;
         return front_ok;
     }
     assert(addr == ANNIBALE_STK6A2X_I2C_ADDR && len == 2);
@@ -376,6 +379,19 @@ int main(void) {
     assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
     assert(env.als_received_at == clock_ticks && env.prox_received_at == 0);
     uint64_t als_time = clock_ticks++;
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+    assert(env2.valid == ANNIBALE_ENV_VALID_FRONT_ALS);
+    assert(env2.front.sample.clear_raw == 1401 && env2.front.sample.ir_raw == 0);
+
+    /* A non-finite or negative illuminance must not advance time or simulate darkness. */
+    const uint32_t invalid[] = {0x7fc00000u, 0x7f800000u, 0xff800000u, 0xbf800000u};
+    for (unsigned j = 0; j < sizeof(invalid) / sizeof(invalid[0]); j++) {
+        struct pb_writer ew = { ep, sizeof(ep), 0, false };
+        pb_put_fixed32(&ew, 1, invalid[j]);
+        ssc_handle_std_sensor_event(&ssc_als_suid, ep, ew.pos, NULL);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+        assert(env2.front.als_received_at == als_time && env2.front.sample.als_lux == 350);
+    }
     /* Deliver proximity SNS_PROXIMITY_EVENT (NEAR=1, raw_adc=1200 -> FAR=0) */
     {
         struct pb_writer ew = { ep, sizeof(ep), 0, false };
@@ -711,6 +727,33 @@ int main(void) {
     assert(env.als_received_at == clock_ticks && env.prox_received_at == clock_ticks);
     assert(env.sample.als_lux == 16 && env.sample.prox_raw == 7);
 
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+    assert(env2.valid == (ANNIBALE_ENV_VALID_FRONT_ALS | ANNIBALE_ENV_VALID_FRONT_IR |
+                           ANNIBALE_ENV_VALID_BACK_RAW));
+    assert(env2.front.sample.clear_raw == 64 && env2.front.sample.ir_raw == 13);
+
+    /* Switching producers must not inherit raw validity. Preserve compatibility
+     * values in V1 but never expose calculated clear or stale IR to V2 HID. */
+    ssc_als_suid = (struct ssc_suid){als_lo, als_hi, true};
+    for (unsigned j = 0; j < 4; j++) {
+        struct pb_writer ew = { ep, sizeof(ep), 0, false };
+        pb_put_fixed32(&ew, 1, j == 0 ? 0x3f800000u : j == 1 ? 0x80000000u : 0u);
+        if (j == 2) pb_put_fixed32(&ew, 1, 0x7fc00000u);
+        if (j == 3) pb_put_fixed32(&ew, 1, 0u);
+        clock_ticks++;
+        ssc_handle_std_sensor_event(&ssc_als_suid, ep, ew.pos, NULL);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+        assert(env.sample.clear_raw == (j == 0 ? 4u : 0u));
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+        assert(env2.valid == (ANNIBALE_ENV_VALID_BACK_RAW | (j == 3 ? ANNIBALE_ENV_VALID_FRONT_ALS : 0)));
+        assert(env2.front.als_received_at == clock_ticks && env2.front.sample.als_lux == (j == 0));
+        assert(!env2.front.sample.clear_raw && !env2.front.sample.ir_raw);
+    }
+    ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1, 0, 5, 21);
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+    assert(!env2.front.als_received_at && env2.valid == ANNIBALE_ENV_VALID_BACK_RAW);
+    assert(env2.front.prox_received_at && env2.back_received_at);
+
     struct annibale_sensor_sample injected = {.timestamp = 42, .als_lux = 40};
     clock_ticks++;
     assert(accel_ioctl(ANNIBALE_SENSORS_SET_STATE, &injected) == 0);
@@ -757,7 +800,7 @@ def main() -> None:
         src.write_text(code)
         subprocess.run(
             [
-                "clang",
+                *shlex.split(os.environ.get("CC", "clang")),
                 "-std=c11",
                 "-O1",
                 "-g",

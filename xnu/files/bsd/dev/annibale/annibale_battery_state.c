@@ -41,14 +41,20 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLA
     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
 
 /* Optional gauge words retain their last measured values across a partial read. */
-static int battery_full_uah, battery_design_uah, battery_cycles;
+static int battery_full_uah, battery_design_uah, battery_cycles = -1;
+
+int
+annibale_battery_cycle_count(void)
+{
+	return __atomic_load_n(&battery_cycles, __ATOMIC_RELAXED);
+}
 
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_design_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_design_uah, 0, "the battery's charge as designed, in uAh (0 if unknown)");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &battery_cycles, 0, "the battery's charge cycles (0 if unknown)");
+    &battery_cycles, 0, "the battery's charge cycles (0..65535, -1 if unknown)");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, "legacy battery source flag; gauge readings are collected on the application processor");
 
@@ -74,8 +80,8 @@ annibale_battery_report(const struct annibale_battery_state *b)
 	if (b->design_uah > 0) {
 		battery_design_uah = b->design_uah;
 	}
-	if (b->cycles > 0) {
-		battery_cycles = b->cycles;
+	if (b->cycles >= 0) {
+		__atomic_store_n(&battery_cycles, b->cycles, __ATOMIC_RELAXED);
 	}
 	AnnibaleBatteryReport(b, sizeof(*b));
 }

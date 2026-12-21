@@ -20,6 +20,9 @@ KERNEL_HARNESS = r'''
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 #include <sys/ioctl.h>
 
 #ifndef __unused
@@ -240,6 +243,9 @@ int main(void) {
 
 VT_HARNESS = r'''
 #define IRIS_VT_HOST_TEST 1
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -302,6 +308,10 @@ static const int kCFTypeDictionaryValueCallBacks = 0;
 static const char *kVTVideoDecoder_IsHardwareAccelerated = "IsHardwareAccelerated";
 static const char *kVTVideoDecoderInfo_Rating = "Rating";
 static const char *kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms = "Atoms";
+static const struct fake_fmt *expected_format;
+static int32_t output_format;
+static OSStatus attr_status;
+static int format_refs;
 static const char *kCVPixelBufferPixelFormatTypeKey = "PixelFormatType";
 static const char *kCVPixelBufferWidthKey = "Width";
 static const char *kCVPixelBufferHeightKey = "Height";
@@ -325,6 +335,7 @@ static void require_cf_object(CFTypeRef p) {
 static CFTypeRef CFRetain(CFTypeRef p) {
 	if (p == NULL || p == kCFBooleanTrue || p == (CFTypeRef)&k_false_obj) return p;
 	require_cf_object(p);
+	if (((struct fake_cf_obj *)p)->kind == 1) ++format_refs;
 	((struct fake_cf_obj *)p)->refcnt++;
 	return p;
 }
@@ -332,6 +343,7 @@ static void CFRelease(CFTypeRef p) {
 	if (p == NULL || p == kCFBooleanTrue || p == (CFTypeRef)&k_false_obj) return;
 	require_cf_object(p);
 	struct fake_cf_obj *o = (struct fake_cf_obj *)p;
+	if (o->kind == 1) { assert(format_refs > 0 && o->refcnt > 1); --format_refs; }
 	assert(o->refcnt > 0);
 	if (--o->refcnt == 0) { cf_live_objects--; free(o); }
 }
@@ -340,11 +352,15 @@ static Boolean CFEqual(CFTypeRef a, CFTypeRef b) {
 }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b == kCFBooleanTrue; }
 static CFNumberRef CFNumberCreate(CFAllocatorRef a, int t, const void *v) {
-	(void)a; (void)t; (void)v;
-	struct fake_cf_obj *o = calloc(1, sizeof(*o)); o->refcnt = 1; cf_live_objects++; return o;
+	(void)a; assert(t == kCFNumberSInt32Type);
+	struct fake_cf_obj *o = calloc(1, sizeof(*o)); o->refcnt = 1; cf_live_objects++;
+	memcpy(o->storage, v, sizeof(int32_t)); return o;
 }
 static CFDictionaryRef CFDictionaryCreate(CFAllocatorRef a, const void **k, const void **v, CFIndex n, const int *kc, const int *vc) {
-	(void)a; (void)k; (void)v; (void)n; (void)kc; (void)vc;
+	(void)a; (void)kc; (void)vc;
+	for (CFIndex i = 0; i < n; ++i)
+		if (CFEqual(k[i], kCVPixelBufferPixelFormatTypeKey))
+			memcpy(&output_format, ((const struct fake_cf_obj *)v[i])->storage, sizeof(output_format));
 	struct fake_cf_obj *o = calloc(1, sizeof(*o)); o->refcnt = 1; cf_live_objects++; return o;
 }
 static CFStringRef CFStringCreateWithFormat(CFAllocatorRef a, CFDictionaryRef o, CFStringRef f, ...) {
@@ -353,9 +369,14 @@ static CFStringRef CFStringCreateWithFormat(CFAllocatorRef a, CFDictionaryRef o,
 }
 
 struct fake_data { const uint8_t *bytes; size_t len; };
-struct fake_fmt { CMVideoCodecType sub; int32_t w, h; struct fake_data cfg; };
+struct fake_fmt {
+	struct fake_cf_obj base;
+	CMVideoCodecType sub; int32_t w, h; struct fake_data cfg;
+	bool full;
+	const char *primaries, *transfer, *matrix;
+};
 struct fake_sample { const uint8_t *bytes; size_t len; bool not_sync; };
-struct fake_pixbuf { struct fake_cf_obj base; uint8_t y[256 * 128]; uint8_t uv[256 * 64]; };
+struct fake_pixbuf { struct fake_cf_obj base; const char *tags[3]; uint8_t y[256 * 128]; uint8_t uv[256 * 64]; };
 
 static const void *CFDictionaryGetValue(CFDictionaryRef d, const void *key) {
 	if (d == (CFDictionaryRef)0x99) {
@@ -384,9 +405,8 @@ static CMVideoDimensions CMVideoFormatDescriptionGetDimensions(CMVideoFormatDesc
 static FourCharCode CMFormatDescriptionGetMediaSubType(CMFormatDescriptionRef f) {
 	return ((const struct fake_fmt *)f)->sub;
 }
-static CFTypeRef CMFormatDescriptionGetExtension(CMFormatDescriptionRef f, CFStringRef k) {
-	(void)k; return f;
-}
+/* Only the format object (never the session or frame) may be retained. */
+#include "iris-format.fixture.h"
 static CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef s) { return s; }
 static size_t CMBlockBufferGetDataLength(CMBlockBufferRef b) { return ((const struct fake_sample *)b)->len; }
 static OSStatus CMBlockBufferGetDataPointer(CMBlockBufferRef b, size_t off, size_t *lat, size_t *tot, char **p) {
@@ -430,12 +450,13 @@ static OSStatus VTRegisterVideoDecoderWithInfo(CMVideoCodecType codec, CFDiction
 }
 static int pb_attr_calls;
 static OSStatus VTDecoderSessionSetPixelBufferAttributes(VTDecoderSessionRef s, CFDictionaryRef a) {
-	assert(s == borrowed_session && a != NULL); pb_attr_calls++; return noErr;
+	assert(s == borrowed_session && a != NULL); pb_attr_calls++; return attr_status;
 }
 static OSStatus VTDecoderSessionCreatePixelBuffer(VTDecoderSessionRef s, VTDecodeFrameRef fr, CVPixelBufferRef *out) {
 	assert(s == borrowed_session); (void)fr;
 	struct fake_pixbuf *pb = calloc(1, sizeof(*pb));
 	pb->base.refcnt = 1;
+	for (unsigned i = 0; i < 3; i++) pb->tags[i] = "stale";
 	cf_live_objects++;
 	pixbuf_allocations++;
 	*out = pb;
@@ -461,6 +482,7 @@ static OSStatus VTDecoderSessionEmitDecodedFrame(VTDecoderSessionRef s, VTDecode
 	assert(emit_calls < 64);
 	if (img != NULL) {
 		assert(((struct fake_pixbuf *)img)->base.refcnt == 1);
+		verify_color_tags(img);
 		CFRetain(img);
 		CFRelease(img);
 	}
@@ -678,6 +700,9 @@ static void test_corrupt_outputs(CFTypeRef obj) {
 	assert(iris_vt_finish_delayed_frames(obj) == noErr && emit_calls == 11);
 }
 
+#define IRIS_FORMAT_CHECKS 1
+#include "iris-format.fixture.h"
+
 static void test_hevc_format(VTDecoderSessionRef session) {
 	/* Parameter sets and the first access unit of generated 160 x 96 black
 	 * HEVC Main and Main 10 clips, encoded with no user-data SEI. */
@@ -722,18 +747,25 @@ static void test_hevc_format(VTDecoderSessionRef session) {
 		CFTypeRef decoder = NULL;
 		assert(vt_create_cb(codec, NULL, &decoder) == noErr);
 		const struct iris_cm_vtable *vt = last_created_vtable;
-		struct fake_fmt eight = { .sub = codec, .w = 160, .h = 96, .cfg = { main_config, sizeof(main_config) - 1 } };
-		struct fake_fmt ten = { .sub = codec, .w = 160, .h = 96, .cfg = { ten_config, sizeof(ten_config) - 1 } };
-		struct fake_fmt twelve = { .sub = codec, .w = 160, .h = 96, .cfg = { twelve_config, sizeof(twelve_config) - 1 } };
+		struct fake_fmt eight = { .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96, .cfg = { main_config, sizeof(main_config) - 1 } };
+		struct fake_fmt ten = { .full = true, .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96, .cfg = { ten_config, sizeof(ten_config) - 1 } };
+		struct fake_fmt twelve = { .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96, .cfg = { twelve_config, sizeof(twelve_config) - 1 } };
 		unsigned opened = sim_opened_sessions;
 		assert(vt->derived_class->start_session(decoder, session, &twelve) == kVTVideoDecoderUnsupportedDataFormatErr);
 		assert(sim_opened_sessions == opened);
 		assert(vt->derived_class->start_session(decoder, session, &ten) == noErr);
 		assert(sim_opened_sessions == opened + 1);
+		assert(output_format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
 		assert(vt->derived_class->can_accept_format(decoder, &ten));
 		assert(!vt->derived_class->can_accept_format(decoder, &eight));
+		eight.primaries = "ITU_R_709_2";
+		eight.matrix = "ITU_R_601_4";
+		eight.transfer = "ITU_R_709_2";
 		assert(vt->derived_class->start_session(decoder, session, &eight) == noErr);
 		assert(vt->derived_class->can_accept_format(decoder, &eight));
+		test_format_change(vt, decoder, &eight, session);
+		assert(output_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+		expected_format = &eight;
 		assert(!vt->derived_class->can_accept_format(decoder, &ten));
 		assert(vt->derived_class->reset_format(decoder, session, &twelve) == kVTVideoDecoderUnsupportedDataFormatErr);
 		assert(sim_opened_sessions == opened + 2);
@@ -741,9 +773,10 @@ static void test_hevc_format(VTDecoderSessionRef session) {
 		struct fake_sample frame = { main_frame, sizeof(main_frame) - 1, false };
 		assert(vt->derived_class->decode_frame(decoder, (VTDecodeFrameRef)(uintptr_t)1, &frame, 0, NULL) == noErr);
 		assert(emit_calls == outputs + 1 && emitted_images[outputs]);
+		struct fake_fmt in_band = { .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96 };
 		if (codec == (CMVideoCodecType)'hev1') {
 			/* The elementary sample carries its VPS, SPS and PPS before the IDR. */
-			struct fake_fmt in_band = { .sub = codec, .w = 160, .h = 96 };
+			expected_format = &in_band;
 			assert(vt->derived_class->start_session(decoder, session, &in_band) == noErr);
 			frame = (struct fake_sample){ in_band_frame, sizeof(in_band_frame) - 1, false };
 		}
@@ -751,8 +784,13 @@ static void test_hevc_format(VTDecoderSessionRef session) {
 		assert(vt->derived_class->decode_frame(decoder, (VTDecodeFrameRef)(uintptr_t)2, &frame, 0, NULL) == kVTVideoDecoderUnsupportedDataFormatErr);
 		sim_unsupported_format = false;
 		assert(emit_calls == outputs + 2 && emitted_statuses[outputs + 1] == kVTVideoDecoderUnsupportedDataFormatErr);
+		attr_status = paramErr;
+		assert(vt->derived_class->reset_format(decoder, session, &ten) == paramErr);
+		assert(!format_refs && !vt->derived_class->can_accept_format(decoder, &ten));
+		attr_status = noErr;
 		assert(!emitted_images[outputs + 1] && emitted_flags[outputs + 1] == kVTDecodeInfo_FrameDropped);
 		assert(vt->base_class->invalidate(decoder) == noErr);
+		assert(format_refs == 0 && !vt->derived_class->can_accept_format(decoder, &eight));
 		vt->base_class->finalize(decoder);
 		CFRelease(decoder);
 	}
@@ -813,7 +851,8 @@ int main(int argc, char **argv) {
 	assert(hw_prop == kCFBooleanTrue);
 
 	if ((argc == 5 || argc == 6) && strcmp(argv[1], "multislice") == 0) {
-		struct fake_fmt fmt = { .sub = kCMVideoCodecType_H264, .w = 1920, .h = 1080 };
+		struct fake_fmt fmt = { .base = {1, 1, {0}}, .sub = kCMVideoCodecType_H264, .w = 1920, .h = 1080 };
+		expected_format = &fmt;
 		fmt.cfg.bytes = read_fixture(argv[2], &fmt.cfg.len);
 		struct fake_sample sample = {0};
 		sample.bytes = read_fixture(argv[3], &sample.len);
@@ -852,18 +891,20 @@ int main(int argc, char **argv) {
 		0xe1, 0x00, 0x04, 0x67, 0x42, 0x00, 0x1e,
 		0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80
 	};
-	struct fake_fmt fmt = { .sub = kCMVideoCodecType_H264, .w = 160, .h = 96, .cfg = { avcc, sizeof(avcc) } };
+	struct fake_fmt fmt = { .base = {1, 1, {0}}, .sub = kCMVideoCodecType_H264, .w = 160, .h = 96, .cfg = { avcc, sizeof(avcc) }, .full = true, .transfer = "ITU_R_709_2" };
 	assert(vt->derived_class->start_session(dec_obj, sess, &fmt) == noErr);
-	assert(pb_attr_calls == 1);
+	expected_format = &fmt;
+	assert(pb_attr_calls == 1 && output_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
 	assert(cf_live_objects == 1 && memcmp(session_words, original_words, sizeof(session_words)) == 0);
 	assert(vt->derived_class->can_accept_format(dec_obj, &fmt));
+	test_format_change(vt, dec_obj, &fmt, sess);
 	for (unsigned repeat = 0; repeat < 3; repeat++) {
 		assert(vt->derived_class->finish_delayed_frames(dec_obj) == noErr);
 	}
 	assert(sim_decode_calls == 0 && sim_flush_calls == 0);
 	if (argc == 2 && strcmp(argv[1], "corrupt") == 0) {
 		test_corrupt_outputs(dec_obj);
-		assert(vt->base_class->invalidate(dec_obj) == noErr && emit_calls == 11);
+		assert(vt->base_class->invalidate(dec_obj) == noErr && emit_calls == 11 && !format_refs);
 		vt->base_class->finalize(dec_obj);
 		CFRelease(dec_obj);
 		assert(cf_live_objects == 0);
@@ -974,10 +1015,14 @@ def run_kernel(kernel_body: str, directory: Path, label: str) -> subprocess.Comp
         if not line.startswith('#include "annibale_iris_private.h"')
     )
     src.write_text(KERNEL_HARNESS.replace('__IRIS_KERNEL_BODY__', filtered))
+    if sys.platform.startswith('linux'):
+        # The mocked ioctls only travel between the two halves of this host test.
+        (directory / 'sys').mkdir(exist_ok=True)
+        (directory / 'sys/ioccom.h').write_text('#include <sys/ioctl.h>\n')
     binary = directory / label
     subprocess.run([
         'cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
-        '-I' + str(ROOT / 'xnu/files/bsd'),
+        '-D_DEFAULT_SOURCE', '-I' + str(directory), '-I' + str(ROOT / 'xnu/files/bsd'),
         '-I' + str(ROOT / 'xnu/files/bsd/dev/annibale'),
         str(src), '-o', str(binary),
     ], check=True)
@@ -990,12 +1035,13 @@ def run_vt(directory: Path, vt_code=None, args=(), label='vt_test') -> subproces
     if vt_code is None:
         vt_code = VT_SRC.read_text()
     vt_header = 'static int iris_sys_ioctl(int fd, unsigned long cmd, void *arg);\n'
+    shutil.copyfile(Path(__file__).with_name('iris-format.fixture.h'), directory / 'iris-format.fixture.h')
     patched_vt = directory / f'{label}_source.h'
     patched_vt.write_text(vt_header + vt_code)
     src.write_text(VT_HARNESS.replace('__VT_SOURCE__', str(patched_vt)))
     binary = directory / label
     subprocess.run([
-        'cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-four-char-constants',
+        'cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-four-char-constants', '-Wno-multichar', '-D_DEFAULT_SOURCE',
         str(src), '-lpthread', '-o', str(binary),
     ], check=True)
     return subprocess.run([str(binary), *args], capture_output=True, text=True)

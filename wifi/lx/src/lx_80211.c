@@ -113,8 +113,10 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	printf("lx: the driver registers a radio: channels:%s (0: 2.4 GHz, 1: 5 GHz, 3: 6 GHz); %s; up to %d names and %u "
 	    "bytes of extras in a scan\n", bands, is_zero_ether_addr(hw->wiphy->perm_addr) ? "IT HAS NO ADDRESS" :
 	    "it has an address", hw->wiphy->max_scan_ssids, hw->wiphy->max_scan_ie_len);
+	lx_os_lock();
 	radio->registered = true;
 	the_radio = radio;
+	lx_os_unlock();
 	return (0);
 }
 
@@ -523,7 +525,8 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struc
 	const uint8_t *elements = frame + 36, *name = lx_element(elements, length - 36, 0);
 
 	lx_os_lock();
-	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
+	if (radio->collecting_target && name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
+	    (is_zero_ether_addr(radio->want_bssid) || memcmp(frame + 16, radio->want_bssid, ETH_ALEN) == 0) &&
 	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
 	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {
 		radio->target.found = true;
@@ -551,6 +554,13 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struc
 		memcpy(network->sender, frame + 16, ETH_ALEN);
 		network->signal = -128;
 	}
+	/* A BSSID can move to a different channel between scans. Do not pair
+	 * the new beacon with a stronger sample or a DS channel from the old scan. */
+	bool first = network->times == 0 || (radio->scan == 1 && network->last < radio->scan_started);
+	if (first) {
+		network->says_channel = 0;
+		network->elements_length = 0;
+	}
 	network->times++;
 	network->last = lx_os_nanoseconds();
 	network->interval = (uint16_t)(frame[32] | frame[33] << 8);
@@ -563,7 +573,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struc
 		station_signal(radio, rx);
 		radio->beacons++;
 	}
-	if (signal > network->signal) {
+	if (first || signal > network->signal) {
 		network->signal = (int8_t)signal;
 		network->frequency = (uint16_t)frequency;
 	}
@@ -585,8 +595,11 @@ linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_
 	struct lx_radio *radio = lx_radio_of(hw);
 
 	lx_os_lock();
-	radio->scan = info != NULL && info->aborted ? 3 : 2;
-	lx_os_wakeup(&radio->scan);
+	/* A cancellation can call back synchronously after the host timed out. */
+	if (radio->scan == 1) {
+		radio->scan = info != NULL && info->aborted ? 3 : 2;
+		lx_os_wakeup(&radio->scan);
+	}
 	lx_os_unlock();
 }
 
@@ -1027,7 +1040,7 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	struct ieee80211_scan_request *request;
 	struct cfg80211_ssid asked;
 	unsigned long long began;
-	int channels = 0, ret;
+	int channels = 0, ret, status;
 
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
 		channels += hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
@@ -1065,14 +1078,15 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	if (what != NULL && what->dwell_ms != 0) {
 		request->req.duration = what->dwell_ms;
 	}
-	began = lx_os_nanoseconds();
 	lx_os_lock();
+	began = lx_os_nanoseconds();
+	radio->scan_started = began;
 	radio->scan = 1;
 	radio->frames = radio->others = radio->heard_lost = 0;
 	{
 		unsigned keep = 0;
 		for (unsigned i = 0; i < radio->heard_count; i++) {
-			if (began <= radio->heard[i].last || began - radio->heard[i].last <= 60000000000ull) {
+			if (lx_heard_recent(&radio->heard[i], began)) {
 				if (keep != i) {
 					radio->heard[keep] = radio->heard[i];
 				}
@@ -1087,23 +1101,32 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	mutex_unlock(&hw->wiphy->mtx);
 	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s: %d\n", request->req.n_channels, quiet ? "listening only" :
 	    name_length != 0 ? "asking for one network by name where it may send" : "asking for any network where it may send", ret);
-	if (ret == 0) {
-		lx_os_lock();
-		while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
-			lx_os_sleep(&radio->scan, 100 * 1000000ull);
-		}
+	lx_os_lock();
+	if (ret != 0) {
+		/* A refused submission has no completion to move us out of SCANNING. */
+		radio->scan = 0;
 		lx_os_unlock();
-		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->scan == 2 ? "OVER" :
-		    radio->scan == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
-		say_heard(radio);
-		if (radio->scan == 1 && radio->ops->cancel_hw_scan != NULL) {
-			mutex_lock(&hw->wiphy->mtx);
-			radio->ops->cancel_hw_scan(hw, radio->vif);
-			mutex_unlock(&hw->wiphy->mtx);
-		}
+		kfree(request);
+		return (-ret);
 	}
+	while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
+		lx_os_sleep(&radio->scan, 100 * 1000000ull);
+	}
+	status = radio->scan;
+	if (status == 1) {
+		radio->scan = 3;
+	}
+	lx_os_unlock();
+	if (status == 1 && radio->ops->cancel_hw_scan != NULL) {
+		mutex_lock(&hw->wiphy->mtx);
+		radio->ops->cancel_hw_scan(hw, radio->vif);
+		mutex_unlock(&hw->wiphy->mtx);
+	}
+	printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, status == 2 ? "OVER" :
+	    status == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
+	say_heard(radio);
 	kfree(request);
-	return (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);
+	return (status == 2 ? 0 : ETIMEDOUT);
 }
 
 /* An interface, a scan that only listens, and down again: what the radio hears is said. 0, or an errno. */

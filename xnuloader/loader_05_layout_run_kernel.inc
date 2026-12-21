@@ -45,6 +45,30 @@ set_result(const char *what, uint64_t a, uint64_t b)
 	log_len = saved;
 }
 
+/* run_kernel already staged and, where allowed, flushed the terminal log. A second
+ * flush would replace it with just log_buf (often full after echoing a long kernel log).
+ * Append to the loader-owned copy only; never re-read guest memory or query storage. */
+static void
+stage_poweroff_failure(int connected)
+{
+	const char *parts[] = { "\n", last_result, kernel_resources_held ? " held=1" : " held=0",
+	    connected ? " usb=1\n" : " usb=0\n" };
+	size_t needed = 0;
+
+	for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		needed += str_len(parts[i]);
+	}
+	if (staged_data != out_buf || staged_len >= sizeof(out_buf) || needed >= sizeof(out_buf) - staged_len) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		size_t n = str_len(parts[i]);
+		memcpy(out_buf + staged_len, parts[i], n);
+		staged_len += n;
+	}
+	out_buf[staged_len] = 0;
+}
+
 /* Every range of the firmware's memory map of 1 MB or more, and the total of each type. */
 static void
 print_memory_map(void)
@@ -366,6 +390,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint32_t desc_ver;
 	struct payload_info pi;
 
+	kernel_return_intent = 0;
 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
 		print("no kernel in payload: entering Fastboot debug mode\n");
 		ui_stage("NO KERNEL - FASTBOOT MODE");
@@ -1132,9 +1157,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 			if ((reason == 0 || reason == LOADER_RETURN_DEVICE_HELD) &&
 			    (loader_ctx[CTX_ELR] & ~0xffULL) == LOADER_INTENT_MAGIC) {
-				kernel_return_intent = loader_ctx[CTX_ELR] & 0xff;
-				print("iOS asked to %s\n", kernel_return_intent == LOADER_INTENT_POWEROFF ? "power off" :
-				    kernel_return_intent == LOADER_INTENT_GESTURE ? "wait here (five fingers on the screen)" : "restart");
+				uint64_t intent = loader_ctx[CTX_ELR] & 0xff;
+				if (intent == LOADER_INTENT_POWEROFF || intent == LOADER_INTENT_RESTART || intent == LOADER_INTENT_GESTURE) {
+					kernel_return_intent = intent;
+					print("iOS asked to %s\n", intent == LOADER_INTENT_POWEROFF ? "power off" :
+					    intent == LOADER_INTENT_GESTURE ? "wait here (five fingers on the screen)" : "restart");
+				} else {
+					print("ignoring unknown kernel return intent 0x%x\n", intent);
+				}
 			}
 			set_result(kernel_resources_held ? "returned-held" : "returned", klog_len, 0);
 		}

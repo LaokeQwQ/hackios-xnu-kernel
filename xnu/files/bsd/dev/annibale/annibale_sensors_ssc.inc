@@ -547,6 +547,14 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 	}
 }
 
+/* Reject negative and non-finite binary32 values before integer conversion.
+ * Both signed zeros are valid darkness. */
+static bool
+ssc_valid_light_value(uint32_t bits)
+{
+	return bits < 0x7f800000u || bits == 0x80000000u;
+}
+
 static void
 ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len, const uint64_t *ssc_ticks)
 {
@@ -586,13 +594,21 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
 		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
+		if (!ssc_valid_light_value(f32[0])) {
+			return;
+		}
 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
-		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
+		bool clear_valid = n >= 2u && ssc_valid_light_value(f32[1]);
+		uint32_t raw = clear_valid ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
 		lck_mtx_lock(&sensors_lck);
+		if (!ssc_srv_up || !ssc_suid_is(uid, &ssc_als_suid)) {
+			lck_mtx_unlock(&sensors_lck);
+			return;
+		}
 		sensor_state.sample.als_lux = lux;
 		sensor_state.sample.clear_raw = raw;
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_ADSP_SSC | ANNIBALE_SENSOR_SRC_FRONT_OK;
-		record_environment_locked(ENV_ALS, true);
+		record_environment_locked(ENV_ALS | (clear_valid ? ENV_CLEAR : 0), true);
 		sensor_state.sample.timestamp = mach_absolute_time();
 		lck_mtx_unlock(&sensors_lck);
 		if (ssc_als_logs < 8u) {

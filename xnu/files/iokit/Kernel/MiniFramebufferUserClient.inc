@@ -256,27 +256,34 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	case kFBMethodRequestPowerChange:
 		if (args->scalarInputCount == 1 && in[0] <= 1) {
-			annibale_touch_display_power(in[0] == 1);
-		}
-		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
+			const bool on = in[0] == 1;
+			/* Order touch polling and accounting even without the idle probe. */
 			IOLockLock(fOwner->fLock);
-			fOwner->fPowerOffRequested = in[0] == 0;
+			annibale_touch_display_power(on);
+			if (gFBIdleProbe == 0) {
+				annibale_display_request(on);
+				IOLockUnlock(fOwner->fLock);
+				return kIOReturnSuccess;
+			}
+			fOwner->fPowerOffRequested = !on;
 			annibale_tl("fb power: request=%llu last_frame=%u last_at=%llu at=%llu us\n",
 			    in[0], fOwner->fLastFrameRefresh, micros(fOwner->fLastFrame), micros(mach_absolute_time()));
-			if (in[0] == 1) {
+			if (on) {
 				fOwner->fScreenOffDeadline = 0;
 				if (fOwner->fScreenOffCall != NULL) {
 					thread_call_cancel(fOwner->fScreenOffCall);
 				}
 				if (!flip_resume_probe("selector12")) {
+					annibale_display_request(-1);
 					IOLockUnlock(fOwner->fLock);
 					return kIOReturnIOError;
 				}
 			} else if (fOwner->fScreenOffCall != NULL) {
-				/* Let the final swap latch and the delayed DCS brightness readback finish. */
+				/* Let the final swap latch and the brightness fade settle. */
 				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
 				thread_call_enter_delayed(fOwner->fScreenOffCall, fOwner->fScreenOffDeadline);
 			}
+			annibale_display_request(on);
 			fOwner->fTraceNextPowerLatch = true;
 			IOLockUnlock(fOwner->fLock);
 		}

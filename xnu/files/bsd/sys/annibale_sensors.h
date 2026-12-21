@@ -89,6 +89,7 @@ struct annibale_environment_edge_v1 {
 	uint32_t near;
 };
 
+/* Raw channels only: front.als_received_at independently validates lux. */
 #define ANNIBALE_ENV_VALID_FRONT_ALS   (1u << 0)
 #define ANNIBALE_ENV_VALID_FRONT_IR    (1u << 1)
 #define ANNIBALE_ENV_VALID_BACK_RAW    (1u << 2)

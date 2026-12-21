@@ -51,6 +51,9 @@ typedef size_t vm_size_t;
 static int kernel_map;
 static unsigned adreno8_step;
 static bool adreno8_gpu_stall;
+static bool adreno8_tlb_by_address = true;
+static unsigned tlbi_count;
+static uint64_t tlbi_page[64];
 static bool adreno8_gpu_coherent;
 static bool adreno8_direct_ring;
 static bool bootarg_present;
@@ -234,7 +237,9 @@ static void adreno8_to_memory(vm_offset_t memory, vm_size_t size) {
     clean_count++;
 }
 static void mock_atos(vm_offset_t address, uint64_t value) {
-    if ((address & 0xfff) == 0x600) {
+    if ((address & 0xfff) == SMMU_CB_TLBIVA) {
+        assert(address == 0x22000 + SMMU_CB_TLBIVA && tlbi_count < 64);
+        tlbi_page[tlbi_count++] = value;
         return;
     }
     assert(address == 0x22800);
@@ -294,6 +299,47 @@ static void seed_gmu_route(void) {
     regs[SMMU_SMR(1) / 4] = SMR_VALID | SMR_MASK << 16 | 5;
     regs[SMMU_S2CR(1) / 4] = SMMU_S2CR_SHCFG_NSH | GMU_CONTEXT;
 }
+/* Exercise both ends of the 32-bit boundary, the 39-bit limit and the
+ * 64-page ASID fallback. Derive expectations independently of the C mask. */
+static void check_tlb_range(struct adreno8_gpu_space *space) {
+    const uint64_t asid = (uint64_t)GMU_CONTEXT << 48;
+    const struct { uint64_t address, length, page; unsigned count; } cases[] = {
+        {0xfff, 2, 0, 2},
+        {0xfffff000, 4096, 0xfffff, 1},
+        {0xffffffff, 2, 0xfffff, 2},
+        {0x100000001ULL, 3, 0x100000, 1},
+        {0x123450000ULL, 64 * 4096, 0x123450, 64},
+        {(1ULL << 39) - 1, 1, (1ULL << 27) - 1, 1},
+    };
+    space->is_on = true;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        tlbi_count = write_log_count = 0;
+        assert(adreno8_smmu_tlb_invalidate_range(space, cases[i].address, cases[i].length));
+        assert(tlbi_count == cases[i].count);
+        for (unsigned j = 0; j < tlbi_count; j++)
+            assert(tlbi_page[j] == (asid | (cases[i].page + j)));
+        assert(write_log_count == 1 && write_log[0].offset == 0x22000 + SMMU_CB_TLBSYNC);
+    }
+    for (unsigned enable = 0; enable <= 1; enable++) {
+        adreno8_tlb_by_address = enable != 0;
+        tlbi_count = write_log_count = 0;
+        assert(adreno8_smmu_tlb_invalidate_range(space, 1ULL << 32, enable ? 65 * 4096 : 1));
+        assert(tlbi_count == 0 && write_log_count == 2);
+        assert(write_log[0].offset == 0x22000 + SMMU_CB_TLBASID);
+        assert(write_log[1].offset == 0x22000 + SMMU_CB_TLBSYNC);
+    }
+    tlbi_count = write_log_count = 0;
+    assert(adreno8_smmu_tlb_invalidate_range(space, 0, 0));
+    assert(!adreno8_smmu_tlb_invalidate_range(space, (1ULL << 39) - 1, 2));
+    assert(!adreno8_smmu_tlb_invalidate_range(space, 1ULL << 39, 1));
+    assert(!adreno8_smmu_tlb_invalidate_range(space, 2, UINT64_MAX));
+    assert(tlbi_count == 0 && write_log_count == 0);
+    sync_ok = false;
+    assert(!adreno8_smmu_tlb_invalidate_range(space, 1ULL << 32, 1));
+    assert(tlbi_count == 1 && tlbi_page[0] == (asid | 0x100000));
+    sync_ok = true;
+    tlbi_count = 0;
+}
 int main(void) {
     struct adreno8_gpu_space space;
     const uint32_t args[] = {0, 1, 2, UINT32_MAX};
@@ -313,6 +359,7 @@ int main(void) {
     assert(reads[(0x22000 + SMMU_CB_SCTLR) / 4] == 1);
     assert(reads[(0x23000 + SMMU_CB_SCTLR) / 4] == 1);
     assert(writes == 0);
+    check_tlb_range(&space);
     /* G3: the boot probe must carry the same mapped-range bound as the
      * secure preflight. With CB3 starting exactly at the end of the mapped
      * block, CB2 is still observed and every CB3 read is skipped. */
@@ -828,7 +875,8 @@ if __name__ == "__main__":
             binary = target / f"check-{page_size}"
             subprocess.run(["cc", "-std=c11", f"-DPAGE_SIZE={page_size}", "-fsanitize=address,undefined",
                             "-fno-omit-frame-pointer", str(target / "check.c"), "-o", str(binary)], check=True)
-            result = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            assert result.returncode == 0, (result.returncode, result.stderr)
             lines = result.stdout.splitlines()
             out = "\n".join(lines)
             summaries = [l for l in lines if "preflight routing sample at t=" in l]

@@ -161,8 +161,9 @@ static char last_result[64] = "early-exception 0 0xffffffff0071a42c0";
 #define CTX_LOG_LEN 1
 static uint64_t loader_ctx[2];
 #define READ_SYSREG(reg) (strcmp(#reg, "CNTFRQ_EL0") == 0 ? 19200000ULL : fake_cntvct)
-#define PAYLOAD_BASE 0ULL
-#define PAYLOAD_CONTAINER_MAX (128ULL << 20)
+static uint8_t mock_payload[4096];
+#define PAYLOAD_BASE ((uintptr_t)mock_payload)
+#define PAYLOAD_CONTAINER_MAX sizeof(mock_payload)
 static struct { uintptr_t fb_base; } platform_annibale = { 0xdeadbeefULL };
 static int str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 static int starts_with(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
@@ -287,6 +288,17 @@ int main(void) {
     ui_init();
     if (count_nonzero_in_band(fb, 240, 670) < 10000) return 3;
     if (count_nonzero_in_band(fb, 1250, 2450) < 20000) return 4;
+
+    /* Returned power calls are not kernel panics, even if resources remain held. */
+    if (!str_eq(ui_fallback_title(last_result), "KERNEL FAULT / HUNG - FASTBOOT RECOVERY")) return 24;
+    if (!str_eq(ui_fallback_title("poweroff-failed 0 0"), "POWER OFF FAILED - PSCI RETURNED")) return 25;
+    if (!str_eq(ui_fallback_title("returned 120 0"), "XNU RETURNED - CHECK KERNEL LOG")) return 26;
+    kernel_resources_held = 1;
+    if (!str_eq(ui_fallback_title("poweroff-failed 1 0"), "POWER OFF FAILED - RESOURCES HELD")) return 27;
+    if (!str_eq(ui_fallback_title("returned-held 120 0"), "XNU RETURNED HELD - CHECK KERNEL LOG")) return 28;
+    boot_fallback_stay = 1;
+    if (!str_eq(ui_fallback_title("returned-held 120 0"), "BACK FROM IOS - STATUS AND KERNEL LOG")) return 29;
+    kernel_resources_held = boot_fallback_stay = 0;
 
     /* Unplugged menu expires in ~5 s (including 1.5 s pre-poll); USB-connected menu waits ~15 s. */
     usb_connected = 0;

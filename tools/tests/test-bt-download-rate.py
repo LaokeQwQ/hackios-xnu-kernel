@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the ROM speed change and NVM transport tag using the production HCI code."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -118,11 +120,13 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     unit = Path(tmp) / "rate.c"
-    binary = unit.with_suffix("")
+    binary = unit.with_suffix(".exe" if os.name == "nt" else "")
     edit = source[source.index("struct edit {"):source.index("};", source.index("struct edit {")) + 2]
     unit.write_text("\n".join([stubs, *constants, edit, function("nvm_edits"),
                                function("select_download_rate"),
                                source[source.index("static uint32_t\nhci_cmd("):source.index("/* status 0 in a Command Complete")], cases]))
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
+    san = [] if os.name == "nt" else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *san,
                     str(unit), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

@@ -1,5 +1,5 @@
 /*
- * fb_overlay=1: a small performance monitor drawn into the scanout after the
+ * fb_overlay=1/2: a small performance or power monitor drawn into the scanout after the
  * frame's layers.  The pixels under it are kept in ordinary memory by
  * MiniFramebufferMirror.h, because reading the write-combined panel memory for
  * every blended pixel would cost more than the overlay itself.
@@ -16,6 +16,10 @@ extern "C" void annibale_gpu_busy_total(uint64_t * microseconds);
 extern "C" void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
 extern "C" bool annibale_gpu_temperature(int32_t * tenths);
 extern "C" int annibale_battery_temperature(void);
+extern "C" int annibale_battery_soh(void);
+extern "C" int annibale_battery_cycle_count(void);
+extern "C" uint32_t annibale_discharge_totals(uint32_t *uah, uint32_t *uwh);
+extern "C" uint32_t annibale_display_totals(uint32_t *on_ms);
 extern "C" int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
 extern uint64_t max_mem;
 extern unsigned int vm_page_free_count, vm_page_pageable_external_count;
@@ -61,15 +65,13 @@ IOMobileFramebuffer::overlayStart(void)
 	bzero(&fOverlay, sizeof(fOverlay));
 	nanoseconds_to_absolutetime(250 * NSEC_PER_MSEC, &fOverlay.sample_period);
 	nanoseconds_to_absolutetime(3ull * NSEC_PER_SEC, &fOverlay.orientation_timeout);
-	fOverlay.supported = fPanelWidth >= FB_OVERLAY_HEIGHT + 48 && fPanelHeight >= FB_OVERLAY_WIDTH + 48;
+	fOverlay.supported = fPanelWidth >= FB_OVERLAY_WIDTH + 48 && fPanelHeight >= FB_OVERLAY_WIDTH + 48 &&
+	    fRowBytes / sizeof(uint32_t) >= fPanelWidth;
 	if (!fOverlay.supported) {
 		return;
 	}
 	fOverlay.motion_orientation = FB_OVERLAY_ORIENTATION_PORTRAIT;
-	fOverlay.enabled = gFBOverlay != 0;
-	if (fOverlay.enabled) {
-		fb_overlay_allocate(this);
-	}
+	(void)overlaySetMode(gFBOverlay == 2 ? 2 : gFBOverlay != 0);
 }
 
 static void
@@ -88,7 +90,8 @@ fb_overlay_motion_orientation(struct fb_overlay_state * overlay)
 {
 	int32_t xyz[3] = { 0 };
 	uint64_t received_at = 0;
-	int32_t x, y, ax, ay;
+	int32_t x, y;
+	int64_t ax, ay;
 
 	if (annibale_sensors_accel_xyz(xyz, &received_at) != 0 ||
 	    mach_absolute_time() - received_at > overlay->orientation_timeout) {
@@ -96,8 +99,8 @@ fb_overlay_motion_orientation(struct fb_overlay_state * overlay)
 	}
 	x = xyz[0];
 	y = xyz[1];
-	ax = x < 0 ? -x : x;
-	ay = y < 0 ? -y : y;
+	ax = x < 0 ? -(int64_t)x : x;
+	ay = y < 0 ? -(int64_t)y : y;
 	/* SSC uses the phone's Android axes: +x is the right edge and +y the top edge. */
 	if (ax >= 6500 && ax * 3 >= ay * 4) {
 		return x > 0 ? FB_OVERLAY_ORIENTATION_LANDSCAPE_RIGHT : FB_OVERLAY_ORIENTATION_LANDSCAPE_LEFT;
@@ -207,12 +210,25 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 	uint32_t cpu_mhz[2], changes;
 	int32_t cpu_tenths[2], gpu_tenths;
 
-	if (fOverlay.sample_at != 0 && now - fOverlay.sample_at < fOverlay.sample_period) {
+	uint64_t period = fOverlay.power_page ? 4 * fOverlay.sample_period : fOverlay.sample_period;
+	if (fOverlay.sample_at != 0 && now - fOverlay.sample_at < period) {
 		return;
 	}
-	/* Only poll the accelerometer fallback at the 250 ms cadence and only when orientd is absent or stale. */
+	/* Only poll fallback orientation at the page cadence when orientd is absent or stale. */
 	if (fOverlay.interface_at == 0 || now - fOverlay.interface_at >= fOverlay.orientation_timeout) {
 		fOverlay.motion_orientation = fb_overlay_motion_orientation(&fOverlay);
+	}
+	if (fOverlay.power_page) {
+		/* Only sample on an actual frame. No timer, I/O, string sysctl or
+		 * additional CPU/GPU queries. Both history readers are nonblocking. */
+		struct fb_usage_snapshot *u = &fOverlay.usage;
+		u->soh = annibale_battery_soh();
+		u->cycles = annibale_battery_cycle_count();
+		u->covered_ms = annibale_discharge_totals(&u->uah, &u->uwh);
+		u->known_ms = annibale_display_totals(&u->on_ms);
+		fOverlay.sample_at = now;
+		fOverlay.generation++;
+		return;
 	}
 	if (fOverlay.sample_at == 0) {
 		fb_overlay_prime_counters(&fOverlay);
@@ -306,6 +322,11 @@ fb_overlay_make_input(IOMobileFramebuffer * fb, struct fb_overlay_render_input *
 	uint32_t start = overlay->fps_history_count == FB_OVERLAY_FRAMES ? overlay->fps_history_next : 0;
 
 	bzero(input, sizeof(*input));
+	if (overlay->power_page) {
+		input->power_page = true;
+		input->usage = overlay->usage;
+		return;
+	}
 	input->fps_x100 = overlay->metrics.fps_x100;
 	input->cpu_pct = overlay->metrics.cpu_pct;
 	input->gpu_pct = overlay->metrics.gpu_pct;
@@ -384,20 +405,30 @@ IOMobileFramebuffer::overlayAfterLayers(void)
 }
 
 /* Called with fLock held. */
-void
-IOMobileFramebuffer::overlaySetEnabled(bool enabled)
+int
+IOMobileFramebuffer::overlaySetMode(int mode)
 {
-	if (enabled && !fb_overlay_allocate(this)) {
-		fOverlay.enabled = false;
-		return;
+	if (mode < 0 || mode > 2) {
+		return EINVAL;
 	}
-	if (fOverlay.enabled == enabled) {
-		return;
+	if (mode && !fOverlay.supported) {
+		return ENOTSUP;
 	}
-	fOverlay.enabled = enabled;
-	if (enabled) {
-		fOverlay.restore[0] = fOverlay.restore[1] = false;
-		fOverlay.valid[0] = fOverlay.valid[1] = false;
+	if (mode && !fb_overlay_allocate(this)) {
+		return ENOMEM;
+	}
+	if (fOverlay.enabled == (mode != 0) && fOverlay.power_page == (mode == 2)) {
+		return 0;
+	}
+	/* A page switch must keep both shadows, including a pending restore
+	 * after a rapid off/on transition. Re-prime utilization on return. */
+	fOverlay.enabled = mode != 0;
+	fOverlay.power_page = mode == 2;
+	fOverlay.sample_at = 0;
+	if (mode) {
+		bzero(&fOverlay.metrics, sizeof(fOverlay.metrics));
+		fOverlay.metrics.cpu_c = fOverlay.metrics.gpu_c = fOverlay.metrics.battery_c = -1000;
+		fOverlay.fps_history_count = fOverlay.fps_history_next = 0;
 		fOverlay.generation++;
 	} else {
 		unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
@@ -419,6 +450,7 @@ IOMobileFramebuffer::overlaySetEnabled(bool enabled)
 			fOverlay.restore[1] = false;
 		}
 	}
+	return 0;
 }
 
 

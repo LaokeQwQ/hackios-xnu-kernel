@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan test for IOMFB selectors and S6 l10r_to_bgra conversion."""
+import os
 from pathlib import Path
-import re
+import shlex
 import subprocess
 import tempfile
 
@@ -29,6 +30,9 @@ HARNESS = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#define bzero(p, n) memset((p), 0, (n))
+#endif
 
 #define kIOReturnSuccess 0
 #define kIOReturnBadArgument (-536870206)
@@ -110,6 +114,7 @@ static void thread_call_cancel(FakeCall *call) { call->pendingDeadline = 0; }
 static void thread_call_enter_delayed(FakeCall *call, uint64_t deadline) { call->pendingDeadline = deadline; }
 static bool flip_resume_probe(const char *) { resumeCalls++; return resumeOK; }
 static void annibale_touch_display_power(bool) {}
+static void annibale_display_request(int) {}
 static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "test"); }
 static int proc_selfpid(void) { return 1; }
 static int proc_pid(void *p) { (void)p; return 1; }
@@ -157,14 +162,21 @@ __EXTMETHOD__
 int
 main(void)
 {
-    FakeOwner owner = { .fWidth = 1206, .fHeight = 2622 };
+    FakeOwner owner = {};
+    owner.fWidth = 1206;
+    owner.fHeight = 2622;
     IOLock lock = { 0 };
-    IOMobileFramebufferUserClient uc = { .fOwner = &owner, .fLock = &lock, .fDisplayType = 0xdead };
+    IOMobileFramebufferUserClient uc = {};
+    uc.fOwner = &owner;
+    uc.fLock = &lock;
+    uc.fDisplayType = 0xdead;
 
     FakeCall call = {};
     owner.fScreenOffCall = &call;
     uint64_t power = 0;
-    IOExternalMethodArguments powerArgs = { .scalarInput = &power, .scalarInputCount = 1 };
+    IOExternalMethodArguments powerArgs = {};
+    powerArgs.scalarInput = &power;
+    powerArgs.scalarInputCount = 1;
     assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
     assert(!owner.fPowerOffRequested && !call.pendingDeadline && !resumeCalls);
     gFBIdleProbe = 3;
@@ -180,7 +192,9 @@ main(void)
 
     /* Selector 18: IsMainDisplay returns 1, rejects 0 scalarOutputCount. */
     uint64_t out[2] = { 99, 99 };
-    IOExternalMethodArguments a = { .scalarOutput = out, .scalarOutputCount = 1 };
+    IOExternalMethodArguments a = {};
+    a.scalarOutput = out;
+    a.scalarOutputCount = 1;
     assert(uc.externalMethod(kFBMethodIsMainDisplay, &a, NULL, NULL, NULL) == kIOReturnSuccess);
     assert(a.scalarOutputCount == 1 && out[0] == 1);
     a.scalarOutputCount = 0;
@@ -188,7 +202,9 @@ main(void)
 
     /* Selector 88: SetDisplayType stores displayType, rejects missing scalar. */
     uint64_t in88[1] = { 0 };
-    IOExternalMethodArguments a88 = { .scalarInput = in88, .scalarInputCount = 1 };
+    IOExternalMethodArguments a88 = {};
+    a88.scalarInput = in88;
+    a88.scalarInputCount = 1;
     assert(uc.externalMethod(kFBMethodSetDisplayType, &a88, NULL, NULL, NULL) == kIOReturnSuccess);
     assert(uc.fDisplayType == 0);
     in88[0] = 3;
@@ -200,7 +216,11 @@ main(void)
     /* Selector 78: SetBlock accepts >=2 scalars without logging not implemented, rejects <2. */
     uint64_t in78[4] = { 0x32, 0, 1, 4 };
     uint8_t blk[64] = { 0 };
-    IOExternalMethodArguments a78 = { .scalarInput = in78, .scalarInputCount = 4, .structureInput = blk, .structureInputSize = 64 };
+    IOExternalMethodArguments a78 = {};
+    a78.scalarInput = in78;
+    a78.scalarInputCount = 4;
+    a78.structureInput = blk;
+    a78.structureInputSize = 64;
     assert(uc.externalMethod(kFBMethodSetBlock, &a78, NULL, NULL, NULL) == kIOReturnSuccess);
     assert(gNotImplLogs == 0);
     a78.scalarInputCount = 1;
@@ -230,13 +250,13 @@ def main() -> int:
     code = HARNESS.replace("__EXTMETHOD__", ext).replace("__L10R__", l10r)
     with tempfile.TemporaryDirectory(prefix="iomfb-sel-") as td:
         src = Path(td) / "test.cpp"
-        exe = Path(td) / "test"
+        exe = Path(td) / ("test.exe" if os.name == "nt" else "test")
         src.write_text(code)
         subprocess.run(
             [
-                "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                *shlex.split(os.environ.get("CXX", "clang++")), "-std=c++17", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-Wno-unused-parameter",
-                "-fsanitize=address,undefined",
+                *([] if os.name == "nt" else ["-fsanitize=address,undefined"]),
                 str(src), "-o", str(exe),
             ],
             check=True,

@@ -34,6 +34,10 @@ source = r'''
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
+#ifndef EAUTH
+#define EAUTH 80 /* Darwin errno; the Linux host has no EAUTH. */
+#endif
 #define Z_WAITOK 1
 #define Z_ZERO 2
 #define NSEC_PER_MSEC 1000000ULL
@@ -150,6 +154,27 @@ int main(void) {
     for (unsigned i = 1; i < 4; i++) assert(events[3].data[i] == 0);
     for (unsigned i = 8; i < sizeof(lqm); i++) assert(events[3].data[i] == 0);
     check_down(0); check_down(-1);
+
+    /* Each scan completion, even an error, resets both readers and sends one event. */
+    const int results[] = { 0, EBUSY, ETIMEDOUT };
+    for (unsigned i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
+        reset();
+        result_readers[0].next = 3;
+        result_readers[15].next = 7;
+        annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, results[i]);
+        assert(event_count == 1 && events[0].code == EVENT_SCAN_DONE && !events[0].length);
+        assert(!result_readers[0].next && !result_readers[15].next);
+    }
+    const int failures[] = { 0, EAUTH, ETIMEDOUT, ENOENT };
+    const unsigned expected[] = { 1, 21, 9, 2 };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        struct apple80211_assoc_done done;
+        reset();
+        annibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, failures[i]);
+        assert(event_count == 1 && events[0].code == EVENT_ASSOC_DONE && events[0].length == sizeof(done));
+        memcpy(&done, events[0].data, sizeof(done));
+        assert(done.status == expected[i] && done.result == expected[i] && done.flags == 1);
+    }
 
     reset(); fake_sec = 20; post_lqm(-49); post_lqm(-49); check_codes(lqm_code, 1);
     memcpy(&lqm, events[0].data, sizeof(lqm));

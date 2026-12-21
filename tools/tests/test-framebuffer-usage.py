@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Run the framebuffer mode switch, renderer and two simulated scanout buffers."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+FB = Path(__file__).resolve().parents[2] / "xnu/files/iokit/Kernel"
+
+HARNESS = r"""
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include "MiniFramebufferOverlay.h"
+
+#define TUNABLE(type, name, key, value) type name = value
+#define IOLog(...) ((void)0)
+#define IONew(type, count) (fail_alloc ? nullptr : new type[count])
+#ifndef bzero
+#define bzero(ptr, n) memset(ptr, 0, n)
+#endif
+#define PAGE_SIZE 16384u
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_SEC 1000000000ULL
+static uint64_t now = NSEC_PER_SEC;
+static uint64_t mach_absolute_time() { return now; }
+static uint64_t micros(uint64_t t) { return t / 1000; }
+static void absolutetime_to_nanoseconds(uint64_t v, uint64_t *p) { *p = v; }
+static void nanoseconds_to_absolutetime(uint64_t v, uint64_t *p) { *p = v; }
+static bool fail_alloc;
+static unsigned perf_samples, battery_samples, display_samples, fallback_samples;
+static struct { bool active; } dpuScale;
+static struct { bool ready, drew; unsigned shown; uint8_t *va[2]; } flip;
+struct ml_topology_info_t { uint32_t num_cpus; };
+static const ml_topology_info_t *ml_get_topology_info() { ++perf_samples; return nullptr; }
+uint64_t max_mem = 4ull << 30;
+unsigned vm_page_free_count, vm_page_pageable_external_count;
+extern "C" bool ml_cpu_idle_time(int, uint64_t *) { return false; }
+extern "C" void annibale_cpufreq_stats(uint32_t *m, int32_t *t) { m[0]=m[1]=1200; t[0]=t[1]=360; }
+extern "C" void annibale_gpu_busy_total(uint64_t *u) { *u=0; }
+extern "C" void annibale_gpu_speed(uint32_t *m, uint32_t *c) { *m=500; *c=1; }
+extern "C" bool annibale_gpu_temperature(int32_t *t) { *t=390; return true; }
+extern "C" int annibale_battery_temperature() { return 30; }
+extern "C" int annibale_battery_soh() { return 94; }
+extern "C" int annibale_battery_cycle_count() { return 137; }
+extern "C" uint32_t annibale_discharge_totals(uint32_t *q, uint32_t *e) {
+    ++battery_samples;
+    *q=1223400; *e=4817800;
+    return 22065000;
+}
+extern "C" uint32_t annibale_display_totals(uint32_t *ms) {
+    ++display_samples;
+    *ms=8260000;
+    return 32703000;
+}
+extern "C" int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t *at) {
+    ++fallback_samples;
+    xyz[0] = 0; xyz[1] = INT32_MIN; *at=now;
+    return 0;
+}
+static bool held;
+static void IOLockLock(bool *m) { assert(!*m); *m=true; }
+static void IOLockUnlock(bool *m) { assert(*m); *m=false; }
+struct IOMobileFramebuffer {
+    uint32_t fPanelWidth=520, fPanelHeight=640, fRowBytes=528*4;
+    uint8_t *fBase=nullptr;
+    bool *fLock=&held;
+    struct { int y0=0, h=0; } fIsland;
+    fb_overlay_state fOverlay={};
+    @METHODS@
+    ~IOMobileFramebuffer() {
+        delete[] fOverlay.pixels;
+        delete[] fOverlay.rotated;
+        for (auto ptr: fOverlay.shadow) delete[] ptr;
+    }
+};
+static IOMobileFramebuffer *gFBInstance;
+struct Request { int write, value, result, fail; };
+#define SYSCTL_HANDLER_ARGS (Request *req)
+static int sysctl_io_number(Request *req, int value, size_t size, int *input, int *changed) {
+    assert(!held && size == sizeof(int));
+    req->result=value;
+    *changed=req->write;
+    if (req->write) *input=req->value;
+    return req->fail;
+}
+#include "MiniFramebufferOverlay.inc"
+@MODE@
+static int mode(int value=-1, int fail=0) {
+    Request req={value >= 0, value, 0, fail};
+    int error=fb_overlay_control(&req);
+    assert(!held);
+    return req.write ? error : req.result;
+}
+
+int main() {
+    assert(mode(2) == ENOTSUP);
+    IOMobileFramebuffer small;
+    small.fPanelWidth=320;
+    small.overlayStart();
+    assert(!small.fOverlay.supported && small.overlaySetMode(2)==ENOTSUP);
+    small.fPanelWidth=520; small.fRowBytes=400*4;
+    small.overlayStart();
+    assert(!small.fOverlay.supported);
+
+    IOMobileFramebuffer fb;
+    gFBInstance=&fb;
+    fb.overlayStart();
+    assert(mode()==0 && !fb.fOverlay.prepared);
+    assert(mode(3)==EINVAL && mode(1,EIO)==EIO && mode()==0);
+    fail_alloc=true;
+    assert(mode(2)==ENOMEM && !fb.fOverlay.enabled);
+    fail_alloc=false;
+    assert(mode(2)==0 && mode()==2);
+    auto &ov=fb.fOverlay;
+    const uint32_t stride=fb.fRowBytes/4;
+    std::vector<uint32_t> ref(stride*fb.fPanelHeight);
+    for (unsigned i=0; i<ref.size(); ++i) ref[i]=0xff000000u | ((i*3559u) & 0xffffffu);
+    std::vector<uint32_t> target[2]={ref,ref};
+    flip.ready=true;
+    for (unsigned i=0; i<2; ++i) flip.va[i]=(uint8_t*)target[i].data();
+    auto draw=[&](bool changed=true) {
+        const unsigned next=1-flip.shown;
+        fb.fBase=flip.va[next];
+        flip.drew=changed;
+        fb.overlayPrepareMirror();
+        fb.overlayAfterLayers();
+        if (!changed) return;
+        if (ov.enabled) {
+            const auto &layout=ov.layout;
+            assert(ov.valid[next] && ov.drawn[next]);
+            auto expected=ref;
+            for (unsigned y=0; y<layout.height; y++) {
+                for (unsigned x=0; x<layout.width; x++) {
+                    unsigned sx=x, sy=y;
+                    if (layout.rotation==FB_OVERLAY_ROTATE_CW) { sx=y; sy=149-x; }
+                    if (layout.rotation==FB_OVERLAY_ROTATE_CCW) { sx=439-y; sy=x; }
+                    unsigned at=(layout.y0+y)*stride+layout.x0+x;
+                    assert(at < ref.size() && sx<440 && sy<150);
+                    expected[at]=fb_pixel_src_over_opaque(ref[at],ov.pixels[sy*440+sx]);
+                }
+            }
+            assert(expected==target[next]);
+        } else {
+            assert(target[next]==ref);
+        }
+        flip.shown=next;
+    };
+    draw(false);
+    assert(!battery_samples && !perf_samples);
+    draw(); draw();
+    assert(ov.usage.soh==94 && ov.usage.cycles==137 && ov.usage.uah==1223400);
+    assert(ov.usage.on_ms==8260000 && ov.usage.known_ms==32703000);
+    assert(ov.usage.uwh==4817800 && ov.usage.covered_ms==22065000);
+    auto gen=ov.generation;
+    assert(mode(2)==0 && ov.generation==gen);
+    for (unsigned tick=1; tick<1000; ++tick) {
+        now += NSEC_PER_MSEC;
+        fb.overlaySample(now);
+    }
+    assert(battery_samples==1 && display_samples==1 && fallback_samples==1 && !perf_samples);
+    now += NSEC_PER_MSEC;
+    draw();
+    assert(battery_samples==2 && display_samples==2 && fallback_samples==2);
+    now+=NSEC_PER_SEC;
+    dpuScale.active=true;
+    fb.overlayAfterLayers();
+    assert(battery_samples==2);
+    dpuScale.active=false;
+    assert(mode(1)==0 && mode()==1);
+    draw(); draw();
+    assert(perf_samples==1 && battery_samples==2);
+    assert(mode(2)==0);
+    for (auto orientation: {3u,4u,1u}) {
+        fb.overlaySetInterfaceOrientation(orientation);
+        draw(); draw();
+        assert(mode(0)==0 && target[flip.shown]==ref);
+        assert(mode(2)==0);
+        draw(); draw();
+    }
+    assert(mode(0)==0 && mode()==0);
+    draw();
+    assert(target[0]==ref && target[1]==ref);
+    gFBOverlay=2;
+    IOMobileFramebuffer startup;
+    startup.overlayStart();
+    assert(startup.fOverlay.enabled && startup.fOverlay.power_page);
+    puts("PASS: overlay readback, power samples, no forced flip, mode changes, rotations and both buffers restored");
+}
+"""
+
+
+def main():
+    cpp = (FB / "MiniIOMobileFramebuffer.cpp").read_text(encoding="utf-8")
+    methods = cpp[cpp.index("void overlayStart(void);"):cpp.index("void overlaySetInterfaceOrientation(")]
+    methods += "void overlaySetInterfaceOrientation(uint32_t orientation);"
+    ctl = (FB / "MiniFramebufferSysctls.inc").read_text(encoding="utf-8")
+    mode = ctl[ctl.index("static int\nfb_overlay_control"):ctl.index("SYSCTL_PROC(")]
+    with tempfile.TemporaryDirectory(prefix="fb-usage-") as directory:
+        folder = Path(directory)
+        (folder / "machine").mkdir()
+        (folder / "machine/machine_routines.h").touch()
+        source = folder / "test.cpp"
+        exe = folder / ("test.exe" if os.name == "nt" else "test")
+        source.write_text(HARNESS.replace("@MODE@", mode).replace("@METHODS@", methods), encoding="utf-8")
+        cxx = shlex.split(os.environ.get("CXX", "g++" if os.name == "nt" else "c++"))
+        san = [] if os.name == "nt" else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+        subprocess.run([*cxx, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", *san,
+                        "-I", str(folder), "-I", str(FB), str(source), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    main()

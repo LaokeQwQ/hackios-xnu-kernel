@@ -481,6 +481,10 @@ get(struct apple80211req *request)
 		struct annibale_sta_channel channels[96];
 		unsigned count = annibale_sta_channels(channels, 96);
 
+		if (count == ANNIBALE_STA_CHANNELS_UPDATING) {
+			return EBUSY;
+		}
+
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
@@ -497,6 +501,10 @@ get(struct apple80211req *request)
 		struct apple80211_channels_info *answer;
 		struct annibale_sta_channel channels[96];
 		unsigned count = annibale_sta_channels(channels, 96);
+
+		if (count == ANNIBALE_STA_CHANNELS_UPDATING) {
+			return EBUSY;
+		}
 
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;

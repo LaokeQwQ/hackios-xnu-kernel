@@ -111,13 +111,15 @@ static bool hw_refused;         /* SE clock activity seen: another master may ow
 
 enum environment_channel {
 	ENV_ALS = 1,
-	ENV_PROX = 2
+	ENV_PROX = 2,
+	ENV_CLEAR = 4,
+	ENV_IR = 8
 };
 
 static uint64_t als_received_at, prox_received_at;
 static uint64_t back_received_at;
 static uint32_t back_als_raw;
-static bool front_ir_valid;
+static unsigned front_raw_channels;
 static unsigned ssc_channels;
 
 struct prox_edge {
@@ -159,6 +161,7 @@ record_environment_locked(unsigned channels, bool from_ssc)
 	uint64_t now = mach_absolute_time();
 	if (channels & ENV_ALS) {
 		als_received_at = now;
+		front_raw_channels = channels & (ENV_CLEAR | ENV_IR);
 	}
 	if (channels & ENV_PROX) {
 		prox_received_at = now;
@@ -175,6 +178,7 @@ record_environment_locked(unsigned channels, bool from_ssc)
 			prox_edge_have_last = true;
 		}
 	}
+	channels &= ENV_ALS | ENV_PROX;
 	if (from_ssc) {
 		ssc_channels |= channels;
 	} else {
@@ -381,10 +385,9 @@ poll_hardware_sensors(void)
 		lck_mtx_lock(&sensors_lck);
 		sensor_state.sample.clear_raw = clr;
 		sensor_state.sample.ir_raw = ir;
-		front_ir_valid = true;
 		sensor_state.sample.als_lux = lux;
 		update_proximity_from_raw_locked(ps, ANNIBALE_SENSOR_SRC_HW_I2C | ANNIBALE_SENSOR_SRC_FRONT_OK);
-		record_environment_locked(ENV_ALS | ENV_PROX, false);
+		record_environment_locked(ENV_ALS | ENV_PROX | ENV_CLEAR | ENV_IR, false);
 		lck_mtx_unlock(&sensors_lck);
 	}
 	if (back_online && sns_read_regs(SNS_BACK_SDA_GPIO, SNS_BACK_SCL_GPIO,
@@ -417,7 +420,8 @@ annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
 		sensor_state.sample.source_flags |= source_flags;
 		sensor_state.sample.timestamp = mach_absolute_time();
 	}
-	record_environment_locked(ENV_ALS | ENV_PROX, (source_flags & ANNIBALE_SENSOR_SRC_ADSP_SSC) != 0);
+	record_environment_locked(ENV_ALS | ENV_PROX | ENV_CLEAR | ENV_IR,
+	    (source_flags & ANNIBALE_SENSOR_SRC_ADSP_SSC) != 0);
 	lck_mtx_unlock(&sensors_lck);
 }
 
@@ -567,7 +571,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.timestamp = mach_absolute_time();
 		}
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
-		record_environment_locked(ENV_ALS | ENV_PROX, false);
+		record_environment_locked(ENV_ALS | ENV_PROX | ENV_CLEAR | ENV_IR, false);
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
 	}
@@ -664,14 +668,20 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		out->back_received_at = back_received_at;
 		out->back_als_lux = back_received_at ? sensor_state.back_als_lux : 0;
 		out->back_raw = back_received_at ? back_als_raw : 0;
-		if (als_received_at &&
-		    (sensor_state.sample.source_flags &
-		    (ANNIBALE_SENSOR_SRC_FRONT_OK | ANNIBALE_SENSOR_SRC_ADSP_SSC |
-		    ANNIBALE_SENSOR_SRC_HW_I2C | ANNIBALE_SENSOR_SRC_INJECTED))) {
-			out->valid |= ANNIBALE_ENV_VALID_FRONT_ALS;
+		/* V1 keeps compatibility estimates. V2 exposes only raw channels
+		 * supplied alongside this reading, including a measured zero. */
+		if (!als_received_at) {
+			out->front.sample.als_lux = 0;
 		}
-		if (front_ir_valid) {
+		if (als_received_at && (front_raw_channels & ENV_CLEAR)) {
+			out->valid |= ANNIBALE_ENV_VALID_FRONT_ALS;
+		} else {
+			out->front.sample.clear_raw = 0;
+		}
+		if (als_received_at && (front_raw_channels & ENV_IR)) {
 			out->valid |= ANNIBALE_ENV_VALID_FRONT_IR;
+		} else {
+			out->front.sample.ir_raw = 0;
 		}
 		if (back_received_at) {
 			out->valid |= ANNIBALE_ENV_VALID_BACK_RAW;
@@ -701,7 +711,7 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 			sensor_state.sample.timestamp = mach_absolute_time();
 		}
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
-		record_environment_locked(ENV_ALS | ENV_PROX, false);
+		record_environment_locked(ENV_ALS | ENV_PROX | ENV_CLEAR | ENV_IR, false);
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
 	case ANNIBALE_SENSORS_CALIBRATE: {

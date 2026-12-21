@@ -11,7 +11,7 @@
  * to an end from their order, so none may be dropped.
  *
  * What the last scan heard is kept here, so that it can be read without entering the station
- * side, and so is the list of channels.
+ * side. Channel queries read the current device table, which may change after a scan.
  *
  * The network the kernel was given in a file is a standing request: joined at the start, and
  * again whenever the radio is turned back on (Settings' switch), until somebody asks for
@@ -40,7 +40,6 @@
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
 #define HEARD_MOST      128
-#define CHANNELS_MOST   96
 #define STANDING_PATH   "/private/var/db/wifi.standing"
 
 static LCK_GRP_DECLARE(sta_lock_group, "annibale-sta");
@@ -49,7 +48,7 @@ static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
 static const struct annibale_sta_ops *sta_ops;   /* the station side, while there is one */
 static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
-static unsigned sta_reads;                      /* ... and so many others are in its state() */
+static unsigned sta_reads;                      /* ... and so many others are in pinned callbacks */
 static bool sta_on;                             /* the radio's power, as last asked for */
 
 /* what has been asked for and not begun */
@@ -80,8 +79,6 @@ static struct annibale_sta_join fallback;        /* ... as it was before a join 
 
 static struct annibale_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
-static struct annibale_sta_channel channels[CHANNELS_MOST];
-static unsigned channel_count;
 
 bool
 lx_os_awdl_yield(void)
@@ -408,7 +405,7 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
-		heard_count = channel_count = 0;
+		heard_count = 0;
 		lck_mtx_unlock(&sta_lock);
 		return;
 	}
@@ -428,7 +425,6 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 		thread_deallocate(thread);
 		sta_thread_made = true;
 	}
-	channel_count = ops->channels(channels, CHANNELS_MOST);
 	lck_mtx_lock(&sta_lock);
 	sta_ops = ops;
 	sta_on = true;
@@ -640,13 +636,28 @@ annibale_sta_state(struct annibale_sta_state *state)
 unsigned
 annibale_sta_channels(struct annibale_sta_channel *out, unsigned most)
 {
+	const struct annibale_sta_ops *ops;
 	unsigned count;
 
+	/* Pin the station exactly as for state(). No STA lock while entering LX.
+	 * Detach clears sta_ops first and waits for the last reader to retire. */
 	lck_mtx_lock(&sta_lock);
-	count = channel_count < most ? channel_count : most;
-	memcpy(out, channels, count * sizeof(*out));
+	ops = sta_ops;
+	if (ops == NULL || ops->channels == NULL || most == 0 || out == NULL) {
+		lck_mtx_unlock(&sta_lock);
+		return 0;
+	}
+	sta_reads++;
 	lck_mtx_unlock(&sta_lock);
-	return count;
+	count = ops->channels(out, most);
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops != ops) {
+		count = 0;
+	}
+	sta_reads--;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_calls);
+	return count > most ? ANNIBALE_STA_CHANNELS_UPDATING : count;
 }
 
 bool

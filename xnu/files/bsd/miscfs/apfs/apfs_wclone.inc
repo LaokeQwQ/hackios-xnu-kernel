@@ -157,12 +157,17 @@ wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst, uint8_t *buf)
 			uint64_t n = WCL_MIN((uint64_t)WCL_CHUNK, e.logical + e.len - at), phys, run;
 
 			error = apfs_w_map(w, dst, at, n, true, &phys, &run);
-			if (error == 0 && phys == 0) {
+			if (error == 0 && (phys == 0 || run == 0)) {
 				error = EIO;
 			}
 			if (error == 0) {
+				uint64_t src = (e.phys + (at - e.logical) / w->bs) * w->bs;
+
+				/* Stream whole data runs, not a metadata buffer per block. */
 				n = WCL_MIN(n, run);
-				error = nx->dev.read(nx->dev.ctx, (e.phys + (at - e.logical) / w->bs) * w->bs, buf, n);
+				error = nx->dev.read_data != NULL ?
+				    nx->dev.read_data(nx->dev.ctx, src, buf, n) :
+				    nx->dev.read(nx->dev.ctx, src, buf, n);
 			}
 			if (error == 0) {
 				error = nx->dev.write(nx->dev.ctx, phys * w->bs, buf, n);

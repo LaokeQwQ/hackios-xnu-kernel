@@ -53,6 +53,7 @@ micros(uint64_t absolute)
 
 extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
 extern "C" int cpu_number(void);
+extern "C" void annibale_display_request(int state);
 extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */
 extern "C" uint32_t annibale_frames_shown;        /* (bsd/sys/annibale_input.h) */
 
@@ -324,7 +325,7 @@ public:
 	uint32_t *      fRowChanged;
 	uint32_t        fRowHashSize, fRowHashRows;
 	uint32_t        fRowSeq, fAllChangedSeq, fBufferSeq[2];
-	int32_t         fRowHashGeometry[10];
+	int32_t         fRowHashGeometry[11];
 	uint64_t        fBandAt;                /* when the frame before came; frames in a row that changed whole, frames unhashed since */
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
 	uint32_t        fSourceTl;
@@ -368,7 +369,7 @@ public:
 	uint64_t        fZeroSwapSilentUntil;   /* show(): a zero-swap line was written, nothing more of it until then */
 	struct fb_island_mask fIsland, fIslandCopy;     /* the resting island on the panel; on the copy fb_dpu_scale scales */
 	bool            fIslandFresh;           /* the island's rows drawn this frame by other than drawRows(), not black yet */
-	struct fb_overlay_state fOverlay;       /* fb_overlay=1: the performance monitor */
+	struct fb_overlay_state fOverlay;       /* fb_overlay: 1 performance, 2 power and display */
 	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
 	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void islandPanel(void);
@@ -379,7 +380,7 @@ public:
 	void overlayNoteFrame(uint32_t microseconds, uint64_t frame_at);
 	void overlaySample(uint64_t now);
 	void overlayAfterLayers(void);
-	void overlaySetEnabled(bool enabled);
+	int overlaySetMode(int mode);
 	void overlaySetInterfaceOrientation(uint32_t orientation);
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;

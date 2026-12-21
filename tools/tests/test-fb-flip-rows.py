@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Verify double-buffered MiniIOMobileFramebuffer row tracking and rw_pipe_key graph hashing."""
+import argparse
 from pathlib import Path
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,8 @@ COPY_H = ROOT / "tools/userland-driver/air_metal_copy.h"
 ADRENO8_PRIV_H = ROOT / "xnu/files/bsd/dev/adreno8/adreno8_private.h"
 ADRENO8_SMMU_C = ROOT / "xnu/files/bsd/dev/adreno8/adreno8_smmu.c"
 ADRENO8_BO_C = ROOT / "xnu/files/bsd/dev/adreno8/adreno8_bo.c"
+
+CXX = shlex.split(os.environ.get("CXX", "clang++"))
 
 FB_HARNESS = r"""
 #include <assert.h>
@@ -140,7 +144,7 @@ public:
     uint32_t *fRowChanged = NULL;
     uint32_t fRowHashSize = 0, fRowHashRows = 0;
     uint32_t fRowSeq = 0, fAllChangedSeq = 0, fBufferSeq[2] = { 0, 0 };
-    int32_t fRowHashGeometry[10] = { 0 };
+    int32_t fRowHashGeometry[11] = { 0 };
     uint64_t fBandAt = 0;
     uint32_t fWholeFrames = 0, fUnhashed = 0, fStatUnhashed = 0, fStatUnchanged = 0, fLastChangedRows = 0;
     uint64_t fStatBandRows = 0;
@@ -299,7 +303,7 @@ int main(void) {
     flip.band0 = INT32_MAX;
     flip.band1 = INT32_MIN;
 
-    MiniIOSurface surf;
+    MiniIOSurface surf = {};
     surf.info.width = sw;
     surf.info.height = sh;
     surf.info.bytesPerRow = sw * 4;
@@ -840,7 +844,7 @@ def run_iova_case(priv_text: str, smmu_text: str, bo_text: str) -> subprocess.Co
         src = td / "test_iova.cpp"
         exe = td / "test_iova"
         src.write_text(code)
-        subprocess.run(["clang++", "-std=c++17", "-O2", str(src), "-o", str(exe)], check=True)
+        subprocess.run([*CXX, "-std=c++17", "-O2", str(src), "-o", str(exe)], check=True)
         return subprocess.run([str(exe)], capture_output=True, text=True)
 
 
@@ -855,7 +859,7 @@ def run_fb_case(rows_text: str, dpu_copy_text: str) -> subprocess.CompletedProce
         exe = td / "test_fb"
         src.write_text(code)
         subprocess.run(
-            ["clang++", "-std=c++17", "-O2", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            [*CXX, "-std=c++17", "-O2", "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
              f"-I{td}", str(src), "-o", str(exe)],
             check=True,
         )
@@ -879,6 +883,10 @@ def run_pipe_case(pipecache_text: str) -> subprocess.CompletedProcess:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rows-and-iova", action="store_true",
+                        help="run C++ framebuffer and address-space checks without Objective-C Foundation")
+    args = parser.parse_args()
     rows_text = ROWS_INC.read_text()
     dpu_copy_text = extract_dpu_copy_rows(DPU_SCALE_INC.read_text())
 
@@ -901,20 +909,23 @@ def main() -> None:
     assert mut2_rows != rows_text, "mutation 2 target missing"
     assert run_fb_case(mut2_rows, dpu_copy_text).returncode != 0, "mutation 2 unexpectedly passed"
 
-    pipecache_text = PIPECACHE_INC.read_text()
-    pres = run_pipe_case(pipecache_text)
-    if pres.returncode != 0:
-        sys.stderr.write(pres.stderr)
-        sys.exit(1)
-    print(pres.stdout.strip())
+    if args.rows_and_iova:
+        print("Not requested: macOS Foundation pipe-cache checks")
+    else:
+        pipecache_text = PIPECACHE_INC.read_text()
+        pres = run_pipe_case(pipecache_text)
+        if pres.returncode != 0:
+            sys.stderr.write(pres.stderr)
+            sys.exit(1)
+        print(pres.stdout.strip())
 
-    # Mutation 3: omit node->args from rw_pipe_key and verify collision is caught.
-    mut3_pipe = pipecache_text.replace(
-        "if (node->num_args != 0 && node->args != NULL)",
-        "if (0)",
-    )
-    assert mut3_pipe != pipecache_text, "mutation 3 target missing"
-    assert run_pipe_case(mut3_pipe).returncode != 0, "mutation 3 unexpectedly passed"
+        # Mutation 3: omit node->args from rw_pipe_key and verify collision is caught.
+        mut3_pipe = pipecache_text.replace(
+            "if (node->num_args != 0 && node->args != NULL)",
+            "if (0)",
+        )
+        assert mut3_pipe != pipecache_text, "mutation 3 target missing"
+        assert run_pipe_case(mut3_pipe).returncode != 0, "mutation 3 unexpectedly passed"
 
     priv_text = ADRENO8_PRIV_H.read_text()
     smmu_text = ADRENO8_SMMU_C.read_text()
@@ -929,7 +940,7 @@ def main() -> None:
     mut4_priv = priv_text.replace("tables[8224]", "tables[1024]")
     assert mut4_priv != priv_text, "mutation 4 target missing"
     assert run_iova_case(mut4_priv, smmu_text, bo_text).returncode != 0, "mutation 4 unexpectedly passed"
-    print("PASS: all mutations caught")
+    print("PASS: all requested mutations caught")
 
 
 if __name__ == "__main__":

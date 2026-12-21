@@ -30,7 +30,7 @@ struct lx_heard {
 	uint8_t name[32], name_length;
 	uint16_t frequency;			/* MHz, of the channel it was heard on at its strongest */
 	uint8_t says_channel;			/* the channel it says it is on (0: it does not say) */
-	int8_t signal;				/* dBm, the strongest */
+	int8_t signal;				/* dBm, strongest in the last scan that heard it */
 	uint16_t capability, interval;
 	bool protected;				/* it announces WPA2 or later (an RSN element) */
 	unsigned times;
@@ -38,6 +38,13 @@ struct lx_heard {
 	uint16_t elements_length;		/* all it says of itself, as last heard (nothing, if that was too much to keep) */
 	uint8_t elements[ELEMENTS_MOST];
 };
+
+/* A join must honour the same cache lifetime as a scan, even after a long idle period. */
+static inline bool
+lx_heard_recent(const struct lx_heard *network, unsigned long long now)
+{
+	return now <= network->last || now - network->last <= 60000000000ull;
+}
 
 /* The access point of the wanted network that was heard best, with all it says of itself. */
 struct lx_target {
@@ -72,10 +79,13 @@ struct lx_radio {
 
 	/* a scan */
 	volatile int scan;			/* 0: none, 1: running, 2: over, 3: given up by the driver */
+	unsigned long long scan_started;	/* first observation in a new scan replaces the old peak */
 	unsigned frames, others;		/* received in all, and of them neither beacon nor probe response */
 	unsigned heard_count, heard_lost;
 	struct lx_heard heard[HEARD_MOST];
 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
+	uint8_t want_bssid[ETH_ALEN];		/* all zero: any access point of that name */
+	bool collecting_target;			/* receive-side selection window, under lx_os_lock */
 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
 	struct lx_target target;		/* ... and the best of it */
 

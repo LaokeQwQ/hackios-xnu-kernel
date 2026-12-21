@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Exercise GENI FIFO tail reads and independent M/S completion handling."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_uart.c").read_text()
 registers = source[source.index("#define SE_GENI_FORCE_DEFAULT"):source.index("static vm_offset_t", source.index("#define SE_GENI_FORCE_DEFAULT"))]
+private = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_private.h").read_text()
+intid = next(line for line in private.splitlines() if line.startswith("#define BT_SE14_INTID "))
+
+
 def function(signature):
     start = source.index(signature)
     return source[start:source.index("\n}", start) + 2]
@@ -36,7 +42,15 @@ static uint32_t stuck_mask, config_writes, commands, aborts;
 static uint64_t ticks = 1;
 static bool emulate_timeout;
 static bool uart_pins = true, reset_ok, drain_fifo;
-static unsigned resets;
+static unsigned resets, attempts;
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+static void annibale_bt_uart_isr(void *ctx, uint32_t id) { (void)ctx; (void)id; }
+kern_return_t gic_v3_spi_attach(uint32_t id, bool edge, void (*handler)(void *, uint32_t), void *ctx) {
+    assert(id == 493 && !edge && handler == annibale_bt_uart_isr && !ctx);
+    assert(reg[SE_IRQ_EN/4] == 0 && reg[SE_GENI_S_IRQ_EN/4] == 0);
+    return ++attempts == 1 ? 3 : KERN_SUCCESS;
+}
 static void annibale_bt_uart_status(const char *when);
 static void pins(vm_offset_t base, bool enabled) {
     assert(base == tlmm && enabled != uart_pins && !(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE)));
@@ -86,6 +100,9 @@ static void wr(uintptr_t addr, uint32_t value) {
         return;
     }
     unsigned off = addr - se;
+    if (off == SE_GENI_M_IRQ_EN || off == SE_GENI_S_IRQ_EN || off == SE_IRQ_EN) {
+        reg[off / 4] = value;
+    }
     if (off == SE_GENI_CLK_SEL || off == SE_GENI_M_CLK_CFG || off == SE_GENI_S_CLK_CFG) {
         live_clock_writes += !!(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE));
         reg[off / 4] = value;
@@ -195,7 +212,12 @@ static void check_baud(uint32_t baud, bool dfs, enum baud_case status, unsigned 
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    if (!strncmp(argv[1], "baud-", 5)) {
+    if (!strcmp(argv[1], "irq")) {
+        assert(!annibale_bt_uart_enable_irq() && attempts == 1);
+        assert(!reg[SE_IRQ_EN/4] && !reg[SE_GENI_S_IRQ_EN/4] && !reg[SE_GENI_M_IRQ_EN/4]);
+        assert(annibale_bt_uart_enable_irq() && attempts == 2);
+        assert(reg[SE_IRQ_EN/4] == 15 && reg[SE_GENI_S_IRQ_EN/4] == UINT32_MAX && !reg[SE_GENI_M_IRQ_EN/4]);
+    } else if (!strncmp(argv[1], "baud-", 5)) {
         unsigned baud, dfs, status, oversampling;
         assert(sscanf(argv[1], "baud-%u-%u-%u-%u", &baud, &dfs, &status, &oversampling) == 4);
         check_baud(baud, dfs, status, oversampling);
@@ -291,24 +313,28 @@ int main(int argc, char **argv) {
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
+    cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
+    sanitizer = [] if os.name == "nt" else ["-fsanitize=address,undefined"]
+    print("Host: ASan+UBSan" if sanitizer else "Host: Windows assertions only, sanitizers not requested")
     unit = Path(tmp) / "uart.c"
     exe = unit.with_suffix("")
     unit.write_text("\n".join([stub, registers,
                               source[source.index("#define GCC_QUP2_S6_RCG"):source.index("/* ---- pins")],
-                              model, function("static uint32_t\nrcg_hz("),
+                              intid, model, function("static uint32_t\nrcg_hz("),
                               source[source.index("enum rom_tx_point {"):source.index("uint32_t\nannibale_bt_uart_get_baud(")],
                               source[source.index("static bool tx_stop_pending;"):source.index("/* geni_se_config_packing")],
                               function("static void\npacking("),
                               function("bool\nannibale_bt_uart_config("), function("bool\nannibale_bt_uart_set_baud("),
                               function("void\nannibale_bt_uart_irq_clear("),
+                              function("bool\nannibale_bt_uart_enable_irq("),
                               function("uint32_t\nannibale_bt_uart_poll("),
                               function("void\nannibale_bt_uart_status("),
                               function("static bool\nuart_fifo_write("),
                               function("bool\nannibale_bt_uart_write("), cases]))
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *sanitizer,
                     str(unit), "-o", str(exe)], check=True)
     failures = []
-    checks = ["cancel", "tail", "trace", "busy-tx", "configure-m", "configure-s", "configure-idle"]
+    checks = ["irq", "cancel", "tail", "trace", "busy-tx", "configure-m", "configure-s", "configure-idle"]
     checks.extend("reset-" + case for case in ("ok", "m", "s", "power", "rx", "tx"))
     for rate in (115200, 3000000):
         for dfs, statuses in ((0, (0, 1, 2, 4, 5)), (1, (0, 1, 2, 3, 5))):
@@ -321,4 +347,4 @@ with tempfile.TemporaryDirectory() as tmp:
             failures.append(case + ": " + result.stderr.strip())
     if failures:
         raise AssertionError("\n".join(failures))
-print("PASS: GENI command completion, FIFO tail reads and baud transitions")
+print("PASS: GENI IRQ attachment, command completion, FIFO tail reads and baud transitions")

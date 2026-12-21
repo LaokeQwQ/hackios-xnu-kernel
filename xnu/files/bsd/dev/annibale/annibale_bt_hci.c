@@ -681,7 +681,11 @@ bring_up(uint32_t steps)
 	}
 
 	if (steps >= 4) {
-		annibale_bt_ios_serve(addr);
+		int error = annibale_bt_ios_serve(addr);
+		if (error != 0) {
+			bt_say("bt: stop: iOS transport handoff failed (%d)\n", error);
+			return;
+		}
 		bt_say("bt: done: ROM %02x board %#x, %s + %s, address %02x:%02x:%02x:%02x:%02x:%02x, manufacturer %#x, "
 		    "handed to bluetoothd\n", chip.rom_ver, chip.board, patch, nvm_used, addr[0], addr[1], addr[2], addr[3],
 		    addr[4], addr[5], manufacturer);

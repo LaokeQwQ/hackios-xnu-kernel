@@ -118,6 +118,12 @@ struct fb_overlay_layout {
 	uint32_t rotation;
 };
 
+struct fb_usage_snapshot {
+	int32_t soh, cycles;
+	uint32_t uah, uwh, covered_ms;
+	uint32_t on_ms, known_ms;
+};
+
 struct fb_overlay_metrics {
 	uint32_t fps_x100;
 	uint32_t cpu_pct;
@@ -138,6 +144,7 @@ struct fb_overlay_state {
 	uint32_t *shadow[2];
 	bool supported;
 	bool enabled;
+	bool power_page;
 	bool prepared;
 	bool valid[2];
 	bool restore[2];
@@ -163,4 +170,5 @@ struct fb_overlay_state {
 	uint32_t fps_history_next;
 	uint32_t fps_history_count;
 	struct fb_overlay_metrics metrics;
+	struct fb_usage_snapshot usage;
 };

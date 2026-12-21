@@ -507,6 +507,61 @@ station_width(struct lx_radio *radio, struct linuxkpi_ieee80211_channel *primary
 	}
 }
 
+/* The cache and live receive path must agree on which BSSID is wanted.
+ * Freeze the result before the caller derives a channel and station from it. */
+static int
+station_find_target(struct lx_radio *radio, const struct annibale_sta_join *what)
+{
+	const uint8_t *name = what->ssid;
+	unsigned name_length = what->ssid_length;
+	struct lx_target *target = &radio->target;
+	unsigned long long now;
+	int ret = 0;
+	bool completed = false;
+
+	lx_os_lock();
+	memcpy(radio->want, name, name_length);
+	radio->want_length = (uint8_t)name_length;
+	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
+	bzero(target, sizeof(*target));
+	now = lx_os_nanoseconds();
+	for (unsigned i = 0; i < radio->heard_count; i++) {
+		const struct lx_heard *network = &radio->heard[i];
+
+		if (lx_heard_recent(network, now) && network->elements_length != 0 &&
+		    network->name_length == name_length && memcmp(network->name, name, name_length) == 0 &&
+		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
+		    (!target->found || network->signal > target->signal)) {
+			target->found = true;
+			memcpy(target->address, network->sender, ETH_ALEN);
+			target->frequency = network->frequency;
+			target->interval = network->interval;
+			target->capability = network->capability;
+			target->signal = network->signal;
+			target->elements_length = network->elements_length;
+			memcpy(target->elements, network->elements, network->elements_length);
+		}
+	}
+	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
+		radio->collecting_target = true;
+		lx_os_unlock();
+		ret = lx_scan(radio, name, name_length, false, NULL);
+		completed |= ret == 0;
+		lx_os_lock();
+	}
+	radio->collecting_target = false;
+	lx_os_unlock();
+	if (target->found) {
+		return (0);
+	}
+	if (!completed) {
+		/* No completed scan: a driver failure is not evidence of an absent AP. */
+		return (ret);
+	}
+	lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in three scans\n", name_length);
+	return (ENOENT);
+}
+
 /*
  * Join the network of that name with that passphrase, in the order mac80211 goes through
  * (net/mac80211/mlme.c of Linux: ieee80211_mgd_auth(), ieee80211_mgd_assoc(), and what the
@@ -555,37 +610,12 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	INIT_WORK(&radio->ba_work, ba_handle);
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));
-	memcpy(radio->want, name, name_length);
-	radio->want_length = (uint8_t)name_length;
-	bzero(target, sizeof(*target));
 	if ((ret = lx_station_up(radio)) != 0) {
 		return (ret);
 	}
 	vif = radio->vif;
-	lx_os_lock();
-	for (unsigned i = 0; i < radio->heard_count; i++) {
-		const struct lx_heard *network = &radio->heard[i];
-
-		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
-		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
-		    (!target->found || network->signal > target->signal)) {
-			target->found = true;
-			memcpy(target->address, network->sender, ETH_ALEN);
-			target->frequency = network->frequency;
-			target->interval = network->interval;
-			target->capability = network->capability;
-			target->signal = network->signal;
-			target->elements_length = network->elements_length;
-			memcpy(target->elements, network->elements, network->elements_length);
-		}
-	}
-	lx_os_unlock();
-	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
-		lx_scan(radio, name, name_length, false, NULL);
-	}
-	if (!target->found) {
-		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in three scans\n", name_length);
-		return (ENOENT);
+	if ((ret = station_find_target(radio, what)) != 0) {
+		return (ret);
 	}
 	channel = linuxkpi_ieee80211_get_channel(hw->wiphy, target->frequency);
 	if ((e = lx_element(target->elements, target->elements_length, 3)) != NULL && e[1] == 1 && channel != NULL &&
@@ -1028,13 +1058,38 @@ boundary_state(struct annibale_sta_state *state)
 static unsigned
 boundary_channels(struct annibale_sta_channel *channels, unsigned most)
 {
-	struct lx_radio *radio = the_radio;
+	struct lx_radio *radio;
 	unsigned count = 0;
 
-	for (unsigned band = 0; radio != NULL && band < NUM_NL80211_BANDS; band++) {
+	/* The domain writer raises applying under the LX lock, edits outside it
+	 * and clears applying under it. Never read across an edit or unregister. */
+	lx_os_lock();
+	radio = the_radio;
+	if (radio == NULL || !radio->registered) {
+		lx_os_unlock();
+		return 0;
+	}
+	if (radio->applying != 0) {
+		lx_os_unlock();
+		return ANNIBALE_STA_CHANNELS_UPDATING;
+	}
+	for (unsigned band = 0; band < NUM_NL80211_BANDS && count < most; band++) {
 		const struct ieee80211_supported_band *has = radio->wiphy->bands[band];
 
+		/* This Apple80211 bridge only encodes 2.4 and 5 GHz. Do not
+		 * accidentally label 6 GHz as 5 GHz, or expose an invalid number. */
+		if (band != NL80211_BAND_2GHZ && band != NL80211_BAND_5GHZ) {
+			continue;
+		}
 		for (int i = 0; has != NULL && i < has->n_channels && count < most; i++) {
+			unsigned mhz = has->channels[i].center_freq;
+			if (band == NL80211_BAND_5GHZ && (mhz <= 5000 || mhz >= 5925 || mhz % 5 != 0)) {
+				continue;
+			}
+			if (band == NL80211_BAND_2GHZ && mhz != 2484 &&
+			    (mhz < 2412 || mhz > 2472 || (mhz - 2407) % 5 != 0)) {
+				continue;
+			}
 			if (!(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {
 				channels[count].frequency = (uint16_t)has->channels[i].center_freq;
 				channels[count++].flags = (uint16_t)((has->channels[i].flags & IEEE80211_CHAN_NO_IR ? ANNIBALE_STA_CHANNEL_PASSIVE :
@@ -1042,6 +1097,7 @@ boundary_channels(struct annibale_sta_channel *channels, unsigned most)
 			}
 		}
 	}
+	lx_os_unlock();
 	return (count);
 }
 

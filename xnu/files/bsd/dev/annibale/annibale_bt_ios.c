@@ -53,12 +53,15 @@ static int bt_serving;
 static int bt_ended;                    /* the bring-up thread finished without serving: nothing will come */
 static bool bt_ibs_asleep;
 static volatile uint32_t bt_irq_event;
+static bool bt_endpoints_ready;
+static void bt_pump_signal(void);
 
 /* Protected by bt_ring_lock. HCI Command Complete carries only the opcode. */
 enum bt_baud_owner { BAUD_IDLE, BAUD_WAITING, BAUD_LATE };
 static enum bt_baud_owner bt_baud_owner;
 static int bt_baud_status;
 static bool bt_baud_skip_partial;
+static bool bt_discard_partial;          /* finish the old session's wire frame without publishing it */
 
 SYSCTL_INT(_kern_annibale, OID_AUTO, bt_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_serving, 0,
     "whether the WCN7850 Bluetooth firmware and reset are ready");
@@ -128,7 +131,12 @@ bt_finish_wire_frame(void)
 		}
 	}
 	bt_baud_skip_partial = false;
-	bt_ring_in = bt_ring_staged;
+	if (bt_discard_partial) {
+		bt_discard_partial = false;
+		bt_ring_staged = bt_ring_in;
+	} else {
+		bt_ring_in = bt_ring_staged;
+	}
 }
 
 /* Called with the ring lock. A complete local event can precede an incomplete wire
@@ -240,15 +248,20 @@ bt_ring_fill(void)
 	}
 }
 
-static void
+/* No H4 data has been submitted if the wake write fails. Keep the
+ * sleep indication so the next sender must wake the controller again. */
+static bool
 bt_wake_locked(void)
 {
 	if (bt_ibs_asleep) {
 		uint8_t wake = IBS_WAKE_IND;
 
+		if (!annibale_bt_uart_write(&wake, 1)) {
+			return false;
+		}
 		bt_ibs_asleep = false;
-		(void)annibale_bt_uart_write(&wake, 1);
 	}
+	return true;
 }
 
 static errno_t
@@ -259,295 +272,19 @@ bt_uart_send_locked(const uint8_t *data, uint32_t len)
 		lck_mtx_unlock(bt_ring_lock);
 		return EBUSY;
 	}
-	bt_wake_locked();
-	bool ok = annibale_bt_uart_write(data, len);
+	bool awake = bt_wake_locked();
+	bool ok = awake && annibale_bt_uart_write(data, len);
+	uint32_t before = bt_ring_in;
 	bt_ring_fill();
+	bool published = before != bt_ring_in;
 	lck_mtx_unlock(bt_ring_lock);
-	return ok ? 0 : EIO;
+	if (published) {
+		bt_pump_signal(); /* TX polling may already have acknowledged the RX interrupt. */
+	}
+	return !awake ? EAGAIN : ok ? 0 : EIO;
 }
 
-/* ---- Skywalk kernel-pipe nexus (com.apple.uart.sk.bluetooth) -------------------------------- */
-
-static uuid_t btsk_dom_uuid, btsk_prov_uuid, btsk_nx_uuid;
-static nexus_controller_t btsk_ncd;
-static kern_pbufpool_t btsk_rx_pp;
-static kern_channel_t btsk_active_ch;
-static kern_channel_ring_t btsk_txring, btsk_rxring;
-static uint64_t btsk_bufsz;
-static volatile int btsk_up;
-static uint32_t btsk_said;
-
-#define BTSK_SAY(...) do { if (btsk_said++ < 40) bt_say("btsk: " __VA_ARGS__); } while (0)
-
-static errno_t bt_ios_put(const uint8_t *p, uint32_t n);
-static uint32_t bt_ring_peek(uint8_t *p, uint32_t most);
-
-static errno_t
-btsk_dom_init(kern_nexus_domain_provider_t domprov __unused)
-{
-	return 0;
-}
-
-static void
-btsk_dom_fini(kern_nexus_domain_provider_t domprov __unused)
-{
-}
-
-static errno_t
-btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_nexus_t nexus,
-    nexus_port_t port, kern_channel_t channel, void **ch_ctx)
-{
-	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
-		*ch_ctx = NULL;
-		return ENXIO;
-	}
-	kern_pbufpool_t tx_pp = NULL, rx_pp = NULL;
-	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pp, &rx_pp);
-
-	if (error == 0) {
-		lck_mtx_lock(bt_ring_lock);
-		btsk_active_ch = channel;
-		btsk_rx_pp = rx_pp;
-		lck_mtx_unlock(bt_ring_lock);
-	}
-	*ch_ctx = NULL;
-	BTSK_SAY("bluetoothd opens a channel (port %u): pools %d\n", port, error);
-	return error;
-}
-
-static errno_t
-btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
-{
-	lck_mtx_lock(bt_ring_lock);
-	btsk_active_ch = channel;
-	btsk_up = 1;
-	lck_mtx_unlock(bt_ring_lock);
-	BTSK_SAY("channel is connected: the H4 stream runs through it\n");
-	return 0;
-}
-
-static void
-btsk_pre_disconnect(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
-{
-	lck_mtx_lock(bt_ring_lock);
-	if (channel == btsk_active_ch) {
-		btsk_up = 0;
-	}
-	lck_mtx_unlock(bt_ring_lock);
-}
-
-static void
-btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
-{
-	lck_mtx_lock(bt_ring_lock);
-	if (channel == btsk_active_ch) {
-		btsk_up = 0;
-		btsk_rx_pp = NULL;
-		btsk_active_ch = NULL;
-	}
-	lck_mtx_unlock(bt_ring_lock);
-	BTSK_SAY("channel is closed\n");
-}
-
-static errno_t
-btsk_ring_init(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused,
-    kern_channel_ring_t ring, boolean_t is_tx_ring, void **ring_ctx)
-{
-	if (is_tx_ring) {
-		btsk_txring = ring;
-	} else {
-		btsk_rxring = ring;
-	}
-	*ring_ctx = NULL;
-	return 0;
-}
-
-static void
-btsk_ring_fini(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring)
-{
-	if (ring == btsk_txring) {
-		btsk_txring = NULL;
-	} else if (ring == btsk_rxring) {
-		btsk_rxring = NULL;
-	}
-}
-
-static errno_t
-btsk_slot_init(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring __unused,
-    channel_slot_t slot __unused, uint32_t slot_id __unused, struct kern_slot_prop **slot_prop_addr, void **pslot_ctx)
-{
-	*slot_prop_addr = NULL;
-	*pslot_ctx = NULL;
-	return 0;
-}
-
-static void
-btsk_slot_fini(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring __unused,
-    channel_slot_t slot __unused, uint32_t slot_id __unused)
-{
-}
-
-static errno_t
-btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring,
-    uint32_t flags __unused)
-{
-	kern_channel_slot_t ts, last = NULL;
-	errno_t error = 0;
-
-	for (ts = kern_channel_get_next_slot(ring, NULL, NULL); ts != NULL; ts = kern_channel_get_next_slot(ring, ts, NULL)) {
-		kern_packet_t ph = kern_channel_slot_get_packet(ring, ts);
-		kern_buflet_t buf = ph != 0 ? kern_packet_get_next_buflet(ph, NULL) : NULL;
-
-		if (buf != NULL) {
-			uint8_t *base = kern_buflet_get_data_address(buf);
-			uint32_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
-
-			if (base != NULL && len != 0) {
-				error = bt_ios_put(base + off, len);
-				if (error) {
-					/* A timed-out UART transfer may already have sent a prefix. */
-					if (error == EIO || error == ETIMEDOUT || error == EINVAL) {
-						last = ts;
-					}
-					break;
-				}
-			}
-		}
-		last = ts;
-	}
-	if (last != NULL) {
-		kern_channel_advance_slot(ring, last);
-	}
-	return error;
-}
-
-static errno_t
-btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring,
-    uint32_t flags __unused)
-{
-	kern_channel_slot_t rs, last = NULL;
-
-	(void)kern_channel_reclaim(ring);
-	if (btsk_rx_pp == NULL) {
-		return 0;
-	}
-	for (rs = kern_channel_get_next_slot(ring, NULL, NULL); rs != NULL; rs = kern_channel_get_next_slot(ring, rs, NULL)) {
-		kern_packet_t ph = 0;
-		kern_buflet_t buf;
-		uint8_t *base;
-		uint32_t n, room;
-
-		if (kern_pbufpool_alloc_nosleep(btsk_rx_pp, 1, &ph) != 0 || ph == 0) {
-			break;
-		}
-		buf = kern_packet_get_next_buflet(ph, NULL);
-		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
-		room = (uint32_t)MIN(btsk_bufsz, 1024ull);
-		lck_mtx_lock(bt_ring_lock);
-		n = base != NULL ? bt_ring_peek(base, room) : 0;
-		if (n == 0 || kern_buflet_set_data_offset(buf, 0) != 0 ||
-		    kern_buflet_set_data_length(buf, (uint16_t)n) != 0 ||
-		    kern_packet_finalize(ph) != 0 || kern_channel_slot_attach_packet(ring, rs, ph) != 0) {
-			lck_mtx_unlock(bt_ring_lock);
-			kern_pbufpool_free(btsk_rx_pp, ph);
-			break;
-		}
-		bt_ring_out += n;
-		lck_mtx_unlock(bt_ring_lock);
-		last = rs;
-	}
-	if (last != NULL) {
-		kern_channel_advance_slot(ring, last);
-	}
-	return 0;
-}
-
-static void
-btsk_kick(void)
-{
-	kern_channel_ring_t ring = btsk_rxring;
-
-	if (btsk_up && ring != NULL) {
-		kern_channel_notify(ring, 0);
-	}
-}
-
-static bool
-btsk_uuid(uint8_t uuid[16])
-{
-	if (uuid_is_null(btsk_nx_uuid)) {
-		return false;
-	}
-	memcpy(uuid, btsk_nx_uuid, 16);
-	return true;
-}
-
-static void
-btsk_start(void)
-{
-	nexus_attr_t nxa = NULL;
-	errno_t error;
-	uuid_string_t text;
-
-	struct kern_nexus_domain_provider_init dom_init = {
-		.nxdpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION,
-		.nxdpi_flags = 0,
-		.nxdpi_init = btsk_dom_init,
-		.nxdpi_fini = btsk_dom_fini,
-	};
-	struct kern_nexus_provider_init prov_init = {
-		.nxpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION,
-		.nxpi_flags = NXPIF_VIRTUAL_DEVICE,
-		.nxpi_pre_connect = btsk_pre_connect,
-		.nxpi_connected = btsk_connected,
-		.nxpi_pre_disconnect = btsk_pre_disconnect,
-		.nxpi_disconnected = btsk_disconnected,
-		.nxpi_ring_init = btsk_ring_init,
-		.nxpi_ring_fini = btsk_ring_fini,
-		.nxpi_slot_init = btsk_slot_init,
-		.nxpi_slot_fini = btsk_slot_fini,
-		.nxpi_sync_tx = btsk_sync_tx,
-		.nxpi_sync_rx = btsk_sync_rx,
-		.nxpi_tx_doorbell = NULL,
-	};
-	struct kern_nexus_init nx_init = {
-		.nxi_version = KERN_NEXUS_CURRENT_VERSION,
-		.nxi_flags = 0,
-		.nxi_tx_pbufpool = NULL,
-		.nxi_rx_pbufpool = NULL,
-	};
-
-	if (!uuid_is_null(btsk_nx_uuid)) {
-		return;
-	}
-	error = kern_nexus_register_domain_provider(NEXUS_TYPE_KERNEL_PIPE, (const uint8_t *)"com.apple.uart.sk.bluetooth",
-	    &dom_init, sizeof(dom_init), &btsk_dom_uuid);
-	if (error == 0) {
-		error = kern_nexus_controller_create(&btsk_ncd);
-	}
-	if (error == 0) {
-		error = kern_nexus_attr_create(&nxa);
-	}
-	if (error == 0) {
-		error = kern_nexus_attr_set(nxa, NEXUS_ATTR_ANONYMOUS, 1);
-	}
-	if (error == 0) {
-		error = kern_nexus_controller_register_provider(btsk_ncd, btsk_dom_uuid,
-		    (const uint8_t *)"com.apple.nexus.uart.sk.bluetooth", &prov_init, sizeof(prov_init), nxa, &btsk_prov_uuid);
-	}
-	if (error == 0) {
-		(void)kern_nexus_controller_read_provider_attr(btsk_ncd, btsk_prov_uuid, nxa);
-		(void)kern_nexus_attr_get(nxa, NEXUS_ATTR_SLOT_BUF_SIZE, &btsk_bufsz);
-		error = kern_nexus_controller_alloc_provider_instance(btsk_ncd, btsk_prov_uuid, NULL, NULL, &btsk_nx_uuid,
-		    &nx_init);
-	}
-	if (nxa != NULL) {
-		kern_nexus_attr_destroy(nxa);
-	}
-	uuid_unparse_upper(btsk_nx_uuid, text);
-	bt_say("btsk: the Bluetooth UART's nexus: %s (error %d), buffers of %llu bytes\n", error == 0 ? text : "NONE", error,
-	    btsk_bufsz);
-}
+#include "annibale_bt_skywalk.inc"
 
 /* ---- Kernel control socket (com.apple.uart.sk.bluetooth) ----------------------------------- */
 
@@ -571,17 +308,28 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 		bt_say("bt: control socket unit %u unavailable after %d ms\n", sac->sc_unit, waited);
 		return ENXIO;
 	}
+	lck_mtx_lock(bt_ring_lock);
+	if (bt_kctl_up && bt_kctl_unit != sac->sc_unit) {
+		lck_mtx_unlock(bt_ring_lock);
+		return EBUSY;
+	}
 	bt_kctl_unit = sac->sc_unit;
 	bt_kctl_up = 1;
+	lck_mtx_unlock(bt_ring_lock);
 	bt_say("bt: connected to com.apple.uart.sk.bluetooth (unit %u, waited %d ms, ready %d)\n",
 	    sac->sc_unit, waited, ready);
 	return 0;
 }
 
 static errno_t
-bt_kctl_disconnect(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo __unused)
+bt_kctl_disconnect(kern_ctl_ref ref __unused, u_int32_t unit, void *unitinfo __unused)
 {
-	bt_kctl_up = 0;
+	lck_mtx_lock(bt_ring_lock);
+	if (bt_kctl_up && bt_kctl_unit == unit) {
+		bt_kctl_up = 0;
+		bt_kctl_unit = 0;
+	}
+	lck_mtx_unlock(bt_ring_lock);
 	bt_say("bt: disconnected from com.apple.uart.sk.bluetooth\n");
 	return 0;
 }
@@ -643,14 +391,14 @@ bt_kctl_getopt(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinf
 	return 0;
 }
 
-static void
+static bool
 bt_kctl_register(void)
 {
 	struct kern_ctl_reg reg;
 	errno_t error;
 
 	if (bt_kctl != NULL) {
-		return;
+		return true;
 	}
 	bzero(&reg, sizeof(reg));
 	strlcpy(reg.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(reg.ctl_name));
@@ -664,6 +412,7 @@ bt_kctl_register(void)
 	reg.ctl_getopt = bt_kctl_getopt;
 	error = ctl_register(&reg, &bt_kctl);
 	bt_say("bt: kernel control com.apple.uart.sk.bluetooth: %s (%d)\n", error == 0 ? "registered" : "NOT registered", error);
+	return error == 0;
 }
 
 /* ---- H4 stream & vendor command responder -------------------------------------------------- */
@@ -710,7 +459,12 @@ bt_change_baud(const uint8_t *packet, uint32_t n, uint32_t baud)
 		lck_mtx_unlock(bt_ring_lock);
 		return -EBUSY;
 	}
-	bt_wake_locked();
+	if (!bt_wake_locked()) {
+		/* The wake write can drain RX into the UART staging buffer. */
+		lck_mtx_unlock(bt_ring_lock);
+		bt_pump_signal();
+		return -EAGAIN;
+	}
 	bt_ring_fill();
 	(void)annibale_bt_uart_poll();
 	(void)annibale_bt_uart_rx(&have);
@@ -760,7 +514,7 @@ bt_change_baud(const uint8_t *packet, uint32_t n, uint32_t baud)
 	wakeup(&bt_ring_in);
 	lck_mtx_unlock(bt_ring_lock);
 	if (notify_channel) {
-		btsk_kick();
+		bt_pump_signal();
 	}
 	selwakeup(&bt_sel);
 	return 1;
@@ -872,6 +626,9 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 	}
 	wakeup(&bt_ring_in);
 	lck_mtx_unlock(bt_ring_lock);
+	if (result > 0) {
+		bt_pump_signal(); /* Defer Skywalk notify out of the TX sync callback. */
+	}
 	selwakeup(&bt_sel);
 	if (bt_vsc_answered++ < 120) {
 		bt_say("bt: iOS's command %#06x (%u bytes of parameters) answered here, not sent\n",
@@ -880,53 +637,7 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 	return result;
 }
 
-void
-annibale_bt_uart_isr(void *ctx __unused, uint32_t intid)
-{
-	/* 1. 屏蔽 GIC 电平中断，防止工作线程运行期间产生中断风暴 */
-	extern void gic_v3_spi_mask(uint32_t intid);
-	gic_v3_spi_mask(intid);
-
-	/* 2. 清除 GENI 硬件中断状态位 */
-	annibale_bt_uart_irq_clear();
-
-	/* 3. 中断安全地唤醒工作线程，严禁获取睡眠互斥锁 */
-	os_atomic_inc(&bt_irq_event, relaxed);
-	thread_wakeup((event_t)&bt_irq_event);
-}
-
-__dead2
-static void
-bt_pump_thread(void *arg __unused, wait_result_t w __unused)
-{
-	extern void gic_v3_spi_unmask(uint32_t intid);
-	for (;;) {
-		bool woke = false;
-
-		/* 等待中断唤醒或 20 ms 保底超时轮询 */
-		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
-		thread_block(THREAD_CONTINUE_NULL);
-
-		lck_mtx_lock(bt_ring_lock);
-		bt_ring_fill();
-		if (bt_ring_used() != 0 && (btsk_up || bt_kctl_up)) {
-			lck_mtx_unlock(bt_ring_lock);
-			btsk_kick();
-			lck_mtx_lock(bt_ring_lock);
-		}
-		if (bt_ring_used() != 0) {
-			woke = true;
-			wakeup(&bt_ring_in);
-		}
-		lck_mtx_unlock(bt_ring_lock);
-		if (woke) {
-			selwakeup(&bt_sel);
-		}
-
-		/* 处理完毕后重新使能 GIC 电平中断 */
-		gic_v3_spi_unmask(32u + 0x1cdu);
-	}
-}
+#include "annibale_bt_pump.inc"
 
 /* ---- Character devices (/dev/uart.bluetooth, /dev/cu.bluetooth, /dev/bt_h4) ---------------- */
 
@@ -1087,12 +798,15 @@ annibale_bt_ios_early(void)
 		return;
 	}
 	(void)devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth");
-	(void)devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "uart.bluetooth");
+	if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "uart.bluetooth") == NULL) {
+		bt_say("bt: cannot register /dev/uart.bluetooth\n");
+		return;
+	}
 	(void)devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "bt_h4");
 	bt_say("bt: /dev/cu.bluetooth, /dev/uart.bluetooth and /dev/bt_h4 made (opens wait for bt_ready)\n");
 	AnnibaleBTStart("uart.bluetooth", NULL);
 	btsk_start();
-	bt_kctl_register();
+	bt_endpoints_ready = !uuid_is_null(btsk_nx_uuid) && btsk_bufsz != 0 && bt_kctl_register();
 }
 
 /*
@@ -1107,32 +821,42 @@ annibale_bt_ios_ended(void)
 {
 	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&bt_ended, 1, __ATOMIC_RELEASE);
+		bt_pump_signal();
 		bt_say("bt: bring-up ended without the chip; /dev/uart.bluetooth and the control socket answer ENXIO\n");
 	}
 }
 
-void
+int
 annibale_bt_ios_serve(const uint8_t addr[6])
 {
+	extern void AnnibaleBTSetPowerState(bool on);
 	thread_t thread;
 
 	annibale_bt_ios_early();
-	if (bt_ring == NULL) {
-		return;
+	if (!bt_endpoints_ready) {
+		AnnibaleBTSetPowerState(false);
+		return ENXIO;
 	}
 	if (addr != NULL && (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]) != 0) {
 		AnnibaleBTSetAddress(addr);
 	}
-	extern void AnnibaleBTSetPowerState(bool on);
-	AnnibaleBTSetPowerState(true);
 	lck_mtx_lock(bt_ring_lock);
 	bt_ring_fill();
-	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
 	lck_mtx_unlock(bt_ring_lock);
-	if (kernel_thread_start(bt_pump_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "bt-uart-pump");
-		thread_deallocate(thread);
+	if (kernel_thread_start(bt_pump_thread, NULL, &thread) != KERN_SUCCESS) {
+		AnnibaleBTSetPowerState(false);
+		return EAGAIN;
 	}
-	annibale_bt_uart_enable_irq();
+	thread_set_thread_name(thread, "bt-uart-pump");
+	thread_deallocate(thread);
+	if (!annibale_bt_uart_enable_irq()) {
+		/* bt_thread calls annibale_bt_ios_ended() on return; release the parked pump. */
+		AnnibaleBTSetPowerState(false);
+		return EIO;
+	}
+	AnnibaleBTSetPowerState(true);
+	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
+	bt_pump_signal();
 	bt_say("bt: /dev/uart.bluetooth and com.apple.uart.sk.bluetooth serving; iOS's bluetoothd drives the chip now\n");
+	return 0;
 }

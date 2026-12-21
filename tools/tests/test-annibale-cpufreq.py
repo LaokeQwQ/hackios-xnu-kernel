@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Run annibale's SCMI governor against a fake CPUCP, fake TSENS and a fake scheduler clock on the host."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 text = (ROOT / "xnu/files/bsd/dev/annibale/annibale_cpufreq.c").read_text()
 block = text[text.index("#define SCMI_SHMEM_PHYS"):]
+# The only native assembly is an illustrative startup clock measurement.
+# Preserve it on arm64. A non-ARM host uses the same fake timer with a C loop.
+adds = next(line for line in block.splitlines() if "__asm__ volatile" in line and ".rept 1000" in line)
+block = block.replace(adds, "#if defined(__aarch64__) || defined(__arm64__)\n" + adds +
+                      "\n#else\n        x += 1000;\n        (void)x;\n#endif")
 
 head = r'''
 #include <assert.h>
@@ -16,6 +23,12 @@ head = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#ifndef __printflike
+#define __printflike(i, j)
+#endif
 typedef uintptr_t vm_offset_t;
 typedef unsigned long vm_size_t;
 typedef int boolean_t, wait_result_t, kern_return_t;
@@ -247,6 +260,9 @@ static void reset(uint32_t m)
     level_gets[0] = level_gets[1] = 0;
     sets = deny_set = never_free = threads = wakeups = ticks = nlines = 0;
     busy_now = 50; temp_now = 400; touch_at = 0; governing = false;
+    wi_boost_until = wi_overrun_until = wi_last_wake = 0;
+    ui_quantum_expiries = wi_wake_targets = 0;
+    memset(wi_frame_at, 0, sizeof(wi_frame_at));
     cfg_mode = m;
     nscript = 0; reports = 0;
     memset(perf_domain, 0, sizeof(perf_domain));
@@ -270,6 +286,90 @@ static void run(unsigned n)
 }
 
 static unsigned now_mhz(void) { return perf_domain[1].khz[perf_domain[1].now] / 1000; }
+
+/* Deliver audio overruns 10 ms apart with the governor parked between ticks.
+   Count calls to thread_wakeup, not the number of physical CPU wakeups. */
+static void audio_burst(unsigned count, unsigned expected)
+{
+    unsigned before = wakeups;
+    uint64_t last = wi_last_wake;
+    for (unsigned i = 0; i < count; i++) {
+        now_ns += 10000000ULL;
+        uint64_t at = now_ns;
+        annibale_perfctl_work_interval(8, WORK_INTERVAL_TYPE_COREAUDIO,
+            at - 9000000ULL, at, at + 1000000ULL);
+        assert(wi_overrun_until == at + wi_overrun_abs);
+        assert(annibale_perfctl_gpu_interactive_active(at));
+    }
+    assert(wakeups - before == expected);
+    if (!expected) assert(wi_last_wake == last);
+}
+
+static void test_interval_wakes(void)
+{
+    /* A callback before the first tick can still reach the parked thread. */
+    reset(1);
+    annibale_cpufreq_init();
+    audio_burst(1, 1);
+
+    /* Warm battery: an underclocked domain can still rise to boost. */
+    reset(1);
+    annibale_cpufreq_init();
+    batt_temp_c = BATT_WARM_C;
+    run(1);
+    assert(batt_thermal_state == 1 && perf_domain[1].now == 0);
+    audio_burst(1, 1);
+    busy_now = 1000;
+    run(10);
+    assert(perf_domain[1].now == perf_domain[1].boost);
+    audio_burst(100, 0);
+
+    /* A hot battery blocks every upshift, even during interactive work. */
+    batt_temp_c = BATT_HOT_C;
+    run(1);
+    assert(batt_thermal_state == 2 && !perf_domain[1].now);
+    audio_burst(100, 0);
+    annibale_perfctl_work_interval(6, WORK_INTERVAL_TYPE_CA_CLIENT, now_ns, 0, now_ns + 8000000ULL);
+    now_ns += 16000000ULL;
+    annibale_perfctl_work_interval(6, WORK_INTERVAL_TYPE_CA_CLIENT, now_ns, 0, now_ns + 8000000ULL);
+    assert(wi_boost_until != 0 && wakeups == 1);
+    annibale_cpufreq_touch();
+    assert(wakeups == 2); /* touch handling is independent */
+    run(1);
+    assert(!perf_domain[1].now);
+
+    /* The next regular tick restores eligibility as the battery cools. */
+    batt_temp_c = BATT_WARM_RELEASE_C - 1;
+    busy_now = 0;
+    run(12);
+    assert(!batt_thermal_state && !perf_domain[1].now);
+    audio_burst(1, 1);
+
+    /* A firmware refusal disables all future upshifts for this domain. */
+    reset(1);
+    annibale_cpufreq_init();
+    deny_set = 1;
+    busy_now = 1000;
+    run(1);
+    assert(perf_domain[1].refused && !sets);
+    audio_burst(100, 0);
+
+    /* Only the other domain can rise. When both are capped the next
+       overrun cannot ask for more, even if the first level is low. */
+    reset(1);
+    topology.cpus[0].phys_id = 0;
+    level_key[0] = 0;
+    annibale_cpufreq_init();
+    temp_now = CUT_TENTHS;
+    run(1);
+    assert(perf_domain[1].limit == 0 && perf_domain[0].limit != 0);
+    audio_burst(1, 1);
+    set_temperature(0, CUT_TENTHS);
+    run(1);
+    assert(!perf_domain[0].limit);
+    audio_burst(1, 0);
+    topology.cpus[0].phys_id = 0x10100;
+}
 
 int main(void)
 {
@@ -562,14 +662,16 @@ int main(void)
     annibale_cpufreq_init();
     assert(sets == 0 && threads == 0 && !perf_domain[1].known);
 
-    puts("annibale cpufreq: ok");
+    test_interval_wakes();
+    puts("annibale cpufreq: clocks, thermal limits and interval wakes ok");
     return 0;
 }
 '''
 
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp) / "t.c"
-    exe = Path(tmp) / "t"
+    exe = Path(tmp) / ("t.exe" if os.name == "nt" else "t")
     c.write_text(head + block + tail)
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wno-unused-function", "-o", str(exe), str(c)], check=True)
+    cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
+    subprocess.run([*cc, "-std=gnu11", "-Wall", "-Wno-unused-function", "-o", str(exe), str(c)], check=True)
     subprocess.run([str(exe)], check=True)

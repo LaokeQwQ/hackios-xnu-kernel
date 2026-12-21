@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check BT startup and connection state when worker creation or ROM setup fails."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -22,6 +24,10 @@ STUBS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 static void bt_say(const char *fmt, ...) {
     (void)fmt;
 }
@@ -34,6 +40,12 @@ struct proc;
 static int bt_serving, bt_ended, bt_kctl_up;
 static unsigned bt_kctl_unit, bt_opens, creates, waits, runs;
 static bool allocation_ok, bringup_ok;
+static int bt_ring_lock;
+static bool held;
+static void lck_mtx_lock(int lock) { (void)lock; assert(!held); held = true; }
+static void lck_mtx_unlock(int lock) { (void)lock; assert(held); held = false; }
+static void bt_pump_signal(void) {}
+typedef uint32_t u_int32_t;
 static bool before_wlan, power_ok;
 static unsigned queries, resets, success_at, uart_opens, configurations;
 static bool annibale_bt_uart_open(void) {
@@ -127,6 +139,17 @@ int main(int argc, char **argv) {
     assert(bt_serving == (int)bringup_ok);
     assert((err == 0) == bringup_ok && (open_err == 0) == bringup_ok);
     assert(bt_ended == !bringup_ok && bt_kctl_up == bringup_ok && waits == 0);
+    if (bringup_ok) {
+        struct sockaddr_ctl next = {9};
+        assert(!bt_kctl_connect(0, &addr, &ctx));
+        assert(bt_kctl_connect(0, &next, &ctx) == EBUSY);
+        assert(bt_kctl_unit == 8 && !held);
+        assert(!bt_kctl_disconnect(0, 8, NULL) && !bt_kctl_up);
+        assert(!bt_kctl_connect(0, &next, &ctx));
+        assert(!bt_kctl_disconnect(0, 8, NULL));
+        assert(bt_kctl_unit == 9 && bt_kctl_up);
+        assert(!bt_kctl_disconnect(0, 9, NULL) && !bt_kctl_up && !held);
+    }
     return 0;
 }
 """
@@ -139,14 +162,18 @@ functions = [
     definition(hci, "bt_thread"),
     definition(hci, "annibale_bt_start"),
     definition(ios, "bt_kctl_connect"),
+    definition(ios, "bt_kctl_disconnect"),
     definition(ios, "bt_dev_open"),
 ]
 
 with tempfile.TemporaryDirectory(prefix="bt-startup-state-") as tmp:
+    cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
+    sanitizer = [] if os.name == "nt" else ["-fsanitize=address,undefined"]
+    print("Host: ASan+UBSan" if sanitizer else "Host: Windows assertions only, sanitizers not requested")
     src = Path(tmp) / "state.c"
     exe = src.with_suffix("")
     src.write_text("\n".join([STUBS, *functions, CASES]))
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *sanitizer,
                     "-pthread", str(src), "-o", str(exe)], check=True)
     for scenario in ("allocation-failure", "rom-failure", "download-failure", "reset-failure",
                      "success", "recover", "fallback", "late"):

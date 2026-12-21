@@ -170,18 +170,17 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (filter && !is_l10r) {
 			int64_t at = sample_at(y - py0, sh, py1 - py0);
 			uint32_t row = (uint32_t) (at >> 8), weight = (uint32_t) (at & 255);
-			uint32_t r0 = row > 0 ? row - 1 : 0;
-			uint32_t r1 = row + 1 < (uint32_t) sh ? row + 1 : row;
+			bool mix = weight != 0 && row + 1 < (uint32_t) sh;
 			const uint32_t * upper;
 
-			if (!job->allDirty && fRowChanged != NULL &&
-			    fRowChanged[r0] <= job->bufferSeq && fRowChanged[row] <= job->bufferSeq &&
-			    fRowChanged[r1] <= job->bufferSeq) {
+			/* Only the sampled rows can change this panel row. */
+			if (!job->allDirty && fRowChanged != NULL && fRowChanged[row] <= job->bufferSeq &&
+			    (!mix || fRowChanged[row + 1] <= job->bufferSeq)) {
 				continue;
 			}
 			upper = (const uint32_t *) (pixels + (size_t) (sy + row) * stride) + sx;
 
-			if (weight == 0 || row + 1 >= (uint32_t) sh) {
+			if (!mix) {
 				from = upper;
 			} else {
 				const uint32_t * lower = (const uint32_t *) (pixels + (size_t) (sy + row + 1) * stride) + sx;
@@ -481,9 +480,11 @@ IOMobileFramebuffer::hashRows(RowJob * job, unsigned share, unsigned shares)
 bool
 IOMobileFramebuffer::dirtyBand(RowJob * job)
 {
-	// Identical source words can produce different scanout pixels after a format change.
-	int32_t geometry[10] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
-	    static_cast<int32_t>(job->pixelFormat), static_cast<int32_t>(job->copyStride) };
+	/* Even unchanged source pixels can look different after a format or sampling change. */
+	int32_t geometry[] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
+	    static_cast<int32_t>(job->pixelFormat), static_cast<int32_t>(job->copyStride),
+	    static_cast<int32_t>(job->filter && !job->unscaled) };
+	static_assert(sizeof(geometry) == sizeof(fRowHashGeometry), "row hash key size");
 	int32_t first = -1, last = -1, changed = 0;
 	int64_t span = job->py1 - job->py0;
 	uint64_t now = mach_absolute_time(), gap;

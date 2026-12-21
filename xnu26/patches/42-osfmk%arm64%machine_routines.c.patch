@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 07143d539042..9d466639daba 100644
+index 07143d539042..27ff34aa3224 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -38,6 +38,7 @@
@@ -24,7 +24,7 @@ index 07143d539042..9d466639daba 100644
  	return machine_info.memory_size;
  }
  
-+extern void loader_return(void);
++extern void loader_return_for(bool poweroff);
 +extern void annibale_var_save_on_return(void);
 +extern void annibale_wifi_stop(void);
 +extern void MiniIOMobileFramebufferPowerOff(void);
@@ -46,9 +46,9 @@ index 07143d539042..9d466639daba 100644
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
  	}
-+	/* No platform driver powers the machine off: blank the display and hand control back to the loader. */
++	/* PEHaltRestart can return without a platform expert. Keep the requested action on this path too. */
 +	MiniIOMobileFramebufferPowerOff();
-+	loader_return();
++	loader_return_for(!reboot);
  	while (1) {
  		;
  	}

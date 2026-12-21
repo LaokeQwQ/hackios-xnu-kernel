@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Host tests for PERF-3 (IOGPU control userclient + perfcontrol hooks) and PERF-5 locore patch."""
 from pathlib import Path
+import os
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -41,6 +43,13 @@ pd_struct = re.search(
     r"/\* domain N is cluster N.*?\} perf_domain\[PERF_DOMAINS\];",
     CPUFREQ_C, flags=re.S,
 ).group()
+thermal_constants = "\n".join(line for line in CPUFREQ_C.splitlines() if line.startswith(
+    ("#define BATT_", "#define HOT_TENTHS ", "#define RELEASE_TENTHS ", "#define CUT_TENTHS ")))
+thermal_state = next(line for line in CPUFREQ_C.splitlines() if line.startswith("static uint8_t batt_thermal_state;"))
+thermal_block = CPUFREQ_C[
+    CPUFREQ_C.index("static uint32_t\nbatt_level_limit(") :
+    CPUFREQ_C.index("/* The level the governor wants")
+]
 perf_want_match = re.search(
     r"/\* The level the governor wants.*?\nstatic uint32_t\nperf_want\(.*?\n\}",
     CPUFREQ_C, flags=re.S,
@@ -61,6 +70,9 @@ cpp_harness = rf'''
 using IOReturn = int;
 using UInt32 = unsigned;
 using pid_t = int;
+#ifdef _WIN32
+#define bzero(p, n) memset((p), 0, (n))
+#endif
 using task_t = void *;
 using IOSimpleLock = int;
 enum {{ kIOReturnSuccess = 0, kIOReturnBadArgument = 1, kIOReturnUnsupported = 2 }};
@@ -172,9 +184,7 @@ c_harness = rf'''
 #define MAX_LEVELS 32
 #define TSENS_SENSORS 15
 #define BUSY_TARGET 800
-#define HOT_TENTHS 700
-#define RELEASE_TENTHS 650
-#define CUT_TENTHS 750
+{thermal_constants}
 #define RISE_TICKS 4
 #define NO_READING (-10000)
 #define MIN(a,b) ((a)<(b)?(a):(b))
@@ -215,8 +225,13 @@ static unsigned wakeups;
 static uint64_t mach_absolute_time(void) {{ return mock_now; }}
 static void thread_wakeup(event_t e) {{ (void)e; wakeups++; }}
 
+static int mock_battery = 25;
+static int annibale_battery_temperature(void) {{ return mock_battery; }}
+static void tell(const char *format, ...) {{ (void)format; }}
 {cpufreq_state}
 {pd_struct}
+{thermal_state}
+{thermal_block}
 {perf_want_fn}
 {perfctl_block}
 
@@ -241,6 +256,7 @@ int main(void) {{
         perf_domain[d].now = 0;
     }}
 
+    perfctl_publish_wake_targets();
     mock_now = 100000000ULL;
     // A lone first frame is not a run: no boost, no wakeup.
     annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, mock_now, 0, mock_now + 500000000ULL);
@@ -265,8 +281,36 @@ int main(void) {{
     assert(wi_overrun_until == mock_now + wi_overrun_abs);
     assert(wakeups == 2); /* > 8 ms since first wake */
     assert(perf_want(0, 100, mock_now, 300000000ULL, true, 500, true, true) == 3);
-    // Thermal CUT_TENTHS (750) overrides overrun ceiling boost down to limit 0.
-    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 760, true, true) == 0);
+    // Use the production cutoff and ensure an overrun still respects it.
+    assert(perf_want(0, 100, mock_now, 300000000ULL, true, CUT_TENTHS, true, true) == 0);
+
+    // Domain 0 is capped at zero. With domain 1 already at boost,
+    // only a ceiling request can raise a level.
+    perf_domain[1].now = perf_domain[1].boost;
+    perfctl_publish_wake_targets();
+    mock_now += wi_wake_gap_abs;
+    perfctl_maybe_wake(mock_now, false);
+    assert(wakeups == 2);
+    perfctl_maybe_wake(mock_now, true);
+    assert(wakeups == 3);
+    // A second callback inside the gate still cannot wake the governor.
+    perfctl_maybe_wake(mock_now + wi_wake_gap_abs - 1, true);
+    assert(wakeups == 3);
+
+    // The warm battery cap removes the last possible upshift. Neither
+    // notification path should wake or consume the next eligible slot.
+    mock_battery = BATT_WARM_C;
+    assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true) == 2);
+    perfctl_publish_wake_targets();
+    mock_now += wi_wake_gap_abs;
+    perfctl_maybe_wake(mock_now, false);
+    perfctl_maybe_wake(mock_now, true);
+    assert(wakeups == 3);
+    mock_battery = BATT_WARM_RELEASE_C - 1;
+    assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true) == 3);
+    perfctl_publish_wake_targets();
+    perfctl_maybe_wake(mock_now, true);
+    assert(wakeups == 4);
 
     // IRQ-off state_update tracks UI quantum expiries cleanly.
     struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_USER_INITIATED }};
@@ -281,23 +325,24 @@ int main(void) {{
 }}
 '''
 
+cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
+cxx = shlex.split(os.environ.get("CXX", "g++" if os.name == "nt" else "c++"))
+sanitizers = [] if os.name == "nt" else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 with tempfile.TemporaryDirectory() as tmp:
     cpp_src = Path(tmp) / "test_iogpu.cpp"
-    cpp_exe = Path(tmp) / "test_iogpu"
+    cpp_exe = Path(tmp) / ("test_iogpu.exe" if os.name == "nt" else "test_iogpu")
     cpp_src.write_text(cpp_harness)
     subprocess.run([
-        "c++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        str(cpp_src), "-o", str(cpp_exe),
+        *cxx, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        *sanitizers, str(cpp_src), "-o", str(cpp_exe),
     ], check=True)
     subprocess.run([str(cpp_exe)], check=True)
 
     c_src = Path(tmp) / "test_perfctl.c"
-    c_exe = Path(tmp) / "test_perfctl"
+    c_exe = Path(tmp) / ("test_perfctl.exe" if os.name == "nt" else "test_perfctl")
     c_src.write_text(c_harness)
     subprocess.run([
-        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        str(c_src), "-o", str(c_exe),
+        *cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        *sanitizers, str(c_src), "-o", str(c_exe),
     ], check=True)
     subprocess.run([str(c_exe)], check=True)
