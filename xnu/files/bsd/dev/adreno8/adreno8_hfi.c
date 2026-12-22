@@ -5,6 +5,7 @@
 #include "adreno8_clock_private.h"
 #include "adreno8_context_private.h"
 #include <sys/annibale_input.h>
+#include <sys/sysctl.h>
 #include <kern/sched_prim.h>
 
 #define printf adreno8_say
@@ -117,6 +118,37 @@ adreno8_hfi_failed(void)
 	return false;
 }
 
+/* The GPU firmware's fault of this run, kept because what follows it soon fills the log (kern.annibale.gpu_fault). */
+static char adreno8_fault_text[512];
+static uint32_t adreno8_speed_now = 1, adreno8_speed_changes;
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_STRING(_kern_annibale, OID_AUTO, gpu_fault, CTLFLAG_RD | CTLFLAG_LOCKED, adreno8_fault_text,
+    sizeof(adreno8_fault_text), "The GPU firmware's first fault since boot and its last messages");
+
+/* The debug queue the firmware wrote to before it stopped: F2H_MSG_ERR (100) carries its error code first. */
+static void
+adreno8_hfi_last_words(uint32_t irq, uint32_t init)
+{
+	static uint32_t msg[256];
+	uint64_t now;
+	size_t used;
+	int dwords;
+
+	if (adreno8_fault_text[0] != 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	used = scnprintf(adreno8_fault_text, sizeof(adreno8_fault_text), "at %llu ms: interrupt %#x init %#x, speed %u after %u changes",
+	    now / NSEC_PER_MSEC, irq, init, adreno8_speed_now, adreno8_speed_changes);
+	for (unsigned n = 0; n < 8 && (dwords = adreno8_queue_read(2, msg)) > 0; n++) {
+		used += scnprintf(adreno8_fault_text + used, sizeof(adreno8_fault_text) - used, "; message %u:", msg[0] & 0xffu);
+		for (int i = 1; i < MIN(dwords, 20); i++) {
+			used += scnprintf(adreno8_fault_text + used, sizeof(adreno8_fault_text) - used, " %#x", msg[i]);
+		}
+	}
+	printf("adreno8: the GMU's fault %s\n", adreno8_fault_text);
+}
+
 static bool
 adreno8_hfi_health(void)
 {
@@ -126,6 +158,7 @@ adreno8_hfi_health(void)
 	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, irq & 5u);
 	if ((irq & (1u << 15)) || (init & GMU_FW_FAILED)) {
 		printf("adreno8: %u: GMU fault during HFI: interrupt %#x init %#x\n", adreno8_step, irq, init);
+		adreno8_hfi_last_words(irq, init);
 		return false;
 	}
 	if ((adreno8_direct_ring || adreno8_gpu8_secure_mode == SECURE_MODE_TRANSLATION_B) && adreno8_gpu_faulted()) {
@@ -710,9 +743,12 @@ adreno8_step_gx_power(void)
  * adreno8_speed=N above 1: the GPU's speed follows its load between the floor and speed N of
  * adreno8_boot_speeds (1 the slowest). Called with each submission under AnnibaleGPU's lock and
  * acting at most every 100 ms, on the GPU time of the submissions retired since (TS_RETIRE):
- *  - up to the lowest speed from speed 3 up to N that keeps the load under 35% of that speed when
- *    that time, scaled to speed 1, is 20% of the interval or more, or up to N within adreno8_touch_ms
- *    (default 300) of a touch (annibale_cpufreq.c's boost), waking from speed 1 immediately on touch;
+ *  - up to the lowest speed from speed 3 up to N that keeps the load under 60% of that speed when
+ *    that time, scaled to speed 1, is 20% of the interval or more, or at least to adreno8_touch_speed
+ *    (default 6; 0: N) within adreno8_touch_ms (default 300) of a touch (annibale_cpufreq.c's boost),
+ *    waking from speed 1 immediately on touch; adreno8_target sets another share than 60%;
+ *  - at least to adreno8_hurry_speed (default 10; 0: not) for SPEED_HURRY_NS after the display has found that
+ *    frames miss their refresh by less than a faster GPU would save (adreno8_speed_hurry());
  *  - back to the floor, adreno8_floor (default 1, 160 MHz), once it would have stayed below 10% at
  *    speed 1 for 500 ms, or down to speed 3 after 500 ms when a higher speed is no longer needed;
  *  - a thermal limit moved a step at a time, as annibale_cpufreq.c does for the processors: one
@@ -723,7 +759,7 @@ adreno8_step_gx_power(void)
  */
 #define SPEED_TICK_NS           100000000ull
 #define SPEED_UP_PERMILLE       200
-#define SPEED_TARGET_PERMILLE   350
+#define SPEED_TARGET_PERMILLE   600
 #define SPEED_DOWN_PERMILLE     100
 #define SPEED_DOWN_NS           500000000ull
 #define SPEED_HOT_TENTHS        900
@@ -735,11 +771,23 @@ adreno8_step_gx_power(void)
 #define SPEED_BATT_HOT_REL_C    43
 #define SPEED_RISE_TICKS        2
 #define SPEED_DRAIN_US          20000
+#define SPEED_HURRY_NS          5000000000ull
 
 uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
-static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_limit, adreno8_speed_cool_ticks;
+uint32_t adreno8_touch_speed = 6, adreno8_target = SPEED_TARGET_PERMILLE;
+uint32_t adreno8_hurry_speed = 10, adreno8_hurries;
+static uint64_t adreno8_hurried;                /* when the display last asked for it; 0: never */
+static uint32_t adreno8_speed_limit, adreno8_speed_cool_ticks;
 static uint8_t adreno8_speed_batt_state;
 static uint64_t adreno8_speed_ticked, adreno8_speed_busy_seen, adreno8_speed_light_since;
+
+/* From the display's presenter: frames under way keep missing their refresh by little. */
+void
+adreno8_speed_hurry(void)
+{
+	os_atomic_store(&adreno8_hurried, mach_absolute_time(), relaxed);
+	adreno8_hurries++;
+}
 
 /* For AnnibaleGPU's statistics: the speed voted last (the step 15 vote until a change) and the changes since. */
 void
@@ -755,6 +803,7 @@ adreno8_speed_tick(void)
 	extern bool annibale_perfctl_gpu_interactive_active(uint64_t now);
 	extern bool annibale_gpu_focal_active(uint64_t now);
 	uint64_t now = mach_absolute_time(), since, light, touched, touch_age, permille, busy_ns;
+	uint64_t hurried = os_atomic_load(&adreno8_hurried, relaxed), hurry_age = 0;
 	uint32_t want = adreno8_speed_now, msg[3], floor, step_floor, load_want;
 	int32_t tenths = 0;
 	bool touch_boost, interactive_boost;
@@ -812,9 +861,16 @@ adreno8_speed_tick(void)
 		}
 	}
 	if (permille >= SPEED_UP_PERMILLE || interactive_boost) {
-		load_want = touch_boost ? adreno8_speed_asked : step_floor;
+		uint32_t touch_want = adreno8_touch_speed == 0 ? adreno8_speed_asked :
+		    MIN(MAX(adreno8_touch_speed, step_floor), adreno8_speed_asked);
+
+		load_want = touch_boost ? touch_want : step_floor;
+		absolutetime_to_nanoseconds(now - MIN(hurried, now), &hurry_age);
+		if (hurried != 0 && hurry_age < SPEED_HURRY_NS) {
+			load_want = MAX(load_want, adreno8_hurry_speed);
+		}
 		while (load_want < adreno8_speed_asked &&
-		    (uint64_t)adreno8_gx_hz[load_want] * SPEED_TARGET_PERMILLE < permille * adreno8_gx_hz[1]) {
+		    (uint64_t)adreno8_gx_hz[load_want] * MAX(adreno8_target, 100u) < permille * adreno8_gx_hz[1]) {
 			load_want++;
 		}
 	} else if (permille < SPEED_DOWN_PERMILLE) {

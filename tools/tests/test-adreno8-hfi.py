@@ -17,6 +17,10 @@ SOURCE = r'''
 #include <string.h>
 #include <stdarg.h>
 #include "adreno8_wire_private.h"
+#define scnprintf snprintf
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define SYSCTL_DECL(x) extern int x
+#define SYSCTL_STRING(tree, n, name, ...) extern int name##_unused
 typedef uintptr_t vm_offset_t;
 struct block { vm_offset_t base; };
 static uint32_t table[1024], command[1024], response[1024], debug[1024], regs[4];
@@ -310,6 +314,7 @@ STAGE_SOURCE = r'''
 #include <string.h>
 #include <stdarg.h>
 #include "adreno8_wire_private.h"
+static uint32_t adreno8_speed_now = 1, adreno8_speed_changes;
 typedef uintptr_t vm_offset_t;
 struct block { vm_offset_t base; };
 struct adreno8_bcm_db { uint32_t unit; uint16_t width; uint8_t vcd, reserved; };
@@ -317,6 +322,8 @@ struct adreno8_bcm { const char *name; uint32_t buswidth; bool fixed; uint32_t p
 struct adreno8_gpu_level { uint32_t hz, level, bus; };
 ''' + BOOT_DATA + r'''
 static const struct adreno8_gpu_level *adreno8_speeds = adreno8_boot_speeds;
+#define os_atomic_load(p, o) (*(p))
+#define os_atomic_store(p, v, o) (*(p) = (v))
 static uint64_t clock_now = 1, hot = 450; static bool hot_read = true;
 static int batt_temp_c = 25;
 static uint64_t mach_absolute_time(void) { return clock_now; }
@@ -501,6 +508,9 @@ int main(void) {
     for (unsigned i = 0; i < 4; i++) { adreno8_gx_hz[i] = i ? adreno8_boot_speeds[i - 1].hz : 0; }
     adreno8_gx_count = 4; adreno8_hfi_tables_sent = true; adreno8_reset_required = true; fail_id = 0;
     wait_idle_calls = 0; context_idle_ok = true; gpu_idle_for_speed = false;
+    assert(adreno8_touch_speed == 6 && adreno8_hurry_speed == 10 && adreno8_target == 600);
+    /* the load's rules, at the target they were written down for and with the touch asking for the fastest speed */
+    adreno8_touch_speed = adreno8_hurry_speed = 0; adreno8_target = 350;
     adreno8_speed_asked = 1; send_count = 0; adreno8_retired_total = 1000000; adreno8_speed_tick(); assert(send_count == 0 && wait_idle_calls == 0);
     adreno8_speed_asked = 4; adreno8_speed_tick(); assert(send_count == 0 && wait_idle_calls == 0);
     adreno8_speed_asked = 3; adreno8_hfi_tables_sent = false; adreno8_speed_tick(); assert(send_count == 0 && wait_idle_calls == 0);
@@ -566,6 +576,28 @@ int main(void) {
     batt_temp_c = 39; clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
     assert(send_count == 3 && sent[2][1] == 4);
     batt_temp_c = 25;
+    /* adreno8_touch_speed: a touch asks for that speed (never under step_floor), load still raises past it. */
+    adreno8_touch_speed = 3; adreno8_speed_now = 1; send_count = 0;
+    clock_now += 100000000; adreno8_speed_busy_seen = adreno8_retired_total; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 1 && sent[0][1] == 3);
+    clock_now += 100000000; adreno8_retired_total += 1920000 / 2; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 2 && sent[1][1] == 4);
+    adreno8_speed_now = 3; adreno8_target = 900; send_count = 0;
+    clock_now += 100000000; adreno8_retired_total += 1920000 / 2; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 0);
+    /* adreno8_hurry_speed: for five seconds after frames just missed, over the touch's speed, then back; never past N */
+    adreno8_target = 350; adreno8_hurry_speed = 9; adreno8_speed_now = 3; send_count = 0;
+    clock_now += 100000000; adreno8_speed_busy_seen = adreno8_retired_total; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 0);
+    adreno8_speed_hurry(); clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 1 && sent[0][1] == 4 && adreno8_hurries == 1);
+    for (unsigned i = 0; i < 48; i++) { clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick(); }
+    assert(send_count == 1);
+    for (unsigned i = 0; i < 8; i++) { clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick(); }
+    assert(send_count == 2 && sent[1][1] == 3);
+    adreno8_hurry_speed = 0; adreno8_speed_hurry(); clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 2);
+    adreno8_touch_speed = 0; adreno8_target = 350;
     puts("HFI version, perf/BW payloads, ACV threshold, AB=0, minimum DCVS and the load, touch and temperature speed rules: PASS");
 }
 '''
@@ -612,6 +644,9 @@ speed_mutations = [
     ("down at once when light", "light >= SPEED_DOWN_NS", "light >= 0"),
     ("medium load counted as light", "\t} else {\n\t\tadreno8_speed_light_since = 0;\n\t}", "\t}"),
     ("touch ignored", "touch_age < (uint64_t)adreno8_touch_ms * 1000000", "touch_age < 0"),
+    ("hurry never ends", "hurry_age < SPEED_HURRY_NS", "true"),
+    ("touch speed ignored", "MIN(MAX(adreno8_touch_speed, step_floor), adreno8_speed_asked);", "adreno8_speed_asked;"),
+    ("load target ignored", "MAX(adreno8_target, 100u)", "SPEED_TARGET_PERMILLE"),
     ("missing reading kept at speed", "if (!annibale_gpu_temperature(&tenths) ||", "if ((annibale_gpu_temperature(&tenths), false) ||"),
     ("speed vote without rate limit", "since < SPEED_TICK_NS", "since < 0"),
     ("bus row of the slowest speed", "adreno8_speeds[want - 1].bus", "adreno8_speeds[0].bus"),

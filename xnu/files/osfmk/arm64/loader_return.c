@@ -47,7 +47,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
-extern bool gic_v3_its_queue_close(void);
+extern bool gic_v3_its_return_quiesce(void);
 #endif
 
 void loader_log_putc(char c);
@@ -841,7 +841,7 @@ loader_return(void)
 	bool cam_quiesced = cpus_stopped && annibale_camera_return_quiesce();
 	bool modem_quiesced = annibale_modem_return_quiesce();
 #if defined(GENERIC_GIC_V3_IRQ)
-	bool its_quiesced = gic_v3_its_queue_close();
+	bool its_quiesced = gic_v3_its_return_quiesce();
 #else
 	bool its_quiesced = true;
 #endif

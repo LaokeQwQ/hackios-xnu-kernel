@@ -144,6 +144,8 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 	if (!tail && s == NULL && !clearedBlack && !fRecScanout && fSingleLayer) {
 		return;
 	}
+	/* fb_direct leaves the scanout buffers untouched: a frame is recorded from its surface */
+	bool from_surface = fbd_active();
 	if (fRecStreamFps != 0 && !tail) {
 		uint64_t interval;
 
@@ -181,9 +183,9 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 	frame = (struct rec_frame *) (fRecBase + fRecUsed);
 	frame->nanoseconds = since_start;
 	to = (uint8_t *) (frame + 1);
-	if (clearedBlack && !fRecScanout && !tail) {
+	if (clearedBlack && !fRecScanout && !tail && !from_surface) {
 		bzero(to, (size_t) header->width * header->height * 3);
-	} else if (!tail && !fRecScanout && fSingleLayer && s != NULL &&
+	} else if (!tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
 	    s->info.width >= header->width && s->info.height >= header->height) {
 		uint32_t sw = s->info.width, sh = s->info.height, bpr = s->info.bytesPerRow;
 		const uint8_t * base = s->pixels();

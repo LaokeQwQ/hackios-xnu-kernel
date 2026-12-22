@@ -97,7 +97,14 @@ static uint64_t mach_absolute_time(void) { return 0x1234abcdull; }
 static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns = time; }
 #define NSEC_PER_SEC 1000000000ull
 #define NSEC_PER_MSEC 1000000ull
-static bool adreno8_quiet;
+static bool adreno8_quiet, adreno8_tlb_by_address = true;
+/* The pages invalidated by address since tlbiva_count was last cleared; an ASID invalidation counts as all of them. */
+static uint64_t tlbiva_pages[4096];
+static unsigned tlbiva_count, tlb_all_count;
+static bool tlb_invalidated(uint64_t va) {
+    for (unsigned i = 0; i < tlbiva_count; i++) if (tlbiva_pages[i] == va >> 12) return true;
+    return tlb_all_count != 0;
+}
 /* adreno8_bo.c names faulting BOs; tests that compile it remove this no-op. */
 void adreno8_bo_describe_fault(uint64_t fault) {}
 static void adreno8_space_off(struct adreno8_gpu_space *, uint32_t);
@@ -213,6 +220,7 @@ static void adreno8_put(struct adreno8_block *b, const char *name, uint32_t offs
         return;
     }
     if (offset == 0x22000 + SMMU_CB_TLBASID) assert(value == GMU_CONTEXT);
+    if (offset >= 0x20000 && (offset & 0xfff) == SMMU_CB_TLBASID) tlb_all_count++;
     if (offset == SMMU_S2CR(1) && (value & 0x30000) == 0) value &= ~s2cr_trans_raz_mask;
     if (offset == SMMU_S2CR(1) && value == (GMU_CONTEXT | 0x300)) translations++;
     regs[offset / 4] = value;
@@ -235,6 +243,8 @@ static void adreno8_to_memory(vm_offset_t memory, vm_size_t size) {
 }
 static void mock_atos(vm_offset_t address, uint64_t value) {
     if ((address & 0xfff) == 0x600) {
+        assert(tlbiva_count < sizeof(tlbiva_pages) / sizeof(tlbiva_pages[0]) && value >> 48 == ((address >> 12) & 0xf));
+        tlbiva_pages[tlbiva_count++] = value & 0xfffffffffffull;
         return;
     }
     assert(address == 0x22800);

@@ -20,6 +20,12 @@ annibale_battery_temperature(void)
 	return battery_temperature_c;
 }
 
+int
+annibale_battery_external(void)
+{
+	return battery_charger_present;
+}
+
 SYSCTL_NODE(_kern, OID_AUTO, annibale, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "annibale phone bits");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");

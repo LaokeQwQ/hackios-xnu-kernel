@@ -9,8 +9,10 @@
  *   - power up: the kernel's steps 7 and 8 (lx_os_rproc_boot()), the firmware through MHI to mission
  *     mode and QRTR on the IPCR channels, over which qmi.c then talks to the firmware;
  *   - registers: BAR0, with the window that ath12k's pci.c moves for offsets past 512 KiB;
- *   - interrupts: no CE/DP vectors are configured. A thread polls the copy engines and enabled
- *     data path groups, and can also be woken by a transmit.
+ *   - interrupts: a thread looks at the copy engines and the enabled data path groups, every few
+ *     milliseconds and when a transmit wakes it. With wifi_lpi the copy engines' and the data path's
+ *     MSI vectors are interrupts of the GIC (the kernel's lx_os_irq_open()); at wifi_lpi=3 they end
+ *     the thread's sleep, and once they are seen to arrive it stops looking by the clock.
  *
  * The rest -- what to do with the radio once it is registered: scan, join, carry frames -- is the
  * station of src/lx_80211.c.
@@ -45,11 +47,26 @@
 #define WINDOW_ENABLE_BIT	0x40000000	/* the window register (pci.c) */
 #define WINDOW_VALUE_MASK	GENMASK(24, 19)
 #define WINDOW_START		0x80000
+#define ACCESS_ALWAYS_OFF	0xfe0		/* pci.c: from here on the chip has to be awake */
 #define WINDOW_RANGE_MASK	GENMASK(18, 0)
 #define WCN7850_VENDOR		0x17cb
 #define WCN7850_DEVICE		0x1107
+/* wifi7/pci.c, for the WCN7850: of its MSI vectors MHI has 0..2, the copy engines 3..7, the data path 8..15 */
+#define CE_VECTORS		0x000000f8u
+#define DP_VECTORS		0x0000ff00u
+#define LPI_WATCH_NS		1000000000ull	/* with the vectors trusted: a look a second all the same */
+#define LPI_MISSES_MOST		3
 
 enum ring_wake { RING_OTHER, RING_TIMEOUT, RING_SIGNAL, RING_IRQ, RING_WAKE_COUNT };
+/* wifi_lpi=2: the vectors are interrupts and are counted; 3: they also end the thread's sleep */
+enum { LPI_OFF, LPI_COUNT, LPI_DRIVE };
+
+struct lpi_view {				/* what the rings' thread has seen of the vectors */
+	unsigned long long ce_irqs, dp_irqs;	/* looks before which a copy engine's / a data path group's had fired */
+	unsigned missed;			/* looks by the clock that found work no vector had announced */
+	bool trusted;				/* the vectors wake the thread; the clock only watches */
+	bool failed;				/* they have missed work: the thread looks by the clock again, for good */
+};
 
 static struct {
 	u8 __iomem *mem;			/* BAR0 */
@@ -60,8 +77,10 @@ static struct {
 	volatile bool looks;			/* ... and runs */
 	volatile bool data;			/* ... and looks at the data path's groups as well */
 	volatile bool in_pass;			/* ... and is in the middle of a look */
-	unsigned long long msi_probe_address;
-	unsigned msi_probe_data;
+	unsigned long long msi_address;	/* where the radio writes its vectors; 0: none is configured */
+	unsigned msi_data;
+	unsigned lpi;				/* LPI_OFF, or how far wifi_lpi goes */
+	struct lpi_view view;
 	enum ring_wake wake_pending;		/* wake requested while in pass or before sleep */
 	struct {
 		unsigned long long scans, work;
@@ -72,14 +91,20 @@ int
 lx_ring_report(char *text, unsigned size)
 {
 	__typeof__(bus.wake_stats) stats;
+	struct lpi_view view;
+	unsigned lpi;
 
 	lx_os_lock();
 	memcpy(stats, bus.wake_stats, sizeof(stats));
+	view = bus.view;
+	lpi = bus.lpi;
 	lx_os_unlock();
 	return snprintf(text, size, "timeout=%llu timeout_work=%llu signal=%llu signal_work=%llu "
-	    "irq=%llu irq_work=%llu other=%llu other_work=%llu",
+	    "irq=%llu irq_work=%llu other=%llu other_work=%llu "
+	    "lpi=%u lpi_trusted=%u lpi_failed=%u lpi_missed=%u ce_irq=%llu dp_irq=%llu",
 	    stats[RING_TIMEOUT].scans, stats[RING_TIMEOUT].work, stats[RING_SIGNAL].scans, stats[RING_SIGNAL].work,
-	    stats[RING_IRQ].scans, stats[RING_IRQ].work, stats[RING_OTHER].scans, stats[RING_OTHER].work);
+	    stats[RING_IRQ].scans, stats[RING_IRQ].work, stats[RING_OTHER].scans, stats[RING_OTHER].work,
+	    lpi, view.trusted, view.failed, view.missed, view.ce_irqs, view.dp_irqs);
 }
 
 /* ---- what the driver says (debug.c is not built) ------------------------------------------------- */
@@ -182,11 +207,18 @@ reach(u32 offset)
 static u32
 bus_read32(struct ath12k_base *ab, u32 offset)
 {
+	bool awake = offset >= ACCESS_ALWAYS_OFF;
 	u32 value;
 
+	if (awake) {
+		lx_os_radio_awake(1);
+	}
 	spin_lock_bh(&bus.window_lock);
 	value = ioread32(reach(offset));
 	spin_unlock_bh(&bus.window_lock);
+	if (awake) {
+		lx_os_radio_awake(0);
+	}
 	bus.reads++;
 	return (value);
 }
@@ -194,10 +226,18 @@ bus_read32(struct ath12k_base *ab, u32 offset)
 static void
 bus_write32(struct ath12k_base *ab, u32 offset, u32 value)
 {
+	bool awake = offset >= ACCESS_ALWAYS_OFF;
+
+	if (awake) {
+		lx_os_radio_awake(1);
+	}
 	spin_lock_bh(&bus.window_lock);
 	__asm __volatile("dsb sy");		/* (what was written to a ring is in memory before the chip is told of it) */
 	iowrite32(value, reach(offset));
 	spin_unlock_bh(&bus.window_lock);
+	if (awake) {
+		lx_os_radio_awake(0);
+	}
 	bus.writes++;
 }
 
@@ -381,16 +421,52 @@ lx_pci_wake_rings(void)
 	ring_wake(RING_SIGNAL);
 }
 
+/*
+ * After a look: FIRED are the vectors taken before it, WORK what the data path's groups had, REASON why the
+ * thread looked. With DRIVE (wifi_lpi=3) the vectors are trusted once a copy engine's has fired and, when the
+ * data path is up, one of its groups' too; until then the thread looks by the clock as without them. Trusted,
+ * it still looks once a second: work found then that no vector had announced is a miss, and LPI_MISSES_MOST
+ * misses with no announced work in between end the trust for good.
+ */
 static void
-ce_irq_handler(__unused void *context)
+lpi_judge(struct lpi_view *lpi, unsigned fired, unsigned work, enum ring_wake reason, bool data, bool drive)
 {
-	ring_wake(RING_IRQ);
+	if (fired & CE_VECTORS) {
+		lpi->ce_irqs++;
+	}
+	if (fired & DP_VECTORS) {
+		lpi->dp_irqs++;
+	}
+	if (!drive || lpi->failed) {
+		return;
+	}
+	if (lpi->trusted && work != 0) {
+		if (fired & DP_VECTORS) {
+			lpi->missed = 0;
+		} else if (reason == RING_TIMEOUT && ++lpi->missed >= LPI_MISSES_MOST) {
+			lpi->failed = true;
+			lpi->trusted = false;
+			return;
+		}
+	}
+	lpi->trusted = lpi->ce_irqs != 0 && (!data || lpi->dp_irqs != 0);
 }
 
-static void
-dp_irq_handler(__unused void *context)
+/* How long the thread sleeps before it looks again unasked, in nanoseconds. */
+static unsigned long long
+ring_sleep_ns(bool trusted, bool data, unsigned *active_loops, unsigned idle_poll_ms)
 {
-	ring_wake(RING_IRQ);
+	if (trusted) {
+		return LPI_WATCH_NS;
+	}
+	if (!data) {
+		return 20000000ull;
+	}
+	if (*active_loops > 0) {
+		(*active_loops)--;
+		return 1000000ull;
+	}
+	return idle_poll_ms * 1000000ull;
 }
 
 static void
@@ -409,7 +485,11 @@ bus_looks(void *argument)
 	while (bus.looking) {
 		bool more = false;
 		bool had_traffic = false;
+		bool refill = false;
 		unsigned work = 0;
+		/* (taken before the look: a vector that fires during it ends the next sleep) */
+		unsigned fired = bus.lpi != LPI_OFF ? lx_os_irq_take() : 0;
+		struct lpi_view view = bus.view;
 
 		if (lx_os_nanoseconds() - said > 300000000000ull) {	/* every five minutes: how the station and memory stand */
 			said = lx_os_nanoseconds();
@@ -446,11 +526,24 @@ bus_looks(void *argument)
 				LIST_HEAD(available);
 
 				ath12k_dp_rx_bufs_replenish(dp, rx, &available, LX_DATA_BUDGET);
+				refill = READ_ONCE(rx->refill_pending);
 			}
 		}
 		bus.in_pass = false;
+		if (bus.lpi != LPI_OFF) {
+			lpi_judge(&view, fired, work, reason, bus.data, bus.lpi == LPI_DRIVE);
+			if (view.failed && !bus.view.failed) {
+				lx_tell("lx: wifi_lpi: %u looks by the clock found work that no vector had announced: the rings "
+				    "are polled again\n", view.missed);
+			} else if (view.trusted && !bus.view.trusted) {
+				lx_tell("lx: wifi_lpi: the vectors arrive (%llu looks after a copy engine's, %llu after the data "
+				    "path's): the rings' thread sleeps until one fires, and looks once a second besides\n",
+				    view.ce_irqs, view.dp_irqs);
+			}
+		}
 
 		lx_os_lock();
+		bus.view = view;
 		bus.wake_stats[reason].scans++;
 		bus.wake_stats[reason].work += work;
 		if (bus.wake_pending) {
@@ -463,22 +556,15 @@ bus_looks(void *argument)
 		reason = RING_OTHER;	/* A full budget causes another pass without sleeping. */
 		if (!more) {
 			if (!bus.wake_pending && bus.looking) {
-				unsigned long long sleep_ns;
-				if (bus.data) {
-					if (active_loops > 0) {
-						sleep_ns = 1000000ull; /* 1 ms */
-						active_loops--;
-					} else {
-						sleep_ns = idle_poll_ms * 1000000ull;
-					}
-				} else {
-					sleep_ns = 20000000ull; /* 20 ms */
-				}
-				if (lx_os_sleep(&bus.looks, sleep_ns)) {
-					reason = RING_TIMEOUT;
-				}
+				bool drive = bus.lpi == LPI_DRIVE;
+				/* (no vector announces a refill that is still owed: that is tried again by the clock) */
+				unsigned long long sleep_ns = ring_sleep_ns(drive && view.trusted && !refill, bus.data,
+				    &active_loops, idle_poll_ms);
+				int woke = drive ? lx_os_irq_sleep(sleep_ns) : lx_os_sleep(&bus.looks, sleep_ns);
+
+				reason = woke == 1 ? RING_TIMEOUT : woke == 2 ? RING_IRQ : RING_OTHER;
 			}
-			if (reason != RING_TIMEOUT) {
+			if (reason != RING_TIMEOUT && bus.wake_pending > reason) {
 				reason = bus.wake_pending;
 			}
 			bus.wake_pending = RING_OTHER;
@@ -613,6 +699,7 @@ bus_irq_enable(struct ath12k_base *ab)
 	}
 	set_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
 	bus.data = true;
+	lx_pci_wake_rings();			/* (the thread may be asleep for a second, wifi_lpi=3) */
 }
 
 static void
@@ -627,21 +714,25 @@ static int
 bus_get_user_msi_vector(__unused struct ath12k_base *ab, char *user, int *count,
     u32 *data, u32 *first)
 {
-	/* WCN7850 wifi7/pci.c: DP gets vectors 8..15. Leave CE and MHI on their current paths. */
-	if (bus.msi_probe_address == 0 || strcmp(user, "DP") != 0) {
+	/* wifi_msi_probe=1 has the data path's vectors latched only; with wifi_lpi the copy engines have theirs too */
+	if (bus.msi_address != 0 && strcmp(user, "DP") == 0) {
+		*count = 8;
+		*first = 8;
+	} else if (bus.lpi != LPI_OFF && strcmp(user, "CE") == 0) {
+		*count = 5;
+		*first = 3;
+	} else {
 		return -EOPNOTSUPP;
 	}
-	*count = 8;
-	*first = 8;
-	*data = bus.msi_probe_data + *first;
+	*data = bus.msi_data + *first;
 	return 0;
 }
 
 static void
 bus_get_msi_address(__unused struct ath12k_base *ab, u32 *lo, u32 *hi)
 {
-	*lo = (u32)bus.msi_probe_address;
-	*hi = (u32)(bus.msi_probe_address >> 32);
+	*lo = (u32)bus.msi_address;
+	*hi = (u32)(bus.msi_address >> 32);
 }
 
 static const struct ath12k_hif_ops bus_ops = {
@@ -743,9 +834,20 @@ probe(struct ath12k_base **out)
 		return (ENODEV);
 	}
 	ab->hw_rev = ATH12K_HW_WCN7850_HW20;
-	unsigned msi_probe = lx_os_option("wifi_msi_probe");
-	if (msi_probe == 1) {
-		lx_os_irq_msi(&bus.msi_probe_address, &bus.msi_probe_data);
+	unsigned lpi = lx_os_option("wifi_lpi"), msi_probe = lx_os_option("wifi_msi_probe");
+	bus.msi_address = 0;
+	bus.lpi = LPI_OFF;
+	if (lpi != 0) {
+		/* 1: the GIC's ITS is brought up and tries itself, and no vector of the radio is asked for */
+		unsigned vectors = lpi >= 2 ? CE_VECTORS | DP_VECTORS : 0;
+
+		if (lx_os_irq_open(vectors, lpi >= 3 ? &bus.looks : NULL, &bus.msi_address, &bus.msi_data) == 0 && vectors != 0) {
+			bus.lpi = lpi >= 3 ? LPI_DRIVE : LPI_COUNT;
+		} else {
+			bus.msi_address = 0;
+		}
+	} else if (msi_probe == 1) {
+		lx_os_irq_msi(&bus.msi_address, &bus.msi_data);
 		lx_tell("lx: wifi_msi_probe=%u: program DP vectors 8..15, keep ring polling\n", msi_probe);
 	}
 	if ((ret = ath12k_wifi7_hw_init(ab)) != 0 || (ret = ath12k_core_pre_init(ab)) != 0 ||
@@ -793,6 +895,20 @@ probe(struct ath12k_base **out)
 	return (0);
 }
 
+/* The vectors given back to the kernel: the driver is down, or has not come up; a thread still looking does so by the clock. */
+static void
+lpi_close(void)
+{
+	lx_os_lock();
+	bool open = bus.lpi != LPI_OFF;
+	bus.lpi = LPI_OFF;
+	bus.msi_address = 0;
+	lx_os_unlock();
+	if (open) {
+		lx_os_irq_close();
+	}
+}
+
 int
 lx_start(void)
 {
@@ -808,10 +924,12 @@ lx_start(void)
 	ath12k_debug_mask = lx_os_option("wifi_quiet") ? 0 : ATH12K_DBG_QMI | ATH12K_DBG_BOOT | ATH12K_DBG_PCI |
 	    ATH12K_DBG_WMI | ATH12K_DBG_REG | ATH12K_DBG_MAC;
 	if ((ret = probe(&ab)) != 0) {
+		lpi_close();
 		return (ret);
 	}
 	if ((ret = ath12k_core_init(ab)) != 0) {
 		lx_tell("lx: the driver's start fails: %d\n", ret);
+		lpi_close();
 		return (-ret);
 	}
 
@@ -829,10 +947,14 @@ lx_start(void)
 	    up ? "IS UP: the radio is registered" : test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ?
 	    "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware", ab->dev_flags);
 	if (!up) {
+		lpi_close();
 		return (test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ? ETIMEDOUT : EIO);
 	}
 	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready) */
 	say_radio(ab);
+	if (bus.lpi == LPI_DRIVE) {
+		lx_os_radio_may_sleep(1);	/* (pci.c: ath12k_pci_start(), with vectors of its own only) */
+	}
 
 	driver = ab;
 	if (lx_os_option("wifi_station")) {
@@ -871,9 +993,11 @@ lx_stop(void)
 		return;
 	}
 	driver = NULL;
+	lx_os_radio_may_sleep(0);
 	lx_station_withdraw();
 	lx_station_leave();
 	ath12k_core_deinit(ab);
+	lpi_close();
 	lx_tell("lx: the driver is down again\n");
 }
 

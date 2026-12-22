@@ -35,6 +35,8 @@ rw_texture_has_iosurface(id texture)
 	float _clearColor[8][4];
 	BOOL _clears;
 	unsigned _discards;   /* MTLLoadActionDontCare (bit i), MTLLoadActionClear (bit 8 + i) */
+	unsigned _storeDiscards;   /* attachments that end the pass with MTLStoreActionDontCare; RW_UNSTORED_* */
+	AnnibaleMetalWork *_lastDraw;   /* the pass's last so far, retained */
 	id _depth;
 	id _stencil;
 	id _depthStencilState;
@@ -158,6 +160,7 @@ rw_texture_has_iosurface(id texture)
 					 resolveTexture != nil ? (unsigned)[(id<MTLTexture>)resolveTexture height] : 0u,
 					 (_directResolveMask >> i) & 1u, _resolveTo[i] != nil, _resolve[i] != nil);
 		}
+		if (store == MTLStoreActionDontCare && [self storeMayBeDropped:i]) _storeDiscards |= RW_UNSTORED_COLOR(i);
 		_loadAction[i] = (uint8_t)[attachment loadAction];
 		if ([attachment loadAction] == MTLLoadActionDontCare) _discards |= 1u << i;
 		if ([attachment loadAction] == MTLLoadActionClear) {
@@ -249,8 +252,23 @@ rw_texture_has_iosurface(id texture)
 			_clearStencil = (unsigned)[sa clearStencil];
 			_clearsStencil = YES;
 		}
+		/* Both aspects of one texture lie in one tile buffer: one that is kept keeps the other. */
+		if (_depth != nil && [_depth sampleCount] <= 1 &&
+		    (ztex == nil || ([za storeAction] == MTLStoreActionDontCare && [za resolveTexture] == nil)) &&
+		    (stex != nil ? [sa storeAction] == MTLStoreActionDontCare && [sa resolveTexture] == nil :
+		     [_depth pixelFormat] == MTLPixelFormatDepth32Float || [_depth pixelFormat] == MTLPixelFormatDepth16Unorm)) {
+			_storeDiscards |= RW_UNSTORED_DEPTH_STENCIL;
+		}
 	}
 	return self;
+}
+
+/* Whether attachment i's MTLStoreActionDontCare can be taken at its word: the plain case of a texture of
+ * this process, drawn into directly. A resolve or a surface goes through a copy that reads it. */
+- (BOOL)storeMayBeDropped:(NSUInteger)i
+{
+	return i < _colorCount && _color[i] != nil && _color[i] == _attachment[i] && _resolve[i] == nil &&
+	       _resolveTo[i] == nil && [_color[i] sampleCount] <= 1 && !rw_texture_has_iosurface(_color[i]);
 }
 
 - (id)device { return [_commandBuffer device]; }
@@ -628,7 +646,8 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		rw_g32_probe_draw(_pipeline, work);
 	}
 	[_commandBuffer recordWork:work];
-	[work release];
+	[_lastDraw release];
+	_lastDraw = work;
 }
 
 - (void)drawPrimitives:(NSUInteger)primitive

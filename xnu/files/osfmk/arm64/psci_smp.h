@@ -26,6 +26,8 @@ extern bool             psci_smp_others_stopped(void);
 extern void             psci_smp_stop_here(void);
 extern void             psci_smp_cpu_idle(void);
 extern int              psci_smp_report(char *buf, size_t size);
+extern int              psci_smp_idle_enabled(void);
+extern int              psci_smp_set_idle(int on);
 
 /* osfmk/arm64/gic_v3_irq.c */
 #define GIC_SIGNAL_KINDS        13      /* SIGP bits 0..11, then the signals with none (SIGPnop) */

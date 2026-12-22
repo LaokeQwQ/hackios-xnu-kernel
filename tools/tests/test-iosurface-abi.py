@@ -419,7 +419,10 @@ struct Memory {
     void release() { delete this; }
 };
 
-static Memory *surfaceMemory(vm_size_t size) {
+static bool surfaceForDisplay(OSDictionary *) { return false; }
+static bool MiniIOMobileFramebufferWantsContinuous(uint32_t, uint32_t) { return true; }
+static Memory *surfaceMemory(vm_size_t size, bool continuous) {
+    assert(!continuous);
     lastSurfaceMemoryAlloc = size;
     return new Memory;
 }

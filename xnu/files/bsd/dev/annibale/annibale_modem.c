@@ -1176,6 +1176,7 @@ annibale_modem_init(void)
 		return;
 	}
 	if (kernel_thread_start(modem_worker_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_set_thread_name(th, "modem-worker");
 		thread_deallocate(th);
 	}
 	printf("annibale-modem: initialized (remoteproc-mss@04080000, dtb=0x%llx, mpss=0x%llx, modem=%u)\n",

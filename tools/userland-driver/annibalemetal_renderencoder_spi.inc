@@ -1,19 +1,24 @@
 /*
- * We always store what was drawn, so these record nothing; saying it here is cheaper than
- * leaving the next reader to wonder whether a discarded attachment would be honoured.
- *
- * That is now also true of the depth attachment, and there it is more than tidiness: the
- * only thing MTLStoreActionDontCare permits that storing does not is leaving the contents
- * undefined, so keeping them is a superset of every store action Metal has. A pass whose
- * depth the next pass reads back therefore works whichever action it asked for -- and the
- * depth test inside one pass never depended on this at all.
+ * MTLStoreActionDontCare leaves an attachment's contents undefined, and the driver then does not write
+ * its tiles back to memory: CoreAnimation's full-screen pass has a memoryless RGBA16Float attachment of
+ * 25 MB. The last draw of the pass carries it (-endEncoding). Every other action stores.
  */
 - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
 {
-	(void)action; (void)index;
+	if (index >= 8) return;
+	_storeDiscards &= ~RW_UNSTORED_COLOR(index);
+	if (action == MTLStoreActionDontCare && [self storeMayBeDropped:index]) {
+		_storeDiscards |= RW_UNSTORED_COLOR(index);
+	}
 }
-- (void)setDepthStoreAction:(NSUInteger)action                 { (void)action; }
-- (void)setStencilStoreAction:(NSUInteger)action               { (void)action; }
+- (void)setDepthStoreAction:(NSUInteger)action
+{
+	if (action != MTLStoreActionDontCare) _storeDiscards &= ~RW_UNSTORED_DEPTH_STENCIL;
+}
+- (void)setStencilStoreAction:(NSUInteger)action
+{
+	if (action != MTLStoreActionDontCare) _storeDiscards &= ~RW_UNSTORED_DEPTH_STENCIL;
+}
 - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
 {
 	(void)options; (void)index;
@@ -768,6 +773,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 {
 	if (_ended) return;
 	[self recordPassClearBeforeEnding:YES];
+	/* (a resolve texture may have been set since) */
+	for (unsigned i = 0; i < _colorCount; i++) {
+		if (![self storeMayBeDropped:i]) _storeDiscards &= ~RW_UNSTORED_COLOR(i);
+	}
+	if (_lastDraw != nil) _lastDraw->discards |= _storeDiscards;
+	[_lastDraw release];
+	_lastDraw = nil;
 	[self recordImportedColorPass:NO];
 	rw_record_resolve_blits(_commandBuffer, _colorCount, _color, _resolveTo, _colorLevel, _colorSlice, _resolveLevel, _resolveSlice);
 	for (unsigned i = 0; i < _colorCount; i++) {
@@ -795,6 +807,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_resolveTo[i] release];
 	}
 	[_depth release];
+	[_lastDraw release];
 	[super dealloc];
 }
 

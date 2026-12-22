@@ -82,6 +82,8 @@ struct a8_protect_span { uint32_t reg, start, end, noaccess; };
 #define GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_0 0x1fc40
 #define GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_1 0x1fc41
 #define GEN8_GBIF_CX_CONFIG 0x3c00
+#define GEN8_GBIF_SCACHE_CNTL0 0x3c01
+#define GEN8_GBIF_SCACHE_CNTL1 0x3c02
 #define GEN8_GBIF_HALT 0x3c45
 #define GEN8_GBIF_HALT_ACK 0x3c46
 #define GEN8_GRAS_DBG_ECO_CNTL 0x8702

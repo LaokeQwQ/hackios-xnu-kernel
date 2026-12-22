@@ -169,6 +169,7 @@ static int pmic_glink_lock;
 typedef void *event_t;
 static unsigned wakeups;
 static void thread_wakeup(event_t) { wakeups++; }
+static int battery_only;
 static bool battery_soon;
 static int battery_trace;
 #ifdef HAS_POWER_CAPTURE

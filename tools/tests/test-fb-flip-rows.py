@@ -35,6 +35,7 @@ FB_HARNESS = r"""
 #include <vector>
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferIsland.h"
+static bool fbd_island_masked(void) { return false; }
 #include "MiniFramebufferMirror.h"
 
 #define FOURCC(a, b, c, d) (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \

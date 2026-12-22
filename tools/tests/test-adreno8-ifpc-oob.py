@@ -121,6 +121,7 @@ void adreno8_bo_dump_tree(uint64_t b, uint32_t i) { (void)b; (void)i; }
 void adreno8_bo_describe_owner(const char *n, uint64_t a) { (void)n; (void)a; }
 void adreno8_bo_dump_words(const char *w, uint64_t a, uint32_t c) { (void)w; (void)a; (void)c; }
 
+static bool annibale_llcc_activate(uint32_t slice) { (void)slice; return true; }
 #define _DEV_ADRENO8_PRIVATE_H
 #define _DEV_ADRENO8_MEMORY_PRIVATE_H
 #define _DEV_ADRENO8_HWSCHED_PRIVATE_H
@@ -170,9 +171,11 @@ with tempfile.TemporaryDirectory(prefix="adreno8-ifpc-oob-") as d:
     src = Path(d) / "test.c"
     exe = Path(d) / "test"
     src.write_text(HARNESS)
+    (Path(d) / "sys").mkdir()
+    (Path(d) / "sys/annibale_llcc.h").write_text((DEV.parents[1] / "sys/annibale_llcc.h").read_text())
     subprocess.run([
         "cc", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-parameter",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-        "-I", str(DEV), str(src), "-o", str(exe),
+        "-I", d, "-I", str(DEV), str(src), "-o", str(exe),
     ], check=True)
     subprocess.run([str(exe)], check=True)

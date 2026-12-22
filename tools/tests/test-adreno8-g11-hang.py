@@ -49,6 +49,8 @@ HARNESS = r'''
 #include <sys/proc.h>
 #define A8_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define printf adreno8_say
+enum { ANNIBALE_LLCC_GPU, ANNIBALE_LLCC_GPUHTW };
+static bool annibale_llcc_activate(uint32_t slice) { (void)slice; return true; }
 
 static char log_buf[32768];
 static size_t log_len;

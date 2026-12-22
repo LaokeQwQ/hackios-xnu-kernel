@@ -908,6 +908,7 @@ annibale_sensors_init(void)
 	    sensor_state.sample.als_lux, sensor_state.sample.prox_near);
 
 	if (kernel_thread_start(sensors_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "sensors");
 		thread_deallocate(thread);
 	}
 }

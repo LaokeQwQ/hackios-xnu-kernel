@@ -781,6 +781,8 @@ struct ipa_elf32_phdr {
 	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
 };
 
+#include "annibale_scm_waitq.inc"
+
 static int64_t
 annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t *res1_out, bool *terminal)
@@ -803,20 +805,21 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 		    : "+r"(rx0), "+r"(rx1), "+r"(rx2), "+r"(rx3), "+r"(rx4), "+r"(rx5), "+r"(rx6), "+r"(rx7)
 		    :
 		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		if (rx0 == 1) {
+		if (rx0 == 1) {                 /* interrupted: the same arguments again */
 			x0 = 1ULL;
-			x1 = arginfo;
-			x2 = a0;
-			x3 = a1;
-			x4 = a2;
-			x5 = a3;
 			x6 = rx6;
 			delay_for_interval(1, NSEC_PER_MSEC);
 			continue;
 		}
 		/* SM8750 TZ returns 32-bit signed SCM error codes zero-extended in x0 (e.g. 0xffcfffb8). */
 		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
-		/* WAITQ_SLEEP needs a wake and resume. Tracked PAS calls retain ownership on unknown replies. */
+		if (annibale_scm_waitq(sr0, rx1, &x0)) {
+			x1 = 1u;
+			x2 = rx2;
+			x3 = x4 = x5 = x6 = 0;
+			continue;
+		}
+		/* A tracked PAS call keeps what it owns after an answer that does not end it. */
 		bool retry_legacy = terminal == NULL &&
 		    (sr0 == 2 || sr0 == 6 || sr0 == -6 || sr0 == -13);
 		bool retry_busy = sr0 == -12 && ebusy_tries < 120u;

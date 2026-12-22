@@ -136,7 +136,8 @@ adreno8_hwsched_ready(void)
 bool
 adreno8_hwsched_start(void)
 {
-	const uint32_t features[][3] = {{9, adreno8_gpu8_ifpc ? 1u : 0u, 0}, {1, 1, 0}, {16, 1, 0}};
+	/* IFPC carries the time the GPU must have been idle before it is switched off (GEN8_GMU_LONG_IFPC_HYST). */
+	const uint32_t features[][3] = {{9, adreno8_gpu8_ifpc ? 1u : 0u, adreno8_gpu8_ifpc ? 0x1680u : 0u}, {1, 1, 0}, {16, 1, 0}};
 	const uint32_t handle = 0, preemption[] = {2, adreno8_gpu8_preempt ? 1u : 0u, 0}, aqe[] = {29, 1, 0};
 
 	if (adreno8_direct_ring || adreno8_hwsched_attempted || !adreno8_cx_ready() || !adreno8_gmu_talks ||

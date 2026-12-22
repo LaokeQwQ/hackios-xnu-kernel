@@ -396,6 +396,22 @@ bss_changed(struct lx_radio *radio, u64 what)
 	mutex_unlock(&radio->wiphy->mtx);
 }
 
+/*
+ * Whether the station is to sleep between the access point's beacons. mac80211 turns it on by itself once the station is
+ * associated, unless told not to (CONFIG_CFG80211_DEFAULT_PS, ieee80211_recalc_ps()), and so does the phone's own driver:
+ * iOS only asks whether it is on. Off, the radio listens at full power all the time.
+ */
+static bool power_save = true;
+
+static void
+station_power_save(struct lx_radio *radio, bool on)
+{
+	if (radio->vif->cfg.ps != on) {
+		radio->vif->cfg.ps = on;
+		bss_changed(radio, BSS_CHANGED_PS);
+	}
+}
+
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
 static void
 station_leave(struct lx_radio *radio)
@@ -440,6 +456,7 @@ station_leave(struct lx_radio *radio)
 		station_state(radio, state, state - 1);
 	}
 	if (vif != NULL && vif->cfg.assoc) {
+		station_power_save(radio, false);
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
 		bss_changed(radio, BSS_CHANGED_ASSOC);
@@ -846,6 +863,7 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	radio->joined_at = lx_os_nanoseconds();
 	radio->joined = true;
 	lx_os_unlock();
+	station_power_save(radio, power_save);
 	lx_os_net_link(1);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass; the access point is heard at %d dBm on its channel (the scan said %d), "
 	    "%u of its beacons so far\n", radio->signal, target->signal, radio->beacons);
@@ -1119,8 +1137,10 @@ boundary_powersave(bool on)
 	if (radio == NULL || radio->vif == NULL) {
 		return (ENXIO);
 	}
-	radio->vif->cfg.ps = on;
-	bss_changed(radio, BSS_CHANGED_PS);
+	power_save = on;
+	if (radio->joined) {
+		station_power_save(radio, on);
+	}
 	return (0);
 }
 

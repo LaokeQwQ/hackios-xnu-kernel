@@ -1095,7 +1095,7 @@ struct rw_g32_vattr_meta;
 	NSUInteger _parentRelativeLevel;
 	NSUInteger _parentRelativeSlice;
 	MTLTextureSwizzleChannels _swizzle;
-	BOOL _hasSwizzle;
+	BOOL _hasSwizzle, _memoryless;
 }
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device
 	texture:(struct rwa_texture *)texture shape:(const struct rwa_texture_shape *)shape

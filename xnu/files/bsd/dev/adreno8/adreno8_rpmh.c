@@ -254,10 +254,9 @@ adreno8_rpmh_arc_read(void)
 }
 
 static bool
-arc_clock_prepare(struct arc_sequence *sequence, bool highest)
+arc_clock_prepare(struct arc_sequence *sequence)
 {
 	struct arc_vote votes[2];
-	uint32_t required[2];
 	if (!arc_identity()) return false;
 	/* The diagnostic has no sleep/wake cache or CPU_PM transition. Keep the
 	 * observed sleep/wake/fast TCSes empty; only active AMC requests are issued. */
@@ -268,63 +267,32 @@ arc_clock_prepare(struct arc_sequence *sequence, bool highest)
 		    arc_read("inactive TCS status", base + 0x28) != 1 ||
 		    arc_read("inactive TCS enable", base + 0x2c) != 0) return false;
 	}
-	if (highest) {
-		/* The live Sun DT allows ARC LEVEL_MAX on CX/MX. Validate the complete
-		 * observed CMD DB maps before selecting their highest legal corners.
-		 * rpmhpd.c uses level_count-1 before sync_state; rpmh_write completes
-		 * on the response IRQ without a resource READ. This stage-5 diagnostic
-		 * keeps that completion contract and leaves physical rail state unmeasured. */
-		static const uint16_t expected[] = {0, 16, 64, 128, 192, 256, 320, 384, 416, 448, 480};
-		for (unsigned i = 0; i < 2; i++) {
-			const uint8_t *data = NULL;
-			unsigned length = 0, count = i == 0 ? 11 : 10;
-			votes[i].address = adreno8_rpmh_lookup(arc_resources[i], votes[i].levels, &votes[i].count, &data, &length);
-			if (votes[i].address != 0x30000u + i * 0x10u || votes[i].count != count ||
-			    !data || length < 2 * count || length > 32 || (length & 1) ||
-			    memcmp(votes[i].levels, expected, count * sizeof(expected[0])) != 0) {
-				printf("adreno8: ARC highest-corner diagnostic has an unknown %s CMD DB map\n", arc_resources[i]);
-				return false;
-			}
-			for (unsigned j = 0; j < length / 2; j++) {
-				uint16_t level = (uint16_t)(data[2 * j] | data[2 * j + 1] << 8);
-				if (level != (j < count ? expected[j] : 0)) return false;
-			}
-			votes[i].selector = count - 1;
-		}
-		for (unsigned i = 0; i < 2; i++) {
-			if (!arc_transfer(sequence, &votes[i], true)) return false;
-			sequence->levels[i] = votes[i].levels[votes[i].selector];
-			printf("adreno8: ARC %s highest legal selector %u level %u WRITE completed; retained until cold reset\n",
-			    arc_resources[i], votes[i].selector, votes[i].levels[votes[i].selector]);
-		}
-		return true;
-	}
-	/* gpucc-sun.c uses VDD_LOW (level 128) on both rails for GMU 650 MHz.
-	 * Keep any higher inherited DRV2 vote, including after the switch to 500 MHz. */
+	/* The live Sun DT allows ARC LEVEL_MAX on CX/MX. Validate the complete
+	 * observed CMD DB maps before selecting their highest legal corners.
+	 * rpmhpd.c uses level_count-1 before sync_state; rpmh_write completes
+	 * on the response IRQ without a resource READ. This stage-5 diagnostic
+	 * keeps that completion contract and leaves physical rail state unmeasured. */
+	static const uint16_t expected[] = {0, 16, 64, 128, 192, 256, 320, 384, 416, 448, 480};
 	for (unsigned i = 0; i < 2; i++) {
-		if (!arc_resource_read(sequence, arc_resources[i], &votes[i]) || votes[i].levels[0] != 0)
+		const uint8_t *data = NULL;
+		unsigned length = 0, count = i == 0 ? 11 : 10;
+		votes[i].address = adreno8_rpmh_lookup(arc_resources[i], votes[i].levels, &votes[i].count, &data, &length);
+		if (votes[i].address != 0x30000u + i * 0x10u || votes[i].count != count ||
+		    !data || length < 2 * count || length > 32 || (length & 1) ||
+		    memcmp(votes[i].levels, expected, count * sizeof(expected[0])) != 0) {
+			printf("adreno8: ARC highest-corner diagnostic has an unknown %s CMD DB map\n", arc_resources[i]);
 			return false;
-		required[i] = votes[i].count;
-		for (unsigned j = 1; j < votes[i].count; j++) {
-			if (votes[i].levels[j] <= votes[i].levels[j - 1]) return false;
-			if (required[i] == votes[i].count && votes[i].levels[j] >= 128) required[i] = j;
 		}
-		if (required[i] == votes[i].count) return false;
-		if (required[i] < votes[i].selector) required[i] = votes[i].selector;
+		for (unsigned j = 0; j < length / 2; j++) {
+			uint16_t level = (uint16_t)(data[2 * j] | data[2 * j + 1] << 8);
+			if (level != (j < count ? expected[j] : 0)) return false;
+		}
+		votes[i].selector = count - 1;
 	}
-	if (votes[0].address == votes[1].address) return false;
 	for (unsigned i = 0; i < 2; i++) {
-		if (votes[i].selector != required[i]) {
-			votes[i].selector = required[i];
-			if (!arc_transfer(sequence, &votes[i], true))
-				return false;
-			if (!arc_transfer(sequence, &votes[i], false) || votes[i].selector != required[i]) {
-				sequence->retained_address = votes[i].address;
-				return false;
-			}
-		}
+		if (!arc_transfer(sequence, &votes[i], true)) return false;
 		sequence->levels[i] = votes[i].levels[votes[i].selector];
-		printf("adreno8: ARC %s ACTIVE selector %u level %u held until cold reset\n",
+		printf("adreno8: ARC %s highest legal selector %u level %u WRITE completed; retained until cold reset\n",
 		    arc_resources[i], votes[i].selector, votes[i].levels[votes[i].selector]);
 	}
 	return true;
@@ -336,12 +304,10 @@ adreno8_rpmh_clock_prepare(void)
 	uint32_t zero = 1;
 	const char *arguments[] = {"touchscreen", "wfi", "wfe_mode"};
 
-	if (adreno8_gmu_from_pll == 0) return true;
-	if (adreno8_gmu_from_pll > 2 || arc_state == ARC_CLOSED) return false;
-	bool highest = adreno8_gmu_from_pll == 2, read_used = arc_state != ARC_COLD;
+	bool read_used = arc_state != ARC_COLD;
+	if (adreno8_gmu_from_pll != 2 || arc_state == ARC_CLOSED) return false;
 	arc_state = ARC_CLOSED;
-	if (highest && (adreno8_step != 5 ||
-	    (adreno8_newest_step != 5 && adreno8_newest_step < 17) || read_used)) return false;
+	if (adreno8_step != 5 || (adreno8_newest_step != 5 && adreno8_newest_step < 17) || read_used) return false;
 	for (unsigned i = 0; i < 3; i++) {
 		if (!PE_parse_boot_argn(arguments[i], &zero, sizeof(zero)) || zero != 0) {
 			printf("adreno8: ARC clock votes require explicit %s=0\n", arguments[i]);
@@ -351,7 +317,7 @@ adreno8_rpmh_clock_prepare(void)
 	struct arc_sequence sequence = { .addresses = { 0 } };
 	if (!arc_sequence_begin(&sequence))
 		return false;
-	bool ok = arc_clock_prepare(&sequence, highest);
+	bool ok = arc_clock_prepare(&sequence);
 	arc_sequence_end(&sequence);
 	return ok;
 }

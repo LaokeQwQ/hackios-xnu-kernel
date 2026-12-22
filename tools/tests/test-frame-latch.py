@@ -29,6 +29,7 @@ flip = FLIP.read_text()
 routines = "\n\n".join([
     function(fb, "micros"),
     function(flip, "flip_note_taken"),
+    function(flip, "flip_look_again"),
     function(flip, "flip_taken"),
     function(flip, "flip_latch"),
     function(flip, "flip_program").replace("__builtin_arm_dsb(0xf)", "__atomic_thread_fence(__ATOMIC_SEQ_CST)"),
@@ -38,6 +39,9 @@ routines = "\n\n".join([
     function(flip, "MiniIOMobileFramebufferQuiesce").replace('extern "C"', "static"),
 ])
 
+limits = "".join(line + "\n" for line in flip.splitlines() if line.startswith(
+    ("#define FLIP_WATCH_MS", "#define FLIP_LATCH_US", "#define FLIP_LATE_US")))
+
 test = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -45,6 +49,8 @@ test = r'''
 #include <stdio.h>
 #include <string.h>
 #define IOLog(...) ((void)0)
+#define NSEC_PER_USEC 1000ull
+#define NSEC_PER_MSEC 1000000ull
 
 #define FLIP_CTL(n) (0x15000u + 0x1000u * (n))
 #define FLIP_CTL_FLUSH 0x018u
@@ -63,7 +69,7 @@ static struct {
     uint32_t ctl, flush, intf, pending_swap, taken_frame, pipes, offset[FLIP_PIPES];
     uint64_t taken;
     bool taken_valid, ready, pending, needStart;
-    uint64_t late, pa[2];
+    uint64_t late, due, pa[2];
     unsigned shown, bytes;
     uint8_t *va[2];
     uint32_t probe_auto, probe_te;
@@ -93,6 +99,10 @@ void delay(uint32_t us) {
         hardware_frame++;
 }
 void IOSleep(uint32_t ms) { now_ticks += ms * 19200; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks = ns * 12 / 625; }
+static uint64_t slept_until;
+static void clock_delay_until(uint64_t ticks) { slept_until = ticks; if (ticks > now_ticks) now_ticks = ticks; }
+static uint64_t fbd_scanout_base(uint64_t splash) { return splash; }
 
 static uint32_t flip_rd(uint32_t off)
 {
@@ -130,13 +140,21 @@ static void flip_wr(uint32_t off, uint32_t value)
     }
 }
 
-static bool flip_resume_probe_locked(const char *reason, bool retry_brightness);
-static bool flip_resume_probe(const char *reason) { return flip_resume_probe_locked(reason, true); }
+static bool flip_resume_probe_locked(const char *reason, bool retry_brightness, bool at_once);
+static bool flip_resume_probe(const char *reason) { return flip_resume_probe_locked(reason, true, false); }
+static struct { bool paused; } still;
+static struct { bool routed; } fbs;
+static bool direct, handed_back;
+static unsigned panel_wakes, panel_rates;
+static void panel_wake(bool at_once) { (void)at_once; panel_wakes++; }
+static void panel_rate(bool slow) { assert(!slow); panel_rates++; }
+static bool fbd_active(void) { return direct; }
+static bool fbd_quiesce(bool poweroff) { assert(!poweroff); handed_back = true; return true; }
 static void annibale_tl(const char *format, ...) { (void)format; }
 static bool dim_quiesce(void) { return true; }
 static bool flip_dpu_scale_restore(bool poweroff) { (void)poweroff; return false; }
 static void loader_set_scanout_pa(uint64_t pa) { assert(pa == 0); scanout_reset = true; }
-''' + routines + r'''
+''' + limits + routines + r'''
 
 static void reset(void)
 {
@@ -188,20 +206,21 @@ int main(void)
     assert(brightness_retries == 1);
 
     reset();
-    assert(flip_resume_probe_locked("manual", true) && hardware_auto == 0);
+    assert(flip_resume_probe_locked("manual", true, false) && hardware_auto == 0);
     flip.probe_auto = 0x80000001u;
     flip.probe_te = 0x0018003bu;
     hardware_auto = 1;
     restore_rejected = true;
     /* A failed pause can still own the original register values without a timer. */
-    assert(!flip_resume_probe_locked("manual", true) && flip.probe_auto == 0x80000001u);
+    assert(!flip_resume_probe_locked("manual", true, false) && flip.probe_auto == 0x80000001u);
     restore_rejected = false;
-    assert(flip_resume_probe_locked("manual", true) && flip.probe_auto == 0);
+    assert(flip_resume_probe_locked("manual", true, false) && flip.probe_auto == 0);
     assert(hardware_auto == 0x80000001u && hardware_te == 0x0018003bu);
 
     enum { OK, BUSY_DMA, BUSY_TPG, OLD_FLUSH, NEW_FLUSH, WRONG_ADDRESS, NO_REFRESH, NO_FRAMES };
     for (unsigned outcome = OK; outcome <= NO_FRAMES; outcome++) {
         reset();
+        panel_wakes = panel_rates = 0;
         front = 11;
         back = 22;
         flip.ready = flip.pending = true;
@@ -234,7 +253,19 @@ int main(void)
             assert(front == 22 && hardware_address == flip.pa[0] && flip.shown == 0);
         if (outcome == BUSY_DMA || outcome == BUSY_TPG || outcome == OLD_FLUSH || outcome == NO_REFRESH)
             assert(front == 11 && next_address == flip.pa[1]);
+        assert((panel_wakes != 0) == (outcome != BUSY_DMA && outcome != BUSY_TPG) && panel_rates == panel_wakes);
     }
+
+    /* A picture that stood still, on the window server's own surface: the refresh back, then fb_direct hands the pipes back. */
+    reset();
+    flip.ready = still.paused = direct = true;
+    flip.probe_auto = 0x80000001u;
+    hardware_auto = 1;
+    brightness_wanted = 573;
+    clear_after = 1;
+    assert(MiniIOMobileFramebufferQuiesce());
+    assert(!still.paused && hardware_auto == 0x80000001u && brightness_retries == 0 && handed_back && !flip.ready && scanout_reset);
+    direct = false;
 
     reset();
     flip.pending_swap = 77;
@@ -254,6 +285,21 @@ int main(void)
     assert(!flip_taken(120, false));
     assert(!flip.taken_valid && flip.taken == 123456);   /* a timeout must not manufacture a latch */
     assert(!flip_latch(&swap, &at, &frame));
+
+    /* A flush whose refresh is known: asleep until just after it, then the time of the latch; soon after while it is
+     * late, and every FLIP_WATCH_MS when nothing is known. */
+    reset();
+    flip.pending = true;
+    flip.due = 96000;                    /* 5 ms */
+    clear_after = 2;
+    assert(flip_taken(50000, true));
+    assert(slept_until == 96000 + FLIP_LATCH_US * 96 / 5 && flip.taken >= 96000 && micros(flip.taken) < 5100);
+    now_ticks = 96000 + 19200;
+    assert(flip_look_again() == now_ticks + 4 * (FLIP_LATCH_US * 96 / 5));
+    now_ticks = 96000 + 30 * 19200;
+    assert(flip_look_again() == now_ticks + FLIP_WATCH_MS * 19200);
+    flip.due = 0;
+    assert(flip_look_again() == now_ticks + FLIP_WATCH_MS * 19200);
 
     reset();
     hardware_flush = 0;

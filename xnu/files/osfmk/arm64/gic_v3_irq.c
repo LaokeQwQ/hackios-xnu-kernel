@@ -15,6 +15,8 @@
  *     is attached (gic_v3_spi_attach()): configured, routed to the processor that
  *     attaches it, enabled, and its handler called in interrupt context for each
  *     one that arrives, before it is ended
+ *   - an LPI (numbers from 8192) is a driver's once an event of its device is mapped to it
+ *     through the K90's virtual ITS (gic_v3_its.inc), and its handler called like an SPI's
  *   - unowned SGIs, PPIs and SPIs are masked and counted; unowned LPIs
  *     are counted and completed without touching SPI registers
  *
@@ -28,6 +30,7 @@
 #include <mach/vm_param.h>
 #include <kern/clock.h>
 #include <kern/debug.h>
+#include <kern/locks.h>
 #include <kern/simple_lock.h>
 #include <os/atomic_private.h>
 #include <arm/cpu_data_internal.h>
@@ -104,7 +107,6 @@
 #define GITS_CREADR_STALLED     (1ULL << 0)
 #define GITS_CMD_SYNC           0x05
 #define GITS_CMD_BYTES          32
-#define GITS_QUEUE_SIZE         0x10000
 #define GITS_QUEUE_ADDR_MASK    0x000fffffffff0000ULL
 #define GITS_CBASER_QUEUE_MASK  (GITS_BASER_VALID | GITS_QUEUE_ADDR_MASK | 0xffu)
 
@@ -133,8 +135,6 @@ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor fr
 #define GIC_IAR_TAKEN           (1ULL << 63)
 static uint64_t gic_active_iar[MAX_CPUS];
 static uint64_t gic_unhandled_lpis[MAX_CPUS];
-static unsigned int gic_its_queue_state;
-enum { GIC_ITS_QUEUE_IDLE, GIC_ITS_QUEUE_ACTIVE, GIC_ITS_QUEUE_CLOSED };
 uint64_t        gic_unhandled_count;
 uint32_t        gic_last_unhandled;
 
@@ -165,8 +165,6 @@ uint64_t gic_v3_spi_count(uint32_t intid);
 bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
 int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsigned size);
 int gic_v3_lpi_report(char *text, size_t size);
-kern_return_t gic_v3_its_queue_test(void);
-bool gic_v3_its_queue_close(void);
 void gic_v3_irq_cpu_shutdown(void);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
@@ -415,128 +413,7 @@ gic_v3_its_probe(char *text, size_t size)
 	    (unsigned long long)cwriter, (unsigned long long)creadr, valid);
 }
 
-/* Closing races with a sysctl on shutdown. Keep the loader's resources held if it wins. */
-bool
-gic_v3_its_queue_close(void)
-{
-	return os_atomic_cmpxchg(&gic_its_queue_state, GIC_ITS_QUEUE_IDLE, GIC_ITS_QUEUE_CLOSED, acq_rel) ||
-	       os_atomic_load(&gic_its_queue_state, acquire) == GIC_ITS_QUEUE_CLOSED;
-}
-
-static bool
-gic_its_queue_restore(vm_offset_t its, uint64_t cbaser)
-{
-	gic_write32(its + GITS_CTLR, 0);
-	for (unsigned i = 0; i < 1000; i++) {
-		if (gic_read32(its + GITS_CTLR) == GITS_CTLR_QUIESCENT) {
-			gic_write64(its + GITS_CWRITER, 0);
-			/* On this vITS, writing CBASER resets the read pointer. */
-			gic_write64(its + GITS_CBASER, cbaser);
-			__builtin_arm_dsb(DSB_SY);
-			return gic_read64(its + GITS_CBASER) == cbaser &&
-			       gic_read64(its + GITS_CWRITER) == 0 && gic_read64(its + GITS_CREADR) == 0;
-		}
-		delay(10);
-	}
-	return false;
-}
-
-static kern_return_t
-gic_its_queue_sync(vm_offset_t its, vm_offset_t queue, uint64_t pa)
-{
-	uint64_t typer = gic_read64(its + GITS_TYPER);
-	uint64_t cbaser = gic_read64(its + GITS_CBASER);
-	uint64_t creadr = 0;
-	uint64_t cfg = pa | (GITS_QUEUE_SIZE / 4096 - 1) | GITS_BASER_VALID;
-
-	if (typer != 0x150003e731ULL || (typer & GITS_TYPER_PTA) != 0 ||
-	    gic_read32(its + GITS_IIDR) != GUNYAH_GICD_IIDR ||
-	    gic_read32(its + GITS_CTLR) != GITS_CTLR_QUIESCENT ||
-	    (cbaser & GITS_BASER_VALID) != 0 ||
-	    gic_read64(its + GITS_CWRITER) != 0 || gic_read64(its + GITS_CREADR) != 0) {
-		return KERN_NOT_SUPPORTED;
-	}
-	for (unsigned i = 0; i < GITS_BASER_COUNT; i++) {
-		if (gic_read64(its + GITS_BASER(i)) & GITS_BASER_VALID) {
-			return KERN_NOT_SUPPORTED;
-		}
-	}
-	for (unsigned cpu = 0; cpu < MAX_CPUS; cpu++) {
-		if (gicr_cpu_base[cpu] != 0 &&
-		    (gic_read32(gicr_cpu_base[cpu] + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS) != 0) {
-			return KERN_NOT_SUPPORTED;
-		}
-	}
-
-	uint64_t processor = (gic_read64(gicr_cpu_base[0] + GICR_TYPER) >> 8) & 0xffff;
-	uint64_t *cmd = (uint64_t *)queue;
-	cmd[0] = GITS_CMD_SYNC;
-	cmd[2] = processor << 16;
-	__asm__ volatile("dc cvac, %0; dc cvac, %1" :: "r"(queue), "r"(queue + GITS_CMD_BYTES - 1) : "memory");
-	__builtin_arm_dsb(DSB_SY);
-	gic_write64(its + GITS_CBASER, cfg);
-	uint64_t actual = gic_read64(its + GITS_CBASER);
-	uint32_t ctlr = 0;
-	kern_return_t ret = KERN_FAILURE;
-	/* This vITS keeps the queue's cache and shareability fields fixed. */
-	if ((actual & GITS_CBASER_QUEUE_MASK) == cfg) {
-		gic_write32(its + GITS_CTLR, GITS_CTLR_ENABLE);
-		ctlr = gic_read32(its + GITS_CTLR);
-		if ((ctlr & GITS_CTLR_ENABLE) != 0) {
-			gic_write64(its + GITS_CWRITER, GITS_CMD_BYTES);
-			for (unsigned i = 0; i < 1000; i++) {
-				creadr = gic_read64(its + GITS_CREADR);
-				if (creadr == GITS_CMD_BYTES || (creadr & GITS_CREADR_STALLED) != 0) {
-					break;
-				}
-				delay(10);
-			}
-			ret = creadr == GITS_CMD_BYTES ? KERN_SUCCESS : KERN_FAILURE;
-		}
-	}
-	uint64_t writer = gic_read64(its + GITS_CWRITER);
-	bool restored = gic_its_queue_restore(its, cbaser);
-	kprintf("gic: vits sync processor=%llu cbaser_fields=%#llx ctlr=%#x cwriter=%#llx creadr=%#llx restored=%u\n",
-	    (unsigned long long)processor, (unsigned long long)(actual ^ cfg), ctlr,
-	    (unsigned long long)writer, (unsigned long long)creadr, restored);
-	return restored ? ret : KERN_MEMORY_ERROR;
-}
-
-kern_return_t
-gic_v3_its_queue_test(void)
-{
-	uint32_t enabled = 0;
-	vm_offset_t queue = 0;
-	vm_size_t map_size = round_page(GITS_BASER(GITS_BASER_COUNT));
-
-	if (!PE_parse_boot_argn("gic_its_queue_test", &enabled, sizeof(enabled)) || enabled != 1 ||
-	    !gic_v3_annibale_has_its() || gicr_cpu_base[0] == 0) {
-		return KERN_NOT_SUPPORTED;
-	}
-	if (!os_atomic_cmpxchg(&gic_its_queue_state, GIC_ITS_QUEUE_IDLE, GIC_ITS_QUEUE_ACTIVE, acq_rel)) {
-		return KERN_RESOURCE_SHORTAGE;
-	}
-	/* CBASER needs a 64 KiB physical base. The first mask only aligns the virtual mapping. */
-	kern_return_t ret = kmem_alloc_contig(kernel_map, &queue, GITS_QUEUE_SIZE, GITS_QUEUE_SIZE - 1, 0,
-	    (GITS_QUEUE_SIZE - 1) >> PAGE_SHIFT, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
-	if (ret == KERN_SUCCESS) {
-		uint64_t pa = ml_vtophys(queue);
-		if (pa == 0 || (pa & ~GITS_QUEUE_ADDR_MASK) != 0) {
-			ret = KERN_FAILURE;
-		} else {
-			vm_offset_t its = io_map(ANNIBALE_GITS_PHYS, map_size, VM_WIMG_IO, VM_PROT_DEFAULT, true);
-			ret = gic_its_queue_sync(its, queue, pa);
-			ml_io_unmap(its, map_size);
-			if (ret == KERN_MEMORY_ERROR) {
-				/* Hardware may still refer to the queue. Keep it wired until reset. */
-				return ret;
-			}
-		}
-		kmem_free(kernel_map, queue, GITS_QUEUE_SIZE);
-	}
-	os_atomic_store(&gic_its_queue_state, GIC_ITS_QUEUE_CLOSED, release);
-	return ret;
-}
+#include "gic_v3_its.inc"
 
 int
 gic_v3_lpi_report(char *text, size_t size)
@@ -567,6 +444,9 @@ gic_v3_lpi_report(char *text, size_t size)
 			return -1;
 		}
 		n += (size_t)len;
+	}
+	if (n < size) {
+		n += gic_its_report(text + n, size - n);
 	}
 	return n < size ? (int)n : -1;
 }
@@ -754,7 +634,7 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 	for (;;) {
 		uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
 		uint32_t intid = (uint32_t)(iar & 0xffffff);
-		bool lpi = intid >= GIC_INTID_LPI_MIN;
+		bool lpi = intid >= GIC_INTID_LPI_MIN, unowned_lpi = false;
 
 		if (intid >= GIC_INTID_SPURIOUS_MIN && !lpi) {
 			break;
@@ -762,8 +642,11 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
 
 		if (lpi) {
-			/* LPIs are masked through their property table, not GICD_ICENABLER. */
-			os_atomic_inc(&gic_unhandled_lpis[cpu], relaxed);
+			if (!gic_lpi_handle(intid, cpu)) {
+				/* LPIs are masked through their property table, not GICD_ICENABLER. */
+				os_atomic_inc(&gic_unhandled_lpis[cpu], relaxed);
+				unowned_lpi = true;
+			}
 		} else if (intid == GIC_INTID_VTIMER) {
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
@@ -786,7 +669,7 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 		__builtin_arm_isb(ISB_SY);
 		gic_active_iar[cpu] = 0;
-		if (lpi) {
+		if (unowned_lpi) {
 			break;
 		}
 	}

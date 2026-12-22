@@ -11,6 +11,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_llcc.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
@@ -37,6 +38,7 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, frames, CTLFLAG_RD, &annibale_frames_shown,
 extern int annibale_fb_rec_arm(int value, int *current_out);
 extern int annibale_fb_rec_stream(int value, int *current_out);
 extern void annibale_fb_rec_info(char *buf, size_t size);
+extern void MiniIOMobileFramebufferTouched(void);
 
 static int
 annibale_sysctl_rec_arm SYSCTL_HANDLER_ARGS
@@ -326,6 +328,10 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
 	annibale_cpufreq_touch();
+	if (type == ANNIBALE_TOUCH_DOWN) {
+		MiniIOMobileFramebufferTouched();
+		annibale_touch_stacks();
+	}
 }
 
 void
@@ -423,6 +429,7 @@ annibale_input_init(void)
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	if (annibale_platform_is_annibale()) {
+		annibale_llcc_init();           /* before anything that turns a slice of the system cache on */
 		annibale_cpufreq_init();
 	}
 	annibale_virtio_input_init();

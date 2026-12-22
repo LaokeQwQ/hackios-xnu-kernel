@@ -96,7 +96,8 @@ static int      psci_smp_stop_owner = -1;       /* the processor that began the 
 static bool     psci_smp_boot_wanted;           /* it was not the boot processor: that one is to finish */
 static bool     psci_smp_boot_busy;             /* ... and has begun to */
 static bool     psci_smp_stopping;              /* every other core switches itself off */
-static bool     psci_idle_enabled;              /* gated by psci_idle=1 and PSCI >= 1.0 CPU_SUSPEND support */
+static bool     psci_idle_possible;             /* PSCI >= 1.0 with CPU_SUSPEND */
+static bool     psci_idle_enabled;              /* ... and psci_idle=1, or kern.annibale.cpu_c4 */
 static bool     psci_idle_disabled;             /* latched on non-transient C4 PSCI_CPU_SUSPEND error */
 static bool     psci_cl5_enabled;               /* gated by psci_idle=1, psci_cl5=1, OSI + ext_stateid, and SET_SUSPEND_MODE(OSI) */
 static bool     psci_cl5_disabled;              /* latched on non-transient CL5 error */
@@ -150,7 +151,7 @@ psci_smp_init(void)
 	void const *prop;
 	unsigned int size;
 	int64_t ver, feat;
-	uint32_t idle_arg = 0, cl5_arg = 0;
+	uint32_t idle_arg = 1, cl5_arg = 1;
 	bool want_idle, want_cl5;
 
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
@@ -158,8 +159,10 @@ psci_smp_init(void)
 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
 		psci_smp_hvc = 1;
 	}
-	want_idle = PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg)) && idle_arg != 0;
-	want_cl5 = want_idle && PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg)) && cl5_arg != 0;
+	(void)PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg));
+	want_idle = idle_arg != 0;
+	(void)PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg));
+	want_cl5 = want_idle && cl5_arg != 0;
 
 	ver = psci_call(PSCI_VERSION, 0, 0, 0);
 	if ((int32_t)ver < 0) {
@@ -180,11 +183,12 @@ psci_smp_init(void)
 			    (long long)(int32_t)feat, psci_error((int32_t)feat));
 		} else {
 			uint32_t f = (uint32_t)feat;
+			nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C0_US * NSEC_PER_USEC,
+			    &psci_c4_min_ticks[0]);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
+			    &psci_c4_min_ticks[1]);
+			psci_idle_possible = true;
 			if (want_idle) {
-				nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C0_US * NSEC_PER_USEC,
-				    &psci_c4_min_ticks[0]);
-				nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
-				    &psci_c4_min_ticks[1]);
 				os_atomic_store(&psci_idle_enabled, true, release);
 				if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
 					int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
@@ -211,6 +215,23 @@ psci_smp_init(void)
 		printf("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0 psci_cl5=0\n",
 		    psci_smp_hvc ? "hvc" : "smc", major, minor);
 	}
+}
+
+/* kern.annibale.cpu_c4: may idle processors be switched off (C4)? Processors look at each idle entry. */
+int
+psci_smp_idle_enabled(void)
+{
+	return os_atomic_load(&psci_idle_enabled, relaxed) && !os_atomic_load(&psci_idle_disabled, relaxed);
+}
+
+int
+psci_smp_set_idle(int on)
+{
+	if (on && !psci_idle_possible) {
+		return KERN_NOT_SUPPORTED;
+	}
+	os_atomic_store(&psci_idle_enabled, on != 0, release);
+	return KERN_SUCCESS;
 }
 
 static inline void

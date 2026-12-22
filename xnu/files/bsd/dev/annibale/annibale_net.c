@@ -839,6 +839,7 @@ annibale_net_attach(const struct annibale_net_link *link)
 		    address[1], address[2], address[3], address[4], address[5], net_link_up ? "up" : "down");
 	}
 	if (kernel_thread_start(net_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "net-link");
 		thread_deallocate(thread);
 	}
 	return true;

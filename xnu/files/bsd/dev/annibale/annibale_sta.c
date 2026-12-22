@@ -589,7 +589,7 @@ annibale_sta_ask_leave(void)
 	return 0;
 }
 
-static bool sta_powersave_enabled;
+static bool sta_powersave_enabled = true;               /* as the driver starts (lx_join.c) */
 
 int
 annibale_sta_ask_powersave(bool on)
@@ -618,6 +618,18 @@ annibale_sta_is_powersave(void)
 {
 	return sta_powersave_enabled;
 }
+
+static int
+powersave_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int on = annibale_sta_is_powersave(), changed = 0;
+	int error = sysctl_io_number(req, on, sizeof(on), &on, &changed);
+
+	return error == 0 && changed ? annibale_sta_ask_powersave(on != 0) : error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_powersave, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, powersave_sysctl, "I", "The Wi-Fi station sleeps between the access point's beacons");
 
 bool
 annibale_sta_heard(unsigned index, struct annibale_sta_bss *bss)

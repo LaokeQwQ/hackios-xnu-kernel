@@ -250,6 +250,9 @@ extern uint32_t adreno8_skip_steps;
 extern uint32_t adreno8_pause_ms;
 extern uint32_t adreno8_speed_asked;
 extern uint32_t adreno8_speed_floor, adreno8_touch_ms;  /* adreno8_speed_tick's floor and touch hold */
+extern uint32_t adreno8_hurry_speed, adreno8_hurries;   /* ... its speed while frames just miss, and how often that was asked */
+void adreno8_speed_hurry(void);
+extern uint32_t adreno8_touch_speed, adreno8_target;    /* ... its speed on touch and load aimed at, in thousandths */
 extern uint32_t adreno8_inflight;
 extern uint32_t adreno8_gmu_from_pll;
 extern bool adreno8_gpu_stall;
@@ -319,6 +322,7 @@ void
 adreno8_sleep_ms(uint32_t ms);
 uint32_t
 adreno8_rd(vm_offset_t address);
+
 void
 adreno8_wr(vm_offset_t address, uint32_t value);
 void

@@ -965,6 +965,7 @@ annibale_torch_init(void)
 		body = torch_thread;
 	}
 	if (kernel_thread_start(body, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "torch");
 		thread_deallocate(thread);
 	}
 }

@@ -22,6 +22,9 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 
 #define RW_BLIT_TEXTURE RW_COPY_TEXTURE
 
+#define RW_UNSTORED_COLOR(i)            (1u << (16 + (i)))
+#define RW_UNSTORED_DEPTH_STENCIL       (1u << 24)
+
 @interface AnnibaleMetalWork : NSObject {
 @private
 	BOOL _ownsResources;
@@ -42,7 +45,9 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	id resolve[8];
 	float clearColor[8][4];
 	BOOL clears;
-	unsigned discards;   /* first draw of a pass: colour attachments it does not load (bit i) */
+	/* first draw of a pass: colour attachments it does not load (bit i) or clears (bit 8 + i); last
+	 * draw: those it does not store (RW_UNSTORED_*); struct rwa_draw's `discard` */
+	unsigned discards;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
 	 * two attachment descriptors over one texture and a pass that clears the depth and

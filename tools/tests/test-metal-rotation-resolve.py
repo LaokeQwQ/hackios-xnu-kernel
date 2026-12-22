@@ -19,6 +19,11 @@ end = s[s.index('- (void)endEncoding\n'):].split('\n}', 1)[0] + '\n}\n'
 rot = r[r.index('- (void)recordRotatedColor:(id)texture load:(BOOL)load\n'):].split('\n}', 1)[0] + '\n}\n'
 imported = r[r.index('- (void)recordImportedColorPass:'):].split('\n}', 1)[0] + '\n}\n'
 clear = r[r.index('- (void)recordPassClear'):].split('\n}', 1)[0] + '\n}\n'
+droppable = r[r.index('- (BOOL)storeMayBeDropped:'):].split('\n}', 1)[0] + '\n}\n'
+store_actions = s[s.index('- (void)setColorStoreAction:(NSUInteger)action atIndex:'):
+                  s.index('- (void)setColorStoreActionOptions:')]
+work_header = (k / 'annibalemetal_work_private.h').read_text()
+unstored = ''.join(line + '\n' for line in work_header.splitlines() if line.startswith('#define RW_UNSTORED_'))
 spi_helper = s[s.index('static id\nrw_resolve_view('):].split('\n}', 1)[0] + '\n}\n'
 spi_methods = s[s.index('- (void)setColorResolveTexture:(id)texture\n'):
                 s.index('/*\n * Served by construction')].rstrip()
@@ -136,7 +141,52 @@ static void spi_contract(void) {
   [e->_color[0] release]; [e->_resolve[0] release];
   [e->_attachment[0] release]; [e release]; [from release]; [to release];
 }
+/* What a pass does not store is told to its last draw, unless something still reads the attachment. */
+static unsigned unstored(unsigned action, unsigned late, int resolve, bool surface, unsigned samples, int draws) {
+  AnnibaleMetalCommandBuffer *cb = [AnnibaleMetalCommandBuffer new];
+  cb->accept = true; cb->jobs = [NSMutableArray new];
+  Enc *e = [Enc new]; e->_commandBuffer = cb;
+  AnnibaleMetalTexture *color = [AnnibaleMetalTexture new], *aux = [AnnibaleMetalTexture new], *to = [AnnibaleMetalTexture new];
+  aux->surface = surface; aux->samples = samples;
+  e->_colorCount = 2;
+  e->_color[0] = e->_attachment[0] = color; e->_color[1] = e->_attachment[1] = aux;
+  [e setColorStoreAction:action atIndex:1];
+  if (late != action) [e setColorStoreAction:late atIndex:1];
+  if (resolve == 1) e->_resolve[1] = to;
+  if (resolve == 2) e->_resolveTo[1] = [to retain];
+  AnnibaleMetalWork *first = nil, *last = nil;
+  for (int i = 0; i < draws; i++) {
+    AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW;
+    [cb recordWork:draw]; [e->_lastDraw release]; e->_lastDraw = draw;
+    if (i == 0) first = draw;
+    last = draw;
+  }
+  [e endEncoding];
+  assert(e->_lastDraw == nil && (draws < 2 || first->discards == 0));
+  unsigned got = last != nil ? last->discards : 0;
+  [e release]; [color release]; [aux release]; [to release]; [cb release];
+  return got;
+}
+static void store_contract(void) {
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 1, 3) == RW_UNSTORED_COLOR(1));
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 1, 1) == RW_UNSTORED_COLOR(1));
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 1, 0) == 0);
+  assert(unstored(MTLStoreActionStore, MTLStoreActionStore, 0, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionStore, 0, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionStore, MTLStoreActionDontCare, 0, false, 1, 2) == RW_UNSTORED_COLOR(1));
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 1, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 2, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, true, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 4, 2) == 0);
+  Enc *e = [Enc new];
+  e->_storeDiscards = RW_UNSTORED_DEPTH_STENCIL; [e setDepthStoreAction:MTLStoreActionDontCare];
+  assert(e->_storeDiscards == RW_UNSTORED_DEPTH_STENCIL);
+  [e setStencilStoreAction:MTLStoreActionStore]; assert(e->_storeDiscards == 0);
+  [e setColorStoreAction:MTLStoreActionDontCare atIndex:9]; assert(e->_storeDiscards == 0);
+  [e release];
+}
 int main(void) { @autoreleasepool {
+  store_contract();
   for (int resolve=0; resolve<2; resolve++) for (int rotate=0; rotate<2; rotate++)
     for (int accept=0; accept<2; accept++) for (int alias=0; alias<2; alias++)
       for (int absent=0; absent<2; absent++) run(resolve, rotate, accept, alias, absent, false);
@@ -158,7 +208,9 @@ static void rw_print(const char *fmt, ...) { (void)fmt; }
 static bool rw_same_texture(id first, id second) { return first == second; }
 enum { RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
 enum { MTLLoadActionDontCare, MTLLoadActionLoad, MTLLoadActionClear };
+enum { MTLStoreActionDontCare, MTLStoreActionStore };
 enum { MTLTextureType3D = 7 };
+''' + unstored + r'''
 @protocol MTLTexture
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -170,7 +222,7 @@ enum { MTLTextureType3D = 7 };
 - (id)parentTexture;
 @end
 static unsigned destroyed;
-@interface AnnibaleMetalTexture : NSObject<MTLTexture> { @public bool rotates; unsigned samples; } @end
+@interface AnnibaleMetalTexture : NSObject<MTLTexture> { @public bool rotates, surface; unsigned samples; } @end
 @implementation AnnibaleMetalTexture
 - (NSUInteger)width { return 80; }
 - (NSUInteger)pixelFormat { return 80; }
@@ -185,6 +237,7 @@ static unsigned destroyed;
 - (void *)annibaleRotationStorage { return rotates ? self : NULL; }
 - (void)dealloc { destroyed++; [super dealloc]; }
 @end
+static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture *)texture)->surface; }
 @interface AnnibaleMetalWork : NSObject { @public
   unsigned copyKind, textureCount, copyLevels[2], copySlices[2], copySize[3];
   id textures[2], color[8], resolve[8], depth, stencil, depthStencilState;
@@ -218,12 +271,14 @@ static bool rw_one_sample(void) { return rw_one_sample_enabled; }
   unsigned _colorCount, _colorLevel[8], _colorSlice[8], _resolveLevel[8], _resolveSlice[8];
   id _attachment[8], _color[8], _resolve[8], _resolveTo[8], _depth, _stencil, _depthStencilState;
   unsigned _discards, _clearStencil; float _clearColor[8][4], _clearDepth;
-  unsigned _loadAction[8], _directResolveMask, _resolveYInvertMask;
+  unsigned _loadAction[8], _directResolveMask, _resolveYInvertMask, _storeDiscards;
+  AnnibaleMetalWork *_lastDraw;
   BOOL _ended, _clears, _clearsDepth, _clearsStencil, _importedColorPassBegun;
 }
 - (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice
                      depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
                        yInvert:(BOOL)yInvert atIndex:(NSUInteger)index;
+- (BOOL)storeMayBeDropped:(NSUInteger)i;
 @end
 '''
 backend = r"""
@@ -412,7 +467,7 @@ def extract(path, marker):
 with tempfile.TemporaryDirectory() as d:
     c = Path(d) / 'test.m'
     c.write_text(pre + blit + '\n' + spi_helper + '\n@implementation Enc\n' + rot + imported +
-                 clear + end + spi_methods + '\n@end\n' + main)
+                 clear + end + spi_methods + '\n' + droppable + store_actions + '\n@end\n' + main)
     exe = c.with_suffix('')
     subprocess.run(['clang', '-fno-objc-arc', '-fsanitize=address,undefined', '-framework', 'Foundation', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
@@ -423,4 +478,5 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(['clang', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 print('PASS: 32 production resolve recording/lifetime combinations, clear-only resolve and load/clear/dont-care ordering')
+print('PASS: store actions reach the last draw of a pass, and only where nothing reads the attachment again')
 print('PASS: SPI yInvert/copy transitions and AIR single-sample/alias resolve, rotation, staging and refusal controls')

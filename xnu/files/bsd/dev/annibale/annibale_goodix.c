@@ -493,10 +493,59 @@ int_latch_on(void)
 	    rd(GPIO_INTR_CFG(PIN_INT)));
 }
 
+/*
+ * The same edge as an interrupt, through the pin controller's summary line (device tree <0 0xd0 4>; no other pin's
+ * interrupt is enabled for this processor). A summary interrupt that is not ours goes back to looking at the pin.
+ */
+#define TLMM_SUMMARY_INTID      (32u + 208u)
+#define GPIO_INTR_APPS          (3u << 8)       /* pinctrl-sm8750.c: intr_target_bit 8, intr_target_kpss_val 3 */
+static volatile uint32_t int_rung;      /* reports announced so far */
+static volatile bool int_wakes;
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+
+static void
+int_arrived(__unused void *context, uint32_t intid)
+{
+	if (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) {
+		wr(GPIO_INTR_STATUS(PIN_INT), 0);       /* before the report is read, so an edge during that is kept */
+		__builtin_arm_dsb(0xf);
+	} else {
+		gic_v3_spi_mask(intid);
+		int_wakes = false;
+	}
+	__atomic_add_fetch(&int_rung, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)(uintptr_t)&int_rung);
+}
+
+static void
+int_wake_on(void)
+{
+	int_wakes = gic_v3_spi_attach(TLMM_SUMMARY_INTID, false, int_arrived, NULL) == KERN_SUCCESS;
+	if (int_wakes) {
+		wr(GPIO_INTR_CFG(PIN_INT), (rd(GPIO_INTR_CFG(PIN_INT)) & ~(7u << 8)) | GPIO_INTR_APPS | 1u);
+	}
+	printf("goodix: %s\n", int_wakes ? "a report interrupts" : "no interrupt; looking at the pin");
+}
+
+/* Until another report than the `seen` ones is announced, or for ms milliseconds. */
+static void
+int_wait(uint32_t seen, uint32_t ms)
+{
+	assert_wait_timeout((event_t)(uintptr_t)&int_rung, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (__atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
 #define GOODIX_ACTIVE_POLL_US   2000u   /* active tier: 500 Hz, captures 240 Hz (4.17 ms) without phase slip */
 #define GOODIX_IDLE_POLL_US     8000u   /* idle tier: 125 Hz after all fingers lift for GOODIX_IDLE_HOLD_US */
 #define GOODIX_IDLE_HOLD_US     200000u /* stay in active tier for 200 ms after last touch or IRQ */
 #define GOODIX_FALLBACK_US      16000u  /* fallback SPI poll interval when IRQ line stays high */
+#define GOODIX_RESTING_MS       1000u   /* ... with the interrupt, while no finger is down */
 
 struct goodix_poll_sched {
 	uint32_t active_us;
@@ -596,7 +645,7 @@ static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct goodix_poll_sched sched;
-	uint32_t boot_poll_us = 0, latency = 0, reads = 0;
+	uint32_t boot_poll_us = 0, latency = 0, reads = 0, answered = 0;
 	bool has_poll_arg;
 	uint64_t before = 0, reading = 0, last_poll_us = 0, last_status_us = 0;
 
@@ -624,6 +673,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	int_latch_on();
+	int_wake_on();
 	printf("goodix: %s touch screen ready; polling active=%u us idle=%u us (hold=%u ms)\n",
 	    chip_name(), sched.active_us, sched.idle_us, sched.hold_us / 1000u);
 	{
@@ -644,7 +694,10 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 
 		/* the interrupt line is low while a report waits, or an edge was latched since the last look.
 		 * read only when !gpio_get(PIN_INT) or interrupt status is set, falling back every 16 ms. */
-		bool waiting = !gpio_get(PIN_INT);
+		uint32_t rung = __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE);
+		bool waiting = !gpio_get(PIN_INT) || rung != answered;
+
+		answered = rung;
 
 		if (int_latched && (rd(GPIO_INTR_STATUS(PIN_INT)) & 1)) {
 			wr(GPIO_INTR_STATUS(PIN_INT), 0);       /* before the read, so an edge during it is kept */
@@ -660,7 +713,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 				annibale_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
 		} else if (!(int_latched && __atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) &&
-		    looked - last_poll_us >= GOODIX_FALLBACK_US) {
+		    looked - last_poll_us >= (int_wakes && answered != 0 && !goodix_any_contact_down() ? GOODIX_RESTING_MS * 1000u : GOODIX_FALLBACK_US)) {
 			/* with the panel off, the latched edge stands in for the fallback read */
 			chip_poll();
 			read_at = micros_now();
@@ -676,6 +729,11 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0,
 			    sched.active_us, sched.idle_us, report_rate);
+		}
+		if (int_wakes && answered != 0) {       /* (trusted once it has brought a report) */
+			int_wait(answered, goodix_any_contact_down() ? GOODIX_FALLBACK_US / 1000u : GOODIX_RESTING_MS);
+			sched.next_deadline_us = 0;
+			continue;
 		}
 		uint32_t pause_us = goodix_poll_next_sleep_us(&sched, looked, read_at, waiting, goodix_any_contact_down());
 		if (__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE) && !sched.in_active) {
@@ -704,6 +762,7 @@ annibale_goodix_init(void)
 	if (touch_steps < 1 || touch_steps > 5) { touch_steps = 1; }
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "goodix-touch");
 		thread_deallocate(thread);
 	}
 }

@@ -20,6 +20,8 @@ HARNESS = r'''
 #define NSEC_PER_MSEC 1000000ULL
 #define NSEC_PER_SEC  1000000000ULL
 #define kSuccess 0
+#define KERN_SUCCESS 0
+#define KERN_NOT_SUPPORTED 46
 #define GIC_SIGNAL_KINDS 13
 #define relaxed __ATOMIC_RELAXED
 #define acquire __ATOMIC_ACQUIRE
@@ -108,6 +110,7 @@ static void gic_v3_signal_kinds(int cpu, uint32_t kinds[GIC_SIGNAL_KINDS]) {
 #define PSCI_CL5_MIN_RES_C1_US  9144u
 
 uint32_t psci_smp_hvc;
+static bool     psci_idle_possible;
 static bool     psci_idle_enabled;
 static bool     psci_idle_disabled;
 static bool     psci_cl5_enabled;
@@ -156,6 +159,7 @@ static int64_t psci_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
 __PSCI_FUNCS__
 
 static void reset_state(void) {
+    psci_idle_possible = false;
     psci_idle_enabled = false;
     psci_idle_disabled = false;
     psci_cl5_enabled = false;
@@ -233,6 +237,13 @@ int main(void) {
     assert(g_stat_queries == 2);
     assert(psci_smp_report(report, sizeof(report)) > 0);
     assert(strstr(report, "stat_residency_feat 0 stat_count_feat -1") != NULL && g_stat_queries == 2);
+    /* ... until it is asked for at run time, and no longer once it is taken back. */
+    assert(!psci_smp_idle_enabled() && psci_smp_set_idle(1) == KERN_SUCCESS && psci_smp_idle_enabled());
+    psci_smp_cpu_idle();
+    assert(g_suspend_calls == 1 && g_wfi_calls == 1 && g_last_power_state == PSCI_C4_STATE_ID);
+    assert(psci_smp_set_idle(0) == KERN_SUCCESS && !psci_smp_idle_enabled());
+    psci_smp_cpu_idle();
+    assert(g_suspend_calls == 1 && g_wfi_calls == 2);
 
     /* 2. psci_idle=1 + firmware unsupported (feat=-1) -> stays disabled, WFI only. */
     reset_state();
@@ -243,6 +254,7 @@ int main(void) {
     g_cpus[2].rtcPop = g_now + 2000000ULL;
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 0 && g_wfi_calls == 1);
+    assert(psci_smp_set_idle(1) == KERN_NOT_SUPPORTED && !psci_smp_idle_enabled());
 
     /* 3. psci_idle=1 + PSCI 1.1: cluster0 (560 us) and cluster1 (686 us) via rtcPop (cpu_idle_pop == 0). */
     reset_state();

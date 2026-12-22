@@ -150,6 +150,10 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 - (void)annibaleApplyDescriptorSwizzle:(id)descriptor
 {
+	/* A memoryless render target has memory here all the same, for the pass that has to be split and the one
+	 * that is drawn without tiles; its load and store actions, which Metal requires to be DontCare or Clear,
+	 * and DontCare, keep it out of memory otherwise. */
+	_memoryless = descriptor != nil && [(MTLTextureDescriptor *)descriptor storageMode] == MTLStorageModeMemoryless;
 	if (descriptor == nil || ![descriptor respondsToSelector:@selector(swizzle)])
 		return;
 	MTLTextureSwizzleChannels sw = [(MTLTextureDescriptor *)descriptor swizzle];
@@ -205,6 +209,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
  * storage mode this reports and the calls that work on it say the same thing. */
 - (NSUInteger)storageMode
 {
+	if (_memoryless) return MTLStorageModeMemoryless;
 	return _shape.sample_count > 1 ? 2 : 0;   /* MTLStorageModePrivate : Shared */
 }
 - (NSUInteger)cpuCacheMode         { return 1; }

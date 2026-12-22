@@ -1046,6 +1046,7 @@ annibale_haptic_init(void)
 	vmax_ios_mv = vmax_ios_mv < VMAX_MV ? VMAX_MV : vmax_ios_mv > CUSTOM_VMAX_MV ? CUSTOM_VMAX_MV : vmax_ios_mv;
 	vmax_ios_mv -= vmax_ios_mv % VMAX_STEP_MV;
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "haptic");
 		thread_deallocate(thread);
 	}
 }

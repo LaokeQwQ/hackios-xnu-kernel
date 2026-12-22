@@ -612,6 +612,7 @@ annibale_buttons_init(void)
 		steps = 5;
 	}
 	if (kernel_thread_start(buttons_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "buttons");
 		thread_deallocate(thread);
 	}
 }

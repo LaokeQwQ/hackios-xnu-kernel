@@ -12,6 +12,13 @@
  *   - the busiest of its cores decides: the slowest level that would have left it 80% busy, at once
  *     when that is faster, and only after DOWN_MS of wanting less when it is slower;
  *   - a touch keeps it at BOOST_MHZ or faster for BOOST_MS;
+ *   - a frame that missed its deadline or used cpufreq_late=N percent of its time (perfctl_record_interval())
+ *     raises it cpufreq_overrun=N levels above BOOST_MHZ, and N more for every PUSH_GAP_MS that such
+ *     frames go on; without one it comes down a level each PUSH_HOLD_MS. cpufreq_overrun=0: the
+ *     fastest level at once, for as long as frames are late;
+ *   - a frame still being worked on after cpufreq_rush=N percent of its time gets cpufreq_rush_mhz=N or more
+ *     until it is finished: most frames need a fraction of their time at BOOST_MHZ, a few several times that;
+ *   - while a touch or frames in a run keep it up, the memory is asked for cpufreq_ddr_mhz=N as well;
  *   - never faster than cpufreq_mhz=N when set (default CEILING_MHZ = 0 allows the firmware's full
  *     SCMI table, up to 3532 MHz on domain 0 and 4320 MHz on domain 1);
  *   - a thermal limit caps the level, moved a step at a time the way Linux's step_wise thermal
@@ -32,12 +39,15 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_ddr.h>
 #include <sys/annibale_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/work_interval.h>
 
@@ -48,6 +58,30 @@ extern void annibale_tl(const char *format, ...) __printflike(1, 2);
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+
+static uint32_t overrun_levels = 2;     /* boot-arg cpufreq_overrun; kern.annibale.cpufreq_overrun while running */
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_overrun, CTLFLAG_RW | CTLFLAG_LOCKED, &overrun_levels, 0,
+    "Levels a late frame raises the processors by; 0: to the fastest at once");
+static uint32_t late_percent = 100;     /* boot-arg cpufreq_late; kern.annibale.cpufreq_late while running */
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_late, CTLFLAG_RW | CTLFLAG_LOCKED, &late_percent, 0,
+    "A frame is late from this share of the time it was given on");
+static uint32_t rush_percent = 50;      /* boot-arg cpufreq_rush; kern.annibale.cpufreq_rush while running */
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_rush, CTLFLAG_RW | CTLFLAG_LOCKED, &rush_percent, 0,
+    "A frame still not finished after this share of its time gets the rush clock; 0: none does");
+static uint32_t trace_levels;           /* boot-arg touch_lat=1: a line in the log for every change of level */
+static uint32_t rush_mhz = 2500;        /* boot-arg cpufreq_rush_mhz; kern.annibale.cpufreq_rush_mhz while running */
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_rush_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &rush_mhz, 0,
+    "MHz the processors run at while a frame takes long");
+static uint32_t ddr_mhz = 4224;         /* boot-arg cpufreq_ddr_mhz; kern.annibale.cpufreq_ddr_mhz while running */
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_ddr_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &ddr_mhz, 0,
+    "MHz the processors ask the memory to run at while a touch or frames in a run keep them up; 0: they do not ask");
+static uint32_t rushes;
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_rushes, CTLFLAG_RD | CTLFLAG_LOCKED, &rushes, 0,
+    "Frames that got the rush clock since boot");
+static int cpufreq_boost_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cpufreq_boost_sysctl, "I", "MHz a touch and frames in a run keep the processors at");
 
 #define SCMI_SHMEM_PHYS         0x17b4e000UL
 #define SCMI_SHMEM_SIZE         0x200U
@@ -80,7 +114,11 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 #define TICK_MS                 50
 #define DOWN_MS                 200
 #define BOOST_MS                300
-#define BOOST_MHZ               2500            /* (2438 on the phone: the desktop's frame times at 3072 were no better) */
+#define BOOST_MHZ               1500            /* cpufreq_boost=N; a frame that needs more than this gets the rush clock */
+#define MEASURE_MS              40              /* the shortest stretch the load is taken over */
+#define RUSH_TICK_MS            4               /* the governor's tick while a frame rushes */
+#define PUSH_GAP_MS             40
+#define PUSH_HOLD_MS            100
 #define CEILING_MHZ             0               /* 0: full SCMI level table (3532 / 4320 MHz); override with cpufreq_mhz=N */
 #define BUSY_TARGET             800             /* thousandths */
 #define REPORT_MS               30000
@@ -119,6 +157,8 @@ static uint64_t touch_at;                       /* mach_absolute_time() of the l
 static uint64_t wi_boost_until, wi_overrun_until, wi_last_wake;
 static uint32_t ui_quantum_expiries;
 static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_abs, wi_run_gap_abs;
+static uint64_t push_gap_abs, push_hold_abs;
+static uint64_t wi_rush_until;                  /* a frame takes long: the rush clock, at most until then; 0: none */
 /*
  * The last two frames of each interactive kind of work interval (render server, client, HID
  * delivery, compositor). Only frames that follow one another within wi_run_gap_abs raise the
@@ -127,6 +167,7 @@ static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_
  */
 static uint64_t wi_frame_at[4][2];
 static bool governing;
+static uint32_t boost_mhz = BOOST_MHZ;
 static uint8_t batt_thermal_state;      /* 0: normal, 1: >=42 C (cap at boost), 2: >=45 C (cap at level 0) */
 
 /* domain N is cluster N, whose sensors are tsens_groups[N]; levels slowest first */
@@ -136,6 +177,11 @@ static struct {
 	uint32_t boot, ceiling, boost, now, limit;              /* indices into key[] and khz[]; limit: the thermal one */
 	uint32_t cool_ticks;                                    /* ticks under RELEASE_TENTHS since the limit last moved */
 	uint64_t low_since;                                     /* since when a slower level would do; 0: not */
+	bool rushed;                                            /* raised for a rushing frame: comes down without DOWN_MS */
+	uint32_t push;                                          /* the level late frames ask for (perf_push()); 0: none */
+	uint64_t pushed_at;                                     /* ... and when that last moved */
+	uint64_t work, work_before;     /* clock (kHz) times time, all told and when the load was last taken */
+	uint32_t mean_khz;              /* the mean clock of the stretch the load was taken over */
 	uint64_t at[MAX_LEVELS], asking;                        /* time at each level and in LEVEL_SET, since the last report */
 	uint32_t changes, hot_entries;                          /* (hot_entries: times it reached HOT_TENTHS) */
 	uint32_t hot_by_temp, hot_by_no_reading;                /* ... of those, a reading at or over it, and no reading at all */
@@ -387,6 +433,19 @@ perf_read_level(uint32_t d, uint32_t *index)
 	return false;
 }
 
+/* The boost floor of domain d: its fastest level up to boost_mhz. */
+static void
+perf_set_boost(uint32_t d)
+{
+	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+	uint32_t boost = 0;
+
+	for (uint32_t i = 0; i <= pd->ceiling && i < pd->count; i++) {
+		boost = pd->khz[i] <= boost_mhz * 1000 ? i : boost;
+	}
+	pd->boost = boost;
+}
+
 /* Its attributes and levels (kept, slowest first, with the ceiling and the boost floor among them) to the log. */
 static void
 perf_describe(uint32_t d, uint32_t version)
@@ -457,9 +516,7 @@ perf_describe(uint32_t d, uint32_t version)
 	for (uint32_t i = 0; i < pd->count; i++) {
 		pd->ceiling = ceiling == 0 || pd->khz[i] <= ceiling ? i : pd->ceiling;
 	}
-	for (uint32_t i = 0; i <= pd->ceiling && i < pd->count; i++) {
-		pd->boost = pd->khz[i] <= BOOST_MHZ * 1000 ? i : pd->boost;
-	}
+	perf_set_boost(d);
 	pd->limit = pd->ceiling;
 	tell("cpufreq: SCMI domain %u: %u levels (MHz/%s):%s\n", d, pd->count, indexing ? "index" : "value", list);
 	if (pd->count == 0 || !perf_read_level(d, &pd->boot)) {
@@ -488,6 +545,7 @@ perf_go(uint32_t d, uint32_t i, uint64_t now, uint64_t *then, uint32_t boosts)
 	int32_t status;
 
 	pd->at[pd->now] += now - *then;
+	pd->work += (now - *then) * pd->khz[pd->now];
 	*then = now;
 	if (i == pd->now) {
 		return;
@@ -501,9 +559,11 @@ perf_go(uint32_t d, uint32_t i, uint64_t now, uint64_t *then, uint32_t boosts)
 	}
 	pd->now = i;
 	pd->changes++;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	annibale_tl("tl: cf %u %u %u at %llu t%u w%u o%u\n", d, i, pd->khz[i] / 1000, ns / 1000,
-	    boosts & 1, (boosts >> 1) & 1, (boosts >> 2) & 1);
+	if (trace_levels) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		annibale_tl("tl: cf %u %u %u at %llu t%u w%u o%u\n", d, i, pd->khz[i] / 1000, ns / 1000,
+		    boosts & 1, (boosts >> 1) & 1, (boosts >> 2) & 1);
+	}
 }
 
 static uint32_t
@@ -531,14 +591,35 @@ batt_thermal_cap(uint32_t d)
 	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
 }
 
+/* The level late frames ask for in domain d, 0 without any: up while they come, down once they stop. */
+static uint32_t
+perf_push(uint32_t d, uint64_t now, bool overrun)
+{
+	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+	uint32_t levels = overrun_levels;
+
+	if (levels == 0) {
+		pd->push = 0;
+		return overrun ? pd->ceiling : 0;
+	}
+	if (overrun && (pd->push == 0 || now - pd->pushed_at >= push_gap_abs)) {
+		pd->push = MIN(MAX(pd->push, pd->boost) + MIN(levels, MAX_LEVELS), pd->ceiling);
+		pd->pushed_at = now;
+	} else if (!overrun && pd->push != 0 && now - pd->pushed_at >= push_hold_abs) {
+		pd->push = pd->push > pd->boost + 1 ? pd->push - 1 : 0;
+		pd->pushed_at = now;
+	}
+	return pd->push;
+}
+
 /* The level the governor wants for domain d, given its busiest core's thousandths busy. */
 static uint32_t
 perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool valid, int32_t t,
-    bool wi_boost, bool overrun_boost)
+    bool wi_boost, bool overrun_boost, bool rush)
 {
 	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-	uint32_t want = 0, khz = (uint32_t)((uint64_t)pd->khz[pd->now] * busy / BUSY_TARGET);
-	uint32_t effective_limit;
+	uint32_t want = 0, khz = (uint32_t)((uint64_t)pd->mean_khz * busy / BUSY_TARGET);
+	uint32_t effective_limit, push = perf_push(d, now, overrun_boost);
 	uint64_t touched = os_atomic_load(&touch_at, relaxed);
 	bool was_hot = pd->hot;
 
@@ -572,9 +653,11 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 	if (((touched != 0 && now - touched < boost_abs) || wi_boost) && want < pd->boost) {
 		want = pd->boost;
 	}
-	if (overrun_boost && want < pd->ceiling) {
-		want = pd->ceiling;
+	want = MAX(want, push);
+	while (rush && want < pd->ceiling && pd->khz[want + 1] <= rush_mhz * 1000) {
+		want++;
 	}
+	pd->rushed |= rush;
 	return MIN(want, effective_limit);
 }
 
@@ -756,13 +839,17 @@ report(uint64_t span)
 	printf("%s\n", line);
 }
 
+#include "annibale_cpufreq_park.inc"
+
 static void
 governor_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CORES] = { 0 }, then = mach_absolute_time(), level_since[PERF_DOMAINS], boost_abs, down_abs;
-	uint64_t report_ns = 0;
+	uint64_t report_ns = 0, measured = then, measure_abs, ddr_until = 0;
+	uint32_t busy[PERF_DOMAINS] = { 0 };
 
+	nanoseconds_to_absolutetime(MEASURE_MS * NSEC_PER_MSEC, &measure_abs);
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
 	nanoseconds_to_absolutetime(DOWN_MS * NSEC_PER_MSEC, &down_abs);
 	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
@@ -777,11 +864,12 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CORES; i++) {
 		ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
+	park_init(topology);
 	for (;;) {
-		uint32_t busy[PERF_DOMAINS] = { 0 };
 		uint64_t now, span, ns;
 
-		assert_wait_timeout((event_t)&touch_at, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+		assert_wait_timeout((event_t)&touch_at, THREAD_UNINT,
+		    mach_absolute_time() < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
 		annibale_freeze_check(annibale_touch_last());
 		AnnibaleGPUIdleSpeed();
@@ -790,23 +878,43 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		if (span == 0) {
 			continue;
 		}
-		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CORES; i++) {
-			uint32_t d = (topology->cpus[i].phys_id >> 16) & 0xff;
-			uint64_t idle = 0, idle_span;
+		/* A tick brought forward says nothing about load: a few milliseconds of one frame read as a busy core. */
+		if (now - measured >= measure_abs) {
+			uint64_t window = now - measured;
+			uint32_t core_busy[MAX_CORES] = { 0 }, need_khz[PERF_DOMAINS];
 
-			if (d >= PERF_DOMAINS || !ml_cpu_idle_time((int)i, &idle)) {
-				continue;
+			bzero(busy, sizeof(busy));
+			for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CORES; i++) {
+				uint32_t d = (topology->cpus[i].phys_id >> 16) & 0xff;
+				uint64_t idle = 0, idle_span;
+
+				if (d >= PERF_DOMAINS || !ml_cpu_idle_time((int)i, &idle)) {
+					continue;
+				}
+				idle_span = MIN(idle - idle_before[i], window);
+				idle_before[i] = idle;
+				core_busy[i] = (uint32_t)((window - idle_span) * 1000 / window);
+				busy[d] = MAX(busy[d], core_busy[i]);
 			}
-			idle_span = MIN(idle - idle_before[i], span);
-			idle_before[i] = idle;
-			busy[d] = MAX(busy[d], (uint32_t)((span - idle_span) * 1000 / span));
+			/* Work is busy time at the clock it was busy at: a short rush would otherwise count the whole stretch
+			 * at its own clock, ask for more, and count the next one at that. */
+			for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+				uint64_t work = perf_domain[d].work + (now - level_since[d]) * perf_domain[d].khz[perf_domain[d].now];
+
+				perf_domain[d].mean_khz = (uint32_t)((work - perf_domain[d].work_before) / window);
+				perf_domain[d].work_before = work;
+				need_khz[d] = (uint32_t)((uint64_t)perf_domain[d].mean_khz * busy[d] / BUSY_TARGET);
+			}
+			park_measure(core_busy, need_khz, now);
+			measured = now;
 		}
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
+		bool rush = now < os_atomic_load(&wi_rush_until, relaxed);
 		uint64_t touched = os_atomic_load(&touch_at, relaxed);
 		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
-		    (wi_boost ? 2 : 0) | (overrun_boost ? 4 : 0);
+		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0);
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 			int32_t t = 0, per[TSENS_SENSORS];
@@ -858,22 +966,31 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				if (governing) {
 					pd->at[pd->now] += now - level_since[d];
 				}
+				pd->work += (now - level_since[d]) * pd->khz[pd->now];
 				level_since[d] = now;
 				continue;
 			}
-			want = perf_want(d, busy[d], now, boost_abs, valid, t, wi_boost, overrun_boost);
+			want = perf_want(d, busy[d], now, boost_abs, valid, t, wi_boost, overrun_boost, rush);
+			want = park_level(d, want, now);
 			if (want > pd->now || pd->limit < pd->now || (batt_thermal_state != 0 && want < pd->now)) {
 				pd->low_since = 0;
 				perf_go(d, want, now, &level_since[d], boosts);
 			} else if (want < pd->now) {
 				pd->low_since = pd->low_since ? pd->low_since : now;
-				perf_go(d, now - pd->low_since >= down_abs ? want : pd->now, now, &level_since[d], boosts);
+				perf_go(d, pd->rushed || now - pd->low_since >= down_abs ? want : pd->now, now, &level_since[d], boosts);
 				pd->low_since = pd->now == want ? 0 : pd->low_since;
+				pd->rushed &= rush;
 			} else {
 				pd->low_since = 0;
 				perf_go(d, want, now, &level_since[d], boosts);
 			}
 		}
+		/*
+		 * The memory's clock follows the fastest of its requesters. With the GPU at a low speed its request is low
+		 * as well, and at 2736 MHz two frames in a hundred came a refresh late for the processors' waiting on it.
+		 */
+		ddr_until = (boosts & 3) != 0 ? now + down_abs : ddr_until;
+		annibale_ddr_request(governing && now < ddr_until ? ddr_mhz : 0);
 		absolutetime_to_nanoseconds(span, &ns);
 		report_ns += ns;
 		then = now;
@@ -884,162 +1001,7 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 }
 
-static void
-atomic_max_u64(uint64_t *slot, uint64_t val)
-{
-	uint64_t cur = os_atomic_load(slot, relaxed);
-
-	while (cur < val && !os_atomic_cmpxchg(slot, cur, val, relaxed)) {
-		cur = os_atomic_load(slot, relaxed);
-	}
-}
-
-static void
-perfctl_maybe_wake(uint64_t now, bool need_ceiling)
-{
-	bool under = false;
-	uint64_t last;
-
-	if (!governing) {
-		return;
-	}
-	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
-		uint32_t target = need_ceiling ? perf_domain[d].ceiling : perf_domain[d].boost;
-
-		if (perf_domain[d].ours && perf_domain[d].known &&
-		    perf_domain[d].now < MIN(target, perf_domain[d].limit)) {
-			under = true;
-			break;
-		}
-	}
-	if (!under) {
-		return;
-	}
-	last = os_atomic_load(&wi_last_wake, relaxed);
-	if (last != 0 && now >= last && now - last < wi_wake_gap_abs) {
-		return;
-	}
-	if (os_atomic_cmpxchg(&wi_last_wake, last, now, relaxed)) {
-		thread_wakeup((event_t)&touch_at);
-	}
-}
-
-/* The index of an interactive kind of work interval in wi_frame_at; -1 for the others. */
-static int
-perfctl_wi_interactive(uint32_t wi_type)
-{
-	return wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ? 0 :
-	       wi_type == WORK_INTERVAL_TYPE_CA_CLIENT ? 1 :
-	       wi_type == WORK_INTERVAL_TYPE_HID_DELIVERY ? 2 :
-	       wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR ? 3 : -1;
-}
-
-/* Are the last two frames of kind k one of a run? */
-static bool
-perfctl_wi_running(int k)
-{
-	uint64_t last = os_atomic_load(&wi_frame_at[k][1], relaxed), before = os_atomic_load(&wi_frame_at[k][0], relaxed);
-
-	return before != 0 && last - before <= wi_run_gap_abs;
-}
-
-/*
- * A frame of kind k (op 6 when it begins, or op 2 when one is notified as finished): is it one of a
- * run? Marks closer than wi_wake_gap_abs are taken for the same frame, which a process may report
- * both ways.
- */
-static bool
-perfctl_wi_frame(int k, uint64_t now)
-{
-	uint64_t last = os_atomic_load(&wi_frame_at[k][1], relaxed);
-
-	if (last != 0 && now - last < wi_wake_gap_abs) {
-		return perfctl_wi_running(k);
-	}
-	os_atomic_store(&wi_frame_at[k][0], last, relaxed);
-	os_atomic_store(&wi_frame_at[k][1], now, relaxed);
-	return last != 0 && now - last <= wi_run_gap_abs;
-}
-
-static void
-perfctl_record_interval(uint32_t op, uint32_t wi_type, uint64_t start, uint64_t finish, uint64_t deadline)
-{
-	uint64_t now;
-	bool running;
-	int k;
-
-	if (!governing) {
-		return;
-	}
-	now = mach_absolute_time();
-	k = perfctl_wi_interactive(wi_type);
-	running = k >= 0 && (op == 6u || op == 2u ? perfctl_wi_frame(k, now) : perfctl_wi_running(k));
-	if ((op == 6u || op == 7u) && k >= 0) {
-		uint64_t min_until = now + wi_min_boost_abs;
-		uint64_t max_until = now + wi_max_boost_abs;
-		uint64_t until = deadline > min_until ? deadline : min_until;
-
-		if (!running) {
-			return;
-		}
-		if (until > max_until) {
-			until = max_until;
-		}
-		atomic_max_u64(&wi_boost_until, until);
-		perfctl_maybe_wake(now, false);
-		return;
-	}
-	if ((op == 8u || op == 2u) && (running || wi_type == WORK_INTERVAL_TYPE_COREAUDIO)) {
-		uint64_t elapsed = finish > start ? finish - start : 0;
-		uint64_t budget = deadline > start ? deadline - start : 0;
-
-		if ((deadline != 0 && finish > deadline) || (budget > 0 && elapsed * 4 >= budget * 3)) {
-			atomic_max_u64(&wi_overrun_until, now + wi_overrun_abs);
-			perfctl_maybe_wake(now, true);
-		}
-	}
-}
-
-void
-annibale_perfctl_work_interval(uint32_t op, uint32_t wi_type, uint64_t start, uint64_t finish, uint64_t deadline)
-{
-	perfctl_record_interval(op, wi_type, start, finish, deadline);
-}
-
-static void
-perfctl_wi_notify(__unused perfcontrol_state_t state, perfcontrol_work_interval_t wi)
-{
-	if (wi != NULL) {
-		perfctl_record_interval(2u, wi->create_flags & WORK_INTERVAL_TYPE_MASK,
-		    wi->start, wi->finish, wi->deadline);
-	}
-}
-
-/* Interrupts may be disabled and scheduler locks held here; atomic counters only. */
-static void
-perfctl_state_update(perfcontrol_event event, __unused uint32_t cpu_id, __unused uint64_t timestamp,
-    __unused uint32_t flags, struct perfcontrol_thread_data *thr_data, __unused uint64_t *timeout_ticks)
-{
-	if (event == QUANTUM_EXPIRY && thr_data != NULL &&
-	    thr_data->perfctl_class >= PERFCONTROL_CLASS_USER_INITIATED) {
-		os_atomic_inc(&ui_quantum_expiries, relaxed);
-	}
-}
-
-bool
-annibale_perfctl_gpu_interactive_active(uint64_t now)
-{
-	return governing &&
-	       (now < os_atomic_load(&wi_boost_until, relaxed) ||
-	        now < os_atomic_load(&wi_overrun_until, relaxed));
-}
-
-/* SCHED_PERFCONTROL_CALLBACKS_VERSION_7 leaves VERSION_10 timer hook at safe default. */
-static struct sched_perfcontrol_callbacks annibale_perfctl_cbs = {
-	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7,
-	.work_interval_notify = perfctl_wi_notify,
-	.state_update = perfctl_state_update,
-};
+#include "annibale_cpufreq_frames.inc"
 
 /* The current clocks and sensor maxima for the framebuffer performance overlay; reads race the governor by a word at worst. */
 void
@@ -1092,6 +1054,7 @@ annibale_cpufreq_init(void)
 	temperatures(line, sizeof(line));
 	tell("cpufreq: %s; SCMI channel status %#x; a chain of adds at %u MHz on core %#llx\n", line, scmi_shmem[SHMEM_STATUS / 4],
 	    chain_mhz(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
+	PE_parse_boot_argn("cpufreq_boost", &boost_mhz, sizeof(boost_mhz));
 	words = 1;
 	status = scmi_call(PERF_VERSION, NULL, 0, out, &words);
 	if (status != 0 || words < 1) {
@@ -1111,11 +1074,40 @@ annibale_cpufreq_init(void)
 	nanoseconds_to_absolutetime(32ULL * NSEC_PER_MSEC, &wi_overrun_abs);
 	nanoseconds_to_absolutetime(8ULL * NSEC_PER_MSEC, &wi_wake_gap_abs);
 	nanoseconds_to_absolutetime(50ULL * NSEC_PER_MSEC, &wi_run_gap_abs);
+	nanoseconds_to_absolutetime(PUSH_GAP_MS * NSEC_PER_MSEC, &push_gap_abs);
+	nanoseconds_to_absolutetime(PUSH_HOLD_MS * NSEC_PER_MSEC, &push_hold_abs);
+	PE_parse_boot_argn("touch_lat", &trace_levels, sizeof(trace_levels));
+	PE_parse_boot_argn("cpufreq_overrun", &overrun_levels, sizeof(overrun_levels));
+	PE_parse_boot_argn("cpufreq_late", &late_percent, sizeof(late_percent));
+	PE_parse_boot_argn("cpufreq_rush", &rush_percent, sizeof(rush_percent));
+	PE_parse_boot_argn("cpufreq_rush_mhz", &rush_mhz, sizeof(rush_mhz));
+	PE_parse_boot_argn("cpufreq_ddr_mhz", &ddr_mhz, sizeof(ddr_mhz));
+	perfctl_rush_init();
 	governing = mode == 1 || mode == 3;
 	if (governing) {
 		sched_perfcontrol_register_callbacks(&annibale_perfctl_cbs, 0);
 	}
 	if (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "cpufreq-governor");
 		thread_deallocate(thread);
 	}
+}
+
+static int
+cpufreq_boost_sysctl SYSCTL_HANDLER_ARGS
+{
+	int mhz = (int)boost_mhz, changed = 0;
+	int error = sysctl_io_number(req, mhz, sizeof(mhz), &mhz, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (mhz < 300 || mhz > 5000) {
+		return EINVAL;
+	}
+	boost_mhz = (uint32_t)mhz;
+	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+		perf_set_boost(d);
+	}
+	return 0;
 }

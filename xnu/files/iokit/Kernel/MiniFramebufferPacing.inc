@@ -12,8 +12,11 @@
  * Without it CoreAnimation takes the built-in panel for a fixed 60 Hz one whatever TimingElements say.
  * The three intervals are in 2^-32 s (32.32 fixed point), and only displayRefreshStepMachTime is in
  * mach_absolute_time ticks: given ticks, CoreAnimation on 16.5 took a 120 Hz panel for a 26844 Hz one
- * (oosexgang/hakios-xnu-kernel 0dedaec). Minimum and maximum are the same interval: the panel does not
- * vary its rate. The refreshes this driver paces itself by still come at fb_hz.
+ * (oosexgang/hakios-xnu-kernel 0dedaec). The refreshes this driver paces itself by still come at fb_hz.
+ *
+ * MobileGestalt's adaptive refresh (GdXjx1ixZYvN9Gg8iSf68A, "supports-apt" of the disp0 node) stays
+ * unanswered: CoreAnimation would then scroll at 80 Hz, which this panel can only show as one refresh and
+ * two in turn (docs/analysis/2026-12-22-display-clock-and-scroll-power.md, section 17).
  */
 static TUNABLE(uint32_t, gCARefreshHz, "fb_ca_hz", 0);
 
@@ -61,6 +64,120 @@ panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * 
 		return kernel_thread_start_priority(continuation, parameter, (integer_t) gThreadPriority, thread);
 	}
 	return kernel_thread_start(continuation, parameter, thread);
+}
+
+/*
+ * Until the GPU is done with a surface, SWAP_GPU_MS at most. The frame before may be taken by the panel
+ * meanwhile, and its surface be the one the window server waits for: that is looked for as well.
+ */
+bool
+IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface)
+{
+	uint64_t began = mach_absolute_time(), now = began, look, limit, ns;
+
+	nanoseconds_to_absolutetime(SWAP_GPU_MS * NSEC_PER_MSEC, &limit);
+	while (flip.pending && now - began < limit) {
+		look = flip_look_again();
+		absolutetime_to_nanoseconds(look > now ? look - now : 0, &ns);
+		if (MiniIOSurfaceDrawn(surface, ns / NSEC_PER_MSEC + 1)) {
+			return true;
+		}
+		if (MiniIOSurfaceGPUStopped()) {
+			return false;
+		}
+		flipWatchdog();
+		now = mach_absolute_time();
+	}
+	return MiniIOSurfaceDrawn(surface, SWAP_GPU_MS);
+}
+
+/* fb_direct: the panel reads the swap's surface where it lies, and no processor touches a pixel of it. */
+bool
+IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces)
+{
+	int32_t src[4], dst[4];
+
+	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || fOverlay.enabled || fDiff) {
+		fbd_leave();
+		return false;
+	}
+	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+	frameInfoHold(swapWord(swap, SWAP_ID));
+	if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swapWord(swap, SWAP_ID))) {
+		return false;
+	}
+	if (!fGraphics) {
+		fGraphics = true;
+		PE_initialize_console(NULL, kPEGraphicsMode);
+	}
+	islandMask(&fIsland, fPanelWidth, fPanelHeight);
+	fRowHashRows = 0;                       /* the splash buffers are behind: a frame drawn there is drawn whole */
+	fAllChangedSeq = ++fRowSeq;
+	return true;
+}
+
+/*
+ * SWAP is on the panel (SHOWN: it is what the panel has now, and every swap before it is past) or
+ * never will be. Whoever waits for one looks again.
+ */
+void
+IOMobileFramebuffer::swapEnded(uint32_t swap, bool shown)
+{
+	IOLockLock(fSwapLock);
+	for (unsigned i = 0; i < fInFlightCount; i++) {
+		if (fInFlight[i] == swap) {
+			unsigned first = shown ? 0 : i;
+
+			fInFlightCount -= i + 1 - first;
+			memmove(&fInFlight[first], &fInFlight[i + 1], (fInFlightCount - first) * sizeof(fInFlight[0]));
+			break;
+		}
+	}
+	if (shown) {
+		fOnGlass = swap;
+	}
+	IOLockWakeup(fSwapLock, &fInFlightCount, false);
+	IOLockUnlock(fSwapLock);
+}
+
+/*
+ * SwapWait. CoreAnimation has three surfaces for the display and asks here which of them it may draw
+ * into (23G90 QuartzCore 0x183f747d8, 0x183f5631c). SWAP and FLAGS say what to wait for:
+ *   SWAP_WAIT_SHOWN   SWAP is on the panel: the surface of the swap before it is free
+ *   neither bit       SWAP has been on the panel and gone again: its own surface is free
+ *   SWAP_WAIT_ALL     no swap is on its way any more (SWAP is 0)
+ * With SWAP_WAIT_POLL it answers at once, kIOReturnBusy while the answer is no; without, a swap that the
+ * panel never takes ends the wait after SWAP_HELD_MS. One nobody handed over is not waited for.
+ */
+IOReturn
+IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t flags)
+{
+	AbsoluteTime deadline;
+	IOReturn result = kIOReturnSuccess;
+
+	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+	IOLockLock(fSwapLock);
+	for (;;) {
+		bool busy = (flags & SWAP_WAIT_ALL) ? fInFlightCount != 0 : !(flags & SWAP_WAIT_SHOWN) && swap == fOnGlass;
+
+		for (unsigned i = 0; i < fInFlightCount && !busy; i++) {
+			busy = fInFlight[i] == swap;
+		}
+		if (!busy) {
+			break;
+		}
+		if (flags & SWAP_WAIT_POLL) {
+			result = kIOReturnBusy;
+			break;
+		}
+		if (IOLockSleepDeadline(fSwapLock, &fInFlightCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			result = kIOReturnTimeout;
+			break;
+		}
+	}
+	IOLockUnlock(fSwapLock);
+	return result;
 }
 
 /*
@@ -112,16 +229,30 @@ IOMobileFramebuffer::presenter(void)
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
 			if (!unsettled) {
-				if (!flip.pending) {
+				uint64_t mirror = flip.pending ? 0 : fbd_mirror_due();
+				uint64_t still = flip.pending ? 0 : still_due(lastFrame);
+				uint64_t due = mirror == 0 || (still != 0 && still < mirror) ? still : mirror;
+
+				if (due != 0) {
+					if (IOLockSleepDeadline(fSwapLock, fSwap, due, THREAD_UNINT) == THREAD_TIMED_OUT &&
+					    fSwapsWaiting == 0) {
+						IOLockUnlock(fSwapLock);
+						IOLockLock(fLock);
+						if (due == still) {
+							still_step();
+						} else {
+							fbd_mirror(&fSwapsWaiting);
+						}
+						IOLockUnlock(fLock);
+						IOLockLock(fSwapLock);
+					}
+				} else if (!flip.pending) {
 					IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
 				} else {
 					/* A flip out and nothing queued: the latch would otherwise go unlooked at
 					 * until a swap came -- which is what everything else may be waiting for.
 					 * (This thread alone writes flip.pending, so no lock for the condition.) */
-					AbsoluteTime watch;
-
-					clock_interval_to_deadline(FLIP_WATCH_MS, kMillisecondScale, &watch);
-					if (IOLockSleepDeadline(fSwapLock, fSwap, watch, THREAD_UNINT) == THREAD_TIMED_OUT &&
+					if (IOLockSleepDeadline(fSwapLock, fSwap, flip_look_again(), THREAD_UNINT) == THREAD_TIMED_OUT &&
 					    fSwapsWaiting == 0) {
 						IOLockUnlock(fSwapLock);
 						flipWatchdog();
@@ -158,6 +289,7 @@ IOMobileFramebuffer::presenter(void)
 				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
 			}
 			fDrewNearest = false;
+			still_frame(lastFrame);
 			show(swap, surfaces);
 			lastFrame = mach_absolute_time();
 		}

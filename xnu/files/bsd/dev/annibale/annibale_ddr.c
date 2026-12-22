@@ -1,0 +1,129 @@
+/*
+ * The Apps processors' share in the clock of the SM8750's memory (annibale). DDR and the system cache
+ * (LLCC) run at the highest rate any requester asks RPMh for: the GPU's GMU asks for its own work, the
+ * modem for its, the UFS host for its. The processors ask through the kernel -- on the phone's Android
+ * qcom,memlat and qcom,bwmon4 in front of qcom,dcvs -- and nobody did that here, so whenever the others
+ * let go, the processors were left with the slowest memory.
+ *
+ * Rates are the phone's own device tree's: ddr-freq-table, and qcom,llcc-ddr-vote's secondary map for
+ * the LLCC rate that goes with each. A DDR request is MASTER_LLCC -> SLAVE_EBI1 (BCM MC0, 4 bytes a
+ * clock), an LLCC request MASTER_APPSS_PROC -> SLAVE_LLCC (BCM SH0, 16 bytes a clock).
+ *
+ * What the memory did run at: the AOP keeps, per clock plan, how often it was entered and for how long
+ * in its message RAM (Linux drivers/soc/qcom/qcom_stats.c, "ddr_stats"); the durations are written out
+ * when it is told to ({class: ddr, action: freqsync}).
+ */
+#include <kern/locks.h>
+#include <libkern/libkern.h>
+#include <sys/annibale_ddr.h>
+#include <sys/annibale_rpmh.h>
+#include <sys/param.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool annibale_aoss_send_msg(const char *msg);
+
+SYSCTL_DECL(_kern_annibale);
+
+#define DDR_BUS_BYTES           4u
+#define LLCC_BUS_BYTES          16u
+
+static const struct {
+	uint32_t ddr_khz, llcc_khz;
+} ddr_rates[] = {
+	{ 547000, 350000 }, { 1353000, 350000 }, { 1555000, 533000 }, { 1708000, 533000 }, { 2092000, 600000 },
+	{ 2736000, 600000 }, { 3187000, 806000 }, { 3686000, 933000 }, { 4224000, 1066000 }, { 4761000, 1211000 },
+};
+#define DDR_RATES               (sizeof(ddr_rates) / sizeof(ddr_rates[0]))
+
+static LCK_GRP_DECLARE(ddr_lck_grp, "annibale-ddr");
+static LCK_MTX_DECLARE(ddr_lock, &ddr_lck_grp);
+static uint32_t ddr_asked_mhz;          /* the rate RPMh has of us; 0: none */
+static uint32_t ddr_requests, ddr_refused;
+
+/* The processors want DDR at MHZ or faster from now on (0: no wish). Sleeps for the RPMh's answer. */
+bool
+annibale_ddr_request(uint32_t mhz)
+{
+	uint32_t ddr = 0, llcc = 0;
+	bool ok = true;
+
+	for (unsigned i = 0; mhz != 0 && i < DDR_RATES; i++) {
+		ddr = ddr_rates[i].ddr_khz;
+		llcc = ddr_rates[i].llcc_khz;
+		if (ddr >= mhz * 1000u) {
+			break;
+		}
+	}
+	lck_mtx_lock(&ddr_lock);
+	if (ddr / 1000u != ddr_asked_mhz) {
+		uint32_t mc0 = annibale_rpmh_bcm_kbps("MC0", (uint64_t) ddr * DDR_BUS_BYTES, DDR_BUS_BYTES);
+		uint32_t sh0 = annibale_rpmh_bcm_kbps("SH0", (uint64_t) llcc * LLCC_BUS_BYTES, LLCC_BUS_BYTES);
+
+		ok = annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "SH0", 0, sh0, true) &&
+		    annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "MC0", 0, mc0, true);
+		if (ok) {
+			ddr_asked_mhz = ddr / 1000u;
+			ddr_requests++;
+		} else {
+			ddr_refused++;
+		}
+	}
+	lck_mtx_unlock(&ddr_lock);
+	return ok;
+}
+
+/* The AOP's statistics: qcom,rpmh-stats-v4 at 0xc3f0000; "ddr stats" start at the magic word. */
+#define RPMH_STATS_PHYS         0x0c3f0000UL
+#define RPMH_STATS_SIZE         0x400u
+#define DDR_STATS_MAGIC         0xa1157a75u
+#define DDR_STATS_MODES         20u
+#define DDR_STATS_ENTRY_WORDS   4u              /* name, count, duration (two words) */
+
+static vm_offset_t rpmh_stats;
+
+static uint32_t
+stats_word(uint32_t offset)
+{
+	return *(volatile uint32_t *) (rpmh_stats + offset);
+}
+
+static int
+ddr_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[1024];
+	size_t length;
+	uint32_t at, modes;
+	bool synced = annibale_aoss_send_msg("{class: ddr, action: freqsync}");
+
+	lck_mtx_lock(&ddr_lock);
+	if (rpmh_stats == 0) {
+		rpmh_stats = ml_io_map(RPMH_STATS_PHYS, RPMH_STATS_SIZE);
+	}
+	for (at = 0; rpmh_stats != 0 && at + 8u <= RPMH_STATS_SIZE && stats_word(at) != DDR_STATS_MAGIC; at += 4u) {
+	}
+	if (rpmh_stats == 0 || at + 8u > RPMH_STATS_SIZE) {
+		lck_mtx_unlock(&ddr_lock);
+		return ENOENT;
+	}
+	modes = MIN(MIN(stats_word(at + 4u), DDR_STATS_MODES), (RPMH_STATS_SIZE - at - 8u) / (4u * DDR_STATS_ENTRY_WORDS));
+	length = (size_t) scnprintf(text, sizeof(text), "asked=%u requests=%u refused=%u synced=%u", ddr_asked_mhz,
+	    ddr_requests, ddr_refused, synced);
+	for (unsigned i = 0; i < modes; i++) {
+		uint32_t entry = at + 8u + i * 4u * DDR_STATS_ENTRY_WORDS;
+		uint32_t name = stats_word(entry), count = stats_word(entry + 4u);
+		uint64_t ticks = stats_word(entry + 8u) | (uint64_t) stats_word(entry + 12u) << 32;
+		bool rate = ((name >> 8) & 0xffu) == 1u;
+
+		if (count != 0) {
+			length += (size_t) scnprintf(text + length, sizeof(text) - length, rate ? " %uMHz=%u/%llums" : " lpm%x=%u/%llums",
+			    rate ? name >> 16 : name & 0xffu, count, ticks / 19200u);
+		}
+	}
+	lck_mtx_unlock(&ddr_lock);
+	return SYSCTL_OUT(req, text, length + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, ddr_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    ddr_stats_sysctl, "A", "Times entered and time spent at each memory clock since boot, from the AOP");

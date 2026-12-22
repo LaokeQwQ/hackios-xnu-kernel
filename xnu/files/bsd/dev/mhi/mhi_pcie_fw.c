@@ -38,6 +38,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/annibale_qrtr.h>
+#include <sys/sysctl.h>
 #include <vm/vm_kern.h>
 #include <vm/memory_types.h>
 #include "mhi_boot.h"
@@ -88,6 +89,7 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define PCIE_SOC_GLOBAL_RESET     0x3008
 
 static vm_offset_t bar, conf, smmu;
+static vm_offset_t root_port;                   /* the root port's config space (DBI) */
 static uint32_t window = UINT32_MAX;
 
 static void
@@ -219,6 +221,20 @@ mhi_pcie_get_sink_pa(void)
 		(void)dma_alloc(4096, &mhi_pcie_sink_pa);
 	}
 	return mhi_pcie_sink_pa;
+}
+
+/*
+ * Where the card's MSIs are to go from its next power-up on (card_link_setup()): the GIC's ITS for the
+ * driver's wifi_lpi (annibale_lx.c), or 0 for the sink again. Root complex 0 latches only writes to the
+ * sink; one to another address goes on through the apps SMMU as stream 0x1401, which the ITS takes for
+ * the device number.
+ */
+static uint64_t msi_target;
+
+void
+mhi_pcie_msi_target(uint64_t address)
+{
+	msi_target = address;
 }
 
 /* ---- streams: the controller's table, then the SMMU ---------------------------------------------------------- */
@@ -360,11 +376,12 @@ card_power_up(void)
 	annibale_bt_start(true);
 }
 
-/* ASPM off while it loads; MSI on, its writes landing in SINK (UniXNU endpointLinkSetup) */
+/* ASPM off while it loads; MSI on, its writes landing in SINK (UniXNU endpointLinkSetup) or where the driver asked */
 static void
 card_link_setup(uint64_t sink)
 {
 	uint8_t cap = (uint8_t)(rd(conf + 0x34) & 0xfc);
+	uint64_t target = msi_target != 0 ? msi_target : sink;
 
 	for (unsigned guard = 0; cap >= 0x40 && guard < 48; guard++) {
 		uint32_t w = rd(conf + cap);
@@ -375,16 +392,16 @@ card_link_setup(uint64_t sink)
 		} else if (id == 0x05) {
 			bool is64 = (w >> 16) & 0x80;
 
-			wr(conf + cap + 4, (uint32_t)sink);
+			wr(conf + cap + 4, (uint32_t)target);
 			if (is64) {
-				wr(conf + cap + 8, (uint32_t)(sink >> 32));
+				wr(conf + cap + 8, (uint32_t)(target >> 32));
 				wr(conf + cap + 0xc, 0);
 			} else {
 				wr(conf + cap + 8, 0);
 			}
 			uint32_t mctrl = (((w >> 16) & ~0x70u) | ((((w >> 17) & 7u) << 4)) | 1u);
 			wr(conf + cap, (w & 0xffff) | (mctrl << 16));
-			printf("pcie: step 7: MSI at %#x: control %#x, address %#llx\n", cap, rd(conf + cap) >> 16, (unsigned long long)sink);
+			printf("pcie: step 7: MSI at %#x: control %#x, address %#llx\n", cap, rd(conf + cap) >> 16, (unsigned long long)target);
 		}
 		if (next == cap) {
 			break;
@@ -663,6 +680,7 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	MhiIo io = { mhi_read, mhi_write, NULL, BAR_MAP };
 
 	conf = card->conf;
+	root_port = card->dm_core;
 	bar = bar != 0 ? bar : card->bar0 != 0 ? ml_io_map(card->bar0, BAR_MAP) : 0;
 	window = UINT32_MAX;                            /* (the driver moves it too, pcie=10) */
 	if (bar == 0) {
@@ -804,6 +822,8 @@ doorbell(uint32_t reg, uint64_t value)
 	wr(bar + reg, (uint32_t)value);
 }
 
+#include "mhi_pcie_sleep.inc"
+
 /* one element at the ring's write pointer; the pointer moves on, in the context too */
 static void
 ring_put(struct ring *r, uint8_t *context_wp, uint64_t pointer, uint32_t dword0, uint32_t dword1)
@@ -845,6 +865,7 @@ ipcr_send(const void *data, uint32_t length)
 	memcpy(ul_buffer[slot], data, length);
 	ring_put(&ul, ctx_va + IPCR_UL * CTX + 36, ul_buffer_pa[slot], length, PKT_TRANSFER << 16 | TRE_IEOT);
 	ul_pending++;
+	card_vote();                            /* (until it is reported sent: event()) */
 	doorbell(MHI_CHDB(IPCR_UL), ul.wp);
 	lck_mtx_unlock(&ul_lock);
 	thread_wakeup((event_t)&dl);
@@ -873,8 +894,13 @@ event(unsigned r, const uint8_t *el)
 		doorbell(MHI_CHDB(IPCR_DL), dl.wp);
 	} else if (type == EV_TRANSFER && (d1 >> 24) == IPCR_UL) {
 		lck_mtx_lock(&ul_lock);
-		ul_pending -= ul_pending != 0;
+		if (ul_pending != 0) {
+			ul_pending--;
+			card_unvote();
+		}
 		lck_mtx_unlock(&ul_lock);
+	} else if (type == EV_STATE_CHANGE && (code == MHI_M0 || code == MHI_M1)) {
+		card_state(code);
 	} else {
 		printf("pcie: step 8: at %llu ms, event ring %u: type %#x code %u pointer %#llx (%#x %#x)\n", uptime_ms(), r, type,
 		    code, pointer, d0, d1);
@@ -882,6 +908,7 @@ event(unsigned r, const uint8_t *el)
 	if (type == EV_STATE_CHANGE && code == MHI_SYS_ERR) {
 		uint32_t bhi = rd(bar + 0x28);
 
+		card_vote();                    /* (for good) */
 		/* the firmware's own account of its fault, as step 5 reads the BHI block (Linux drivers/bus/mhi: BHI_ERRCODE..) */
 		printf("pcie: step 8: SYS_ERR: MHI status %#x, execution environment %u; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x "
 		    "ERRDBG3 %#x\n", rd(bar + 0x48), rd(bar + bhi + 0x28), rd(bar + bhi + 0x30), rd(bar + bhi + 0x34),
@@ -951,27 +978,29 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 }
 
 /*
- * The host's vote that keeps the card awake (Linux drivers/bus/mhi: the doorbell of channel 127, MHI_DEV_WAKE_DB):
- * ath12k holds it around every access to the card's registers past the first 4 KiB, and here it is held from mission
- * mode on, for the driver (pcie=10), which touches those registers without asking.
+ * The link's thread. The event rings have no interrupt: they are looked at every 2 ms while datagrams move, every
+ * 10 ms for IPCR_LIVELY looks after the last one or after one of ours (whose answer comes in milliseconds), and every
+ * IPCR_QUIET_MS when nothing is going on: what the card then says unasked can wait that long.
  */
-void
-mhi_pcie_wake(void)
-{
-	doorbell(MHI_CHDB(127), 1);
-	printf("pcie: the card is asked to stay awake (the wake doorbell)\n");
-}
+#define IPCR_LIVELY             200
+#define IPCR_QUIET_MS           100
 
-/* the link's thread: event-driven via assert_wait on both event rings */
 static void
 ipcr_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	unsigned quiet = 0;
+
 	for (;;) {
 		unsigned moved = events(0) + events(1);
+		uint32_t to_ms;
+
 		annibale_qrtr_fresh();
-		uint32_t to_ms = (moved != 0) ? 2 : 10;
+		quiet = moved != 0 ? 0 : quiet + 1;
+		to_ms = moved != 0 ? 2 : quiet < IPCR_LIVELY ? 10 : IPCR_QUIET_MS;
 		assert_wait_timeout((event_t)&dl, THREAD_UNINT, to_ms, NSEC_PER_MSEC);
-		thread_block(THREAD_CONTINUE_NULL);
+		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
+			quiet = 0;
+		}
 	}
 }
 
@@ -1015,6 +1044,7 @@ mhi_pcie_ipcr(void)
 	if (kernel_thread_start(ipcr_thread, NULL, &thread) != KERN_SUCCESS) {
 		return false;
 	}
+	thread_set_thread_name(thread, "wifi-ipcr");
 	thread_deallocate(thread);
 	return true;
 }

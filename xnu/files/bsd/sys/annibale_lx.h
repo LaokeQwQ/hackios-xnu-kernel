@@ -58,6 +58,12 @@ unsigned lx_os_option(const char *name);
 int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
 int	 lx_os_rproc_boot(void);
+/*
+ * The card sleeps between its work once lx_os_radio_may_sleep(1) has allowed it. Its registers from 0xfe0 on are then
+ * to be reached between lx_os_radio_awake(1), which returns when it is awake, and lx_os_radio_awake(0).
+ */
+void	 lx_os_radio_may_sleep(int yes);
+void	 lx_os_radio_awake(int awake);
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
 int	 lx_os_radio_address(unsigned char *address);
 /*
@@ -82,18 +88,23 @@ unsigned lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity);
 void	 lx_os_awdl_input(const unsigned char *frame, unsigned long length);
 
 /*
- * ---- the radio's interrupts (wifi_irq=1). The radio raises one by writing a number to an address
- * (an "MSI": the GIC's register that raises the SPI of that number); vector v of its 32 is data + v.
- * The driver's work for one is done in thread context, on the kernel's thread for them: the
- * function given for a vector is called there after it has fired, with the vector masked until
- * lx_os_irq_enable(). Nothing of the driver runs in an interrupt.
+ * ---- the radio's interrupts (wifi_lpi). The radio raises one by writing a number to an address (an "MSI");
+ * vector v of its 32 writes data + v. lx_os_irq_open() has the GIC turn each vector in VECTORS (a bit each)
+ * into an interrupt of its own and says where the radio is to write and what; 0, or an errno, after which
+ * nothing has changed. With no vector asked for it only brings the GIC's part up. A vector that fires is
+ * noted for lx_os_irq_take() and, when SLEEPER is not NULL, ends the driver's sleep on that address.
+ * Nothing of the driver runs in an interrupt.
  */
-int	 lx_os_irq_msi(unsigned long long *address, unsigned *data);	/* where and what: 1, or 0 (no interrupts) */
-int	 lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument);	/* masked to begin with; 0 or an errno */
-void	 lx_os_irq_enable(unsigned vector);
-void	 lx_os_irq_disable(unsigned vector);			/* returns when its function is not running */
-void	 lx_os_irq_detach_all(void);				/* returns when no function is running */
-unsigned long long lx_os_irq_count(unsigned vector);		/* how many have arrived */
+int	 lx_os_irq_open(unsigned vectors, const void *sleeper, unsigned long long *address, unsigned *data);
+void	 lx_os_irq_close(void);					/* returns when no vector is being noted */
+unsigned lx_os_irq_take(void);					/* the vectors that fired since the last call */
+/*
+ * lx_os_sleep() on the SLEEPER of lx_os_irq_open(), with the lock held likewise: 0 and 1 as there, 2 when a
+ * vector has fired that lx_os_irq_take() has not returned yet (at once, if it fired before the call).
+ */
+int	 lx_os_irq_sleep(unsigned long long nanoseconds);
+/* without wifi_lpi (wifi_msi_probe=1): an address nobody reads, for vectors that are only to be latched; 1 */
+int	 lx_os_irq_msi(unsigned long long *address, unsigned *data);
 
 /* ---- the station: scanning and joining, for whoever asks the kernel (annibale_sta.h) ---- */
 void	 lx_os_station(const struct annibale_sta_ops *ops);	/* here it is, to be asked; NULL: no longer (returns when no call is under way) */

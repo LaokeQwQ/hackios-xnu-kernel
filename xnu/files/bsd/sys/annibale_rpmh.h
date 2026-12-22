@@ -50,7 +50,9 @@ bool annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_
 #define ANNIBALE_RPMH_CLIENT_LEGACY     0u
 #define ANNIBALE_RPMH_CLIENT_MODEM      1u
 #define ANNIBALE_RPMH_CLIENT_UFS        2u
-#define ANNIBALE_RPMH_CLIENTS           3u
+#define ANNIBALE_RPMH_CLIENT_APPS       3u      /* the processors' own memory traffic: annibale_ddr.c */
+#define ANNIBALE_RPMH_CLIENT_GPU        4u      /* the GMU's clock: adreno8_clock.c */
+#define ANNIBALE_RPMH_CLIENTS           5u
 bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level);
 bool annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive);
 /* icc-rpmh bcm_aggregate() for one node of BCM `name`: kbps * width / divisor * 1000 / unit, with the BCM's width and

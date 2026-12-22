@@ -36,6 +36,8 @@
 #include <kern/task.h>
 #include <sys/bsdtask_info.h>
 #include <kern/kalloc.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -52,6 +54,7 @@ SYSCTL_DECL(_kern_annibale);
 #define ANNIBALE_EXEC_IMAGE_PROBES 64
 
 void annibale_thread_dump(task_t task, int pid, uint64_t exec_base, const char *exec_image);
+void annibale_thread_dump_main(task_t task, int pid);
 extern void annibale_tl(const char *format, ...) __printflike(1, 2);
 int annibale_task_region_image(task_t task, uint64_t addr, char *name, uint32_t namelen,
     uint64_t *start, uint64_t *end);
@@ -59,10 +62,11 @@ uint64_t annibale_task_exec_image(task_t task, char *name, uint32_t namelen);
 uint64_t loader_live_command(char *text, size_t size);         /* osfmk/arm64/loader_return.c */
 uint64_t loader_live_inbox(const char **data, uint64_t *len);  /* the same */
 int psci_smp_report(char *buf, size_t size);                  /* osfmk/arm64/psci_smp.c */
+int psci_smp_idle_enabled(void);
+int psci_smp_set_idle(int on);
 int psci_smp_prof_report(char *buf, size_t size);             /* the same */
 void gic_v3_prof_control(bool on, int only_pid);              /* osfmk/arm64/gic_v3_irq.c */
 int gic_v3_lpi_report(char *text, size_t size);               /* the same */
-kern_return_t gic_v3_its_queue_test(void);                    /* the same */
 
 /*
  * fill_procregioninfo* hands the vnode over as a bare address because it cannot hold a reference
@@ -197,6 +201,84 @@ annibale_thread_dump_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg
 	}
 	return annibale_thread_dump_pid(pid);
 }
+
+/*
+ * kern.annibale.touch_stacks=PID: from every touch-down on, the main thread's stack of PID each
+ * TOUCH_STACKS_MS, TOUCH_STACKS times, after a "tl: ts" line with the time. For what an application
+ * does between the finger landing and its first frame; 0, the default, stops it.
+ */
+#define TOUCH_STACKS_MS         3
+#define TOUCH_STACKS            30
+
+static int touch_stacks_pid;
+static uint32_t touch_stacks_began;     /* touch-downs since the thread began */
+
+static void
+touch_stacks_thread(__unused void *argument, __unused wait_result_t result)
+{
+	uint32_t taken = os_atomic_load(&touch_stacks_began, relaxed);
+
+	for (;;) {
+		assert_wait((event_t)&touch_stacks_began, THREAD_UNINT);
+		if (os_atomic_load(&touch_stacks_began, relaxed) != taken) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		}
+		thread_block(THREAD_CONTINUE_NULL);
+		taken = os_atomic_load(&touch_stacks_began, relaxed);
+		for (unsigned i = 0; i < TOUCH_STACKS; i++) {
+			int pid = os_atomic_load(&touch_stacks_pid, relaxed);
+			proc_t p = pid > 0 ? proc_find(pid) : PROC_NULL;
+			uint64_t ns;
+
+			if (p == PROC_NULL) {
+				break;
+			}
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			annibale_tl("tl: ts %d %u at %llu\n", pid, i, (unsigned long long)ns / 1000);
+			annibale_thread_dump_main(proc_task(p), pid);
+			proc_rele(p);
+			delay_for_interval(TOUCH_STACKS_MS, NSEC_PER_MSEC);
+		}
+	}
+}
+
+/* annibale_input.c's touch_post(), at a touch-down. */
+void
+annibale_touch_stacks(void)
+{
+	if (os_atomic_load(&touch_stacks_pid, relaxed) > 0) {
+		os_atomic_inc(&touch_stacks_began, relaxed);
+		thread_wakeup((event_t)&touch_stacks_began);
+	}
+}
+
+static int
+touch_stacks_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	static bool started;
+	int pid = touch_stacks_pid, changed = 0;
+	int error = sysctl_io_number(req, pid, sizeof(pid), &pid, &changed);
+	thread_t thread;
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (pid < 0) {
+		return EINVAL;
+	}
+	if (pid > 0 && !started) {
+		if (kernel_thread_start(touch_stacks_thread, NULL, &thread) != KERN_SUCCESS) {
+			return EAGAIN;
+		}
+		thread_deallocate(thread);
+		started = true;
+	}
+	os_atomic_store(&touch_stacks_pid, pid, relaxed);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, touch_stacks, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, touch_stacks_sysctl, "I", "The process whose main thread is sampled after every touch-down, 0 for none");
 
 /*
  * With boot-arg touch_lat=1, on every tick of the processor governor (annibale_cpufreq.c, 50 ms), the
@@ -554,6 +636,23 @@ annibale_cpus_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 SYSCTL_PROC(_kern_annibale, OID_AUTO, cpus, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_cpus_sysctl, "A", "per processor: signal word, interrupt, IPI, timer and WFE counts");
 
+/* kern.annibale.cpu_c4: 1 while idle processors are switched off (C4), 0 while they only wait (WFI). */
+static int
+annibale_cpu_c4_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int on = psci_smp_idle_enabled(), changed = 0;
+	int error = sysctl_io_number(req, on, sizeof(on), &on, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	return psci_smp_set_idle(on) == KERN_SUCCESS ? 0 : ENOTSUP;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, cpu_c4, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, annibale_cpu_c4_sysctl, "I", "idle processors are switched off (C4)");
+
 static int
 annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
@@ -566,33 +665,6 @@ annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_lpi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_gic_lpi_sysctl, "A", "GIC distributor and redistributor LPI capabilities");
-
-static int
-annibale_gic_its_sync_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
-    struct sysctl_req *req)
-{
-	int value;
-	if (req->newptr == USER_ADDR_NULL) {
-		return EACCES;
-	}
-	int error = SYSCTL_IN(req, &value, sizeof(value));
-	if (error != 0 || value != 1) {
-		return error != 0 ? error : EINVAL;
-	}
-	switch (gic_v3_its_queue_test()) {
-	case KERN_SUCCESS:
-		return 0;
-	case KERN_NOT_SUPPORTED:
-		return ENOTSUP;
-	case KERN_RESOURCE_SHORTAGE:
-		return EBUSY;
-	default:
-		return EIO;
-	}
-}
-
-SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_its_sync, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
-    NULL, 0, annibale_gic_its_sync_sysctl, "I", "Run a one-shot virtual ITS command queue test");
 
 /*
  * kern.annibale.prof_on: 1 clears the interrupt-sampled profile and starts it, 0 stops it; a pid
@@ -711,3 +783,89 @@ annibale_halt_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, halt, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, annibale_halt_sysctl, "I", "1: blank the panel, save /private/var and return to the loader");
+
+/* kern.annibale.thread_wakes: the threads switched to most often over the next two seconds, "times a second, by a timer, pid, process, thread". */
+#define WAKES_ROOM      3072u
+#define WAKES_SHOWN     48u
+#define WAKES_TEXT      6144u
+
+struct thread_count {
+	uint64_t tid;
+	uint32_t switches, timer_wakes;
+	int      pid;
+	char     name[36];
+};
+struct thread_counts {
+	unsigned count;
+	struct thread_count of[WAKES_ROOM];
+};
+extern void annibale_thread_counts(void (*each)(void *context, uint64_t tid, int pid, uint32_t switches,
+    uint32_t timer_wakes, const char *name), void *context);
+
+static void
+thread_count_note(void *context, uint64_t tid, int pid, uint32_t switches, uint32_t timer_wakes, const char *name)
+{
+	struct thread_counts *all = context;
+
+	if (all->count < WAKES_ROOM) {
+		struct thread_count *one = &all->of[all->count++];
+
+		*one = (struct thread_count){ .tid = tid, .switches = switches, .timer_wakes = timer_wakes, .pid = pid };
+		strlcpy(one->name, name, sizeof(one->name));
+	}
+}
+
+static int
+thread_wakes_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct thread_counts *was, *is;
+	size_t used = 0;
+	unsigned total = 0;
+	char *text;
+	int error;
+
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, WAKES_TEXT);
+	}
+	was = kalloc_data(sizeof(*was), Z_WAITOK | Z_ZERO);
+	is = kalloc_data(sizeof(*is), Z_WAITOK | Z_ZERO);
+	text = kalloc_data(WAKES_TEXT, Z_WAITOK | Z_ZERO);
+	annibale_thread_counts(thread_count_note, was);
+	delay_for_interval(2000, NSEC_PER_MSEC);
+	annibale_thread_counts(thread_count_note, is);
+	for (unsigned i = 0, j; i < is->count; i++) {
+		for (j = 0; j < was->count && was->of[j].tid != is->of[i].tid; j++) {
+		}
+		if (j < was->count) {
+			is->of[i].switches -= was->of[j].switches;
+			is->of[i].timer_wakes -= was->of[j].timer_wakes;
+		}
+		total += is->of[i].switches;
+	}
+	used += scnprintf(text, WAKES_TEXT, "%u threads, %u switches a second", is->count, total / 2);
+	for (unsigned n = 0; n < WAKES_SHOWN; n++) {
+		struct thread_count *most = &is->of[0];
+		char process[20] = "";
+
+		for (unsigned i = 1; i < is->count; i++) {
+			if (is->of[i].switches > most->switches) {
+				most = &is->of[i];
+			}
+		}
+		if (most->switches < 4) {
+			break;
+		}
+		proc_name(most->pid, process, sizeof(process));
+		used += scnprintf(text + used, WAKES_TEXT - used, "\n%u %u %d %s %llu %s", most->switches / 2, most->timer_wakes / 2,
+		    most->pid, process, most->tid, most->name);
+		most->switches = 0;
+	}
+	error = SYSCTL_OUT(req, text, used + 1);
+	kfree_data(was, sizeof(*was));
+	kfree_data(is, sizeof(*is));
+	kfree_data(text, WAKES_TEXT);
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, thread_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, thread_wakes_sysctl, "A", "Threads switched to most often over two seconds");

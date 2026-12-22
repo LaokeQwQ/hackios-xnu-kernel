@@ -30,6 +30,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 		fClosed = true;
 		IOLockUnlock(fLock);
 	}
+	fOwner->frameInfoClient(this, false);
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
@@ -238,20 +239,39 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			IOLog("MiniIOMobileFramebuffer: unsupported swap request of %u bytes\n", args->structureInputSize);
 			return kIOReturnBadArgument;
 		}
+		/* (the 23G90 request begins with its timestamps, the requested presentation first) */
+		uint64_t requested = 0;
+		if (swap != (const uint8_t *) args->structureInput) {
+			memcpy(&requested, args->structureInput, sizeof(requested));
+		}
+		fOwner->frameInfoRequested(swapWord(swap, SWAP_ID), requested);
 		fOwner->present(swap);
 		return kIOReturnSuccess;
 	}
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait: {                       /* in: which swap, what to wait for, how long */
+		IOReturn waited = args->scalarInputCount >= 2 ? fOwner->swapWait((uint32_t) in[0], (uint32_t) in[1]) :
+		    kIOReturnSuccess;
+
 		if (gTouchLat) {
-			annibale_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
-			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+			annibale_tl("tl: w %llu %#llx %s at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+			    args->scalarInputCount > 1 ? in[1] : 0, waited == kIOReturnSuccess ? "yes" : "no",
+			    micros(mach_absolute_time()));
 		}
-		return kIOReturnSuccess;
+		return waited;
+	}
+
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodChangeFrameInfo:                  /* in: notification type 3, the fields wanted from now on */
+		if (args->scalarInputCount >= 2 && in[0] == kFBNotifyFrameInfo) {
+			IOLockLock(fLock);
+			fFrameInfoMask = (uint32_t) in[1] & ((1u << kFBFrameInfoTags) - 1);
+			IOLockUnlock(fLock);
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodRequestPowerChange:
@@ -294,18 +314,31 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			armVSync();
 		}
 		IOLockUnlock(fLock);
+		if (in[2] == kFBNotifyFrameInfo) {
+			return fOwner->frameInfoClient(this, in[0] != 0);
+		}
 		return kIOReturnSuccess;
 
-	case kFBMethodSupportedFrameInfo:               /* in: type; out: count and selected index (no modes) */
+	case kFBMethodSupportedFrameInfo: {             /* in: index; out: how many fields, the index; its name */
+		uint32_t fields = fOwner->fFrameInfoOffered ? kFBFrameInfoTags : 0;
+		uint32_t index = args->scalarInputCount >= 1 && in[0] < fields ? (uint32_t) in[0] : 0;
+
 		if (args->scalarOutputCount >= 1) {
 			/* iOS 26 reads both scalars; keep shorter caller buffers within their capacity. */
 			args->scalarOutputCount = args->scalarOutputCount >= 2 ? 2 : 1;
-			bzero(out, args->scalarOutputCount * sizeof(out[0]));
+			out[0] = fields;
+			if (args->scalarOutputCount >= 2) {
+				out[1] = index;
+			}
 		}
 		if (args->structureOutput != NULL) {
 			bzero(args->structureOutput, args->structureOutputSize);
+			if (index < fields && args->structureOutputSize != 0) {
+				strlcpy((char *) args->structureOutput, gFrameInfoNames[index], args->structureOutputSize);
+			}
 		}
 		return kIOReturnSuccess;
+	}
 
 	case kFBMethodGetBlock:                         /* in: which block; out: its bytes */
 		if (args->structureOutput == NULL) {

@@ -222,7 +222,7 @@ static bool annibale_modem_return_quiesce(void) { return true; }
 static void MiniIOMobileFramebufferPowerOff(void) { display_calls++; }
 static bool MiniIOMobileFramebufferQuiesce(void) { display_calls++; return !named("display_unquiesced"); }
 #define GENERIC_GIC_V3_IRQ 1
-static bool gic_v3_its_queue_close(void) { return !named("its_unquiesced"); }
+static bool gic_v3_its_return_quiesce(void) { return !named("its_unquiesced"); }
 static void hv_wdt_pet_NOW(void) { }
 static void loader_jump(uint64_t reason, uint64_t code)
 {

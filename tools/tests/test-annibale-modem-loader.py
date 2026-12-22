@@ -119,7 +119,10 @@ ipa_loader_slice = re.sub(
 )
 ipa_loader_slice = ipa_loader_slice.replace('__builtin_arm_dsb(0xf);', 'host_dsb_count++;')
 ipa_defines = re.findall(r"^#define IPA_(?:GSI_MEM_(?:PHYS|SIZE)|PAS_ID)\b.*", ipa_src, re.M)
-ipa_loader_slice = "\n".join([*ipa_defines, "static int PE_parse_boot_argn(const char *, void *, unsigned);", ipa_loader_slice])
+# A queue of the secure world is never woken here (test-annibale-modem-ssr.py has the ones that are).
+waitq_mock = ("static bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function)\n"
+              "{ (void)answer; (void)queue; (void)function; return false; }")
+ipa_loader_slice = "\n".join([*ipa_defines, waitq_mock, "static int PE_parse_boot_argn(const char *, void *, unsigned);", ipa_loader_slice])
 
 sanitize_match = re.search(
     r"static void\nmodem_sanitize_crash_str\(.*?\n\}",
@@ -508,13 +511,8 @@ static int PE_parse_boot_argn(const char *k, void *out, unsigned sz) {{
         memcpy(out, &z, 4);
         return 1;
     }}
-    if (lowdma_enabled && strcmp(k, "lowdma") == 0 && sz == 8) {{
-        uint64_t v = 0xc772c000ULL;
-        memcpy(out, &v, 8);
-        return 1;
-    }}
-    if (lowdma_enabled && strcmp(k, "lowdma_mb") == 0 && sz == 8) {{
-        uint64_t v = 128ULL;
+    if (lowdma_enabled && sz == 8 && (strcmp(k, "lowdma") == 0 || strcmp(k, "lowdma_mb") == 0)) {{
+        uint64_t v = strcmp(k, "lowdma") == 0 ? 0xc772c000ULL : 128ULL;
         memcpy(out, &v, 8);
         return 1;
     }}
@@ -531,6 +529,7 @@ static kern_return_t kernel_thread_start(void (*fn)(void *, int), void *a, threa
     (void)fn;(void)a;(void)th; worker_started = true; return 0;
 }}
 static void thread_deallocate(thread_t t) {{ (void)t; }}
+static void thread_set_thread_name(thread_t t, const char *n) {{ (void)t; (void)n; }}
 
 /* ---- 5. SMEM GLINK handshake, desc offsets, intents & reassembly harness ---- */
 #define SM8750_SMEM_SIZE                0x00040000ULL

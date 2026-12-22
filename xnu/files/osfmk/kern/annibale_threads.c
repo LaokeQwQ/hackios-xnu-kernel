@@ -128,3 +128,56 @@ annibale_thread_dump(task_t task, int pid, uint64_t exec_base, const char *exec_
 
 	annibale_tl("tl: td pid %d printed %u\n", pid, printed);
 }
+
+/* The backtrace of the task's first thread only, the one that runs an application's main run loop. */
+void
+annibale_thread_dump_main(task_t task, int pid)
+{
+	thread_t thread;
+	vm_map_t map;
+
+	task_lock(task);
+	thread = queue_empty(&task->threads) ? THREAD_NULL : (thread_t)queue_first(&task->threads);
+	if (thread == THREAD_NULL || thread->machine.upcb == NULL) {
+		task_unlock(task);
+		return;
+	}
+	annibale_tl("tl: td %d slide %#x\n", pid, task->task_shared_region_slide);
+	annibale_tl("tl: td %d tid %llu state %d pc %#llx\n", pid, (unsigned long long)thread_tid(thread),
+	    thread->state, (unsigned long long)get_saved_state_pc(thread->machine.upcb));
+	thread_reference(thread);
+	map = task->map;
+	vm_map_reference(map);
+	task_unlock(task);
+	annibale_td_backtrace(pid, map, thread);
+	thread_deallocate(thread);
+	vm_map_deallocate(map);
+}
+
+/*
+ * Which threads keep the processors awake: for kern.annibale.thread_wakes. Calls back for every thread with the
+ * times it was switched to and the times a timer woke it from idle within 5 ms of the wake before
+ * (thread_timer_wakeups_bin_*), so that the difference of two rounds names them. The list's lock is held.
+ */
+typedef void (*annibale_thread_count_fn)(void *context, uint64_t tid, int pid, uint32_t switches, uint32_t timer_wakes,
+    const char *name);
+extern void bsd_getthreadname(struct uthread *uth, char *buffer);
+void annibale_thread_counts(annibale_thread_count_fn each, void *context);
+
+void
+annibale_thread_counts(annibale_thread_count_fn each, void *context)
+{
+	thread_t thread;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&threads, thread, thread_t, threads) {
+		char name[MAXTHREADNAMESIZE] = "";
+
+		if (get_bsdthread_info(thread) != NULL) {
+			bsd_getthreadname(get_bsdthread_info(thread), name);
+		}
+		each(context, thread_tid(thread), task_pid(get_threadtask(thread)), thread->c_switch,
+		    thread->thread_timer_wakeups_bin_1 + thread->thread_timer_wakeups_bin_2, name);
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+}

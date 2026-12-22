@@ -1,5 +1,5 @@
 /* Included by annibale_battery.c. Collect a bounded power window without writing to the Data volume. */
-#define POWER_SAMPLE_COUNT 96
+#define POWER_SAMPLE_COUNT 512
 #define POWER_REPORT_SIZE (POWER_SAMPLE_COUNT * 128 + 128)
 
 static LCK_MTX_DECLARE(battery_power_lock, &pmic_glink_lck_grp);
@@ -12,7 +12,21 @@ static struct {
 		uint8_t soc, shown, external, status;
 	} rows[POWER_SAMPLE_COUNT];
 } battery_power;
-static int battery_power_capture;
+static int battery_power_capture;               /* 0: off; 1: a row for every regular sample; else a row each so many ms */
+
+/* For measuring: the USB input paused, so that the gauge's current is the whole phone's load. Off again at every start. */
+static int battery_only;
+SYSCTL_INT(_kern_annibale, OID_AUTO, battery_only, CTLFLAG_RW | CTLFLAG_LOCKED, &battery_only, 0,
+    "1: the phone runs from its battery with the cable in (applied with the next charging limits)");
+
+/* The wait before the next sample, INTERVAL_MS unless a capture asks for less. */
+static uint32_t
+battery_power_interval(uint32_t interval_ms)
+{
+	int capture = os_atomic_load(&battery_power_capture, relaxed);
+
+	return capture > 1 ? MIN((uint32_t)capture, interval_ms) : interval_ms;
+}
 
 static int
 battery_power_capture_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -22,7 +36,7 @@ battery_power_capture_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
 	int error = sysctl_io_number(req, enable, sizeof(enable), &enable, &changed);
 
 	if (error == 0 && changed) {
-		if (enable != 0 && enable != 1) {
+		if (enable < 0 || enable > 5000 || (enable > 1 && enable < 20)) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&battery_power_lock);
@@ -37,7 +51,7 @@ battery_power_capture_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
 }
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, battery_power_capture, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, battery_power_capture_sysctl, "I", "1: start a fresh in-memory power window, 0: stop");
+    NULL, 0, battery_power_capture_sysctl, "I", "1: start a fresh in-memory power window, 20-5000: with a row each so many ms, 0: stop");
 
 static int
 battery_power_report_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,

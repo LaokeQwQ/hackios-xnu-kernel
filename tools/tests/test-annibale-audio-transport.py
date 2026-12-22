@@ -283,7 +283,7 @@ def main():
     graph = GRAPH_HEADER.replace('static bool annibale_audio_reach_send_cmd', constants + '\nstatic bool annibale_audio_reach_send_cmd')
     graph += ''.join(function(REACH,n) for n in ('gpr_put8','gpr_put16','gpr_put32','gpr_set32',
         'gpr_pad_to','gpr_begin','gpr_finish','gpr_cmd_begin','gpr_cmd_end','gpr_param_begin',
-        'gpr_param_end','gpr_graph_open','gpr_send_command','gpr_graph_cmd','build_audioreach_graphs')) + GRAPH_MAIN
+        'gpr_param_end','gpr_graph_open','gpr_send_command','gpr_graph_cmd','run_graphs','build_audioreach_graphs')) + GRAPH_MAIN
     with tempfile.TemporaryDirectory(prefix='audio-transport-') as directory:
         cfile, binary = Path(directory)/'test.c', Path(directory)/'test'
         for source in (transport, pcm, graph):

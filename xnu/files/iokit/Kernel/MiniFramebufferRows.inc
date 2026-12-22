@@ -257,7 +257,12 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 	struct fb_island_shape shape;
 	int32_t x0, y0, w, h;
 
-	if (m->gw == gw && m->gh == gh) {
+	/*
+	 * fb_direct blackens the island with overlay pipes in the layer mixers (fbd_island_stage), so a
+	 * mask the frames themselves carry is emptied, whatever grid it was made for: under both, the
+	 * island's edge would be darkened twice.
+	 */
+	if (m->gw == gw && m->gh == gh && (m->cover == NULL || !fbd_island_masked())) {
 		return;
 	}
 	if (m->cover != NULL) {
@@ -268,7 +273,8 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 	bzero(m, sizeof(*m));
 	m->gw = gw;
 	m->gh = gh;
-	if (!fb_island_shape_for_display(fWidth, fHeight, &shape) || !fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
+	if (fbd_island_masked() || !fb_island_shape_for_display(fWidth, fHeight, &shape) ||
+	    !fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
 		return;
 	}
 	uint64_t * store = IONew(uint64_t, (fb_island_bytes(w, h) + 7) / 8);

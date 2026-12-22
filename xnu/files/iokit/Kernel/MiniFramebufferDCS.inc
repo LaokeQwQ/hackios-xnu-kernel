@@ -471,7 +471,7 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	if (dcs.state == DCS_READY && want != 0 && want != dcs.sent) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
-		} else if (flip_resume_probe_locked("dcs-write", false)) {
+		} else if (still_paused() || flip_resume_probe_locked("dcs-write", false)) {
 			if (dcs_write(want, dcs.writes < DCS_LOGGED_WRITES || dcs.writes % 256 == 0) && dcs.canRead &&
 			    dcs.checks < DCS_CHECKS) {
 				clock_interval_to_deadline(DCS_SETTLE_MS, kMillisecondScale, &settle);
@@ -489,8 +489,9 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 	int32_t read;
 
 	IOLockLock(dcs.lock);
+	/* (not with the refresh paused for a screen that is off: a read would wake it for nothing) */
 	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
-	    flip_resume_probe_locked("dcs-read", true)) {
+	    (still_paused() || __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0)) {
 		dcs.checks++;
 		read = dcs_read(0x52);
 		IOLog("MiniIOMobileFramebuffer: dcs: check %u of %u: panel reads %d, %#x written last (%s)\n", dcs.checks, DCS_CHECKS,

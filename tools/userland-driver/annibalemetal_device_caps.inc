@@ -765,6 +765,10 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 	return buffer;
 }
 
+/* This is a tiling GPU too. QuartzCore's MetalContext asks once: with NO its full-screen pass keeps an
+ * RGBA16Float attachment in memory, 25 MB written every frame that nothing reads. */
+- (BOOL)supportsMemorylessRenderTargets { return YES; }
+
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
  * not supported, and saying otherwise would be a lie Metal would act on. */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count

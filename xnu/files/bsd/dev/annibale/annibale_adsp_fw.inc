@@ -8,6 +8,8 @@ extern bool annibale_ufs_fat16_fw_stream(const char *name, uint64_t *size_out, u
 
 /* ---- TrustZone PAS SMC calls & Firmware Loader ----------------------------------------------- */
 
+extern bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function);
+
 static int scm_pas_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res1)
 {
 	uint64_t x0 = fn, x1 = arginfo, x2 = a0, x3 = a1, x4 = a2, x6 = 0, r1 = 0;
@@ -20,6 +22,7 @@ static int scm_pas_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1,
 		    : "+r"(rx0), "+r"(rx1), "+r"(rx2), "+r"(rx3), "+r"(rx4), "+r"(rx6)
 		    : : "x5", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		if (rx0 == 1) { x0 = rx0; x1 = rx1; x2 = rx2; x3 = rx3; x4 = rx4; x6 = rx6; sleep_ms(1); continue; }
+		if (annibale_scm_waitq((int64_t)rx0, rx1, &x0)) { x1 = 1; x2 = rx2; x3 = x4 = x6 = 0; continue; }
 		if (rx0 == 2 || rx0 == 6) { x0 = fn; x1 = arginfo; x2 = a0; x3 = a1; x4 = a2; x6 = 0; sleep_ms(1); continue; }
 		if ((int64_t)rx0 == -12 && ebusy_tries < 120u) {
 			ebusy_tries++;

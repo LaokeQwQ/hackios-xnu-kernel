@@ -717,14 +717,14 @@ charge_limits_for(int32_t hundredths, int32_t vbat_mv, int32_t type, int32_t pdo
 static void
 pmic_glink_write_limits(const struct charge_limits *limits, bool pause)
 {
-	uint8_t zero_u8 = 0, enable_u8 = limits->enable ? 1u : 0u;
+	uint8_t zero_u8 = 0, paused_u8 = battery_only != 0, enable_u8 = limits->enable ? 1u : 0u;
 
 	if (pause) {
 		pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_CHG_ENABLE, &zero_u8, 1);
 	}
 	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_VTERM, limits->fv_mv);
 	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_ITERM, limits->iterm_ma);
-	pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_SUSPEND, &zero_u8, 1);
+	pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_SUSPEND, &paused_u8, 1);
 	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_CURR, limits->icl_ma);
 	if (limits->enable) {
 		pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_ICHG, limits->ichg_ma);
@@ -1102,9 +1102,7 @@ bus_reinit(void)
 		pause_bus();
 		line(SCL, true);
 		pause_bus();
-		if (rd(SDA, 4) & 1) {
-			break;
-		}
+		if (rd(SDA, 4) & 1) break;
 	}
 	stop();
 	for (unsigned pin = 0; pin < 2; pin++) {
@@ -1173,6 +1171,7 @@ battery_wait(uint32_t interval_ms)
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	thread_set_thread_name(current_thread(), "battery");
 	printf("battery: BQ27Z561 on GPIO52/53, address %#x; reading standard commands\n", GAUGE_ADDRESS);
 	pins = ml_io_map(0x0f134000UL, 0x2000);
 	dwc3_dev = ml_io_map(0x0a60c000UL, 0x1000);
@@ -1187,7 +1186,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 				bus_reinit();
 				sampled = sample();
 			}
-			woken = battery_wait(sampled && (battery_soon || woken) ? SAMPLE_SOON_MS : SAMPLE_MS);
+			woken = battery_wait(battery_power_interval(sampled && (battery_soon || woken) ? SAMPLE_SOON_MS : SAMPLE_MS));
 		}
 	}
 	printf("battery: failed to map pins\n");

@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-MIC = (ROOT / "xnu/files/bsd/dev/annibale/annibale_mic.c").read_text()
+MIC = (ROOT / "xnu/files/bsd/dev/annibale/annibale_mic.c").read_text().replace("#include \"annibale_mic_hw.inc\"\n",
+    (ROOT / "xnu/files/bsd/dev/annibale/annibale_mic_hw.inc").read_text())
 REACH = (ROOT / "xnu/files/bsd/dev/annibale/annibale_audio_reach.c").read_text()
 
 
@@ -120,7 +121,8 @@ static void lck_spin_unlock(void *p) { (void)p; assert(spin_locked > 0); spin_lo
 static uint32_t tlmm_memory[0x150000 / 4], lpi_memory[0x30000 / 4], va_memory[0x2000 / 4];
 static uint32_t tx_memory[0x20000 / 4], swr_memory[0x8000 / 4];
 static vm_offset_t tlmm_base;
-static bool hw_up = true, reach_active = true;
+static bool hw_up = true;
+static unsigned released, cores_asked;
 static unsigned map_calls, fail_map, commands, fail_command;
 static unsigned async_sends, fail_async_send_at, graph_stops, graph_opens, graph_prepares;
 static uint32_t stopped_sgs[8];
@@ -130,7 +132,6 @@ static uint32_t in_flight_mask, reach_done_count, reach_sent_count;
 static bool reach_write_failed;
 
 static bool annibale_adsp_is_hw_up(void) { return hw_up; }
-static bool annibale_audio_reach_is_active(void) { return reach_active; }
 static vm_offset_t ml_io_map(uintptr_t at, uintptr_t size) {
     if (++map_calls == fail_map) {
         return 0;
@@ -219,7 +220,7 @@ static bool annibale_adsp_gpr_send(const void *raw, uint32_t len, uint32_t wait,
         assert(p[2] == 0x2002u && p[3] == 2u);
         assert(p[10] == 2u);
         if (p[11] == 0x08001032u) {
-            assert(p[12] == 4u && p[13] == 0u && p[14] == (commands == 1 ? 1u : 2u));
+            assert(p[12] == 4u && p[13] == 0u && p[14] == (cores_asked++ % 2 == 0 ? 1u : 2u));
         } else if (p[11] == 0x0800102cu) {
             assert(p[12] == 20u && p[13] == 0u && p[14] == 1u &&
                    p[16] == 19200000u && p[17] == 1u && p[18] == 0u);
@@ -228,6 +229,11 @@ static bool annibale_adsp_gpr_send(const void *raw, uint32_t len, uint32_t wait,
         }
         if (op) *op = 0x02001002u;
         if (words && count >= 2) { words[0] = pkt_op; words[1] = 0; }
+        return true;
+    }
+    if (pkt_op == 0x01001010u) {
+        released++;
+        if (op) *op = 0x02001003u;
         return true;
     }
     if (pkt_op == 0x01001000u) graph_opens++;
@@ -252,7 +258,8 @@ static void reset_state(void) {
     thread_stop_mode = 2;
     tlmm_base = 0;
     hw_up = true;
-    reach_active = true;
+    map_handle = 0x4321u;
+    released = cores_asked = 0;
     map_calls = fail_map = commands = fail_command = 0;
     async_sends = fail_async_send_at = graph_stops = graph_opens = graph_prepares = 0;
     queued_slot_count = 0;
@@ -305,9 +312,9 @@ static void fill_done_payload(uint32_t words[14], uint32_t slot, uint32_t bytes)
 }
 
 int main(void) {
-    /* Boot race gate: do not send PRM/APM commands before AudioReach is active */
+    /* Boot race gate: do not send PRM/APM commands before the audio service maps its memory */
     reset_state();
-    reach_active = false;
+    map_handle = 0;
     assert(!mic_hw_prepare() && !mic_hw_prepared && commands == 0);
 
     /* 1. 4-slot async queuing + reach_gpr_event demux */
@@ -430,7 +437,7 @@ def main():
                  "mic_swr_master_on", "mic_program_dec", "mic_setup_tx_macro",
                  "mic_configure_va_macro", "mic_hw_prepare", "open_capture_graphs",
                  "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_capture_graphs",
-                 "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
+                 "mic_hw_release", "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
                  "annibale_mic_gpr_event", "mic_capture_active", "mic_capture_thread", "annibale_mic_read",
                  "mic_cdev_open", "mic_cdev_close"):
         source += extract_function(MIC, name)

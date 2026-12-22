@@ -961,7 +961,8 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 			selwakeup(&bt_sel);
 		}
 
-		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
+		/* (the interrupt brings what arrives; until the first one, look every 20 ms) */
+		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, seen != 0 ? 500 : 20, NSEC_PER_MSEC);
 		annibale_bt_uart_unmask_irq();
 		if (__atomic_load_n(&bt_irq_event, __ATOMIC_ACQUIRE) != seen) {
 			clear_wait(current_thread(), THREAD_AWAKENED);

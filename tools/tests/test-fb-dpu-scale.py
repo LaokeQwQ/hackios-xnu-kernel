@@ -63,7 +63,7 @@ static struct {
     int32_t band0, band1;
 } flip;
 
-static uint32_t gDpuScale = 0;
+static uint32_t gDpuScale = 0, gFbDirect = 0;
 
 /* Mock 64 KiB MMIO space covering FLIP_MDP + 0x4000..0x7fff */
 #define MOCK_MMIO_WORDS (0x10000u / 4u)
