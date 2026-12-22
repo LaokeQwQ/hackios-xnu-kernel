@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 49
+CASES = 50
 
 
 def function(source, name):
@@ -569,35 +569,35 @@ int main(int argc, char **argv) {
         const charge_limits cool = {true, 1500, 2000, 4480, 374}, warm = {true, 1500, 2000, 4470, 374};
         const charge_limits hot = {false, 1500, 2000, 4070, 374}, sdp = {true, 500, 500, 4470, 374};
         /* asked for on every sample: the first PDO, the charger's type and state, VBUS last */
-        const sent pdo = {1, 0x21011, 0}, type = {1, 0x2000c, 0}, chgr = {1, 0x2001, 0}, vbus = {1, 0x20002, 0};
+        const sent ibus = {1, 0x20004, 0}, pdo = {1, 0x21011, 0}, type = {1, 0x2000c, 0}, chgr = {1, 0x2001, 0}, vbus = {1, 0x20002, 0};
         pmic_glink_poll_and_control(&cool); assert(sent_log.empty());      /* no DSP yet */
         annibale_pmic_glink_set_tx(record_tx);
         pmic_glink_poll_and_control(&cool);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0},
-                    {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+                    {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, ibus, pdo, type, chgr, vbus});
 #ifdef HAS_POWER_CAPTURE
         battery_power_capture = 1;
-        pmic_glink_poll_and_control(&cool); check_sent({{1, 0x20004, 0}, pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&cool); check_sent({ibus, pdo, type, chgr, vbus});
         battery_power_capture = 0;
 #else
-        pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&cool); check_sent({ibus, pdo, type, chgr, vbus});
 #endif
-        pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&cool); check_sent({ibus, pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&cool);                                 /* every third sample, no pause */
         check_sent({{2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500}, {2, 0x2005, 2000},
-                    {2, 0x2003, 1}, pdo, type, chgr, vbus});
+                    {2, 0x2003, 1}, ibus, pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&warm);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500},
-                    {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+                    {2, 0x2005, 2000}, {2, 0x2003, 1}, ibus, pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&sdp);                                  /* another type: at once, no pause */
         check_sent({{2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 500}, {2, 0x2005, 500},
-                    {2, 0x2003, 1}, pdo, type, chgr, vbus});
+                    {2, 0x2003, 1}, ibus, pdo, type, chgr, vbus});
         assert(pmic_glink_state.mca[MCA_INPUT_CURR].sent == 500 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
         assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 1 && pmic_glink_state.mca[MCA_VTERM].sent == 4470);
-        pmic_glink_poll_and_control(nullptr); check_sent({pdo, type, chgr, vbus});    /* no temperature */
+        pmic_glink_poll_and_control(nullptr); check_sent({ibus, pdo, type, chgr, vbus});    /* no temperature */
         pmic_glink_poll_and_control(&hot);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4070}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500},
-                    {2, 0x2003, 0}, pdo, type, chgr, vbus});
+                    {2, 0x2003, 0}, ibus, pdo, type, chgr, vbus});
         assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 0 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
         battery_trace = 1; pmic_glink_poll_and_control(&hot);
         assert(sent_log.size() == MCA_KEPT && sent_log.back().property == 0x20002);
@@ -606,13 +606,24 @@ int main(int argc, char **argv) {
         annibale_pmic_glink_set_tx(record_tx);                              /* the DSP's channel again */
         pmic_glink_poll_and_control(&warm);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0},
-                    {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+                    {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, ibus, pdo, type, chgr, vbus});
     } else if (which == 29) {
         /* full as the phone shows it: 98.48% raw on a charger, the DSP not answering for the charger */
         fake_now = 1000; answer(1, 0x20002, 0, 5050000);
         gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
         gauge(98, 60, 6300, 6397); check_charger(1, 1, 100, false);
         answer(1, 0x20002, 0, 0); gauge(98, -300, 6300, 6397); check_charger(0, 2, 100, false);
+    } else if (which == 49) {
+        /* A connected supply without an IBUS answer must not expose guessed adapter power. */
+        fake_now = 1000; answer(1, 0x20002, 0, 5050000);
+        gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
+        assert(!dict_properties["AdapterDetails"].numbers.count("Watts"));
+        assert(!dict_properties["AdapterDetails"].numbers.count("Amperage"));
+        assert(dict_properties["AdapterDetails"].numbers["Voltage"] == 5050);
+        answer(1, 0x20004, 0, 1200000);
+        gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
+        assert(dict_properties["AdapterDetails"].numbers["Watts"] == 6);
+        assert(dict_properties["AdapterDetails"].numbers["Amperage"] == 1200);
     } else if (which == 32) {
         /* the charger's state from the DSP, as s1e answered it on a computer's port */
         usb_link(true); fake_now = 1000;

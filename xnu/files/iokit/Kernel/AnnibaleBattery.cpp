@@ -236,18 +236,22 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 	if (b->external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);
 		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
+		const bool measured_voltage = b->usb_voltage_uv > 0;
+		const bool measured_current = b->usb_current_ua > 0;
 		OSNumber * n;
 
 		if (adapter != NULL) {
-			if ((n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
+			/* Do not expose a wattage until both sides of the PMIC measurement are present. */
+			if (measured_voltage && measured_current &&
+			    (n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
+			if (measured_current && (n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
+			if (measured_voltage && (n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
 				n->release();
 			}

@@ -126,7 +126,7 @@ enum {
 	MCA_INPUT_SUSPEND, MCA_INPUT_CURR, MCA_ICHG, MCA_ITERM, MCA_VTERM, MCA_AICL_CONT_THD, MCA_AICL_STATUS,
 	MCA_PACK_VBAT, MCA_PACK_IBAT, MCA_PACK_TBAT, MCA_USB_ONLINE, MCA_KEPT
 };
-#define MCA_POLLED              4
+#define MCA_POLLED              5
 static const uint32_t mca_kept[MCA_KEPT] = {
 	MCA_PROP_VBUS_UV, MCA_PROP_CHG_STATUS, MCA_PROP_USB_REAL_TYPE, MCA_PROP_PDOS, MCA_PROP_IBUS_UA,
 	MCA_PROP_CHG_TYPE, MCA_PROP_CHG_ENABLE, MCA_PROP_INPUT_SUSPEND, MCA_PROP_INPUT_CURR, MCA_PROP_ICHG,
@@ -749,7 +749,9 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	 * VBUS last and the charger's state before it: sample() reads them right after this returns, and
 	 * adsp_pmic_glink_tx() takes the answers in
 	 */
-	unsigned queries = os_atomic_load(&battery_power_capture, relaxed) ? MCA_IBUS + 1 : MCA_POLLED;
+	/* Keep input-current telemetry live for truthful AdapterDetails even when the optional power
+	 * capture window is off. The fifth read is bounded and does not alter charge limits. */
+	unsigned queries = MCA_POLLED;
 	for (unsigned i = battery_trace ? MCA_KEPT : queries; i-- > 0;) {
 		pmic_glink_mca_send(BATTMGR_OP_BAT_INFO, mca_kept[i], 0);
 	}
@@ -1002,9 +1004,11 @@ sample(void)
 		dsts = *(volatile uint32_t *)(dwc3_dev + 0x70c);
 	}
 	bool host_link = usb_host_link(dctl, dsts);
-	int32_t vbus_uv = 0, chgr = 0, type_now = XM_UNKNOWN, pdo_now = 0;
+	int32_t vbus_uv = 0, ibus_ua = 0, chgr = 0, type_now = XM_UNKNOWN, pdo_now = 0;
 	bool vbus_now = mca_since(MCA_VBUS, asked, &vbus_uv);
 	bool vbus_known = mca_recent(MCA_VBUS, &vbus_uv);
+	/* IBUS is the charger input measurement; never substitute pack current for it. */
+	bool ibus_known = mca_recent(MCA_IBUS, &ibus_ua);
 	bool chgr_now = mca_since(MCA_CHG_STATUS, asked, &chgr);
 	if (!chgr_now && !mca_recent(MCA_CHG_STATUS, &chgr)) {
 		chgr = -1;
@@ -1023,11 +1027,24 @@ sample(void)
 	    (type_answered && type_now != type) || (mca_since(MCA_PDOS, asked, &pdo_now) && pdo_now != pdo_ma);
 	was_external = state.external;
 	was_status = state.status;
+	/* AdapterDetails must use measured input values.  The old fallback (5 V and a type-dependent
+	 * current) made Settings report a fast-charge wattage when the DSP had not answered, and pack
+	 * current is not a substitute for input current.  Keep the type family for UI routing, while
+	 * leaving voltage/current at zero until the corresponding PMIC measurements are available. */
 	if (state.external) {
-		state.usb_voltage_uv = vbus_known && vbus_uv > VBUS_PRESENT_UV ? vbus_uv : 5000000;
-		state.usb_type = state.usb_voltage_uv >= 8000000 ? 6 : (host_link ? 1 : 2);
-		state.usb_current_ua = state.usb_type == 6 ? 3000000 :
-		    (host_link && state.current_ua <= CHARGE_FLOW_UA ? 500000 : 2000000);
+		if (vbus_known && vbus_uv > VBUS_PRESENT_UV) {
+			state.usb_voltage_uv = vbus_uv;
+		}
+		if (ibus_known && ibus_ua > 0) {
+			state.usb_current_ua = ibus_ua;
+		}
+		if (host_link) {
+			state.usb_type = 1;
+		} else if (type_now >= XM_PD && type_now <= XM_PPS) {
+			state.usb_type = 6;
+		} else {
+			state.usb_type = state.usb_voltage_uv >= 8000000 ? 6 : 2;
+		}
 	}
 	state.charge_uah = count > 4 ? values[4] * 1000 : -1;
 	state.full_uah = values[5] * 1000;
