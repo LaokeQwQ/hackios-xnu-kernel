@@ -39,8 +39,11 @@ typedef int thread_t, wait_result_t;
 typedef volatile void *event_t;
 static uint32_t bt_ring_in;
 static volatile uint32_t bt_irq_event;
+static uint8_t bt_ring_storage;
+static void *bt_ring = &bt_ring_storage;
 static int bt_serving, bt_ended, bt_sel, bt_ring_lock, btsk_up = 1;
 static bool bt_endpoints_ready = true;
+static bool irq_attached;
 static int btsk_tx_retry;
 static unsigned tx_notifications;
 static bool power, locked, armed, reject_thread, reject_irq;
@@ -49,10 +52,13 @@ static bool during_unmask, during_wait, fail_parked;
 static jmp_buf idle;
 static void (*entry)(void *, wait_result_t);
 void annibale_bt_uart_isr(void *ctx, uint32_t id);
-static void annibale_bt_ios_early(void) {}
+static void annibale_bt_ios_early(void) { if (!bt_endpoints_ready) bt_ring = NULL; }
 static void AnnibaleBTSetAddress(const uint8_t *addr) { (void)addr; }
+static uint32_t annibale_bt_uart_get_baud(void) { return 3000000; }
+static void AnnibaleBTSetTransportSpeed(uint32_t speed) { assert(speed == 3000000); }
 void AnnibaleBTSetPowerState(bool on) {
-    if (on) assert(!bt_serving && !reject_thread && !reject_irq && attaches == 1);
+    if (on) assert(!bt_serving && !power);
+    else assert(power);
     power = on;
 }
 static void lck_mtx_lock(int l) { (void)l; assert(!locked); locked = true; }
@@ -72,8 +78,11 @@ void gic_v3_spi_unmask(uint32_t id) {
     assert(id == BT_SE14_INTID && bt_serving && !locked);
     if (++nunmask == 1 && during_unmask) annibale_bt_uart_isr(NULL, id);
 }
+static void annibale_bt_uart_unmask_irq(void) {
+    if (irq_attached) gic_v3_spi_unmask(BT_SE14_INTID);
+}
 static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *out) {
-    assert(!arg && !bt_serving && !bt_ended && !launches && bt_endpoints_ready && !power);
+    assert(!arg && !bt_serving && !bt_ended && !launches && bt_endpoints_ready && power);
     launches++;
     if (reject_thread) return 3;
     entry = fn;
@@ -82,13 +91,13 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thr
 }
 static void thread_set_thread_name(thread_t t, const char *name) { assert(t == 7 && name); }
 static void thread_deallocate(thread_t t) { assert(t == 7); }
-static bool annibale_bt_uart_enable_irq(void) {
-    assert(entry && !bt_serving && !bt_ended && !attaches && !power);
+static void annibale_bt_uart_enable_irq(void) {
+    assert(entry && !bt_serving && !bt_ended && !attaches && power);
     attaches++;
-    if (reject_irq) return false;
+    if (reject_irq) return;
+    irq_attached = true;
     /* An interrupt may fire before enable_irq returns. */
     annibale_bt_uart_isr(NULL, BT_SE14_INTID);
-    return true;
 }
 static thread_t current_thread(void) { return 7; }
 static void thread_wakeup(event_t event) { assert(event == &bt_irq_event); nsignal++; }
@@ -131,6 +140,7 @@ int main(int argc, char **argv) {
     const char *mode = argv[1];
     fail_parked = !strcmp(mode, "park-fail");
     if (fail_parked || !strcmp(mode, "park-ready")) {
+        irq_attached = !fail_parked;
         if (!setjmp(idle)) bt_pump_thread(NULL, 0);
         assert(exits == fail_parked && nunmask == !fail_parked && ticks == !fail_parked);
         return 0;
@@ -146,27 +156,30 @@ int main(int argc, char **argv) {
     annibale_bt_ios_ended(); /* called by the enclosing bt_thread on every exit */
     assert(!locked && !drains && !nunmask);
     assert(launches == bt_endpoints_ready && attaches == (bt_endpoints_ready && !reject_thread));
-    if (!bt_endpoints_ready || reject_thread || reject_irq) {
+    if (!bt_endpoints_ready || reject_thread) {
         assert(!bt_serving && bt_ended && !power && nsignal && !nmask);
-        assert(error == (!bt_endpoints_ready ? ENXIO : reject_thread ? EAGAIN : EIO));
+        assert(error == (!bt_endpoints_ready ? ENXIO : EAGAIN));
         if (entry) entry(NULL, 0);
-        assert(exits == reject_irq);
+        assert(exits == 0);
         return 0;
     }
-    assert(!error && entry && bt_serving && !bt_ended && power && nsignal == 2);
+    assert(!error && entry && bt_serving && !bt_ended && power && nsignal == (irq_attached ? 2u : 1u));
     if (!setjmp(idle)) entry(NULL, 0);
     assert(tx_notifications == (unsigned)retry_tx && !btsk_tx_retry);
     unsigned extra = during_unmask || during_wait;
-    assert(drains == 1 + extra && nunmask == drains && nmask == drains);
+    assert(drains == 1 + extra && nunmask == (irq_attached ? drains : 0) &&
+           nmask == (irq_attached ? 1 + extra : 0));
     assert(cleared == extra && nnotify == extra && ticks == 1 && !exits && !armed);
     return 0;
 }
 """
 
-source = (DRIVERS / "annibale_bt_ios.c").read_text()
-private = (DRIVERS / "annibale_bt_private.h").read_text()
-intid = next(line for line in private.splitlines() if line.startswith("#define BT_SE14_INTID "))
-pump = (DRIVERS / "annibale_bt_pump.inc").read_text()
+source = (DRIVERS / "annibale_bt_ios.c").read_text(encoding="utf-8")
+private = (DRIVERS / "annibale_bt_private.h").read_text(encoding="utf-8")
+uart_spi = next(line for line in private.splitlines() if line.startswith("#define ANNIBALE_BT_UART_SPI_ID "))
+uart_intid = next(line for line in private.splitlines() if line.startswith("#define ANNIBALE_BT_UART_INTID "))
+intid = "\n".join((uart_spi, uart_intid, "#define BT_SE14_INTID ANNIBALE_BT_UART_INTID"))
+pump = (DRIVERS / "annibale_bt_pump.inc").read_text(encoding="utf-8")
 with tempfile.TemporaryDirectory(prefix="bt-pump-") as temp:
     src = Path(temp) / "pump.c"
     exe = src.with_suffix(".exe" if os.name == "nt" else "")

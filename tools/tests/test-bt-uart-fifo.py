@@ -7,10 +7,12 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-source = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_uart.c").read_text()
+source = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_uart.c").read_text(encoding="utf-8")
 registers = source[source.index("#define SE_GENI_FORCE_DEFAULT"):source.index("static vm_offset_t", source.index("#define SE_GENI_FORCE_DEFAULT"))]
-private = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_private.h").read_text()
-intid = next(line for line in private.splitlines() if line.startswith("#define BT_SE14_INTID "))
+private = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_private.h").read_text(encoding="utf-8")
+uart_spi = next(line for line in private.splitlines() if line.startswith("#define ANNIBALE_BT_UART_SPI_ID "))
+uart_intid = next(line for line in private.splitlines() if line.startswith("#define ANNIBALE_BT_UART_INTID "))
+intid = "\n".join((uart_spi, uart_intid, "#define BT_SE14_INTID ANNIBALE_BT_UART_INTID"))
 
 
 def function(signature):
@@ -34,6 +36,7 @@ static uint32_t rcg[64], rcg_writes, clock_writes, live_clock_writes;
 static bool update_stuck;
 static uint32_t reg[1024], rx_len, rx_fifo_overruns, pops, starts, fifo_word;
 static uint8_t rx_buf[4096];
+static volatile int uart_irq_attached;
 #define NSEC_PER_MSEC 1000000u
 #define BT_BAUD 115200u
 #define BT_BAUD_HIGH 3000000u
@@ -48,7 +51,7 @@ typedef int kern_return_t;
 static void annibale_bt_uart_isr(void *ctx, uint32_t id) { (void)ctx; (void)id; }
 kern_return_t gic_v3_spi_attach(uint32_t id, bool edge, void (*handler)(void *, uint32_t), void *ctx) {
     assert(id == 493 && !edge && handler == annibale_bt_uart_isr && !ctx);
-    assert(reg[SE_IRQ_EN/4] == 0 && reg[SE_GENI_S_IRQ_EN/4] == 0);
+    assert(reg[SE_IRQ_EN/4] == 15 && reg[SE_GENI_S_IRQ_EN/4] == UINT32_MAX && !reg[SE_GENI_M_IRQ_EN/4]);
     return ++attempts == 1 ? 3 : KERN_SUCCESS;
 }
 static void annibale_bt_uart_status(const char *when);
@@ -213,10 +216,13 @@ static void check_baud(uint32_t baud, bool dfs, enum baud_case status, unsigned 
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "irq")) {
-        assert(!annibale_bt_uart_enable_irq() && attempts == 1);
-        assert(!reg[SE_IRQ_EN/4] && !reg[SE_GENI_S_IRQ_EN/4] && !reg[SE_GENI_M_IRQ_EN/4]);
-        assert(annibale_bt_uart_enable_irq() && attempts == 2);
+        annibale_bt_uart_enable_irq();
+        assert(attempts == 1 && !uart_irq_attached);
+        annibale_bt_uart_enable_irq();
+        assert(attempts == 2 && uart_irq_attached);
         assert(reg[SE_IRQ_EN/4] == 15 && reg[SE_GENI_S_IRQ_EN/4] == UINT32_MAX && !reg[SE_GENI_M_IRQ_EN/4]);
+        annibale_bt_uart_enable_irq();
+        assert(attempts == 2 && uart_irq_attached);
     } else if (!strncmp(argv[1], "baud-", 5)) {
         unsigned baud, dfs, status, oversampling;
         assert(sscanf(argv[1], "baud-%u-%u-%u-%u", &baud, &dfs, &status, &oversampling) == 4);
@@ -326,7 +332,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               function("static void\npacking("),
                               function("bool\nannibale_bt_uart_config("), function("bool\nannibale_bt_uart_set_baud("),
                               function("void\nannibale_bt_uart_irq_clear("),
-                              function("bool\nannibale_bt_uart_enable_irq("),
+                              function("void\nannibale_bt_uart_enable_irq("),
                               function("uint32_t\nannibale_bt_uart_poll("),
                               function("void\nannibale_bt_uart_status("),
                               function("static bool\nuart_fifo_write("),

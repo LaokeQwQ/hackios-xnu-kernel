@@ -19,9 +19,7 @@ annibale_bt_uart_isr(void *ctx __unused, uint32_t intid)
 static void
 bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 {
-	extern void gic_v3_spi_unmask(uint32_t intid);
-
-	/* Attachment can unmask the SPI before returning. Do not service the
+	/* IRQ attachment can signal before returning. Do not service the
 	 * UART, or unmask a different owner's SPI, until handoff succeeds. */
 	while (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
 		assert_wait((event_t)&bt_irq_event, THREAD_UNINT);
@@ -57,7 +55,7 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 		if (readable) {
 			selwakeup(&bt_sel);
 		}
-		gic_v3_spi_unmask(BT_SE14_INTID);
+		annibale_bt_uart_unmask_irq();
 
 		/* A level IRQ between unmask and assert_wait would be masked for
 		 * the full 20 ms fallback interval without this sequence check. */
