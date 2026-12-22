@@ -448,7 +448,7 @@ int main(void) {
     btsk_disconnected(NULL, NULL, ch2);
     assert(btsk_up == 0 && btsk_rx_pp == NULL && btsk_active_ch == NULL);
 
-    /* A closed session drops published replies and skips the remaining old wire frame. */
+    /* A closed session drops published replies and resets a partial old wire frame. */
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
     assert(btsk_connected(NULL, NULL, ch1) == 0);
     const uint8_t old_event[] = {4, 0x0e, 4, 1, 0x03, 0x0c, 0};
@@ -459,13 +459,17 @@ int main(void) {
     mock_uart_rx_len = sizeof(old_partial);
     bt_ring_fill();
     assert(bt_h4_rem == 5);
+    /* Bytes left in the UART after the callback closes are from the old
+     * channel too; the next session must not see them. */
+    mock_uart_rx[0] = 0x55;
+    mock_uart_rx[1] = 0xaa;
+    mock_uart_rx_len = 2;
     btsk_pre_disconnect(NULL, NULL, ch1);
     btsk_disconnected(NULL, NULL, ch1);
-    assert(bt_ring_used() == 0 && bt_h4_discard);
-    const uint8_t old_tail[] = {1, 2, 3, 4, 5};
-    memcpy(mock_uart_rx, old_tail, sizeof(old_tail));
-    memcpy(mock_uart_rx + sizeof(old_tail), old_event, sizeof(old_event));
-    mock_uart_rx_len = sizeof(old_tail) + sizeof(old_event);
+    assert(bt_ring_used() == 0 && !bt_h4_discard && bt_h4_type == 0 && bt_h4_hdr_pos == 0 &&
+           bt_h4_rem == 0 && bt_h4_len_lo == 0 && mock_uart_rx_len == 0);
+    memcpy(mock_uart_rx, old_event, sizeof(old_event));
+    mock_uart_rx_len = sizeof(old_event);
     bt_ring_fill();
     assert(!bt_h4_discard && bt_ring_used() == sizeof(old_event));
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == 0);

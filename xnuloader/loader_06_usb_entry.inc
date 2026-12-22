@@ -929,7 +929,10 @@ fb_command(char *cmd)
 			} else {
 				const char *err = slot_set_active_other();
 				fb_reply(err ? "FAIL" : "OKAY", err ? err : "");
-				if (!err) reboot();
+				if (!err) {
+					ui_android_transition();
+					reboot();
+				}
 			}
 		} else if (starts_with(cmd, "oem log")) {
 			if (running_live != NULL) {

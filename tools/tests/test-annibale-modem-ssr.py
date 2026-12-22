@@ -65,6 +65,7 @@ tz_infra = r'''
 #define SCM_SIP                 (2ULL << 24)
 #define SCM_CALL(svc, cmd)      ((uint64_t)(svc) << 8 | (cmd))
 #define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)
+#define SCM_PAS_AUTH_AND_RESET  SCM_CALL(2, 5)
 #define NSEC_PER_MSEC           1000000ull
 static unsigned tz_delays;
 static void delay_for_interval(uint32_t interval, uint64_t scale) { (void)interval; (void)scale; tz_delays++; }
@@ -90,6 +91,15 @@ static int64_t tz_call(const uint64_t *r0s, unsigned n, bool tracked, bool *term
     for (unsigned i = 0; i < n; i++) { tz_script[i].rx0 = r0s[i]; tz_script[i].rx1 = 0; }
     bool term = false; uint64_t res1 = 0;
     int64_t rc = annibale_tz_smc(SCM_PAS_SHUTDOWN, 1u, MPSS_FW_PAS_ID, 0, 0, 0, &res1, tracked ? &term : NULL);
+    if (term_out) *term_out = term;
+    return rc;
+}
+static int64_t tz_auth_call(const uint64_t *r0s, unsigned n, bool tracked, bool *term_out) {
+    tz_script_len = n; tz_script_idx = 0; tz_raw_calls = 0; tz_delays = 0;
+    for (unsigned i = 0; i < n; i++) { tz_script[i].rx0 = r0s[i]; tz_script[i].rx1 = 0; }
+    bool term = false; uint64_t res1 = 0;
+    int64_t rc = annibale_tz_smc(SCM_PAS_AUTH_AND_RESET, 1u, MPSS_DTB_PAS_ID, 0, 0, 0,
+        &res1, tracked ? &term : NULL);
     if (term_out) *term_out = term;
     return rc;
 }
@@ -168,7 +178,9 @@ tz_tests = r'''
     const uint64_t restart[] = { 1, 0 };
     assert(tz_call(restart, 2, true, &term) == 0 && term && tz_raw_calls == 2);
     const uint64_t two_ok[] = { 2, 0 };
-    assert(tz_call(two_ok, 2, false, &term) == 0 && tz_raw_calls == 2);
+    assert(tz_call(two_ok, 2, true, &term) == 2 && !term && tz_raw_calls == 1);
+    /* Only the tracked authentication path retries the SM8750 rc=2 wake. */
+    assert(tz_auth_call(two_ok, 2, true, &term) == 0 && term && tz_raw_calls == 2);
     const uint64_t busy[] = { (uint64_t)(int64_t)-12, 0 };
     assert(tz_call(busy, 2, true, &term) == 0 && term && tz_raw_calls == 2);
     const uint64_t ok[] = { 0 };

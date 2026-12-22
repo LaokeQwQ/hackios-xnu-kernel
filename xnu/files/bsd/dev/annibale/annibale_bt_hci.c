@@ -55,6 +55,7 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define EDL_BUILD_INFO          0x20
 #define EDL_BOARD_ID            0x23
 #define EDL_SEGMENT             243
+#define BT_DOWNLOAD_STALL_MS    5000
 
 #define NVM_TAG_BD_ADDR         2
 #define NVM_TAG_HCI             17
@@ -340,6 +341,7 @@ download(const char *name, bool nvm)
 	uint8_t cmd[2 + EDL_SEGMENT], ev[64];
 	struct edit edit[12];
 	unsigned edits = 0;
+	uint64_t progress_deadline;
 
 	if (data == NULL || size64 < 16 || size64 > (1u << 20)) {
 		bt_say("bt: stop: %s: %s in fw/\n", name, data == NULL ? "not" : "wrong size");
@@ -360,9 +362,17 @@ download(const char *name, bool nvm)
 	    nvm || mode == 0 ? "waiting for a reply per piece" : "no per-piece reply expected");
 	cmd[0] = EDL_PATCH_TLV;
 	__atomic_store_n(&bt_piece, 0, __ATOMIC_RELAXED);
+	progress_deadline = hci_deadline(BT_DOWNLOAD_STALL_MS);
 	while (sent < size) {
 		uint32_t piece = size - sent < EDL_SEGMENT ? size - sent : EDL_SEGMENT, n;
 		bool answer = nvm || mode == 0;
+
+		if (mach_absolute_time() >= progress_deadline) {
+			bt_say("bt: stop: %s: no progress after piece %u (offset %u) for %u ms\n", name, pieces, sent,
+			    BT_DOWNLOAD_STALL_MS);
+			annibale_bt_uart_status("download stalled");
+			return false;
+		}
 
 		cmd[1] = (uint8_t)piece;
 		memcpy(cmd + 2, data + sent, piece);
@@ -386,6 +396,7 @@ download(const char *name, bool nvm)
 		}
 		sent += piece;
 		pieces++;
+		progress_deadline = hci_deadline(BT_DOWNLOAD_STALL_MS);
 		__atomic_store_n(&bt_piece, pieces, __ATOMIC_RELAXED);
 		if (sent * 100 / size >= next) {
 			bt_say("bt: %s: %u%%\n", name, sent * 100 / size);
@@ -634,6 +645,7 @@ select_download_rate(void)
 		bt_say("bt: stop: ROM did not confirm %u baud\n", baud);
 		return false;
 	}
+	bt_say("bt: uart: baud switched %u -> %u and ROM confirmed\n", annibale_bt_uart_get_baud(), baud);
 	return true;
 }
 

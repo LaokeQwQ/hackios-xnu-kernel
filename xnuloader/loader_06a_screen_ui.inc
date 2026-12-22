@@ -310,6 +310,36 @@ ui_tick(void)
 	}
 }
 
+/* The Android hand-off happens before HyperOS owns the panel, so give the user
+ * a short, deterministic transition instead of leaving the last iOS frame or
+ * an abrupt black screen. Android's own boot animation still starts after the
+ * reset; this is the loader-side bridge only. */
+static void
+ui_android_transition(void)
+{
+	static const char title[] = "ANDROID  /  HYPEROS";
+	int w, x, y, i;
+
+	if (!UI.ready || SCREEN.base == 0 || firmware_fault || boot_menu_active) {
+		return;
+	}
+	w = (int)SCREEN.width;
+	x = w / 2 - 300;
+	y = (int)SCREEN.height / 2 - 80;
+	for (i = 0; i < 4; i++) {
+		ui_fill(0, 0, w, (int)SCREEN.height, UI_BG);
+		ui_draw_text_ex(w / 2 - 220, y, title, 3, 64, UI_WHITE, UI_BG, 0, 1);
+		ui_round_rect(x, y + 92, 600, 18, 9, 0, UI_TRACK_BG, UI_TRACK_BG, UI_BG);
+		ui_round_rect(x, y + 92, 150 * (i + 1), 18, 9, 0, UI_WHITE, UI_WHITE, UI_TRACK_BG);
+		ui_flush_splash_fb();
+		if (BS != NULL && BS->stall != NULL) {
+			BS->stall(70000);
+		}
+	}
+	ui_fill(0, 0, w, (int)SCREEN.height, UI_BG);
+	ui_flush_splash_fb();
+}
+
 /* ------------------------------------------------------------------------ */
 /* Standalone Boot Menu & Slot Management                                   */
 /* ------------------------------------------------------------------------ */

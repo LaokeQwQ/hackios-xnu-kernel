@@ -78,9 +78,10 @@ static void test_pas_metadata(void) {
     };
     smc_count = 0;
     assert(modem_pas_stage("modem", 4, 0, phys, size, &initialized));
-    assert(modem_pas_auth(initialized, &mpss_pas_fw_authed, &res1) == 2);
-    assert(scm_script.calls == 1 && smc_count == 3 && !mpss_pas_fw_authed);
-    assert(!annibale_modem_return_quiesce() && smc_count == 3);
+    /* WAITQ_SLEEP is transient for tracked PAS AUTH: the second SMC completes the same request. */
+    assert(modem_pas_auth(initialized, &mpss_pas_fw_authed, &res1) == 0 && res1 == 0);
+    assert(scm_script.calls == 2 && smc_count == 4 && mpss_pas_fw_authed);
+    assert(annibale_modem_return_quiesce() && smc_count == 5);
     modem_pas_metadata = MODEM_PAS_IDLE;
     mpss_stopping = false;
 

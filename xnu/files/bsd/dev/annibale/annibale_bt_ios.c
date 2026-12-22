@@ -196,9 +196,27 @@ static void
 bt_ring_drop_session_locked(void)
 {
 	uint32_t dropped = bt_ring_staged - bt_ring_out;
+	uint32_t wire = 0;
 
-	if (bt_h4_type != 0 || bt_h4_rem != 0) {
-		bt_h4_discard = true;
+	/* A partial H4 packet belongs to the channel that just closed. Do not
+	 * carry its remaining length into the next bluetoothd session: if the
+	 * controller never sends the old tail, every new command would be
+	 * consumed as stale payload until that length wrapped out. */
+	if (bt_h4_type != 0 || bt_h4_rem != 0 || bt_h4_discard) {
+		bt_h4_type = 0;
+		bt_h4_hdr_pos = 0;
+		bt_h4_rem = 0;
+		bt_h4_len_lo = 0;
+		bt_h4_discard = false;
+	}
+	/* A UART tail can still be buffered after the channel callback closes. It
+	 * belongs to the old session too; drain it before a successor connects so
+	 * the first command is never framed after stale H4 bytes. */
+	(void)annibale_bt_uart_poll();
+	(void)annibale_bt_uart_rx(&wire);
+	if (wire != 0) {
+		annibale_bt_uart_take(wire);
+		bt_say("bt: session reset: dropped %u pending UART bytes\n", wire);
 	}
 	if (dropped != 0) {
 		bt_stat_stale_bytes += dropped;

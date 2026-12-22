@@ -816,9 +816,12 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 		}
 		/* SM8750 TZ returns 32-bit signed SCM error codes zero-extended in x0 (e.g. 0xffcfffb8). */
 		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
-		/* WAITQ_SLEEP needs a wake and resume. Tracked PAS calls retain ownership on unknown replies. */
-		bool retry_legacy = terminal == NULL &&
-		    (sr0 == 2 || sr0 == 6 || sr0 == -6 || sr0 == -13);
+		/* WAITQ_SLEEP needs a wake and resume for untracked calls. The SM8750 modem
+		 * DTB has one additional quirk: PAS_AUTH_AND_RESET can return rc=2 once even
+		 * while the tracked PAS window is still pending. Retry that authentication
+		 * request only; rc=2 from INIT/MEM_SETUP/SHUTDOWN remains terminal. */
+		bool retry_legacy = (terminal == NULL && (sr0 == 2 || sr0 == 6 || sr0 == -6 || sr0 == -13)) ||
+		    (fn == SCM_PAS_AUTH_AND_RESET && sr0 == 2);
 		bool retry_busy = sr0 == -12 && ebusy_tries < 120u;
 		/* SM8750 PAS_SHUTDOWN replies -3145800 (0xffcfffb8, -0x300048) while the TZ wait queue
 		 * sleeps. The call has not settled and still owns the PAS transaction, so re-issue it until
