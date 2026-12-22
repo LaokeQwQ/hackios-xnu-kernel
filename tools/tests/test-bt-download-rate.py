@@ -22,10 +22,11 @@ stubs = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #define BT_BAUD 115200u
 #define BT_BAUD_HIGH 3000000u
-#define bt_say(...) ((void)0)
+#define bt_say(...) do { if (0) printf(__VA_ARGS__); } while (0)
 static struct { uint32_t soc; uint16_t rom; } chip = {5, 1};
 static uint32_t requested, host_baud;
 static bool enabled = true, tx_ok, host_ok, version_ok, change_chip;

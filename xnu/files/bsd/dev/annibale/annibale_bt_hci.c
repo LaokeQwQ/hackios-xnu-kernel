@@ -633,6 +633,7 @@ select_download_rate(void)
 	}
 	uint32_t soc = chip.soc;
 	uint16_t rom = chip.rom;
+	uint32_t old_baud = annibale_bt_uart_get_baud();
 	annibale_bt_uart_flow_control(false);
 	bool sent = hci_send(OP_QCA_SET_BAUDRATE, &param, sizeof(param));
 	bool switched = false;
@@ -645,7 +646,7 @@ select_download_rate(void)
 		bt_say("bt: stop: ROM did not confirm %u baud\n", baud);
 		return false;
 	}
-	bt_say("bt: uart: baud switched %u -> %u and ROM confirmed\n", annibale_bt_uart_get_baud(), baud);
+	bt_say("bt: uart: baud switched %u -> %u and ROM confirmed\n", old_baud, baud);
 	return true;
 }
 
