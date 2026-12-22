@@ -104,6 +104,8 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	if (is_zero_ether_addr(hw->wiphy->perm_addr)) {
 		(void)lx_os_radio_address(hw->wiphy->perm_addr);
 	}
+	/* Use the same listen interval in the association request and WMI peer setup. */
+	hw->conf.listen_interval = hw->max_listen_interval ? hw->max_listen_interval : 5;
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
 		if (hw->wiphy->bands[band] != NULL) {
 			snprintf(bands + strlen(bands), sizeof(bands) - strlen(bands), " %d in band %u,", hw->wiphy->bands[band]->n_channels,
@@ -199,6 +201,15 @@ regd_apply(struct lx_radio *radio)
 			}
 			if (rule->flags & NL80211_RRF_DFS) {
 				channel->flags |= IEEE80211_CHAN_RADAR;
+			}
+			/* AUTO_BW can span adjacent rules. station_width checks every 20 MHz in the block. */
+			bool auto_bw = (rule->flags & NL80211_RRF_AUTO_BW) != 0;
+			unsigned limit = rule->freq_range.max_bandwidth_khz;
+			if ((rule->flags & NL80211_RRF_NO_80MHZ) || (!auto_bw && limit < 80000)) {
+				channel->flags |= IEEE80211_CHAN_NO_80MHZ;
+			}
+			if ((rule->flags & NL80211_RRF_NO_160MHZ) || (!auto_bw && limit < 160000)) {
+				channel->flags |= IEEE80211_CHAN_NO_160MHZ;
 			}
 			channel->max_reg_power = rule->power_rule.max_eirp / 100;	/* (hundredths of a dBm) */
 			channel->max_antenna_gain = rule->power_rule.max_antenna_gain / 100;
@@ -452,13 +463,44 @@ linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int 
 void
 linuxkpi_ieee80211_beacon_loss(struct ieee80211_vif *vif)
 {
+	struct lx_radio *radio = the_radio;
+
+	lx_os_lock();
+	if (radio != NULL && radio->vif == vif && radio->joined) {
+		radio->beacon_missed = true;
+	}
+	lx_os_unlock();
 	printf("lx: the driver reports beacons lost\n");
+}
+
+/* Stop accepting TX immediately. The station thread drains TX and removes the peer. */
+static bool
+station_lost_locked(struct lx_radio *radio)
+{
+	if (!radio->joined) {
+		return (false);
+	}
+	radio->joined = false;
+	lx_os_wakeup((const void *)&radio->joined);
+	radio->loss_pending = true;
+	radio->last_error = ECONNRESET;
+	radio->answer = ANSWER_GONE;
+	return (true);
 }
 
 void
 linuxkpi_ieee80211_connection_loss(struct ieee80211_vif *vif)
 {
+	struct lx_radio *radio = the_radio;
+	bool lost;
+
 	printf("lx: the driver reports the connection lost\n");
+	lx_os_lock();
+	lost = radio != NULL && radio->vif == vif && radio->beacon_missed && station_lost_locked(radio);
+	lx_os_unlock();
+	if (lost) {
+		lx_os_station_lost(ECONNRESET);
+	}
 }
 
 /* (the driver's recovery after its firmware has died, which nothing here goes through) */
@@ -525,6 +567,11 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struc
 	const uint8_t *elements = frame + 36, *name = lx_element(elements, length - 36, 0);
 
 	lx_os_lock();
+	/* Ignore a delayed loss callback if the associated AP resumed beaconing. */
+	if (radio->beacon_missed && frame[0] == 0x80 && !(rx->flag & RX_FLAG_FAILED_FCS_CRC) &&
+	    memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
+		radio->beacon_missed = false;
+	}
 	if (radio->collecting_target && name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
 	    (is_zero_ether_addr(radio->want_bssid) || memcmp(frame + 16, radio->want_bssid, ETH_ALEN) == 0) &&
 	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
@@ -603,67 +650,7 @@ linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_
 	lx_os_unlock();
 }
 
-/*
- * What was heard, the strongest first. Names and addresses of other people's networks: for the log of the run only.
- * Boot-arg wifi_quiet=1 keeps only the summary line: wifid scans every few seconds, and the list of every network
- * at each scan pushes everything else out of the kernel's log in about a minute.
- */
-static void
-say_heard(struct lx_radio *radio)
-{
-	bool quiet = lx_os_option("wifi_quiet") != 0;
-	unsigned on_channel[200] = { 0 }, low = 0, high = 0, open = 0, nameless = 0;
-	int strongest = -128, weakest = 127;
-	char line[400] = "";
-	bool said[HEARD_MOST] = { false };
-
-	for (unsigned n = 0; n < radio->heard_count; n++) {
-		const struct lx_heard *network = NULL;
-		char name[33];
-		unsigned which = 0, channel;
-		bool wanted;
-
-		for (unsigned i = 0; i < radio->heard_count; i++) {
-			if (!said[i] && (network == NULL || radio->heard[i].signal > network->signal)) {
-				network = &radio->heard[i];
-				which = i;
-			}
-		}
-		said[which] = true;
-		for (unsigned i = 0; i < network->name_length; i++) {
-			name[i] = network->name[i] >= 0x20 && network->name[i] < 0x7f ? (char)network->name[i] : '?';
-		}
-		name[network->name_length] = 0;
-		channel = lx_channel_of(network->frequency);
-		if (channel < nitems(on_channel)) {
-			on_channel[channel]++;
-		}
-		*(network->frequency < 4000 ? &low : &high) += 1;
-		open += !(network->capability & 0x10);
-		nameless += network->name_length == 0 || network->name[0] == 0;
-		strongest = network->signal > strongest ? network->signal : strongest;
-		weakest = network->signal < weakest ? network->signal : weakest;
-		/* (the network that is wanted is the user's own: its name is not said even here) */
-		wanted = radio->want_length != 0 && network->name_length == radio->want_length &&
-		    memcmp(network->name, radio->want, radio->want_length) == 0;
-		if (quiet) {
-			continue;
-		}
-		printf("lx: heard: channel %3u (%u MHz) %4d dBm  %02x:%02x:%02x:%02x:%02x:%02x  %s, %u times  \"%s\"\n", channel,
-		    network->frequency, network->signal, network->sender[0], network->sender[1], network->sender[2], network->sender[3],
-		    network->sender[4], network->sender[5], !(network->capability & 0x10) ? "open" : network->protected ? "RSN" :
-		    "protected", network->times, wanted ? "(the network that is wanted)" : name);
-	}
-	for (unsigned channel = 0; channel < nitems(on_channel); channel++) {
-		if (on_channel[channel] != 0) {
-			snprintf(line + strlen(line), sizeof(line) - strlen(line), " %u on %u,", on_channel[channel], channel);
-		}
-	}
-	printf("lx: THE SCAN HEARD %u NETWORKS (access points): %u at 2.4 GHz, %u at 5 GHz; by channel:%s the strongest at %d dBm, "
-	    "the weakest at %d; %u open, %u without a name; %u frames in all, %u of them neither beacon nor answer to a probe%s\n",
-	    radio->heard_count, low, high, line, radio->heard_count ? strongest : 0, radio->heard_count ? weakest : 0, open, nameless,
-	    radio->frames, radio->others, radio->heard_lost ? "; MORE WERE HEARD THAN THERE WAS ROOM FOR" : "");
-}
+#include "lx_scan_report.inc"
 
 /* ---- frames ------------------------------------------------------------------------------------------ */
 
@@ -858,7 +845,7 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	int answer = ANSWER_NONE;
 	unsigned status = 0;
 
-	if (radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
+	if ((rx->flag & RX_FLAG_FAILED_FCS_CRC) || radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
 	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
 		return;
 	}
@@ -884,7 +871,11 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 		if (f[25] == 0 && length >= 33) {
 			unsigned params = f[27] | f[28] << 8;
 
-			tid = params >> 2 & 7;
+			tid = params >> 2 & 15;
+			if (tid >= nitems(radio->ba)) {
+				lx_os_unlock();
+				return;
+			}
 			radio->ba[tid].start = true;
 			radio->ba[tid].amsdu = params & 1;
 			radio->ba[tid].size = (uint16_t)(params >> 6);
@@ -893,7 +884,11 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 			radio->ba[tid].ssn = (uint16_t)((f[31] | f[32] << 8) >> 4);
 			radio->ba_asked |= (uint8_t)(1u << tid);
 		} else if (f[25] == 2) {
-			tid = (f[26] | f[27] << 8) >> 12 & 7;
+			tid = f[27] >> 4;
+			if (!(f[27] & 8) || tid >= nitems(radio->ba)) { /* Only the originator can stop our RX session. */
+				lx_os_unlock();
+				return;
+			}
 			radio->ba[tid].start = false;
 			radio->ba_asked |= (uint8_t)(1u << tid);
 		}
@@ -904,19 +899,19 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 		status = f[24] | f[25] << 8;
 		answer = ANSWER_GONE;
 		lx_tell("lx: THE ACCESS POINT %s US, reason %u\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status);
-		if (radio->joined) {
-			radio->joined = false;
-			radio->last_error = ECONNRESET;
-			lx_os_net_link(0);
-			lx_os_station_lost(ECONNRESET);
-		}
 	}
 	if (answer != ANSWER_NONE) {
+		bool lost;
+
 		lx_os_lock();
 		radio->answer = answer;
 		radio->answer_status = (uint16_t)status;
+		lost = answer == ANSWER_GONE && station_lost_locked(radio);
 		lx_os_wakeup(&radio->answer);
 		lx_os_unlock();
+		if (lost) {
+			lx_os_station_lost(ECONNRESET);
+		}
 	}
 }
 

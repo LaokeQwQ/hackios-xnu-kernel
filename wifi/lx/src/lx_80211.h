@@ -86,7 +86,7 @@ struct lx_radio {
 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
 	uint8_t want_bssid[ETH_ALEN];		/* all zero: any access point of that name */
 	bool collecting_target;			/* receive-side selection window, under lx_os_lock */
-	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
+	unsigned width;				/* MHz of the channel joined: 20, 40, 80 or 160 */
 	struct lx_target target;		/* ... and the best of it */
 
 	/* the network joined */
@@ -120,6 +120,8 @@ struct lx_radio {
 	struct ieee80211_key_conf *pairwise_key, *group_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
+	bool beacon_missed;			/* ath12k is waiting for the associated AP's beacon */
+	bool loss_pending;			/* the station thread still owns peer teardown */
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm, of its last frame: an answer while joining, or a beacon */
 	unsigned beacons;			/* its beacons heard since the join began ... */

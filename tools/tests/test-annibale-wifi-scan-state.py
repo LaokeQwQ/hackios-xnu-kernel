@@ -61,7 +61,7 @@ struct lx_radio {
     struct operations *ops;
     void *vif, *sta;
     int signal, weakest;
-    bool awdl_offchannel;
+    bool awdl_offchannel, beacon_missed;
     unsigned beacons;
 """ + section(header, "\tvolatile int scan;", "\tunsigned width;") + r"""
     struct lx_target target;
@@ -84,7 +84,7 @@ static bool is_zero_ether_addr(const uint8_t *addr) {
     return memcmp(addr, zero, sizeof(zero)) == 0;
 }
 """ + section(mac, "const uint8_t *\nlx_element(", "/* A vendor's element") + \
-    section(mac, "static void\nstation_signal(", "/*\n * What was heard,") + r"""
+    section(mac, "static void\nstation_signal(", '#include "lx_scan_report.inc"') + r"""
 static void lx_os_sleep(volatile int *p, unsigned long long ns) {
     assert(locked && !wiphy_locked && p == &radio.scan && ns == 100000000ull);
     assert(mode == ASYNC || mode == TIMEOUT || mode == LATE_OK);
@@ -196,6 +196,20 @@ int main(void) {
     network.bssid[0] = 6;
     assert(station_find_target(&radio, &network) == ENOENT && !radio.target.found && submits == 17);
     assert(!radio.collecting_target && !locked && !wiphy_locked);
+    /* Only a valid beacon from the associated AP can clear loss. */
+    uint8_t beacon[39] = { [0] = 0x80, [16] = 2, [37] = 1, [38] = 'X' };
+    struct ieee80211_rx_status sample = { .freq = 2412, .signal = -55 };
+    radio.target.address[0] = 4;
+    radio.beacon_missed = true;
+    heard(&radio, beacon, sizeof(beacon), &sample);
+    assert(radio.beacon_missed);
+    beacon[16] = 4;
+    sample.flag = RX_FLAG_FAILED_FCS_CRC;
+    heard(&radio, beacon, sizeof(beacon), &sample);
+    assert(radio.beacon_missed);
+    sample.flag = 0;
+    heard(&radio, beacon, sizeof(beacon), &sample);
+    assert(!radio.beacon_missed && !locked);
     puts("Wi-Fi scan: refusal, async, abort, timeout, cancellation, cache refresh, expiry, BSSID selection and retry passed");
 }
 """
