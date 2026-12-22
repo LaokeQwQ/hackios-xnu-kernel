@@ -1008,7 +1008,7 @@ sample(void)
 	bool vbus_now = mca_since(MCA_VBUS, asked, &vbus_uv);
 	bool vbus_known = mca_recent(MCA_VBUS, &vbus_uv);
 	/* IBUS is the charger input measurement; never substitute pack current for it. */
-	bool ibus_known = mca_recent(MCA_IBUS, &ibus_ua);
+	bool ibus_now = mca_since(MCA_IBUS, asked, &ibus_ua);
 	bool chgr_now = mca_since(MCA_CHG_STATUS, asked, &chgr);
 	if (!chgr_now && !mca_recent(MCA_CHG_STATUS, &chgr)) {
 		chgr = -1;
@@ -1027,15 +1027,13 @@ sample(void)
 	    (type_answered && type_now != type) || (mca_since(MCA_PDOS, asked, &pdo_now) && pdo_now != pdo_ma);
 	was_external = state.external;
 	was_status = state.status;
-	/* AdapterDetails must use measured input values.  The old fallback (5 V and a type-dependent
-	 * current) made Settings report a fast-charge wattage when the DSP had not answered, and pack
-	 * current is not a substitute for input current.  Keep the type family for UI routing, while
-	 * leaving voltage/current at zero until the corresponding PMIC measurements are available. */
+	/* AdapterDetails must use input values answered after this sample's requests. A recent cached
+	 * VBUS/IBUS pair can span a detach/re-attach and must not be reused as if freshly measured. */
 	if (state.external) {
-		if (vbus_known && vbus_uv > VBUS_PRESENT_UV) {
+		if (vbus_now && vbus_uv > VBUS_PRESENT_UV) {
 			state.usb_voltage_uv = vbus_uv;
 		}
-		if (ibus_known && ibus_ua > 0) {
+		if (ibus_now && ibus_ua > 0) {
 			state.usb_current_ua = ibus_ua;
 		}
 		if (host_link) {

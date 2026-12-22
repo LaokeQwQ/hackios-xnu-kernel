@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 50
+CASES = 51
 
 
 def function(source, name):
@@ -614,16 +614,39 @@ int main(int argc, char **argv) {
         gauge(98, 60, 6300, 6397); check_charger(1, 1, 100, false);
         answer(1, 0x20002, 0, 0); gauge(98, -300, 6300, 6397); check_charger(0, 2, 100, false);
     } else if (which == 49) {
-        /* A connected supply without an IBUS answer must not expose guessed adapter power. */
-        fake_now = 1000; answer(1, 0x20002, 0, 5050000);
+        /* Only this sample's VBUS/IBUS answers may populate adapter measurements. */
+        fake_now = 1000; replies = {{0x20002, 5050000}};
         gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
         assert(!dict_properties["AdapterDetails"].numbers.count("Watts"));
         assert(!dict_properties["AdapterDetails"].numbers.count("Amperage"));
         assert(dict_properties["AdapterDetails"].numbers["Voltage"] == 5050);
-        answer(1, 0x20004, 0, 1200000);
+        fake_now += NSEC_PER_SEC; replies = {{0x20004, 1200000}};
+        gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
+        assert(!dict_properties["AdapterDetails"].numbers.count("Watts"));
+        assert(!dict_properties["AdapterDetails"].numbers.count("Voltage"));
+        assert(dict_properties["AdapterDetails"].numbers["Amperage"] == 1200);
+        fake_now += NSEC_PER_SEC; replies = {{0x20002, 5050000}, {0x20004, 1200000}};
         gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
         assert(dict_properties["AdapterDetails"].numbers["Watts"] == 6);
+        assert(dict_properties["AdapterDetails"].numbers["Voltage"] == 5050);
         assert(dict_properties["AdapterDetails"].numbers["Amperage"] == 1200);
+    } else if (which == 50) {
+        /* Cached and late answers keep external-connected state, but never become this sample's adapter data. */
+        fake_now = 1000; replies = {{0x20002, 5050000}, {0x20004, 1200000}};
+        gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
+        assert(dict_properties["AdapterDetails"].numbers["Watts"] == 6);
+        fake_now += NSEC_PER_SEC; replies.clear();
+        gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
+        assert(!dict_properties["AdapterDetails"].numbers.count("Watts"));
+        assert(!dict_properties["AdapterDetails"].numbers.count("Voltage"));
+        assert(!dict_properties["AdapterDetails"].numbers.count("Amperage"));
+        answer(1, 0x20002, 0, 5050000); answer(1, 0x20004, 0, 1200000); /* late to the previous sample */
+        fake_now += 1; gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
+        assert(!dict_properties["AdapterDetails"].numbers.count("Watts"));
+        assert(!dict_properties["AdapterDetails"].numbers.count("Voltage"));
+        assert(!dict_properties["AdapterDetails"].numbers.count("Amperage"));
+        fake_now += MCA_RECENT_NS + 1; gauge(98, -5, 6300, 6397); check_charger(0, 2, 100, false);
+        assert(dict_properties["AdapterDetails"].numbers["Family"] == 0);
     } else if (which == 32) {
         /* the charger's state from the DSP, as s1e answered it on a computer's port */
         usb_link(true); fake_now = 1000;

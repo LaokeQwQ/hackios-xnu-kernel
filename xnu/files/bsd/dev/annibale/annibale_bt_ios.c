@@ -1212,10 +1212,8 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 	AnnibaleBTSetTransportSpeed(annibale_bt_uart_get_baud());
 	lck_mtx_lock(bt_ring_lock);
 	bt_ring_fill();
-	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
 	lck_mtx_unlock(bt_ring_lock);
 	if (kernel_thread_start(bt_pump_thread, NULL, &thread) != KERN_SUCCESS) {
-		__atomic_store_n(&bt_serving, 0, __ATOMIC_RELEASE);
 		AnnibaleBTSetPowerState(false);
 		return EAGAIN;
 	}
@@ -1223,7 +1221,13 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 		thread_set_thread_name(thread, "bt-uart-pump");
 		thread_deallocate(thread);
 	}
+	/* Keep the transport hidden until the pump exists and UART IRQ setup has
+	 * returned.  A successful attach may signal immediately; the pump parks
+	 * until this release store and the explicit wake below. */
 	annibale_bt_uart_enable_irq();
+	lck_mtx_lock(bt_ring_lock);
+	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
+	lck_mtx_unlock(bt_ring_lock);
 	bt_pump_signal();
 	bt_say("bt: /dev/uart.bluetooth and com.apple.uart.sk.bluetooth serving; iOS's bluetoothd drives the chip now\n");
 	return 0;

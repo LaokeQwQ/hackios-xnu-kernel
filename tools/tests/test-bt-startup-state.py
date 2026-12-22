@@ -40,10 +40,6 @@ struct proc;
 static int bt_serving, bt_ended, bt_kctl_up;
 static unsigned bt_kctl_unit, bt_opens, creates, waits, runs;
 static bool allocation_ok, bringup_ok;
-static int bt_ring_lock;
-static bool held;
-static void lck_mtx_lock(int lock) { (void)lock; assert(!held); held = true; }
-static void lck_mtx_unlock(int lock) { (void)lock; assert(held); held = false; }
 static void bt_pump_signal(void) {}
 typedef uint32_t u_int32_t;
 static bool before_wlan, power_ok;
@@ -140,15 +136,18 @@ int main(int argc, char **argv) {
     assert((err == 0) == bringup_ok && (open_err == 0) == bringup_ok);
     assert(bt_ended == !bringup_ok && bt_kctl_up == bringup_ok && waits == 0);
     if (bringup_ok) {
+        /* The probe above acquired the single control-socket slot. Release it
+           before exercising a fresh connect and the busy-owner rejection. */
+        assert(!bt_kctl_disconnect(0, addr.sc_unit, NULL) && !bt_kctl_up);
         struct sockaddr_ctl next = {9};
         assert(!bt_kctl_connect(0, &addr, &ctx));
         assert(bt_kctl_connect(0, &next, &ctx) == EBUSY);
-        assert(bt_kctl_unit == 8 && !held);
+        assert(bt_kctl_unit == 8);
         assert(!bt_kctl_disconnect(0, 8, NULL) && !bt_kctl_up);
         assert(!bt_kctl_connect(0, &next, &ctx));
         assert(!bt_kctl_disconnect(0, 8, NULL));
         assert(bt_kctl_unit == 9 && bt_kctl_up);
-        assert(!bt_kctl_disconnect(0, 9, NULL) && !bt_kctl_up && !held);
+        assert(!bt_kctl_disconnect(0, 9, NULL) && !bt_kctl_up);
     }
     return 0;
 }
