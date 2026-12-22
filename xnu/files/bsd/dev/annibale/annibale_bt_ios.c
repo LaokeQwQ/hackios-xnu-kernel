@@ -720,7 +720,6 @@ bt_ios_put(const uint8_t *p, uint32_t n)
 	if (handled != 0) {
 		if (handled > 0) {
 			bt_stat_local_replies++;
-			bt_pump_signal();
 		}
 		return handled < 0 ? -handled : 0;
 	}
@@ -913,6 +912,9 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 	}
 	wakeup(&bt_ring_in);
 	lck_mtx_unlock(bt_ring_lock);
+	if (result > 0) {
+		bt_pump_signal(); /* Defer Skywalk notification out of the TX callback. */
+	}
 	selwakeup(&bt_sel);
 	if (bt_vsc_answered++ < 120) {
 		bt_say("bt: iOS's command %#06x (%u bytes of parameters) answered here, not sent\n",
@@ -944,8 +946,6 @@ annibale_bt_uart_isr(void *ctx __unused, uint32_t intid)
 static void
 bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 {
-	extern void gic_v3_spi_unmask(uint32_t intid);
-
 	/* Do not drain or unmask SE14 until bring-up has handed ownership to iOS. */
 	while (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
 		assert_wait((event_t)&bt_irq_event, THREAD_UNINT);
@@ -980,7 +980,7 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 		if (readable) {
 			selwakeup(&bt_sel);
 		}
-		gic_v3_spi_unmask(ANNIBALE_BT_UART_INTID);
+		annibale_bt_uart_unmask_irq();
 
 		/* A level IRQ between unmask and assert_wait must not be delayed by the
 		 * 20 ms fallback interval. */
@@ -1177,14 +1177,14 @@ annibale_bt_ios_ended(void)
 	}
 }
 
-void
+int
 annibale_bt_ios_serve(const uint8_t addr[6])
 {
 	thread_t thread;
 
 	annibale_bt_ios_early();
 	if (bt_ring == NULL) {
-		return;
+		return ENXIO;
 	}
 	if (addr != NULL && (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]) != 0) {
 		AnnibaleBTSetAddress(addr);
@@ -1196,11 +1196,17 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 	bt_ring_fill();
 	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
 	lck_mtx_unlock(bt_ring_lock);
-	if (kernel_thread_start(bt_pump_thread, NULL, &thread) == KERN_SUCCESS) {
+	if (kernel_thread_start(bt_pump_thread, NULL, &thread) != KERN_SUCCESS) {
+		__atomic_store_n(&bt_serving, 0, __ATOMIC_RELEASE);
+		AnnibaleBTSetPowerState(false);
+		return EAGAIN;
+	}
+	{
 		thread_set_thread_name(thread, "bt-uart-pump");
 		thread_deallocate(thread);
 	}
 	annibale_bt_uart_enable_irq();
 	bt_pump_signal();
 	bt_say("bt: /dev/uart.bluetooth and com.apple.uart.sk.bluetooth serving; iOS's bluetoothd drives the chip now\n");
+	return 0;
 }
