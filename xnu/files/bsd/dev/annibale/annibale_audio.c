@@ -3,9 +3,9 @@
  *
  * What is written goes two ways:
  *
- *   to a sink   a driver that plays it: the virtio sound device under QEMU
- *               (annibale_virtio_sound.c). On the phone there is none yet (annibale_speaker.c
- *               is where it begins).
+ *   to a sink   AudioReach on the phone or virtio sound under QEMU. A
+ *               worker with an open USB playback stream temporarily
+ *               takes the local output, retaining its normal fallback.
  *
  *   into a recording, with boot-arg rec_sound=N: the first N seconds of sound are also kept
  *               in one piece of memory that is left in place when the kernel returns to the
@@ -69,6 +69,8 @@ static LCK_MTX_DECLARE(audio_lock, &audio_lck_grp);
 
 static annibale_audio_sink_t audio_sink;
 
+#include "annibale_usb_route.inc"
+
 static uint8_t *rec_base;
 static bool rec_fed;                    /* boot-arg rec_sound_fed=1: what the guard let through is recorded, not what was written */
 static bool rec_mic;                    /* boot-arg rec_sound_mic=1: what the microphone hears */
@@ -76,6 +78,32 @@ static uint64_t rec_size, rec_used;
 static uint64_t rec_frames, rec_frames_max;
 
 SYSCTL_DECL(_kern_annibale);
+
+/* Counters are cumulative across USB streams. Submitted frames were
+ * accepted by the host; these counters do not claim audible playback. */
+static int
+annibale_sound_route(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char text[320];
+	lck_mtx_lock(&audio_lock);
+	int len = snprintf(text, sizeof(text),
+	    "sink=%s epoch=%llu slot=%llu buffered=%u accepted=%llu dropped=%llu "
+	    "discarded=%llu retries=%llu submitted=%llu\n",
+	    usb_pcm.epoch ? "usb" : audio_sink ? "local" : "none",
+	    (unsigned long long)usb_pcm.epoch, (unsigned long long)usb_pcm.slot,
+	    usb_pcm.head - usb_pcm.tail, (unsigned long long)usb_pcm.accepted,
+	    (unsigned long long)usb_pcm.dropped, (unsigned long long)usb_pcm.discarded,
+	    (unsigned long long)usb_pcm.retries, (unsigned long long)usb_pcm.submitted);
+	lck_mtx_unlock(&audio_lock);
+	if (len < 0 || (size_t)len >= sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (size_t)len + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sound_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_sound_route, "A", "Local HAL sink, USB stream and input frame counts");
 
 static int
 annibale_sound_snapshot(__unused struct sysctl_oid *oidp, __unused void *arg1,
@@ -220,8 +248,8 @@ audio_play(const int16_t *frames, uint32_t count)
 	if (!rec_fed && !rec_mic) {
 		audio_record(frames, count);
 	}
-	if (audio_sink != NULL) {
-		taken = audio_sink(frames, count);
+	if (usb_pcm.epoch || audio_sink != NULL) {
+		taken = usb_pcm.epoch ? usb_pcm_write(frames, count) : audio_sink(frames, count);
 		stretch_lost += count - taken;
 	}
 	stretch_last = mach_absolute_time();
@@ -302,6 +330,7 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	lck_mtx_lock(&audio_lock);
 	volume_below = volume->below;
 	volume_muted = volume->muted != 0;
+	usb_pcm_volume(volume_below, volume_muted);
 	volume_generation++;
 	lck_mtx_unlock(&audio_lock);
 	printf("annibale-audio: the volume: %s%u.%03u dB under the loudest\n", volume->muted ? "muted; " : "", volume->below / 8,

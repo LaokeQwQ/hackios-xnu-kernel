@@ -1,7 +1,7 @@
 /*
  * SE14, the UART to the WCN7850's Bluetooth half (device tree qupv3_se14_4uart at 0x898000, Android's /dev/ttyHS0):
- * QUP wrapper 2's serial engine 6, GPIO24 CTS, 25 RFR, 26 TX, 27 RX in function 1. FIFO mode, polled during bring-up,
- * with RX interrupts during iOS service; no DMA. The GCC offsets and the pin function come from dada's kernel for the same SoC (xnu-12377.121.6-dada.patch,
+ * QUP wrapper 2's serial engine 6, GPIO24 CTS, 25 RFR, 26 TX, 27 RX in function 1. FIFO mode, polled: no interrupt,
+ * no DMA. The GCC offsets and the pin function come from dada's kernel for the same SoC (xnu-12377.121.6-dada.patch,
  * APSL-2.0); the engine's registers and the order they are written in follow Linux's qcom-geni-se.c and
  * qcom_geni_serial.c.
  */
@@ -540,27 +540,41 @@ annibale_bt_uart_irq_clear(void)
 	}
 }
 
-/* The one bring-up thread calls this once. UART config left the sources
- * disabled. Attach (which unmasks the SPI) before enabling any source. */
-bool
+/* Polled bring_up() runs without SE14 IRQs; attach SPI 493 only once bt_pump_thread is live. */
+static volatile int uart_irq_attached;
+
+void
 annibale_bt_uart_enable_irq(void)
 {
 	extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
 	    void (*handler)(void *context, uint32_t intid), void *context);
 
 	if (se == 0) {
-		return false;
-	}
-	kern_return_t kr = gic_v3_spi_attach(BT_SE14_INTID, false, annibale_bt_uart_isr, NULL);
-	if (kr != KERN_SUCCESS) {
-		bt_say("bt: stop: SE14 interrupt %u attach failed (%d)\n", BT_SE14_INTID, kr);
-		return false;
+		return;
 	}
 	wr(se + SE_GENI_M_IRQ_EN, 0);
 	wr(se + SE_GENI_S_IRQ_EN, 0xffffffffu);
 	wr(se + SE_IRQ_EN, rd(se + SE_IRQ_EN) | 0xf);
-	bt_say("bt: attached to GIC SPI 0x1cd (INTID %u)\n", BT_SE14_INTID);
-	return true;
+	if (__atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (gic_v3_spi_attach(ANNIBALE_BT_UART_INTID, false, annibale_bt_uart_isr, NULL) == KERN_SUCCESS) {
+		__atomic_store_n(&uart_irq_attached, 1, __ATOMIC_RELEASE);
+		bt_say("bt: attached to GIC SPI %#x (INTID %u)\n", ANNIBALE_BT_UART_SPI_ID, ANNIBALE_BT_UART_INTID);
+	} else {
+		bt_say("bt: warning: failed to attach to GIC SPI %#x (INTID %u); polling continues\n",
+		    ANNIBALE_BT_UART_SPI_ID, ANNIBALE_BT_UART_INTID);
+	}
+}
+
+void
+annibale_bt_uart_unmask_irq(void)
+{
+	extern void gic_v3_spi_unmask(uint32_t intid);
+
+	if (__atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE)) {
+		gic_v3_spi_unmask(ANNIBALE_BT_UART_INTID);
+	}
 }
 
 uint32_t

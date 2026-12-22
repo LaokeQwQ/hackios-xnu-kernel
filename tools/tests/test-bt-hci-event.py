@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HCI_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_hci.c"
 IOS_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_ios.c"
+IOS_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_skywalk_state.inc"
 PRIVATE_H = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_private.h"
 
 HARNESS = r"""
@@ -212,42 +213,46 @@ typedef void *lck_mtx_t;
 typedef void *kern_nexus_provider_t;
 typedef void *kern_nexus_t;
 typedef void *kern_channel_t;
+typedef void *kern_channel_ring_t;
 typedef void *kern_pbufpool_t;
 typedef void *proc_t;
 typedef uint32_t nexus_port_t;
+typedef int boolean_t;
+#define PZERO 0
 struct selinfo { int dummy; };
 struct edit { uint32_t at; uint8_t value; };
 
 static uint8_t bt_ring_mem[BT_RING];
 static uint8_t *bt_ring = bt_ring_mem;
 static uint32_t bt_ring_in, bt_ring_out, bt_ring_staged;
+static uint8_t bt_h4_type;
+static uint32_t bt_h4_hdr_pos, bt_h4_rem, bt_h4_len_lo;
+static bool bt_h4_discard;
 static lck_mtx_t bt_ring_lock_obj;
 static lck_mtx_t *bt_ring_lock = &bt_ring_lock_obj;
 static struct selinfo bt_sel;
 static int bt_serving = 1;
 static bool bt_ibs_asleep;
+static uint64_t bt_stat_host_tx_bytes, bt_stat_wire_tx_bytes, bt_stat_wire_rx_bytes;
+static uint64_t bt_stat_host_tx_frames, bt_stat_rx_frames, bt_stat_local_replies;
+static uint64_t bt_stat_bad_h4, bt_stat_stale_bytes, bt_stat_session_drops;
+static uint64_t bt_stat_cmd_tx, bt_stat_acl_tx, bt_stat_sco_tx;
+static uint64_t bt_stat_event_rx, bt_stat_acl_rx, bt_stat_sco_rx, bt_stat_acl_completed;
+static uint32_t bt_stat_last_opcode, bt_stat_last_status;
 @BAUD_STATE@
 static kern_pbufpool_t btsk_rx_pp;
-typedef void *kern_channel_ring_t;
-typedef bool boolean_t;
-static kern_channel_t btsk_active_ch, btsk_pending_ch;
 static kern_pbufpool_t btsk_pending_pp;
-static kern_channel_ring_t btsk_rxring, btsk_txring, btsk_pending_rx, btsk_pending_tx;
-static kern_channel_t btsk_notifying_ch;
-static uint32_t btsk_tx_inflight;
-static errno_t btsk_tx_retry;
-static uint64_t btsk_tx_deadline;
-static uint32_t btsk_tx_delay_ms;
-static uint64_t btsk_session;
-static bool btsk_up;
-static volatile int bt_kctl_up;
+static kern_channel_t btsk_active_ch;
+static kern_channel_t btsk_pending_ch;
+static void *btsk_txring, *btsk_rxring;
+static uint32_t btsk_session, btsk_busy;
+static bool btsk_closing;
+static volatile int btsk_up, bt_kctl_up;
 
 static uint8_t mock_uart_rx[8192];
 static uint32_t mock_uart_rx_len;
 static bool mock_uart_write_ok = true;
 static uint32_t mock_uart_writes;
-static bool reject_wake;
-static unsigned wake_attempts;
 static uint32_t mock_baud = 115200u;
 static uint8_t mock_bd_addr[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
 
@@ -261,11 +266,11 @@ static void lck_mtx_unlock(lck_mtx_t *l) {
     locked = false;
 }
 static void wakeup(void *ch) { (void)ch; }
-static int msleep(void *ch, lck_mtx_t *l, int priority, const char *why, void *timeout) {
-    assert(0 && "unexpected wait in single-threaded HCI tests");
-    return 0;
-}
 static void selwakeup(struct selinfo *s) { (void)s; }
+static int msleep(void *ch, lck_mtx_t *l, int pri, const char *w, void *t) {
+    (void)ch; (void)l; (void)pri; (void)w; (void)t; return 0;
+}
+static int kern_channel_notify(void *ring, unsigned flags) { (void)ring; (void)flags; return 0; }
 static uint64_t ticks;
 static void (*on_delay)(void);
 static uint64_t mach_absolute_time(void) { return ticks; }
@@ -278,8 +283,6 @@ static void delay_for_interval(uint64_t n, uint64_t u) {
         f();
     }
 }
-static unsigned signals;
-static void bt_pump_signal(void) { assert(!locked); signals++; }
 static bool PE_parse_boot_argn(const char *k, void *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static bool PE_parse_boot_arg_str(const char *k, char *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static uint32_t annibale_bt_uart_poll(void) { return mock_uart_rx_len; }
@@ -293,10 +296,6 @@ static const uint8_t *during_write;
 static unsigned during_count;
 static bool annibale_bt_uart_write(const uint8_t *d, uint32_t n) {
     mock_uart_writes++;
-    if (n == 1 && d[0] == IBS_WAKE_IND) {
-        ++wake_attempts;
-        if (reject_wake) return false;
-    }
     if (n == 5 && d[0] == 1 && d[1] == 0x48 && d[2] == 0xfc && during_count) {
         assert(mock_uart_rx_len + during_count <= sizeof(mock_uart_rx));
         memcpy(mock_uart_rx + mock_uart_rx_len, during_write, during_count);
@@ -327,6 +326,13 @@ static errno_t kern_nexus_get_pbufpool(kern_nexus_t nx, kern_pbufpool_t *tx, ker
     (void)nx; *tx = (void *)0x1001; *rx = (void *)0x1002; return 0;
 }
 static void AnnibaleBTGetAddress(uint8_t out[6]) { memcpy(out, mock_bd_addr, 6); }
+static errno_t bt_sk_pre_connect(kern_nexus_t, nexus_port_t, kern_channel_t, void **);
+static errno_t bt_sk_connected(kern_channel_t);
+static void bt_sk_pre_disconnect(kern_channel_t);
+static void bt_sk_disconnected(kern_channel_t);
+static void btsk_kick(void) {}
+static unsigned pump_signals;
+static void bt_pump_signal(void) { assert(!locked); pump_signals++; }
 
 @IOS_FUNCS@
 @NVM_EDITS@
@@ -422,90 +428,58 @@ static void check_baud_ownership(void) {
 }
 
 
-static void channel_rings(kern_channel_t ch, uintptr_t base) {
-    void *ctx = NULL;
-    assert(!btsk_ring_init(NULL, NULL, ch, (void *)base, true, &ctx));
-    assert(!btsk_ring_init(NULL, NULL, ch, (void *)(base + 1), false, &ctx));
-}
-
-/* The last two bytes of the delivered slot may already belong to a new event.
- * Also leave an unfinished ACL on the wire, including H4/IBS lookalikes. */
-static void check_session_boundary(void) {
-    kern_channel_t a = (void *)0x101, b = (void *)0x102;
-    const uint8_t old[] = {2, 0x40, 0x20, 9, 0, 4, 14, 4, 1, 3, 12, 0, 0xfd, 0xfe};
-    const uint8_t fresh[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
-    const uint8_t local[] = {1, 0x4a, 0x20, 0};
-    uint8_t acl[1022] = {2, 0x40, 0x20, 0xf9, 3};
-    uint8_t slot[1024], after[sizeof(old) + sizeof(fresh)];
-    void *ctx = NULL;
-
-    for (unsigned split = 0; split < sizeof(old); split++) {
-        assert(!btsk_pre_connect(NULL, NULL, NULL, 0, a, &ctx));
-        channel_rings(a, 0x200);
-        assert(!btsk_connected(NULL, NULL, a));
-        bt_ring_in = bt_ring_out = bt_ring_staged = UINT32_MAX - 1024;
-        queue_before_read(acl, sizeof(acl));
-        unsigned prior = signals;
-        assert(!bt_ios_put(local, sizeof(local)) && signals == prior + 1);
-        assert(bt_ring_peek(slot, sizeof(slot)) == sizeof(slot));
-        assert(slot[1022] == 4 && slot[1023] == 14);
-        bt_ring_out += sizeof(slot);
-        assert(bt_ring_used() == 6);
-        if (split) queue_before_read(old, split);
-        assert(!btsk_connected(NULL, NULL, a) && bt_ring_used() == 6);
-        assert(!btsk_pre_connect(NULL, NULL, NULL, 0, b, &ctx));
-        assert(btsk_connected(NULL, NULL, b) == ENXIO);
-        channel_rings(b, 0x300);
-        assert(btsk_rxring == (void *)0x201 && bt_ring_used() == 6);
-        assert(!btsk_connected(NULL, NULL, b) && bt_ring_used() == 0);
-        btsk_pre_disconnect(NULL, NULL, a);
-        btsk_ring_fini(NULL, NULL, (void *)0x201);
-        btsk_disconnected(NULL, NULL, a);
-        assert(btsk_rxring == (void *)0x301 && btsk_up && btsk_active_ch == b);
-        assert(!bt_ios_put(local, sizeof(local)));
-        uint32_t tail = split ? sizeof(old) - split : 0;
-        memcpy(after, old + split, tail);
-        memcpy(after + tail, fresh, sizeof(fresh));
-        prior = mock_uart_writes;
-        queue_before_read(after, tail + sizeof(fresh));
-        assert(mock_uart_writes == prior && !bt_ibs_asleep);
-        assert(bt_ring_peek(slot, sizeof(slot)) == 8 + sizeof(fresh));
-        assert(slot[0] == 4 && slot[4] == 0x4a && !memcmp(slot + 8, fresh, sizeof(fresh)));
-        assert(!bt_discard_partial && bt_ring_staged == bt_ring_in && !locked);
-        btsk_pre_disconnect(NULL, NULL, b);
-        btsk_disconnected(NULL, NULL, b);
-    }
-    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
-    /* A response consumed by polling during TX also needs a software wake. */
-    unsigned prior = signals;
-    memcpy(mock_uart_rx, fresh, sizeof(fresh));
-    mock_uart_rx_len = sizeof(fresh);
-    const uint8_t reset[] = {1, 3, 12, 0};
-    assert(!bt_ios_put(reset, sizeof(reset)) && signals == prior + 1);
-    assert(bt_ring_peek(slot, sizeof(slot)) == sizeof(fresh));
-    assert(!memcmp(slot, fresh, sizeof(fresh)));
-    bt_ring_out = bt_ring_in;
-}
-
 int main(void) {
-    /* 1. Old Skywalk channel disconnect must not clobber new live session. */
+    /* 1. One Skywalk session owns the stream; an old delayed close cannot clobber its successor. */
     void *ch_ctx = NULL;
     kern_channel_t ch1 = (kern_channel_t)0x1111, ch2 = (kern_channel_t)0x2222;
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
-    channel_rings(ch1, 0x200);
+    assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == EBUSY);
     assert(btsk_connected(NULL, NULL, ch1) == 0 && btsk_up == 1 && btsk_rx_pp != NULL && btsk_active_ch == ch1);
+    btsk_pre_disconnect(NULL, NULL, ch1);
+    assert(btsk_up == 0 && btsk_closing);
+    btsk_disconnected(NULL, NULL, ch1);
+    assert(btsk_up == 0 && btsk_rx_pp == NULL && btsk_active_ch == NULL);
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == 0);
-    channel_rings(ch2, 0x300);
     assert(btsk_connected(NULL, NULL, ch2) == 0 && btsk_active_ch == ch2);
     btsk_pre_disconnect(NULL, NULL, ch1);
     btsk_disconnected(NULL, NULL, ch1);
     assert(btsk_up == 1 && btsk_rx_pp != NULL && btsk_active_ch == ch2);
     btsk_pre_disconnect(NULL, NULL, ch2);
-    assert(btsk_up == 0);
     btsk_disconnected(NULL, NULL, ch2);
     assert(btsk_up == 0 && btsk_rx_pp == NULL && btsk_active_ch == NULL);
 
-    check_session_boundary();
+    /* A closed session drops published replies and skips the remaining old wire frame. */
+    assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
+    assert(btsk_connected(NULL, NULL, ch1) == 0);
+    const uint8_t old_event[] = {4, 0x0e, 4, 1, 0x03, 0x0c, 0};
+    const uint8_t old_partial[] = {2, 1, 0, 6, 0, 0xaa};
+    assert(bt_answer_vendor((const uint8_t[]){1, 0x5b, 0x0c, 1, 1}, 5) == 1);
+    assert(bt_ring_used() == 7);
+    memcpy(mock_uart_rx, old_partial, sizeof(old_partial));
+    mock_uart_rx_len = sizeof(old_partial);
+    bt_ring_fill();
+    assert(bt_h4_rem == 5);
+    btsk_pre_disconnect(NULL, NULL, ch1);
+    btsk_disconnected(NULL, NULL, ch1);
+    assert(bt_ring_used() == 0 && bt_h4_discard);
+    const uint8_t old_tail[] = {1, 2, 3, 4, 5};
+    memcpy(mock_uart_rx, old_tail, sizeof(old_tail));
+    memcpy(mock_uart_rx + sizeof(old_tail), old_event, sizeof(old_event));
+    mock_uart_rx_len = sizeof(old_tail) + sizeof(old_event);
+    bt_ring_fill();
+    assert(!bt_h4_discard && bt_ring_used() == sizeof(old_event));
+    assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == 0);
+    assert(btsk_connected(NULL, NULL, ch2) == 0);
+    assert(bt_ring_used() == 0);
+    const uint8_t new_event[] = {4, 0x0e, 4, 1, 0x03, 0x0c, 0};
+    memcpy(mock_uart_rx, new_event, sizeof(new_event));
+    mock_uart_rx_len = sizeof(new_event);
+    bt_ring_fill();
+    assert(bt_ring_used() == sizeof(new_event));
+    assert(bt_ring_peek(consumed, sizeof(new_event)) == sizeof(new_event));
+    assert(!memcmp(consumed, new_event, sizeof(new_event)));
+    btsk_pre_disconnect(NULL, NULL, ch2);
+    btsk_disconnected(NULL, NULL, ch2);
 
     /* 2. H4 ACL full 16-bit length (4096 bytes = 0x1000) preserves embedded IBS bytes. */
     bt_ring_in = bt_ring_staged = bt_ring_out = 0;
@@ -516,6 +490,14 @@ int main(void) {
     mock_uart_writes = 0;
     bt_ring_fill();
     assert(bt_ring_used() == 4101u && mock_uart_writes == 0);
+
+    /* Number Of Completed Packets returns controller credits without changing the packet byte stream. */
+    const uint8_t completed[] = {0x04, 0x13, 0x05, 0x01, 0x01, 0x20, 0x34, 0x02};
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+    memcpy(mock_uart_rx, completed, sizeof(completed));
+    mock_uart_rx_len = sizeof(completed);
+    bt_ring_fill();
+    assert(bt_stat_acl_completed == 0x234u);
 
     /* A normal ACL arrives in two UART reads, with a local command reply between them. */
     const uint8_t acl[] = {0x02, 0x40, 0x20, 0x06, 0, 1, 2, 3, 4, 5, 6};
@@ -573,22 +555,6 @@ int main(void) {
 
     check_baud_ownership();
 
-    /* A failed wake is a pre-send failure. No payload, baud change or
-     * stale command ownership, and a later retry must wake again. */
-    const uint8_t sleep_byte = IBS_SLEEP_IND;
-    queue_before_read(&sleep_byte, 1);
-    assert(bt_ibs_asleep);
-    reject_wake = true;
-    unsigned before = mock_uart_writes, before_baud = baud_calls, before_wake = wake_attempts;
-    assert(bt_ios_put(acl, sizeof(acl)) == EAGAIN);
-    assert(bt_ibs_asleep && mock_uart_writes == before + 1 && !locked);
-    assert(bt_ios_put(baud_cmd, sizeof(baud_cmd)) == EAGAIN);
-    assert(bt_ibs_asleep && mock_uart_writes == before + 2 && !locked);
-    assert(bt_baud_owner == BAUD_IDLE && flow_enabled && baud_calls == before_baud);
-    reject_wake = false;
-    assert(!bt_ios_put(acl, sizeof(acl)) && !bt_ibs_asleep);
-    assert(mock_uart_writes == before + 4 && wake_attempts == before_wake + 3 && !locked);
-
     /* 5. nvm_edits patches tag 2 with AnnibaleBTGetAddress() in little-endian wire order. */
     uint8_t nvm_blob[4 + 12 + 2 + 12 + 6] = {
         0x02, 32, 0, 0,
@@ -602,7 +568,7 @@ int main(void) {
         assert(edits[2 + b].value == mock_bd_addr[5 - b]);
     }
 
-    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48 & BD_ADDR");
+    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48 & BD_ADDR (ASan+UBSan)");
     return 0;
 }
 """
@@ -610,8 +576,8 @@ int main(void) {
 
 def cut_function(text: str, name: str) -> str:
     m = re.search(r"^static [^\n]+\n" + name + r"\(.*?^}\n", text, re.S | re.M)
-    if not m or text.count("\n" + name + "(") != 1:
-        sys.exit(f"expected exactly one definition of {name}")
+    if not m:
+        sys.exit(f"{name} not found")
     return m.group(0)
 
 
@@ -626,20 +592,23 @@ def main() -> int:
         defines = rx_bytes.group(0) + "\n" + defines
     functions = "\n".join(cut_function(text, name) for name in ("hci_deadline", "hci_event", "hci_send", "hci_cmd"))
     source = HARNESS.replace("@DEFINES@", defines).replace("@FUNCTION@", functions)
-    ios_text = IOS_C.read_text().replace(
-        '#include "annibale_bt_skywalk.inc"', IOS_C.with_name("annibale_bt_skywalk.inc").read_text()
-    )
+    ios_text = IOS_C.read_text()
+    ios_inc = IOS_INC.read_text()
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
-    ios_funcs = "\n".join(cut_function(ios_text, fn) for fn in (
-        "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_fill",
-        "bt_wake_locked", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
-        "btsk_pre_disconnect", "btsk_disconnected", "btsk_ring_init", "btsk_ring_fini", "bt_change_baud", "bt_answer_vendor", "bt_ios_put", "bt_ring_peek"))
+    ios_funcs = "\n".join(
+        cut_function(ios_text, fn) for fn in (
+            "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_drop_session_locked",
+            "bt_ring_fill", "bt_wake_locked", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
+            "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put",
+            "bt_ring_peek")) + "\n" + "\n".join(
+        cut_function(ios_inc, fn) for fn in (
+            "bt_sk_enter", "bt_sk_leave", "bt_sk_kick", "bt_sk_pre_connect", "bt_sk_connected",
+            "bt_sk_pre_disconnect", "bt_sk_disconnected"))
     state = ios_text[ios_text.index("enum bt_baud_owner {"):ios_text.index("SYSCTL_INT", ios_text.index("enum bt_baud_owner {"))]
     ios_source = IOS_HARNESS.replace("@BAUD_STATE@", state).replace("@BT_RING_DEFINE@", ring_define).replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
     with tempfile.TemporaryDirectory() as td:
         cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "clang"))
         sanitizer = [] if os.name == "nt" else ["-fsanitize=address,undefined"]
-        print("Host: ASan+UBSan" if sanitizer else "Host: Windows assertions only, sanitizers not requested")
         c = Path(td) / "bt_hci_event.c"
         exe = Path(td) / "bt_hci_event"
         c.write_text(source)

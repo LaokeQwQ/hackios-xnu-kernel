@@ -146,7 +146,7 @@ annibale_uac1_queue_submit(struct annibale_uac1_queue *q, uint64_t slot,
 	entry->slot = slot;
 	entry->bytes = demand.bytes;
 	++q->pending;
-	if (q->mixer.stream.plan.rate_hz == 44100) {
+	if (q->mixer.stream.plan.rate_hz == 44100 || q->mixer.follow_feedback) {
 		if (*consumed) {
 			q->tail_frames = 128;
 		}
