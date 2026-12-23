@@ -86,15 +86,20 @@ rpmh_sleep_write(const struct rpmh_sleep_vote *votes, unsigned count)
  * resource it leaves to the boot firmware the one here. The rails rest at retention (the USB controller's registers
  * do not outlive less, and the vendor's phone does the same with a cable in); MXC feeds nothing that remembers. The
  * order is the vendor's. BCM words: commit, valid, [27:14] average, [13:0] peak.
+ *
+ * The memory stays awake (MC0, SH0), and the crystal with it. The vendor lets both go, and so did this kernel; but
+ * with the Wi-Fi card's link up, the memory's way into low power hangs now and then, and the AOP resets the phone.
+ * The cause is not known (docs/analysis/2026-12-23-soc-sleep-standby.md, section 10.14).
  */
 #define BCM_GONE                0x40000000u
 #define BCM_ON                  0x60000001u
+#define BCM_LEAST               0x60004001u
 static const struct {
 	const char *name;
 	uint32_t asleep, awake;
 } rpmh_lasting_names[] = {
 	{ "cx.lvl", 1, 3 }, { "mx.lvl", 1, 3 }, { "mmcx.lvl", 1, 5 }, { "mxc.lvl", 0, 5 },
-	{ "MC0", BCM_GONE, 0x60004001 }, { "SH0", 0, 0x60004001 }, { "SH1", BCM_GONE, BCM_ON },
+	{ "MC0", BCM_LEAST, BCM_LEAST }, { "SH0", BCM_LEAST, BCM_LEAST }, { "SH1", BCM_GONE, BCM_ON },
 	{ "SN0", BCM_GONE, 0x60004001 }, { "CN0", BCM_GONE, BCM_ON }, { "MC4", 0x60000000, BCM_ON }, { "SH5", 0x60000000, BCM_ON },
 	{ "QUP0", BCM_GONE, BCM_ON }, { "QUP1", BCM_GONE, BCM_ON }, { "QUP2", BCM_GONE, BCM_ON }, { "CN1", BCM_GONE, BCM_ON },
 	{ "SN4", BCM_GONE, 0x60004001 },        /* (the PCIe devices' way to the memory) */
