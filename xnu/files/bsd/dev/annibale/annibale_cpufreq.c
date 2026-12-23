@@ -45,6 +45,7 @@
 #include <machine/machine_routines.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_ddr.h>
 #include <sys/annibale_input.h>
 #include <sys/sysctl.h>
@@ -112,6 +113,8 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | 
 #define MAX_CORES               8
 
 #define TICK_MS                 50
+#define OFF_TICK_MS             1000     /* ... with the panel off, while every core is under OFF_BUSY thousandths busy */
+#define OFF_BUSY                300
 #define DOWN_MS                 200
 #define BOOST_MS                300
 #define BOOST_MHZ               1500            /* cpufreq_boost=N; a frame that needs more than this gets the rush clock */
@@ -868,8 +871,11 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 	for (;;) {
 		uint64_t now, span, ns;
 
-		assert_wait_timeout((event_t)&touch_at, THREAD_UNINT,
-		    mach_absolute_time() < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS, NSEC_PER_MSEC);
+		uint32_t tick_ms = mach_absolute_time() < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS;
+
+		/* With the panel off and little to do, the lowest clock and the temperature can wait for a common beat. */
+		assert_wait_deadline((event_t)&touch_at, THREAD_UNINT,
+		    annibale_rest_deadline(tick_ms, MAX(busy[0], busy[1]) < OFF_BUSY ? OFF_TICK_MS : tick_ms));
 		thread_block(THREAD_CONTINUE_NULL);
 		annibale_freeze_check(annibale_touch_last());
 		AnnibaleGPUIdleSpeed();

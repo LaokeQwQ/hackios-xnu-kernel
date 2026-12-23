@@ -122,7 +122,9 @@ static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
 static void thread_deallocate(thread_t t) { (void)t; }
 static kern_return_t kernel_thread_start(thread_continue_t f, void *arg, thread_t *t) { (void)arg; thread_fn = f; *t = 0; threads++; return 0; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
-static wait_result_t assert_wait_timeout(event_t e, int i, uint32_t interval, uint64_t scale) { (void)e; (void)i; assert(interval * scale == 50000000ULL); return 0; }
+static uint32_t off_tick;     /* what the governor last asked for with the panel off */
+static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { assert(ms == 50 && (off_ms == 50 || off_ms == 1000)); off_tick = off_ms; return now_ns + ms * 1000000ULL; }
+static wait_result_t assert_wait_deadline(event_t e, int i, uint64_t deadline) { (void)e; (void)i; assert(deadline > now_ns); return 0; }
 static bool ml_cpu_idle_time(int cpu, uint64_t *idle) { *idle = idle_ns[cpu]; return true; }
 /* (no frame of the tests lasts long enough for the call that raises its clock) */
 typedef void *thread_call_t, *thread_call_param_t;
@@ -313,6 +315,7 @@ int main(void)
     assert(perf_domain[1].boot == 0 && perf_domain[1].ceiling == 15 && perf_domain[1].boost == 6);
     run(40);
     assert(sets == 0 && now_mhz() == 1017);
+    assert(off_tick == 1000);                /* little to do: a panel that is off lets it look once a second */
 
     /* busy: a quarter more than it used each tick, up to the full SCMI ceiling (4320 MHz) */
     busy_now = 1000;
@@ -322,6 +325,7 @@ int main(void)
     run(1); assert(set_key[3] == 11);
     run(1); assert(set_key[4] == 15);
     run(5); assert(sets == 5 && now_mhz() == 4320);
+    assert(off_tick == 50);                  /* busy cores keep the tick */
 
     /* idle again: only after 200 ms of wanting less, then straight down */
     busy_now = 50;

@@ -82,11 +82,11 @@ annibale_ipcc_listen(uint32_t client, uint32_t signal, volatile uint32_t *rung)
 	return listening;
 }
 
-/* Waits until *rung is no longer `seen`, or for ms milliseconds. */
+/* Waits until *rung is no longer `seen`, or until the deadline (mach_absolute_time()). */
 void
-annibale_ipcc_wait(volatile uint32_t *rung, uint32_t seen, uint32_t ms)
+annibale_ipcc_wait(volatile uint32_t *rung, uint32_t seen, uint64_t deadline)
 {
-	assert_wait_timeout((event_t)(uintptr_t)rung, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	assert_wait_deadline((event_t)(uintptr_t)rung, THREAD_UNINT, deadline);
 	if (__atomic_load_n(rung, __ATOMIC_ACQUIRE) != seen) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {

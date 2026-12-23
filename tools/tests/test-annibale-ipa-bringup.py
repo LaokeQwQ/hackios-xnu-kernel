@@ -13,6 +13,9 @@ HARNESS = r'''
 #include <stdio.h>
 #include <string.h>
 #include "annibale_ipa_bringup.inc"
+#include <sys/annibale_rest.h>
+static bool ipa_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_IPA); ipa_busy = busy; }
 
 #define ANNIBALE_RPMH_IPA_ICC_COMPLETED 1
 #define ANNIBALE_RPMH_CLIENT_MODEM 1u
@@ -203,8 +206,10 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = source.with_suffix("")
     data = (source_dir / 'annibale_ipa_data.inc').read_text()
     power = data[data.index('static bool ipa_power_started;'):data.index('/*\n * AP SID 0x4a0 S1 bypass.')]
+    (Path(tmp) / "sys").mkdir()
+    (Path(tmp) / "sys/annibale_rest.h").write_text((source_dir.parents[1] / "sys/annibale_rest.h").read_text())
     source.write_text(HARNESS.replace('/*__POWER__*/', power))
     subprocess.run(["clang", "-std=c17", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                    "-I", str(source_dir), str(source), "-o", str(exe)], check=True)
+                    "-I", str(source_dir), "-I", tmp, str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

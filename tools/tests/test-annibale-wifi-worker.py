@@ -38,6 +38,7 @@ static void lx_os_lock(void) { pthread_mutex_lock(&lock); }
 static void lx_os_unlock(void) { pthread_mutex_unlock(&lock); }
 static void lx_os_sleep(void *, unsigned long long);
 static void lx_os_wakeup(void *);
+static void lx_clock_read(void) { }
 '''
 
 cases = r'''

@@ -65,6 +65,7 @@
 #include <sys/sysctl.h>
 #include <vm/vm_kern.h>
 #include <vm/memory_types.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_rpmh.h>
 #include "annibale_ufshc.h"
 
@@ -355,6 +356,20 @@ ufshc_dcache_sg_poc(uint64_t pa, uint32_t len, bool clean_only)
 
 #include "annibale_ufshc_power.inc"
 
+/* One user of the controller less, under hc_lock. The last one's end starts the idle time. */
+static void
+hc_leave_awake(void)
+{
+	if (os_atomic_dec_orig(&hc_in_flight, relaxed) == 1) {
+		clock_interval_to_deadline(annibale_panel_is_off() ? UFS_GATING_REST_MS : UFS_GATING_DELAY_MS, NSEC_PER_MSEC,
+		    &ufs_bw_idle_deadline);
+		if (!ufs_bw_idle_armed && ufs_bw_idle_call != NULL) {   /* else it comes by, and waits for the rest */
+			ufs_bw_idle_armed = true;
+			thread_call_enter_delayed(ufs_bw_idle_call, ufs_bw_idle_deadline);
+		}
+	}
+}
+
 static struct hc_slot *
 hc_take(bool wait)
 {
@@ -398,12 +413,7 @@ hc_give(struct hc_slot *s)
 {
 	uint32_t slot = (uint32_t)(s - hc_slots);
 	os_atomic_or(&hc_free, (1u << slot), release);
-	if (os_atomic_dec_orig(&hc_in_flight, relaxed) == 1) {
-		clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &ufs_bw_idle_deadline);
-		if (ufs_bw_idle_call != NULL) {
-			thread_call_enter_delayed(ufs_bw_idle_call, ufs_bw_idle_deadline);
-		}
-	}
+	hc_leave_awake();
 	wakeup(&hc_free);
 }
 
@@ -514,6 +524,7 @@ ufshc_check_link(uint8_t lun, const uint8_t *expected, uint8_t *readback)
 		hc_say("ufs: native: Hibern8 GPT read-back: LUN %u error=%d match=%u\n", lun, error, match);
 		if (match && hc_link_probe == 5 && state == MPHY_TX_FSM_ACTIVE && !hc_leave &&
 		    hc_uic_list_ready(false)) {
+			ufshc_power_may_gate();
 			hc_auto_h8_active = true;
 			hc_write(UFSHC_AHIT, hc_runtime_ahit);
 			match = hc_read(UFSHC_AHIT) == hc_runtime_ahit;
@@ -536,7 +547,7 @@ static int
 ufshc_bandwidth_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
-	char text[128];
+	char text[256];
 	int length = ufshc_power_report(text, sizeof(text));
 
 	return SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
@@ -553,14 +564,21 @@ ufshc_hibern8_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	uint32_t axi = UINT32_MAX, unipro = UINT32_MAX, ice = UINT32_MAX, aux = UINT32_MAX;
 	char text[256];
 
+	if (!hc_usable) {
+		return ENXIO;
+	}
+	os_atomic_inc(&hc_in_flight, relaxed);          /* its registers need its clocks */
+	ufshc_power_busy();
 	lck_mtx_lock(&hc_lock);
-	if (!hc_usable || !hc_in || hc_dead || hc_closed || *hc_loader.take_back != 0) {
+	if (!hc_in || hc_dead || hc_closed || *hc_loader.take_back != 0) {
+		hc_leave_awake();
 		lck_mtx_unlock(&hc_lock);
 		return ENXIO;
 	}
 	cap = hc_read(UFSHC_CAP);
 	version = hc_read(UFSHC_QCOM_HW_VERSION);
 	if (!(cap & CAP_AH8) || (version >> 28) != 6) {
+		hc_leave_awake();
 		lck_mtx_unlock(&hc_lock);
 		return ENOTSUP;
 	}
@@ -576,6 +594,7 @@ ufshc_hibern8_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		ice = *ufs_gcc_register(ufs_gcc_page, UFS_CBCR_ICE);
 		aux = *ufs_gcc_register(ufs_gcc_page, UFS_CBCR_AUX);
 	}
+	hc_leave_awake();
 	lck_mtx_unlock(&hc_lock);
 	int length = snprintf(text, sizeof(text),
 	    "hw_version=%#x ahit=%#x ah8_cfg=%#x hw_enter=%u hw_exit=%u sw_enter=%u sw_exit=%u axi=%#x unipro=%#x ice=%#x aux=%#x",
@@ -847,14 +866,15 @@ ufshc_switch_out(const char *why)
 	uint64_t started;
 	boolean_t istate;
 
+	os_atomic_inc(&hc_in_flight, relaxed);  /* its registers need its clocks */
+	ufshc_power_busy();
 	lck_mtx_lock(&hc_lock);
-	if (hc_link_held) {
+	if (hc_link_held || !hc_in) {
+		int error = hc_link_held ? EBUSY : 0;
+
+		hc_leave_awake();
 		lck_mtx_unlock(&hc_lock);
-		return EBUSY;
-	}
-	if (!hc_in) {
-		lck_mtx_unlock(&hc_lock);
-		return 0;
+		return error;
 	}
 	hc_in = false;                          /* nothing more is rung */
 	wakeup(&hc_free);
@@ -867,6 +887,7 @@ ufshc_switch_out(const char *why)
 	istate = ml_set_interrupts_enabled(FALSE);
 	hc_put_back(&r);
 	ml_set_interrupts_enabled(istate);
+	hc_leave_awake();
 	lck_mtx_unlock(&hc_lock);
 	hc_put_back_print(why, &r, false);
 	if (!r.ok) {
@@ -934,7 +955,7 @@ bool
 ufshc_probe(const struct ufshc_loader *loader, bool only)
 {
 	uint32_t cap, ver, hcs, hce, is, ie, iacr, ahit, base, baseu, db, rsr, cnr, tm_base, tm_baseu, tm_db, tm_rsr;
-	uint32_t uefi_dw0 = 0, slots = 31, idle_timer = 0;
+	uint32_t uefi_dw0 = 0, slots = 31;
 	uint8_t uefi_upiu[32] = { 0 };
 	uint64_t uefi_pa;
 	const char *no = NULL;
@@ -1083,10 +1104,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_spin_us = 5000;
 	}
 	PE_parse_boot_argn("ufs_coherent", &hc_dma_coherent, sizeof(hc_dma_coherent));
-	if (PE_parse_boot_argn("ufs_bw_idle_timer", &idle_timer, sizeof(idle_timer)) && idle_timer == 1) {
-		ufs_bw_idle_call = thread_call_allocate_with_options(ufshc_power_idle, NULL,
-		    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
-	}
+	ufs_bw_idle_call = thread_call_allocate_with_options(ufshc_power_idle, NULL, THREAD_CALL_PRIORITY_LOW,
+	    THREAD_CALL_OPTIONS_ONCE);
 	if (!ufshc_intr_init()) {
 		hc_say("ufs: native: warning: GICv3 interrupt attachment failed, continuing\n");
 	}
@@ -1132,6 +1151,7 @@ annibale_ufs_quiesce(void)
 		return true;
 	}
 	hc_closed = true;
+	ufshc_power_late();
 	ufshc_intr_quiesce();
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (hc_link_held) {

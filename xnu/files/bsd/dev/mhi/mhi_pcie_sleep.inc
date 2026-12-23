@@ -9,6 +9,11 @@
  * The driver holds a vote from the firmware's start on and gives it up once it is up (mhi_pcie_may_sleep()).
  * wifi_card_sleep=0, or kern.annibale.wifi_card_sleep in a run, keeps the card awake as before.
  * A card that does not wake in WAKE_LIMIT_US is not let to sleep again.
+ *
+ * While the link is in L1.2 the chip may sleep as a whole, with the root complex's clocks and the crystal. Both ends
+ * let go of CLKREQ then. The card pulls it down when it has something to say, which the root complex does not see
+ * without a clock; the always-on power domain controller (PDC) does, and wakes the processors, and the exit from L1.2
+ * goes on from there.
  */
 
 #define MHI_CONTROL             0x38
@@ -193,6 +198,31 @@ mhi_pcie_wake(void)
 
 static LCK_MTX_DECLARE(sleep_change, &sleep_lock_group);
 
+/* qcom,pdc-ranges <130 717 12>. It only has to wake the processors: the card's own interrupt follows. */
+static struct annibale_wake_pin clkreq = { .gpio = 103, .pdc = 131, .intid = 32 + 717 + 1 };
+
+/* The last processor to sleep, interrupts off: whether the link can do without its clocks. The pin is a source of wakeups then. */
+bool
+mhi_pcie_link_may_sleep(void)
+{
+	if (clkreq.pin == 0 || !card_sleep.link) {
+		return clkreq.pin == 0;         /* no link, or one that annibale_busy() speaks for */
+	}
+	annibale_wake_pin_arm(&clkreq);
+	if (!annibale_wake_pin_high(&clkreq)) {
+		annibale_wake_pin_disarm(&clkreq);
+		return false;
+	}
+	return true;
+}
+
+/* ... and the first one back, or nobody slept after all. */
+void
+mhi_pcie_link_woken(void)
+{
+	annibale_wake_pin_disarm(&clkreq);
+}
+
 /* The driver's own vote, given up (the card sleeps when it has nothing to do) or taken again. */
 static void
 sleep_apply(void)
@@ -202,12 +232,15 @@ sleep_apply(void)
 	if (yes && !card_sleep.link && wake_doorbell != 0) {
 		if (link_sleep(true)) {
 			card_sleep.link = true;
-			printf("pcie: the link's L1.2 is on, and the card may sleep\n");
+			bool wakes = annibale_wake_pin_setup(&clkreq);
+			annibale_busy(ANNIBALE_BUSY_PCIE, !wakes);
+			printf("pcie: the link's L1.2 is on, and the card may sleep%s\n", wakes ? ", the chip too" : "");
 			mhi_pcie_rest();
 		} else {
 			printf("pcie: the link has no L1.2: the card is kept awake\n");
 		}
 	} else if (!yes && card_sleep.link) {
+		annibale_busy(ANNIBALE_BUSY_PCIE, true);
 		mhi_pcie_awake();
 		(void)link_sleep(false);
 		card_sleep.link = false;

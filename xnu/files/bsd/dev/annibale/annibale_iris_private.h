@@ -22,6 +22,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/errno.h>
 #include <sys/param.h>
@@ -483,6 +484,7 @@ bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, 
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
+void iris_hw_rest(void);
 
 bool iris_hfi_sys_init(void);
 int  iris_hfi_session_open(struct iris_session *s);

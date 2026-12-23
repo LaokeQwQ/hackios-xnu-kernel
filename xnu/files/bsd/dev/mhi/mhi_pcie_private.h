@@ -34,6 +34,8 @@ void mhi_pcie_awake(void);
 void mhi_pcie_rest(void);
 void mhi_pcie_may_sleep(bool yes);                              /* the driver is up / goes down */
 void mhi_pcie_sleep_end(void);                                  /* the run ends */
+bool mhi_pcie_link_may_sleep(void);                             /* the whole chip's sleep: annibale_rest.c */
+void mhi_pcie_link_woken(void);
 void annibale_bt_uart_park(vm_offset_t tlmm_base);
 void annibale_bt_start(bool before_wlan_firmware);
 bool mhi_pcie_reset_bt(void);

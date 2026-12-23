@@ -640,6 +640,7 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 		.ib_last_addr = addresses[count - 1],
 		.pid = proc_selfpid(),
 	};
+	(void)adreno8_unit_wake();
 	adreno8_wr(adreno8_gmu.base + GMU_HOST2GMU_SET, s->doorbell_bit);
 	return context_encode_fence(slot, timestamp);
 }

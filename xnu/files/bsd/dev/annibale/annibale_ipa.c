@@ -29,6 +29,7 @@
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_qrtr.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
@@ -163,6 +164,7 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKE
 
 /* Defined in annibale_ipa_data.inc, included after the PAS staging at the end of this file. */
 void annibale_ipa_modem_step(void);
+bool annibale_ipa_modem_polls(void);
 void annibale_ipa_modem_stop(void);
 bool annibale_ipa_return_safe(void);
 bool annibale_ipa_data_ready(void);

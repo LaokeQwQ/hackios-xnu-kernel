@@ -11,6 +11,13 @@ MIC = (ROOT / "xnu/files/bsd/dev/annibale/annibale_mic.c").read_text().replace("
 REACH = (ROOT / "xnu/files/bsd/dev/annibale/annibale_audio_reach.c").read_text()
 
 
+REST_H = '#include "%s"\n' % (ROOT / "xnu/files/bsd/sys/annibale_rest.h")
+MIC_BUSY = REST_H + r'''
+static bool mic_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_MICROPHONE); mic_busy = busy; }
+'''
+
+
 def extract_function(source, name):
     match = re.search(r"(?:static\s+)?(?:bool|void|uint32_t|int)\s+" + name + r"\([^;]*?\)\s*\{", source)
     assert match, f"missing {name}"
@@ -96,6 +103,10 @@ static void delay_for_interval(uint32_t n, uint32_t unit) {
     if (thread_test) longjmp(thread_exit, 1);
 }
 static unsigned idle_waits, wakeups;
+uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { return ms + off_ms; }
+static int assert_wait_deadline(event_t e, int interruptible, uint64_t deadline) {
+    (void)e; (void)interruptible; (void)deadline; idle_waits++; return 0;
+}
 static int assert_wait_timeout(event_t e, int interruptible, uint32_t interval, uint32_t scale) {
     (void)e; (void)interruptible; (void)interval; (void)scale;
     idle_waits++;
@@ -265,7 +276,7 @@ static void reset_state(void) {
     queued_slot_count = 0;
     in_flight_mask = reach_done_count = reach_sent_count = 0;
     reach_write_failed = false;
-    mic_hw_prepared = mic_graphs_started = false;
+    mic_hw_prepared = mic_graphs_started = mic_busy = false;
     mic_graphs_opened = 0;
     memset(tlmm_memory, 0, sizeof(tlmm_memory));
     memset(lpi_memory, 0, sizeof(lpi_memory));
@@ -319,7 +330,7 @@ int main(void) {
 
     /* 1. 4-slot async queuing + reach_gpr_event demux */
     reset_state();
-    assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && mic_graphs_started);
+    assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && mic_graphs_started && mic_busy);
     assert(va_memory[0x0000 / 4] == 1u && va_memory[0x0084 / 4] == 0x0bu && va_memory[0x0100 / 4] == 0x10u);
     assert(tx_memory[0x0108 / 4] == 0x10u && swr_memory[0x0004 / 4] == 3u);
     assert((tlmm_memory[(183u * 0x1000u) / 4 + 1] & 2u) != 0);
@@ -398,7 +409,7 @@ int main(void) {
     assert(reach_gpr_event(IID_CAP_SHMEM, OUR_MIC_PORT, OP_READ_BUF_DONE, 0, cap_words, sizeof(cap_words)));
     assert(mic_async_failed && (mic_inflight_mask & (1u << 1)) == 0);
     assert(run_thread_once(1) == 1); /* stops graphs and sets EIO */
-    assert(mic_capture_error == EIO && !mic_graphs_started && graph_stops == 2);
+    assert(mic_capture_error == EIO && !mic_graphs_started && !mic_busy && graph_stops == 2);
     assert(stopped_sgs[0] == SG_CAPTURE && stopped_sgs[1] == SG_MIC);
     u = (struct uio){ .remaining = 8 };
     assert(annibale_mic_read(&u, IO_NDELAY) == EIO);
@@ -409,8 +420,9 @@ int main(void) {
     assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && mic_graphs_started);
     assert(graph_opens == 2 && graph_prepares == 4); /* prepared+started without re-opening */
     assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 2);
-    assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && mic_graphs_started);
+    /* every open comes here, but only the last close */
     assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 && !mic_graphs_started && graph_stops == 4);
+    assert(!mic_busy);
 
     /* Stall detection after 25 consecutive wait ticks inside mic_capture_thread */
     reset_state();
@@ -430,14 +442,14 @@ def main():
     constants = MIC[MIC.index("#define TLMM_PHYS"):MIC.index("static LCK_GRP_DECLARE")]
     builders = MIC[MIC.index("struct mic_pkt {"):MIC.index("/* ---- LPASS PRM")]
     config = MIC[MIC.index("static uint32_t mic_intf_index"):MIC.index("static uint64_t last_blocking_read_ns")]
-    source = HEADER + constants + config
+    source = HEADER.replace('#include <sys/types.h>\n', '#include <sys/types.h>\n' + MIC_BUSY) + constants + config
     source += extract_function(REACH, "gpr_set32") + extract_function(REACH, "gpr_finish")
     source += extract_function(REACH, "annibale_audio_reach_send_cmd") + builders
     for name in ("mic_prm_vote_hw_core", "mic_prm_set_clk", "mic_configure_dmic_pins",
                  "mic_swr_master_on", "mic_program_dec", "mic_setup_tx_macro",
                  "mic_configure_va_macro", "mic_hw_prepare", "open_capture_graphs",
-                 "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_capture_graphs",
-                 "mic_hw_release", "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
+                 "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_graphs", "mic_hw_release",
+                 "start_capture_graphs", "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
                  "annibale_mic_gpr_event", "mic_capture_active", "mic_capture_thread", "annibale_mic_read",
                  "mic_cdev_open", "mic_cdev_close"):
         source += extract_function(MIC, name)

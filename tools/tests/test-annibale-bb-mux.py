@@ -463,6 +463,7 @@ extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *n
     default: return 0;
     }
 }
+extern "C" void annibale_modem_kick(void) {}
 '''
 
 KERNEL_CASES = COMMON + r'''

@@ -23,7 +23,7 @@ actions = (voice[voice_actions:]
            + section("annibale_modem.c", "static int\nmodem_sms_send(", "/* ---- Background bringup"))
 send = (ANN / "annibale_modem_send.inc").read_text()
 device = section("annibale_modem_dev.inc", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
-ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
+ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "/* qcom_pas_start()")
 wds_refresh_decl = section("annibale_modem_uim.inc", "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 wds_request = section("annibale_modem_poll.inc", "static int\nmodem_wds_request(", "#endif")
 poll = section("annibale_modem_poll.inc", "static void\nmodem_qmi_poll_services(", "static int\nmodem_wds_request(")

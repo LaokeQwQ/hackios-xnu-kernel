@@ -22,6 +22,7 @@ svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text().replace('#include "a
 voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 discovery_inc = (ANNIBALE / "annibale_modem_discovery.inc").read_text()
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
+worker_src = (ANNIBALE / "annibale_modem_worker.inc").read_text()
 loc_proxy_src = (ANNIBALE / "annibale_modem_loc_proxy.inc").read_text()
 qmi_src = (ANNIBALE / "annibale_qmi.c").read_text()
 qrtr_src = (ANNIBALE / "annibale_qrtr.c").read_text()
@@ -53,13 +54,12 @@ assert 'SMEM GLINK queues ready' in boot_inc
 assert 'MODEM_STATE_OFF' in modem_src
 assert 'mpss_glink_init_preboot();' in boot_inc
 assert 'SMP2P_VERSION | (SMP2P_SSR_ACK << 8)' in boot_inc
-assert 'mpss_glink_log_stall_diag(' in boot_inc
 assert '#define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)' in ipa_src
 assert 'annibale_tz_pas_shutdown(' in ipa_src and 'annibale_tz_pas_shutdown(' in boot_inc
 assert 'annibale_modem_stop(' in boot_inc and 'annibale_modem_return_quiesce(' in boot_inc
 loader_ret_src = (ROOT / "xnu/files/osfmk/arm64/loader_return.c").read_text()
 assert 'annibale_modem_stop();' in loader_ret_src and 'annibale_modem_return_quiesce();' in loader_ret_src
-assert 'mpss_glink_log_stall_diag(tick)' in boot_inc and 'modem_worker_glink_tick(' in modem_src
+assert 'mpss_glink_log_stall_diag(tick)' in boot_inc and 'modem_worker_glink_tick(' in worker_src
 assert 'SYSCTL_STRING(_kern_annibale, OID_AUTO, modem_loc_status, CTLFLAG_RD' in modem_src
 assert 'modem_format_loc_status(' in svc_inc and 'modem_loc_diag' in svc_inc
 smem_find_body = boot_inc[boot_inc.index("smem_find_mpss_item("):boot_inc.index("smem_alloc_mpss_item(")]
@@ -83,7 +83,7 @@ assert '#define QMI_SVC_LOC                     0x10u' in modem_src
 assert '#define QMI_LOC_GET_SUPPORTED_FIELDS    0x001fu' in modem_src
 assert '#define QMI_LOC_INFORM_CLIENT_REV       0x0020u' in modem_src
 assert '#include "annibale_modem_svc.inc"' in modem_src
-assert 'modem_start_local_services();' in modem_src
+assert 'modem_start_local_services();' in worker_src
 assert 'annibale_qrtr_publish(' in qrtr_src
 assert 'qrtr_announce_local_to(header->from_node);' in qrtr_src
 assert 'msm/modem/root_pd' in svc_inc and 'msm/modem/oem_pd' in svc_inc
@@ -241,8 +241,8 @@ struct ipa_elf32_phdr {{ uint32_t type, offset, vaddr, paddr, filesz, memsz, fla
 #endif
 
 static int kernel_map;
-static int ipa_lock, modem_lock;
-static int annibale_smem_alloc_lock;
+static int ipa_lock, modem_lock, annibale_smem_alloc_lock;
+static uint32_t modem_rings;
 static int mpss_glink_lock;
 static void lck_mtx_lock(int *l) {{
     if (l == &mpss_glink_lock || l == &modem_lock) {{

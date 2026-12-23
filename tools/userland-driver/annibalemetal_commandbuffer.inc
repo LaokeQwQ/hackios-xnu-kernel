@@ -103,6 +103,34 @@ rw_ticks_us(uint64_t ticks)
 
 #include "annibalemetal_timing.inc"
 
+/* The watch has nothing to watch in a process that draws nothing: after a second without a commit,
+ * a wait or a texture write it says so once, in the line of zeros, and rests until the next. */
+static dispatch_semaphore_t rw_watch_call;
+static int rw_watch_rests;
+
+static void
+rw_watch_wake(void)
+{
+	if (__atomic_load_n(&rw_watch_rests, __ATOMIC_SEQ_CST) != 0 &&
+	    __atomic_exchange_n(&rw_watch_rests, 0, __ATOMIC_SEQ_CST) != 0) {
+		dispatch_semaphore_signal(rw_watch_call);
+	}
+}
+
+static void
+rw_watch_rest(void)
+{
+	__atomic_store_n(&rw_watch_rests, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&hb_commit, __ATOMIC_SEQ_CST) != 0 || __atomic_load_n(&hb_wait, __ATOMIC_SEQ_CST) != 0 ||
+	    commit_in_flight != 0 || __atomic_load_n(&fence_wait, __ATOMIC_ACQUIRE) != 0) {
+		if (__atomic_exchange_n(&rw_watch_rests, 0, __ATOMIC_SEQ_CST) != 0) {
+			return;
+		}
+	}
+	/* (a waker that took the flag first has signalled, or is about to) */
+	dispatch_semaphore_wait(rw_watch_call, DISPATCH_TIME_FOREVER);
+}
+
 static void *
 rw_stall_watch(void *ignored)
 {
@@ -142,14 +170,19 @@ rw_stall_watch(void *ignored)
 			if (hb_due_us == 0)
 				hb_due_us = now + RW_HEARTBEAT_US;
 			if (now >= hb_due_us) {
-				rw_print("tl: cnt %u 0 %u %u 0 %llu\n",
-				    __atomic_exchange_n(&hb_commit, 0, __ATOMIC_RELAXED),
-				    __atomic_exchange_n(&hb_wait, 0, __ATOMIC_RELAXED),
-				    __atomic_exchange_n(&hb_texwrite, 0, __ATOMIC_RELAXED),
-				    (unsigned long long)now);
+				unsigned commits = __atomic_exchange_n(&hb_commit, 0, __ATOMIC_SEQ_CST);
+				unsigned waits = __atomic_exchange_n(&hb_wait, 0, __ATOMIC_SEQ_CST);
+				unsigned writes = __atomic_exchange_n(&hb_texwrite, 0, __ATOMIC_RELAXED);
+
+				rw_print("tl: cnt %u 0 %u %u 0 %llu\n", commits, waits, writes, (unsigned long long)now);
 				rw_timing_dump(now);
 				while (hb_due_us <= now)
 					hb_due_us += RW_HEARTBEAT_US;
+				if (commits == 0 && waits == 0 && writes == 0) {
+					rw_watch_rest();
+					hb_due_us = 0;
+					continue;
+				}
 			}
 		}
 
@@ -211,6 +244,7 @@ rw_start_watch(void)
 	pthread_attr_t attr;
 	pthread_t thread;
 
+	rw_watch_call = dispatch_semaphore_create(0);
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 	if (pthread_create(&thread, &attr, rw_stall_watch, NULL) != 0) {
@@ -850,7 +884,8 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 	/* Recorded before the call and cleared after it, so a wait that never returns leaves
 	 * its record standing and the watch thread says so. The fields go in before the slot,
 	 * because the slot is what the watch thread reads to decide the record is complete. */
-	__atomic_add_fetch(&hb_wait, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&hb_wait, 1, __ATOMIC_SEQ_CST);
+	rw_watch_wake();
 
 	unsigned slot = __atomic_add_fetch(&fence_waits, 1, __ATOMIC_ACQ_REL);
 

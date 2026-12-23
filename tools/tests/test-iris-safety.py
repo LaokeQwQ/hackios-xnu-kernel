@@ -120,6 +120,10 @@ int iris_hfi_session_close(struct iris_session *s) {
 	return 0;
 }
 
+/* The rest timer (not built here) is asked for with the lock held. */
+static unsigned rest_laters;
+static void iris_rest_later(void) { assert(lock_depth == 1); rest_laters++; }
+
 __IRIS_KERNEL_BODY__
 
 int main(void) {
@@ -131,6 +135,7 @@ int main(void) {
 	assert(iris_cdevsw.d_open(0, 0, 0, &p1) == 0);
 	assert(iris_cdevsw.d_close(0, 0, 0, &p1) == 0);
 	assert(hardware_accesses == 0 && lock_depth == 0);
+	assert(rest_laters == 1);       /* every device close */
 
 	/* NULL data and unknown command safety without touching hardware */
 	const u_long cmds[] = {
@@ -192,6 +197,8 @@ int main(void) {
 		assert(sp.session_id == i + 1u);
 		sids[i] = sp.session_id;
 	}
+	assert(rest_laters == 1 + IRIS_MAX_SESSIONS);       /* each is looked after: its process may end without a word */
+	rest_laters = 1;
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_GET_INFO, (caddr_t)&info, 0, &p1) == 0);
 	assert((info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT | IRIS_INFO_HW_READY)) ==
 	    (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT | IRIS_INFO_HW_READY));
@@ -205,12 +212,12 @@ int main(void) {
 	assert(df.flags == IRIS_FRAME_DECODED && df.out_tag == 77);
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_FLUSH_SESSION, (caddr_t)&sids[0], 0, &p1) == 0);
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sids[0], 0, &p1) == 0);
+	assert(rest_laters == 2);       /* a session closed */
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sids[0], 0, &p1) == EINVAL);
+	assert(rest_laters == 2);
 
-	/* Closing p1 reclaims only p1's remaining sessions; p2's stay active */
+	/* The last close ends every session, whoever's: nobody has the node any more */
 	assert(iris_cdevsw.d_close(0, 0, 0, &p1) == 0);
-	assert(close_calls_hw == (int)half);
-	assert(iris_cdevsw.d_close(0, 0, 0, &p2) == 0);
 	assert(close_calls_hw == (int)IRIS_MAX_SESSIONS);
 	assert(lock_depth == 0);
 
@@ -218,6 +225,7 @@ int main(void) {
 	sp.session_id = 0;
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp, 0, &p1) == EIO);
 	assert(!g_iris.sessions[0].active && sp.session_id == 0);
+	assert(rest_laters == 4);       /* the device's close, then a failed open's cleanup */
 	sim_close_error = ETIMEDOUT;
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp, 0, &p1) == ETIMEDOUT);
 	assert(g_iris.sessions[0].active && g_iris.sessions[0].opened && g_iris.sessions[0].bitstream.kva);

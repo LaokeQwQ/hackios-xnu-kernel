@@ -14,6 +14,7 @@ uim_inc = (ANNIBALE / "annibale_modem_uim.inc").read_text()
 voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
 proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
+worker_inc = (ANNIBALE / "annibale_modem_worker.inc").read_text()
 
 
 def between(text, start, end):
@@ -25,7 +26,7 @@ assert modem_src.count('#include "annibale_modem_ssr.inc"') == 1
 assert modem_src.index('#include "annibale_modem_svc.inc"') < modem_src.index('#include "annibale_modem_ssr.inc"')
 assert 'static bool mpss_dsm_assigned;' in modem_src
 assert modem_src.index('#include "annibale_modem_proxy.inc"') < modem_src.index('#include "annibale_modem_boot.inc"')
-loop = between(modem_src, "modem_worker_thread(__unused void *arg", "/* ---- /dev/annibale-modem character device")
+loop = worker_inc[worker_inc.index("modem_worker_thread(__unused void *arg"):]
 assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick(&smp2p_last_val);")
 worker_exit = loop[loop.rindex("\tmodem_wds_route_remove();"):]
 bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
@@ -312,6 +313,7 @@ static void mmio_wr(vm_offset_t a, uint32_t v) {{ *(volatile uint32_t *)a = v; e
 
 /* Locks and the driver state the handler resets. */
 static int modem_lock, mpss_glink_lock;
+static uint32_t modem_rings;
 static void lck_mtx_lock(int *l) {{ assert(*l == 0); *l = 1; }}
 static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; }}
 static struct {{
@@ -376,6 +378,9 @@ static bool annibale_rpmh_bcm_request(uint32_t client, const char *n, uint32_t x
 static uint32_t annibale_rpmh_bcm_kbps(const char *n, uint64_t kbps, uint32_t divisor) {{
     (void)n; assert(kbps == 1600000u && divisor == 0); return 42u;
 }}
+enum annibale_busy {{ ANNIBALE_BUSY_MODEM }};
+static bool modem_busy;
+static void annibale_busy(enum annibale_busy who, bool busy) {{ (void)who; modem_busy = busy; }}
 {proxy_inc}
 #define ALL_PROXIES ((1u << MPSS_PROXY_VOTES) - 1u)
 {flags_decl}
@@ -528,7 +533,7 @@ int main(void) {{
     /* 3. Proxy votes in, as qcom_q6v5_prepare()/adsp_start(); out at handover once MPSS is up, not before. */
     n_events = 0;
     mpss_proxy_held = 0;
-    assert(mpss_take_proxy_votes() == ALL_PROXIES && n_events == 5);
+    assert(mpss_take_proxy_votes() == ALL_PROXIES && n_events == 5 && modem_busy);
     const char *taken[] = {{ "arc cx.lvl 384", "arc mss.lvl 320", "bcm CE0 42 42", "bcm SH0 42 42 keepalive", "bcm MC0 42 42 keepalive" }};
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], taken[i]) == 0);
     running_state();
@@ -544,7 +549,7 @@ int main(void) {{
     const char *dropped[] = {{ "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0", "bcm SH0 0 0 keepalive", "bcm MC0 0 0 keepalive" }};
     assert(n_events == 5);
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], dropped[i]) == 0);
-    assert(mpss_proxy_held == 0 && strstr(last_log, "handover, proxy votes dropped: cx.lvl=1 mss.lvl=1 CE0=1 SH0=1 MC0=1"));
+    assert(mpss_proxy_held == 0 && !modem_busy && strstr(last_log, "handover, proxy votes dropped: cx.lvl=1 mss.lvl=1 CE0=1 SH0=1 MC0=1"));
     modem_ssr_tick(&sv);
     assert(n_events == 5);
 

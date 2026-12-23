@@ -98,6 +98,10 @@ static const char *menu_enter_fastboot(void) { assert(0); return "unexpected rec
 static int boot_menu_active;
 static void menu_host_command(const char *cmd) { (void)cmd; }
 static void oem_shell(const char *text) { (void)text; }
+static void core_sleep_command(const char *word) { (void)word; }
+static void usb_rest_command(const char *word) { (void)word; }
+static void usb_rest_heard(void) { }
+static void core_sleep_report(void) { }
 static void screenshot_info(const struct kernel_live *live, uint64_t fb_base,
     uint32_t def_w, uint32_t def_h, uint32_t def_stride,
     uint32_t *w, uint32_t *h, uint32_t *stride, uint32_t *fmt) {

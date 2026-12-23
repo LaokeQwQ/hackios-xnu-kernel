@@ -40,6 +40,7 @@ static uint8_t chip[8192];
 static uint32_t chip_len, chip_pos;
 static uint8_t rx[BT_UART_RX_BYTES];
 static uint32_t rx_len, acks;
+static bool annibale_bt_chip_sends;
 static uint64_t now_ns;
 static uint64_t after_ns;
 static bool tx_failed;
@@ -151,11 +152,18 @@ int main(void)
 	/* 2. in-band sleep bytes and a wake indication between packets: dropped, the wake acknowledged */
 	static const uint8_t ibs[] = { 0xfe, 0xfd, 0xfc };
 	reset_chip();
+	annibale_bt_chip_sends = true;
+	feed(ibs, 1);
+	{
+		uint8_t ev[64];
+		assert(hci_event(ev, sizeof(ev), hci_deadline(5)) == 0 && !annibale_bt_chip_sends);
+	}
+	reset_chip();
 	feed(ibs, sizeof(ibs));
 	feed(log2, sizeof(log2));
 	feed(reset_done, sizeof(reset_done));
 	expect_reset_done("in-band sleep bytes");
-	assert(acks == 1);
+	assert(acks == 1 && annibale_bt_chip_sends);
 
 	/* 3. a 02 of line noise announcing more than the buffer holds: dropped as one byte */
 	static const uint8_t noise[] = { 0x02, 0x00, 0x00, 0xff, 0xff };
@@ -191,6 +199,7 @@ IOS_HARNESS = r"""
 #define IBS_WAKE_IND   0xfd
 #define IBS_SLEEP_IND  0xfe
 #define NSEC_PER_MSEC  1000000ULL
+#define NSEC_PER_USEC  1000ULL
 #define NVM_TAG_BD_ADDR    2
 #define BT_BAUD 115200u
 #define BT_BAUD_HIGH 3000000u
@@ -203,6 +212,7 @@ IOS_HARNESS = r"""
 #endif
 #define bzero(p, n) memset((p), 0, (n))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define bt_say(...) ((void)0)
 #define BTSK_SAY(...) ((void)0)
 
@@ -216,6 +226,7 @@ typedef void *kern_pbufpool_t;
 typedef void *proc_t;
 typedef uint32_t nexus_port_t;
 typedef int boolean_t;
+typedef const volatile void *event_t;
 #define PZERO 0
 struct selinfo { int dummy; };
 struct edit { uint32_t at; uint8_t value; };
@@ -230,7 +241,7 @@ static lck_mtx_t bt_ring_lock_obj;
 static lck_mtx_t *bt_ring_lock = &bt_ring_lock_obj;
 static struct selinfo bt_sel;
 static int bt_serving = 1;
-static bool bt_ibs_asleep;
+static volatile uint32_t bt_irq_event;
 static uint64_t bt_stat_host_tx_bytes, bt_stat_wire_tx_bytes, bt_stat_wire_rx_bytes;
 static uint64_t bt_stat_host_tx_frames, bt_stat_rx_frames, bt_stat_local_replies;
 static uint64_t bt_stat_bad_h4, bt_stat_stale_bytes, bt_stat_session_drops;
@@ -281,6 +292,22 @@ static void delay_for_interval(uint64_t n, uint64_t u) {
         f();
     }
 }
+/* The sessions run with both sides awake; test-bt-sleep.py has the rest of annibale_bt_sleep.inc. */
+#include <sys/annibale_rest.h>
+#include <sys/annibale_wake_pin.h>
+#define os_atomic_inc(p, order) ((*(p))++)
+#define os_atomic_store(p, v, order) (*(p) = (v))
+#define assert_wait_deadline(event, how, deadline) ((void)(event), (void)(deadline))
+#define clear_wait(thread, why) ((void)0)
+#define thread_block(continuation) assert(!"nobody waits for the chip")
+#define thread_wakeup(event) ((void)(event))
+#define absolutetime_to_nanoseconds(t, ns) (*(ns) = (t))
+void annibale_busy(enum annibale_busy who, bool yes) { (void)who; (void)yes; }
+bool annibale_wake_pin_setup(struct annibale_wake_pin *p) { (void)p; return false; }
+void annibale_wake_pin_disarm(struct annibale_wake_pin *p) { (void)p; }
+static bool annibale_bt_uart_rest(struct annibale_wake_pin *p) { (void)p; return false; }
+static void annibale_bt_uart_resume(void) {}
+static void annibale_bt_uart_unmask_irq(void) {}
 static bool PE_parse_boot_argn(const char *k, void *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static bool PE_parse_boot_arg_str(const char *k, char *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static uint32_t annibale_bt_uart_poll(void) { return mock_uart_rx_len; }
@@ -560,6 +587,7 @@ int main(void) {
     struct edit edits[12];
     unsigned edit_cnt = 0;
     assert(nvm_edits(nvm_blob, sizeof(nvm_blob), edits, &edit_cnt) && edit_cnt == 8u);
+    assert(edits[0].at == 16 && edits[0].value == 0x80);
     for (unsigned b = 0; b < 6; b++) {
         assert(edits[2 + b].value == mock_bd_addr[5 - b]);
     }
@@ -592,9 +620,9 @@ def main() -> int:
     ios_inc = IOS_INC.read_text()
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
     ios_funcs = "\n".join(
-        cut_function(ios_text, fn) for fn in (
+        fn if fn.startswith("#") else cut_function(ios_text, fn) for fn in (
             "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_drop_session_locked",
-            "bt_ring_fill", "bt_wake_locked", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
+            '#include "annibale_bt_sleep.inc"', "bt_ring_fill", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
             "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put",
             "bt_ring_peek")) + "\n" + "\n".join(
         cut_function(ios_inc, fn) for fn in (
@@ -617,7 +645,8 @@ def main() -> int:
         iexe = Path(td) / "bt_ios_session"
         ic.write_text(ios_source)
         subprocess.run(["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-function", "-Wno-unused-parameter", "-fsanitize=address,undefined", str(ic), "-o", str(iexe)],
+                        "-Wno-unused-function", "-Wno-unused-parameter", "-fsanitize=address,undefined",
+                        "-I", str(IOS_C.parent), "-I", str(IOS_C.parents[2]), str(ic), "-o", str(iexe)],
                        check=True)
         r2 = subprocess.run([str(iexe)], capture_output=True, text=True)
         sys.stdout.write(r2.stdout)

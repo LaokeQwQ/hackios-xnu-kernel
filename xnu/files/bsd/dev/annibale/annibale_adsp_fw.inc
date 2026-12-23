@@ -193,7 +193,8 @@ static bool pas_stage_and_setup(const char *stem, uint32_t pas_id, uint32_t regi
 		say("PAS_INIT_IMAGE(pas=%#x) returned %d/%#llx\n", pas_id, rc, res1);
 		return false;
 	}
-	rc = scm_pas_call(SCM_PAS_MEM_SETUP, 3u, pas_id, region_base, fw->size, &res1);
+	/* only where the image goes, if it can be moved at all (qcom_mdt_pas_init()) */
+	rc = fw->fixed ? 0 : scm_pas_call(SCM_PAS_MEM_SETUP, 3u, pas_id, region_base, fw->size, &res1);
 	if (rc != 0 || res1 != 0) {
 		say("PAS_MEM_SETUP(pas=%#x) returned %d/%#llx\n", pas_id, rc, res1);
 		return false;

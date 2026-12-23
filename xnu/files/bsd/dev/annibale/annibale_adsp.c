@@ -23,6 +23,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_ipcc.h>
+#include <sys/annibale_rest.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/annibale_audio.h>
@@ -166,7 +167,7 @@ struct elf_segment {
 struct fw_image {
 	const uint8_t *header;
 	uint64_t       header_size;
-	bool           from_root;
+	bool           from_root, fixed;        /* read by us; not to be relocated */
 	struct {
 		uint32_t       at, file_size, memory_size, seg_idx;
 		const uint8_t *file;
@@ -393,19 +394,24 @@ static uint32_t smem_item_in_partition(uint16_t host0, uint16_t host1, uint32_t 
 }
 
 #include "annibale_apss_sleep_stats.inc"
-static uint32_t smem_item(uint32_t wanted, uint32_t *size_out)
+static uint32_t smem_item_of(uint16_t host, uint32_t wanted, uint32_t *size_out)
 {
-	uint32_t at = smem_item_in_partition(SMEM_US, SMEM_ADSP, wanted, size_out);
+	uint32_t at = smem_item_in_partition(SMEM_US, host, wanted, size_out);
 	return at != 0 ? at : smem_item_in_partition(SMEM_GLOBAL, SMEM_GLOBAL, wanted, size_out);
 }
 
-static uint32_t smem_alloc_item(uint32_t item, uint32_t size)
+static uint32_t smem_item(uint32_t wanted, uint32_t *size_out)
 {
-	uint32_t existing_sz = 0, at = smem_item(item, &existing_sz);
+	return smem_item_of(SMEM_ADSP, wanted, size_out);
+}
+
+static uint32_t smem_alloc_item_of(uint16_t host, uint32_t item, uint32_t size)
+{
+	uint32_t existing_sz = 0, at = smem_item_of(host, item, &existing_sz);
 	if (at != 0) {
 		return existing_sz >= size ? at : 0;
 	}
-	uint32_t part_off = smem_partition_find(SMEM_US, SMEM_ADSP, NULL, NULL);
+	uint32_t part_off = smem_partition_find(SMEM_US, host, NULL, NULL);
 	struct smem_partition part;
 	uint32_t padded = (size + 7u) & ~7u;
 
@@ -909,8 +915,8 @@ static void glink_poll_rx(void)
 static bool glink_init_queues(bool cold_boot)
 {
 	lck_mtx_lock(&annibale_smem_alloc_lock);
-	uint32_t desc = smem_alloc_item(ITEM_GLINK_DESC, 32);
-	uint32_t our_q = smem_alloc_item(ITEM_GLINK_OUR_Q, GLINK_QUEUE_SIZE);
+	uint32_t desc = smem_alloc_item_of(SMEM_ADSP, ITEM_GLINK_DESC, 32);
+	uint32_t our_q = smem_alloc_item_of(SMEM_ADSP, ITEM_GLINK_OUR_Q, GLINK_QUEUE_SIZE);
 	lck_mtx_unlock(&annibale_smem_alloc_lock);
 	if (desc == 0 || our_q == 0) {
 		return false;
@@ -1070,6 +1076,7 @@ bool annibale_adsp_gpr_ready(void)
 /* ---- Background ADSP boot & GLINK poll thread ------------------------------------------------ */
 
 #include "annibale_adsp_smp2p.inc"
+#include "annibale_soccp.inc"
 
 static volatile uint32_t adsp_rung;     /* the ADSP's doorbells so far */
 
@@ -1145,7 +1152,9 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		adsp_fastrpc_thread_start();
 		annibale_tftp_poll(glink_poll_rx);
 		if (rings) {
-			annibale_ipcc_wait(&adsp_rung, rung, annibale_audio_reach_is_active() || glink_gpr_our_cid == 0 ? 20 : 1000);
+			bool busy = annibale_audio_reach_is_active() || glink_gpr_our_cid == 0;
+
+			annibale_ipcc_wait(&adsp_rung, rung, annibale_rest_deadline(busy ? 20 : 1000, busy ? 20 : 1000));
 		} else {
 			sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
 		}
@@ -1168,4 +1177,5 @@ void annibale_adsp_init(void)
 		thread_set_thread_name(th, "annibale-adsp-boot");
 		thread_deallocate(th);
 	}
+	soccp_start();
 }

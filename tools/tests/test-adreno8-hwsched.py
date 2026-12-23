@@ -21,6 +21,8 @@ source = r'''
 #include "adreno8_hwsched_private.h"
 #define SYSCTL_DECL(parent)
 #define SYSCTL_STRING(...)
+#define SYSCTL_UINT(...)
+static bool adreno8_unit_wake(void) { return true; }
 #define scnprintf(...) snprintf(__VA_ARGS__)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 typedef uintptr_t vm_offset_t;

@@ -63,17 +63,27 @@
 #define PSCI_RET_NOT_SUPPORTED  (-1)
 #define PSCI_RET_DENIED         (-3)
 #define PSCI_C4_STATE_ID        0x00000004u     /* SM8750 MEDIUM_OFF_C4 / LARGE_OFF_C4 (StateType=0 retention) */
-#define PSCI_CL5_STATE_ID       0x01000054u     /* SM8750 LARGE_CLUSTER_PWR_DN (StateType=0 ret-pll-off) */
+#define PSCI_CL5_STATE_ID       0x01000054u     /* SM8750 MEDIUM_/LARGE_CLUSTER_PWR_DN (StateType=0 ret-pll-off) */
+#define PSCI_SS3_STATE_ID       0x0200c354u     /* SM8750 APSS_OFF (StateType=0 apps-pc) */
 #define PSCI_C4_MIN_RES_C0_US   560u            /* annibale.dts.gz: medium-cluster0-c4 min-residency-us = 0x230 */
 #define PSCI_C4_MIN_RES_C1_US   686u            /* annibale.dts.gz: large-cluster1-c4  min-residency-us = 0x2ae */
-#define PSCI_CL5_MIN_RES_C1_US  9144u           /* annibale.dts.gz: large-cluster-cl5 min-residency-us = 0x23b8 */
+#define PSCI_CL5_MIN_RES_US     9144u           /* annibale.dts.gz: both *-cluster-cl5 min-residency-us = 0x23b8 */
+#define PSCI_SS3_MIN_RES_US     10150u          /* annibale.dts.gz: cluster-ss3 min-residency-us = 0x27a6 */
+#define PSCI_RETRY_US           60u             /* a core on its way into C4 is counted asleep before it is */
+#define PSCI_RETRIES            4
+#define PSCI_LOOK_MS            3u              /* a refusal that ends by itself: the first look after it, then twice as long */
+#define PSCI_INTERRUPTED        1               /* psci_suspend_patiently(): stopped asking */
+#define PSCI_HOLDOFF_US         10000u          /* after a refusal, doubled with each one up to 1.28 s */
 #define PSCI_AFFINITY_OFF       1
+#define PSCI_WAKERS             16
+#define PSCI_LOADER_CLUSTER     0u              /* with the core the boot loader keeps, which is none of the kernel's */
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
 extern void loader_return(void);
 extern void loader_log_putc(char c);
+extern void loader_live_let_system_sleep(bool may);     /* loader_return.c */
 extern unsigned long gVirtBase, gPhysBase;
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
@@ -97,23 +107,39 @@ static bool     psci_smp_boot_wanted;           /* it was not the boot processor
 static bool     psci_smp_boot_busy;             /* ... and has begun to */
 static bool     psci_smp_stopping;              /* every other core switches itself off */
 static bool     psci_idle_possible;             /* PSCI >= 1.0 with CPU_SUSPEND */
-static bool     psci_idle_enabled;              /* ... and psci_idle=1, or kern.annibale.cpu_c4 */
-static bool     psci_idle_disabled;             /* latched on non-transient C4 PSCI_CPU_SUSPEND error */
-static bool     psci_cl5_enabled;               /* gated by psci_idle=1, psci_cl5=1, OSI + ext_stateid, and SET_SUSPEND_MODE(OSI) */
-static bool     psci_cl5_disabled;              /* latched on non-transient CL5 error */
+static bool     psci_osi;                       /* ... and it takes the last core's word for the levels above a core */
+static uint32_t psci_idle_depth = PSCI_DEPTH_WFI;       /* the deepest state in use: psci_idle=, kern.annibale.cpu_idle_depth */
+static uint32_t psci_idle_limit = PSCI_DEPTH_SYSTEM;    /* lowered for good by an error that is no refusal */
 static int32_t  psci_stat_residency_feat = PSCI_RET_NOT_SUPPORTED;
 static int32_t  psci_stat_count_feat = PSCI_RET_NOT_SUPPORTED;
 static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
-static uint64_t psci_cl5_min_ticks;             /* cluster1 CL5 threshold (9144 us) */
-static uint32_t psci_c1_lock;                   /* spinlock around cluster1 idle mask and next wake deadlines */
-static uint32_t psci_c1_idle_mask;              /* bit (phys_id >> 8) & 1 for idle cluster1 cores */
-static uint64_t psci_c1_pop[2];                 /* next wake deadline per cluster1 core while idle */
+extern int      setPop(uint64_t time);          /* osfmk/arm/rtclock.c: this processor's timer */
+static uint64_t psci_cl5_min_ticks, psci_ss3_min_ticks, psci_retry_ticks, psci_holdoff_ticks, psci_look_ticks;
+
+/* Who sleeps, for the last one of a cluster and of them all to ask for more than its own sleep. */
+static uint32_t psci_sleep_lock;
+static uint32_t psci_asleep;                    /* a bit per cpu number */
+static uint64_t psci_wake_at[MAX_CPUS];         /* the timer that ends the sleep at the latest */
+static bool     psci_cluster_down[2];           /* the firmware accepted a cluster state, and nobody woke since */
+static int      psci_asker[3];                  /* the last one to have asked for each cluster's state, and the system's */
+static uint32_t psci_looks;                     /* since the system last slept: refusals that were to end soon */
+static uint32_t psci_refusals[3];               /* in a row, of each cluster's state and of the system's */
+static uint64_t psci_ask_again[3];
+static bool     (*psci_system_may_sleep)(bool *soon);
+static void     (*psci_system_woken)(void);
+static bool     psci_system_down;               /* it may, and no processor has woken since */
+static struct {
+	uint32_t intid, count;
+} psci_wakers[PSCI_WAKERS];                             /* the interrupts that ended that; the last: all others */
+
 static uint64_t psci_c4_count[MAX_CPUS];
 static uint64_t psci_c4_ticks[MAX_CPUS];
 static uint64_t psci_c4_err_count[MAX_CPUS];
 static uint64_t psci_cl5_count[MAX_CPUS];
 static uint64_t psci_cl5_denied_count[MAX_CPUS];
 static uint64_t psci_cl5_err_count[MAX_CPUS];
+static uint64_t psci_ss3_count[MAX_CPUS];
+static uint64_t psci_ss3_denied_count[MAX_CPUS];
 
 static int64_t
 psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -151,22 +177,18 @@ psci_smp_init(void)
 	void const *prop;
 	unsigned int size;
 	int64_t ver, feat;
-	uint32_t idle_arg = 1, cl5_arg = 1;
-	bool want_idle, want_cl5;
+	uint32_t depth = PSCI_DEPTH_SYSTEM;
 
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
 	    SecureDTGetProperty(chosen, "psci-method", &prop, &size) == kSuccess &&
 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
 		psci_smp_hvc = 1;
 	}
-	(void)PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg));
-	want_idle = idle_arg != 0;
-	(void)PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg));
-	want_cl5 = want_idle && cl5_arg != 0;
+	(void)PE_parse_boot_argn("psci_idle", &depth, sizeof(depth));
 
 	ver = psci_call(PSCI_VERSION, 0, 0, 0);
 	if ((int32_t)ver < 0) {
-		printf("psci: method=%s version=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
+		printf("psci: method=%s version=err(%lld:%s) psci_idle=0\n",
 		    psci_smp_hvc ? "hvc" : "smc", (long long)(int32_t)ver,
 		    psci_error((int32_t)ver));
 		return;
@@ -178,7 +200,7 @@ psci_smp_init(void)
 		psci_stat_count_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_COUNT, 0, 0);
 		feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		if ((int32_t)feat < 0) {
-			printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
+			printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0\n",
 			    psci_smp_hvc ? "hvc" : "smc", major, minor,
 			    (long long)(int32_t)feat, psci_error((int32_t)feat));
 		} else {
@@ -187,201 +209,307 @@ psci_smp_init(void)
 			    &psci_c4_min_ticks[0]);
 			nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
 			    &psci_c4_min_ticks[1]);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_CL5_MIN_RES_US * NSEC_PER_USEC, &psci_cl5_min_ticks);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_SS3_MIN_RES_US * NSEC_PER_USEC, &psci_ss3_min_ticks);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_RETRY_US * NSEC_PER_USEC, &psci_retry_ticks);
+			nanoseconds_to_absolutetime(PSCI_LOOK_MS * NSEC_PER_MSEC, &psci_look_ticks);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_HOLDOFF_US * NSEC_PER_USEC, &psci_holdoff_ticks);
 			psci_idle_possible = true;
-			if (want_idle) {
-				os_atomic_store(&psci_idle_enabled, true, release);
-				if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
-					int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
-					int64_t mode_ret = mode_feat < 0 ? mode_feat :
-					    (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
-					printf("psci: set_suspend_mode feat=%lld (%s) ret=%lld (%s)\n",
-					    (long long)mode_feat, mode_feat >= 0 ? "supported" : psci_error(mode_feat),
-					    (long long)mode_ret, psci_error(mode_ret));
-					if (mode_ret == 0) {
-						nanoseconds_to_absolutetime((uint64_t)PSCI_CL5_MIN_RES_C1_US * NSEC_PER_USEC,
-						    &psci_cl5_min_ticks);
-						os_atomic_store(&psci_cl5_enabled, true, release);
-					} else if (mode_feat >= 0) {
-						printf("psci: SET_SUSPEND_MODE(OSI) failed: %lld (%s); psci_cl5=0\n",
-						    (long long)mode_ret, psci_error(mode_ret));
-					}
-				}
+			if ((f & 1u) != 0u && (f & 2u) != 0u) {
+				int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
+				int64_t mode_ret = mode_feat < 0 ? mode_feat :
+				    (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
+				printf("psci: set_suspend_mode feat=%lld (%s) ret=%lld (%s)\n",
+				    (long long)mode_feat, mode_feat >= 0 ? "supported" : psci_error(mode_feat),
+				    (long long)mode_ret, psci_error(mode_ret));
+				psci_osi = mode_ret == 0;
 			}
-			printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=%u psci_cl5=%u\n",
+			(void)psci_smp_set_idle((int)MIN(depth, (uint32_t)PSCI_DEPTH_SYSTEM));
+			printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=%d\n",
 			    psci_smp_hvc ? "hvc" : "smc", major, minor, f, f & 1u, (f >> 1) & 1u,
-			    want_idle ? 1u : 0u, os_atomic_load(&psci_cl5_enabled, relaxed) ? 1u : 0u);
+			    psci_smp_idle_depth());
 		}
 	} else {
-		printf("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0 psci_cl5=0\n",
+		printf("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0\n",
 		    psci_smp_hvc ? "hvc" : "smc", major, minor);
 	}
 }
 
-/* kern.annibale.cpu_c4: may idle processors be switched off (C4)? Processors look at each idle entry. */
+/* kern.annibale.cpu_idle_depth: how far idle processors go. Processors look at each idle entry. */
 int
-psci_smp_idle_enabled(void)
+psci_smp_idle_depth(void)
 {
-	return os_atomic_load(&psci_idle_enabled, relaxed) && !os_atomic_load(&psci_idle_disabled, relaxed);
+	return (int)MIN(os_atomic_load(&psci_idle_depth, relaxed), os_atomic_load(&psci_idle_limit, relaxed));
 }
 
 int
-psci_smp_set_idle(int on)
+psci_smp_set_idle(int depth)
 {
-	if (on && !psci_idle_possible) {
+	if (depth < PSCI_DEPTH_WFI || depth > PSCI_DEPTH_SYSTEM) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (depth != PSCI_DEPTH_WFI && !psci_idle_possible) {
 		return KERN_NOT_SUPPORTED;
 	}
-	os_atomic_store(&psci_idle_enabled, on != 0, release);
+	if (depth > PSCI_DEPTH_CORE && !psci_osi) {
+		depth = PSCI_DEPTH_CORE;
+	}
+	os_atomic_store(&psci_idle_depth, (uint32_t)depth, release);
 	return KERN_SUCCESS;
 }
 
 static inline void
-psci_c1_lock_acquire(void)
+psci_sleep_lock_acquire(void)
 {
-	while (os_atomic_xchg(&psci_c1_lock, 1u, acq_rel) != 0u) {
+	while (os_atomic_xchg(&psci_sleep_lock, 1u, acq_rel) != 0u) {
+		/* (its holder may have panicked in a driver's answer, and then the boot processor has to get past) */
+		if (os_atomic_load(&psci_smp_stopping, relaxed) || os_atomic_load(&psci_smp_boot_wanted, relaxed)) {
+			return;
+		}
 	}
 }
 
 static inline void
-psci_c1_lock_release(void)
+psci_sleep_lock_release(void)
 {
-	os_atomic_store(&psci_c1_lock, 0u, release);
+	os_atomic_store(&psci_sleep_lock, 0u, release);
 }
 
-static uint32_t
-psci_c1_expected_mask(void)
+static inline unsigned
+psci_cluster_of(const cpu_data_t *cdp)
 {
-	uint32_t mask = 0;
-	int max_cpu = ml_get_max_cpu_number();
+	return (cdp->cpu_phys_id & 0x10000u) ? 1u : 0u;
+}
 
-	for (int i = 0; i <= max_cpu && i < MAX_CPUS; i++) {
-		cpu_data_t *c = cpu_datap(i);
+void
+psci_smp_let_system_sleep(bool (*may)(bool *soon), void (*woken)(void))
+{
+	psci_system_woken = woken;
+	os_atomic_store(&psci_system_may_sleep, may, release);
+}
 
-		if (c != NULL && (c->cpu_phys_id & 0x10000u) != 0u) {
-			mask |= 1u << ((c->cpu_phys_id >> 8) & 1u);
-		}
+size_t
+psci_smp_wakers(char *text, size_t size)
+{
+	size_t n = 0;
+
+	for (unsigned i = 0; i < PSCI_WAKERS && psci_wakers[i].count != 0; i++) {
+		n += (size_t)scnprintf(text + n, size - n, " %u:%u", psci_wakers[i].intid, psci_wakers[i].count);
 	}
-	return mask;
+	return n;
+}
+
+/* The first processor back from a sleep of the whole system, its interrupts still off: what waits for it. */
+static void
+psci_note_waker(void)
+{
+	uint32_t intid = (uint32_t)__builtin_arm_rsr64("ICC_HPPIR1_EL1");
+	unsigned i;
+
+	if (intid >= 1020 && intid < 8192) {
+		intid = 0;
+	}
+	for (i = 0; i < PSCI_WAKERS - 1 && psci_wakers[i].count != 0 && psci_wakers[i].intid != intid; i++) {
+	}
+	psci_wakers[i].intid = intid;
+	psci_wakers[i].count++;
 }
 
 /*
- * Per-core C4 retention idle (0x00000004) and, when psci_idle=1 && psci_cl5=1 with OSI mode
- * active, coordinated cluster1 CL5 retention/PLL-off idle (0x01000054) on the last idle core
- * when all online cluster1 cores have >= 9144 us remaining residency. Transient PSCI_DENIED (-3)
- * falls back to C4/WFI for the current idle entry without latching psci_idle_disabled.
+ * The deepest state the calling core may ask for now that it sleeps too; the caller holds the lock. While it
+ * does no other processor of the kernel runs, if this one is the last. SOON: it is worth asking again shortly.
+ */
+static uint32_t
+psci_deepest(unsigned cluster, uint64_t now, uint32_t depth, bool *soon)
+{
+	uint64_t cluster_wake = UINT64_MAX, system_wake = UINT64_MAX;
+	bool other_down = psci_cluster_down[cluster ^ 1u];
+	bool system = depth >= PSCI_DEPTH_SYSTEM && (other_down || (cluster ^ 1u) == PSCI_LOADER_CLUSTER);
+	bool (*may)(bool *) = os_atomic_load(&psci_system_may_sleep, acquire);
+	int last = ml_get_max_cpu_number();
+
+	if (depth < PSCI_DEPTH_CLUSTER || now < psci_ask_again[cluster]) {
+		return PSCI_DEPTH_CORE;
+	}
+	for (int i = 0; i <= last && i < MAX_CPUS; i++) {
+		cpu_data_t *c = cpu_datap(i);
+
+		if (c == NULL) {
+			continue;
+		}
+		if ((psci_asleep & (1u << i)) == 0u) {
+			if (psci_cluster_of(c) == cluster) {
+				return PSCI_DEPTH_CORE;
+			}
+			system = false;
+			continue;
+		}
+		system_wake = MIN(system_wake, psci_wake_at[i]);
+		if (psci_cluster_of(c) == cluster) {
+			cluster_wake = MIN(cluster_wake, psci_wake_at[i]);
+		}
+	}
+	if (cluster_wake <= now || cluster_wake - now < psci_cl5_min_ticks) {
+		return PSCI_DEPTH_CORE;
+	}
+	if (!system || system_wake <= now || system_wake - now < psci_ss3_min_ticks ||
+	    may == NULL || !may(soon)) {
+		return PSCI_DEPTH_CLUSTER;
+	}
+	/* if the loader's core is awake it will be the last one, and the one to ask */
+	psci_system_down = true;
+	loader_live_let_system_sleep(true);
+	return other_down && now >= psci_ask_again[2] ? PSCI_DEPTH_SYSTEM : PSCI_DEPTH_CLUSTER;
+}
+
+/*
+ * The firmware refuses a state above the core (DENIED) while it still sees another core of that
+ * level awake. That is so for the 0.1 ms in which a neighbour goes to sleep itself, which is
+ * waited out here: whoever asks last sleeps longest, and a refusal would leave the cluster up
+ * for all of it. That neighbour may be another one that asks, having woken and found all others
+ * asleep, this one too: each would be refused for the other. The later one stays, the earlier one
+ * goes to sleep. It is also so as long as the boot loader's own core, which no kernel processor
+ * is, looks after its devices; then the question is not repeated for a while.
+ */
+static int64_t
+psci_suspend_patiently(uint32_t state, unsigned cluster, unsigned level, int cpu, uint64_t *since)
+{
+	int64_t status;
+
+	for (unsigned tries = 0;; tries++) {
+		if (os_atomic_load(&psci_asker[level], relaxed) != cpu) {
+			return PSCI_INTERRUPTED;
+		}
+		*since = mach_absolute_time();
+		status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
+		if (status != PSCI_RET_DENIED || tries == PSCI_RETRIES) {
+			return status;
+		}
+		while (mach_absolute_time() - *since < psci_retry_ticks) {
+		}
+		if (cpu_interrupt_is_pending() || !os_atomic_load(&psci_cluster_down[cluster], relaxed) ||
+		    (state == PSCI_SS3_STATE_ID && !os_atomic_load(&psci_system_down, relaxed))) {
+			return PSCI_INTERRUPTED;        /* there is work here, or a neighbour woke for some */
+		}
+	}
+}
+
+/*
+ * An idle processor, interrupts masked, sleeps on its own (C4, 0x4), and the last one of a
+ * cluster asks for the whole cluster (CL5, 0x01000054), the last one of all for the processor
+ * complex (SS3, 0x0200c354): the firmware's OS-initiated mode. Every state keeps its context
+ * (StateType 0), so the call returns like a WFI, and each has the vendor's shortest stay worth it.
  */
 void
 psci_smp_cpu_idle(void)
 {
-	if (!os_atomic_load(&psci_idle_enabled, acquire) ||
-	    os_atomic_load(&psci_idle_disabled, acquire)) {
-		__builtin_arm_wfi();
-		return;
-	}
+	static const uint32_t states[] = {
+		[PSCI_DEPTH_CORE] = PSCI_C4_STATE_ID,
+		[PSCI_DEPTH_CLUSTER] = PSCI_CL5_STATE_ID,
+		[PSCI_DEPTH_SYSTEM] = PSCI_SS3_STATE_ID,
+	};
+	uint32_t ask = PSCI_DEPTH_CORE;
 	cpu_data_t *cdp = current_cpu_datap();
-	uint64_t now = mach_absolute_time();
-	uint64_t pop = cdp->rtcPop;
+	uint64_t now = mach_absolute_time(), due = cdp->rtcPop, pop = due, start;
+	uint32_t depth = (uint32_t)psci_smp_idle_depth();
+	unsigned cluster = psci_cluster_of(cdp);
+	int cpu = cpu_number();
+	int64_t status = 0;
+	bool soon = false;
+
 	if (cdp->cpu_idle_pop > now && (pop <= now || cdp->cpu_idle_pop < pop)) {
 		pop = cdp->cpu_idle_pop;
 	}
-	unsigned cluster = (cdp->cpu_phys_id & 0x10000u) ? 1u : 0u;
-	if (pop <= now || (pop - now) < psci_c4_min_ticks[cluster]) {
+	if (depth == PSCI_DEPTH_WFI || cpu < 0 || cpu >= MAX_CPUS ||
+	    pop <= now || (pop - now) < psci_c4_min_ticks[cluster]) {
 		__builtin_arm_wfi();
 		return;
 	}
-	int cpu = cpu_number();
-	uint32_t state_id = PSCI_C4_STATE_ID;
-	bool try_cl5 = false, c1_tracked = false;
-	uint32_t my_bit = 0;
-	unsigned sub = (cdp->cpu_phys_id >> 8) & 1u;
 
-	if (cluster == 1u &&
-	    os_atomic_load(&psci_cl5_enabled, acquire) &&
-	    !os_atomic_load(&psci_cl5_disabled, acquire)) {
-		uint32_t expected = psci_c1_expected_mask();
+	psci_sleep_lock_acquire();
+	psci_wake_at[cpu] = pop;
+	psci_asleep |= 1u << cpu;
+	ask = psci_deepest(cluster, now, depth, &soon);
+	if (soon) {
+		uint64_t look = now + (psci_look_ticks << MIN(psci_looks, 3u));
 
-		if (expected != 0u) {
-			my_bit = 1u << sub;
-			psci_c1_lock_acquire();
-			psci_c1_pop[sub] = pop;
-			psci_c1_idle_mask |= my_bit;
-			c1_tracked = true;
-			if ((psci_c1_idle_mask & expected) == expected) {
-				uint64_t earliest = pop;
-				for (unsigned b = 0; b < 2u; b++) {
-					if ((expected & (1u << b)) != 0u &&
-					    (psci_c1_pop[b] == 0u || psci_c1_pop[b] < earliest)) {
-						earliest = psci_c1_pop[b];
-					}
-				}
-				if (earliest > now && (earliest - now) >= psci_cl5_min_ticks) {
-					state_id = PSCI_CL5_STATE_ID;
-					try_cl5 = true;
-				}
-			}
-			psci_c1_lock_release();
+		psci_looks++;
+		if ((soon = look < pop)) {
+			setPop(look);           /* its interrupt finds nothing due, and this processor comes by again */
+			psci_wake_at[cpu] = look;
+			ask = PSCI_DEPTH_CORE;
 		}
+	} else if (ask == PSCI_DEPTH_SYSTEM) {
+		psci_looks = 0;
 	}
+	if (ask >= PSCI_DEPTH_CLUSTER) {
+		psci_asker[cluster] = cpu;
+	}
+	if (ask == PSCI_DEPTH_SYSTEM) {
+		psci_asker[2] = cpu;
+	}
+	psci_cluster_down[cluster] = ask >= PSCI_DEPTH_CLUSTER;
+	psci_sleep_lock_release();
 
-	uint64_t start = try_cl5 ? 0 : mach_absolute_time();
-	int64_t status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state_id, 0, 0);
-	if (try_cl5 && status != 0) {
+	for (; ask != PSCI_DEPTH_CORE; ask--) {
+		unsigned level = ask == PSCI_DEPTH_SYSTEM ? 2u : cluster;
+
+		status = psci_suspend_patiently(states[ask], cluster, level, cpu, &start);
+		if (status == 0) {
+			psci_refusals[level] = 0;
+			break;
+		}
 		if (status == PSCI_RET_DENIED) {
-			if (cpu >= 0 && cpu < MAX_CPUS) {
-				psci_cl5_denied_count[cpu]++;
-			}
-		} else {
-			if (cpu >= 0 && cpu < MAX_CPUS) {
-				psci_cl5_err_count[cpu]++;
-			}
-			if (!os_atomic_xchg(&psci_cl5_disabled, true, acq_rel)) {
-				printf("psci: cpu %d CL5 suspend failed: %lld (%s); falling back to C4\n",
-				    cpu, status, psci_error(status));
-			}
-		}
-		now = mach_absolute_time();
-		if (pop > now && (pop - now) >= psci_c4_min_ticks[cluster]) {
-			try_cl5 = false;
-			start = now;
-			status = (int32_t)psci_call(PSCI_CPU_SUSPEND, PSCI_C4_STATE_ID, 0, 0);
-		} else {
-			if (c1_tracked) {
-				psci_c1_lock_acquire();
-				psci_c1_idle_mask &= ~my_bit;
-				psci_c1_pop[sub] = 0;
-				psci_c1_lock_release();
-			}
-			__builtin_arm_wfi();
-			return;
+			(ask == PSCI_DEPTH_SYSTEM ? psci_ss3_denied_count : psci_cl5_denied_count)[cpu]++;
+			psci_ask_again[level] = mach_absolute_time() +
+			    (psci_holdoff_ticks << MIN(psci_refusals[level], 7u));
+			psci_refusals[level]++;
+		} else if (status != PSCI_INTERRUPTED) {
+			psci_cl5_err_count[cpu]++;
+			os_atomic_store(&psci_idle_limit, ask - 1u, release);
+			printf("psci: cpu %d state %#x failed: %lld (%s); not used any more\n",
+			    cpu, states[ask], status, psci_error(status));
 		}
 	}
-	/* Guest elapsed time includes firmware and hypervisor overhead. */
-	uint64_t c4_ticks = !try_cl5 && status == 0 ? mach_absolute_time() - start : 0;
+	if (ask == PSCI_DEPTH_CORE) {
+		if (os_atomic_load(&psci_asker[cluster], relaxed) == cpu) {
+			os_atomic_store(&psci_cluster_down[cluster], false, relaxed);
+		}
+		start = mach_absolute_time();
+		status = (int32_t)psci_call(PSCI_CPU_SUSPEND, states[ask], 0, 0);
+	}
 
-	if (c1_tracked) {
-		psci_c1_lock_acquire();
-		psci_c1_idle_mask &= ~my_bit;
-		psci_c1_pop[sub] = 0;
-		psci_c1_lock_release();
+	psci_sleep_lock_acquire();
+	psci_asleep &= ~(1u << cpu);
+	psci_cluster_down[cluster] = false;
+	if (psci_system_down) {
+		psci_system_down = false;
+		loader_live_let_system_sleep(false);
+		psci_note_waker();
+		psci_system_woken();
+	}
+	psci_sleep_lock_release();
+	if (soon && !ml_get_timer_pending()) {
+		setPop(due);
 	}
 
 	if (status != 0) {
-		if (cpu >= 0 && cpu < MAX_CPUS) {
-			psci_c4_err_count[cpu]++;
-		}
-		if (status != PSCI_RET_DENIED && !os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
+		psci_c4_err_count[cpu]++;
+		if (status != PSCI_RET_DENIED && os_atomic_xchg(&psci_idle_limit, PSCI_DEPTH_WFI, acq_rel) != PSCI_DEPTH_WFI) {
 			printf("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
 			    cpu, status, psci_error(status));
 		}
 		__builtin_arm_wfi();
 		return;
 	}
-	if (cpu >= 0 && cpu < MAX_CPUS) {
-		if (try_cl5) {
-			psci_cl5_count[cpu]++;
-		} else {
-			psci_c4_count[cpu]++;
-			os_atomic_store(&psci_c4_ticks[cpu], psci_c4_ticks[cpu] + c4_ticks, relaxed);
-		}
+	if (ask == PSCI_DEPTH_SYSTEM) {
+		psci_ss3_count[cpu]++;
+	} else if (ask == PSCI_DEPTH_CLUSTER) {
+		psci_cl5_count[cpu]++;
+	} else {
+		psci_c4_count[cpu]++;
+		/* Guest elapsed time includes firmware and hypervisor overhead. */
+		os_atomic_store(&psci_c4_ticks[cpu], psci_c4_ticks[cpu] + mach_absolute_time() - start, relaxed);
 	}
 }
 
@@ -526,7 +654,7 @@ psci_smp_stop_rest(void)
 	int me = cpu_number(), max_cpu = ml_get_max_cpu_number();
 
 	os_atomic_store(&psci_smp_stopping, true, release);
-	os_atomic_store(&psci_cl5_disabled, true, release);
+	os_atomic_store(&psci_idle_limit, (uint32_t)PSCI_DEPTH_CORE, release);
 	__builtin_arm_dsb(DSB_SY);
 	for (int cpu = 0; cpu <= max_cpu; cpu++) {
 		cpu_data_t *cdp = cpu_datap(cpu);
@@ -683,12 +811,8 @@ psci_smp_report(char *buf, size_t size)
 {
 	extern boolean_t idle_enable;
 	size_t n = (size_t)snprintf(buf, size,
-	    "idle_enable %d psci_idle %d psci_cl5 %d stat_residency_feat %d stat_count_feat %d\n",
-	    idle_enable, (os_atomic_load(&psci_idle_enabled, relaxed) &&
-	    !os_atomic_load(&psci_idle_disabled, relaxed)) ? 1 : 0,
-	    (os_atomic_load(&psci_cl5_enabled, relaxed) &&
-	    !os_atomic_load(&psci_cl5_disabled, relaxed) &&
-	    !os_atomic_load(&psci_idle_disabled, relaxed)) ? 1 : 0, psci_stat_residency_feat, psci_stat_count_feat);
+	    "idle_enable %d psci_idle %d stat_residency_feat %d stat_count_feat %d\n",
+	    idle_enable, psci_smp_idle_depth(), psci_stat_residency_feat, psci_stat_count_feat);
 
 	for (unsigned int cpu = 0; cpu <= (unsigned int)ml_get_max_cpu_number() && n < size; cpu++) {
 		cpu_data_t *cdp = cpu_datap(cpu);
@@ -702,13 +826,15 @@ psci_smp_report(char *buf, size_t size)
 		gic_v3_signal_kinds((int)cpu, kinds);
 		absolutetime_to_nanoseconds(os_atomic_load(&psci_c4_ticks[cpu], relaxed), &c4_ns);
 		n += (size_t)snprintf(buf + n, size - n, "cpu %u phys %#llx signal %#x flags %#x irq %llu ipi %llu "
-		    "timer %llu wfe %llu c4 %llu c4_err %llu cl5 %llu cl5_denied %llu cl5_err %llu c4_call_us %llu; "
+		    "timer %llu wfe %llu c4 %llu c4_err %llu cl5 %llu cl5_denied %llu cl5_err %llu ss3 %llu ss3_denied %llu "
+		    "c4_call_us %llu; "
 		    "ipi kinds nop %u maint %u xcall %u ast %u debug %u kppet %u imm %u "
 		    "tlocal %u deferred %u\n", cpu, (unsigned long long)cdp->cpu_phys_id, (unsigned)cdp->cpu_signal,
 		    (unsigned)os_atomic_load(&cdp->cpu_flags, relaxed), cdp->cpu_stat.irq_ex_cnt,
 		    cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt, cdp->wfe_count,
 		    psci_c4_count[cpu], psci_c4_err_count[cpu], psci_cl5_count[cpu], psci_cl5_denied_count[cpu],
-		    psci_cl5_err_count[cpu], (unsigned long long)(c4_ns / NSEC_PER_USEC), kinds[GIC_SIGNAL_KINDS - 1],
+		    psci_cl5_err_count[cpu], psci_ss3_count[cpu], psci_ss3_denied_count[cpu],
+		    (unsigned long long)(c4_ns / NSEC_PER_USEC), kinds[GIC_SIGNAL_KINDS - 1],
 		    kinds[0], kinds[2], kinds[3], kinds[4], kinds[8], kinds[9], kinds[10], kinds[11]);
 	}
 	return (int)(n < size ? n : size);

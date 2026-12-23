@@ -9,6 +9,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_llcc.h>
@@ -359,9 +360,24 @@ touch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 	return 0;
 }
 
+/* (the last close) */
 static int
 touch_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	annibale_goodix_mode(ANNIBALE_TOUCH_MODE_ON);
+	return 0;
+}
+
+static int
+touch_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
+{
+	if (command != ANNIBALE_TOUCH_SET_MODE) {
+		return ENOTTY;
+	}
+	if (suser(kauth_cred_get(), NULL) != 0) {
+		return EPERM;
+	}
+	annibale_goodix_mode(*(uint32_t *)data & 0xff);
 	return 0;
 }
 
@@ -414,7 +430,7 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 static const struct cdevsw touch_cdevsw = {
 	.d_open = touch_open, .d_close = touch_close, .d_read = touch_read, .d_write = touch_write,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_ioctl = touch_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 

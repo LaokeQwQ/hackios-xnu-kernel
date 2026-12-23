@@ -215,7 +215,8 @@ static void *rw_completion_main(void *unused);
 
 	if (waiting_gpu) {
 		unsigned slot = __atomic_add_fetch(&fence_waits, 1, __ATOMIC_ACQ_REL);
-		__atomic_add_fetch(&hb_wait, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&hb_wait, 1, __ATOMIC_SEQ_CST);
+		rw_watch_wake();
 		fence_frame = commit;
 		fence_owner = (const void *)self;
 		fence_tid = (unsigned)pthread_mach_thread_np(pthread_self());

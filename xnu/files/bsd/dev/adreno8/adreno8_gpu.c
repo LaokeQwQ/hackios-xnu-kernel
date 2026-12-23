@@ -209,6 +209,7 @@ gpu_oob_get(void)
 	if (!(adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready()) ||
 	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
 		return gpu_fail("OOB prerequisites");
+	(void)adreno8_unit_wake();
 	/* gen8_gmu_oob_set(oob_gpu): request bit 30, response bit 31. */
 	adreno8_reset_required = true;
 	oob_requested = true;
@@ -254,6 +255,7 @@ adreno8_gpu_oob_acquire(void)
 		return false;
 	if (oob_held)
 		return GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS));
+	(void)adreno8_unit_wake();
 	/* gen8_gmu_oob_set(oob_gpu): request bit 30, response bit 31. */
 	gpu_gmu_write(GMU_HOST2GMU_SET, 1u << 30);
 	adreno8_settle();

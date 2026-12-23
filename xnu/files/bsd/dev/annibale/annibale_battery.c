@@ -19,6 +19,7 @@
 #include <os/atomic_private.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rest.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
@@ -943,9 +944,11 @@ gauge_word(uint8_t reg, uint16_t *value)
  * The battery thread samples every SAMPLE_MS, and SAMPLE_SOON_MS after a sample that found a change
  * (battery_soon) or that a wake brought. A notification from the DSP or a new state of the charger,
  * read every CHGR_POLL_MS, wakes it (battery_wait()), but not within SAMPLE_GAP_MS of the last sample,
- * so that a stream of notifications cannot keep the gauge's pins busy.
+ * so that a stream of notifications cannot keep the gauge's pins busy. With the panel off and no supply, whose
+ * charging would need a look at the temperature, SAMPLE_REST_MS do, and the charger is looked at half as often.
  */
 #define SAMPLE_MS               5000
+#define SAMPLE_REST_MS          30000
 #define SAMPLE_SOON_MS          1000
 #define SAMPLE_GAP_MS           250
 #define CHGR_POLL_MS            500
@@ -1112,61 +1115,7 @@ bus_reinit(void)
 	delay_for_interval(100, NSEC_PER_MSEC);
 }
 
-/*
- * Waits INTERVAL_MS for the next sample, or less: as Xiaomi's qcom_subpmic_notify_cb() reads the supply
- * again at once on a notification, and AppleSmartBattery publishes on the charger's interrupt. Without
- * notifications from the DSP the charger's state register stands in for them. True when woken early.
- */
-static bool
-battery_wait(uint32_t interval_ms)
-{
-	static int chgr_was = -1;
-	uint64_t due = 0;
-
-	clock_interval_to_deadline(interval_ms, NSEC_PER_MSEC, &due);
-	delay_for_interval(SAMPLE_GAP_MS, NSEC_PER_MSEC);
-	for (;;) {
-		uint64_t until = due;
-		uint32_t notices, op, id;
-		int32_t value;
-		bool notified;
-		uint8_t status = 0;
-
-		if (chgr_mod.found) {
-			clock_interval_to_deadline(CHGR_POLL_MS, NSEC_PER_MSEC, &until);
-			until = until < due ? until : due;
-		}
-		lck_mtx_lock(&pmic_glink_lock);
-		if (!pmic_glink_state.notified && mach_absolute_time() < until) {
-			(void)lck_mtx_sleep_deadline(&pmic_glink_lock, LCK_SLEEP_DEFAULT, (event_t)&pmic_glink_state.notified,
-			    THREAD_UNINT, until);
-		}
-		notified = pmic_glink_state.notified;
-		pmic_glink_state.notified = false;
-		notices = pmic_glink_state.notices;
-		op = pmic_glink_state.notice_op;
-		id = pmic_glink_state.notice_id;
-		value = pmic_glink_state.notice_value;
-		lck_mtx_unlock(&pmic_glink_lock);
-		if (notified) {
-			printf("battery: DSP notification %u (opcode %u, value %d, %u since boot), sampling now\n", id, op,
-			    value, notices);
-			return true;
-		}
-		if (spmi_read_reg(&chgr_mod, CHGR_STATUS_1, &status)) {
-			int was = chgr_was;
-
-			chgr_was = status & CHGR_STATE_MASK;
-			if (was >= 0 && chgr_was != was) {
-				printf("battery: charger state %d -> %d, sampling now\n", was, chgr_was);
-				return true;
-			}
-		}
-		if (mach_absolute_time() >= due) {
-			return false;
-		}
-	}
-}
+#include "annibale_battery_wait.inc"
 
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)

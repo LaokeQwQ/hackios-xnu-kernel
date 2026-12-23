@@ -37,7 +37,7 @@ adreno8_queue_write(const uint32_t *msg, uint32_t dwords)
 	vm_offset_t header = adreno8_queue_header(0);
 	uint32_t read, write, space, aligned = (dwords + 3) & ~3u;
 
-	if (dwords == 0 || dwords > ADRENO8_HFI_MAX_DWORDS ||
+	if (dwords == 0 || dwords > ADRENO8_HFI_MAX_DWORDS || !adreno8_unit_wake() ||
 	    !adreno8_queue_indices(header, &read, &write)) {
 		return false;
 	}
@@ -121,9 +121,15 @@ adreno8_hfi_failed(void)
 /* The GPU firmware's fault of this run, kept because what follows it soon fills the log (kern.annibale.gpu_fault). */
 static char adreno8_fault_text[512];
 static uint32_t adreno8_speed_now = 1, adreno8_speed_changes;
+static bool adreno8_bus_resting;                /* the firmware asks for no memory bandwidth */
+static uint32_t adreno8_bus_rests;
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_STRING(_kern_annibale, OID_AUTO, gpu_fault, CTLFLAG_RD | CTLFLAG_LOCKED, adreno8_fault_text,
     sizeof(adreno8_fault_text), "The GPU firmware's first fault since boot and its last messages");
+SYSCTL_UINT(_kern_annibale, OID_AUTO, gpu_rests, CTLFLAG_RD | CTLFLAG_LOCKED, &adreno8_bus_rests, 0,
+    "How often the idle GPU gave its memory bandwidth back");
+SYSCTL_UINT(_kern_annibale, OID_AUTO, gpu_unit_sleeps, CTLFLAG_RD | CTLFLAG_LOCKED, &adreno8_unit_sleeps, 0,
+    "and its request unit slept");
 
 /* The debug queue the firmware wrote to before it stopped: F2H_MSG_ERR (100) carries its error code first. */
 static void
@@ -756,7 +762,12 @@ adreno8_step_gx_power(void)
  *    under 85 C; at 95 C, or without a reading, speed 1 at once. Battery >= 42 C caps at step_floor
  *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). The limit goes under the floor.
  * A vote the GMU does not acknowledge ends the changes for the run.
+ *
+ * A GPU without a submission for SPEED_REST_NS gives its memory bandwidth back as well (row 0 of the table, which also
+ * lets go of CN0): the firmware's vote would keep the memory on while the whole chip sleeps, and it is the firmware's
+ * own, over its RSC, so nobody else can take it back. The next submission asks for it again first.
  */
+#define SPEED_REST_NS           1000000000ull
 #define SPEED_TICK_NS           100000000ull
 #define SPEED_UP_PERMILLE       200
 #define SPEED_TARGET_PERMILLE   600
@@ -797,6 +808,21 @@ adreno8_speed_state(uint32_t *mhz, uint32_t *changes)
 	*changes = adreno8_speed_changes;
 }
 
+static bool
+adreno8_speed_vote(uint32_t speed, bool rest, const char *what)
+{
+	uint32_t msg[3] = { 1, speed, rest ? 0 : adreno8_speeds[speed - 1].bus };
+
+	if (!adreno8_hfi_send(30, msg, 3, what)) {
+		printf("adreno8: the vote for %s (%u MHz, row %u) was not acknowledged; staying at %u MHz\n", what,
+		    adreno8_gx_hz[speed] / 1000000, msg[2], adreno8_gx_hz[adreno8_speed_now] / 1000000);
+		adreno8_speed_asked = 1;
+		return false;
+	}
+	adreno8_bus_resting = rest;
+	return true;
+}
+
 void
 adreno8_speed_tick(void)
 {
@@ -804,10 +830,13 @@ adreno8_speed_tick(void)
 	extern bool annibale_gpu_focal_active(uint64_t now);
 	uint64_t now = mach_absolute_time(), since, light, touched, touch_age, permille, busy_ns;
 	uint64_t hurried = os_atomic_load(&adreno8_hurried, relaxed), hurry_age = 0;
-	uint32_t want = adreno8_speed_now, msg[3], floor, step_floor, load_want;
+	uint32_t want = adreno8_speed_now, floor, step_floor, load_want;
 	int32_t tenths = 0;
 	bool touch_boost, interactive_boost;
 
+	if (adreno8_bus_resting && !adreno8_speed_vote(adreno8_speed_now, false, "GPU memory")) {
+		return;
+	}
 	if (adreno8_speed_asked <= 1 || adreno8_speed_asked >= adreno8_gx_count || !adreno8_hfi_tables_sent) {
 		return;
 	}
@@ -904,29 +933,34 @@ adreno8_speed_tick(void)
 	if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US)) {
 		return;
 	}
-	msg[0] = 1;
-	msg[1] = want;
-	msg[2] = adreno8_speeds[want - 1].bus;
-	if (!adreno8_hfi_send(30, msg, 3, "GPU speed")) {
-		printf("adreno8: the GPU speed vote for %u MHz was not acknowledged; staying at %u MHz\n",
-		    adreno8_gx_hz[want] / 1000000, adreno8_gx_hz[adreno8_speed_now] / 1000000);
-		adreno8_speed_asked = 1;
+	if (!adreno8_speed_vote(want, false, "GPU speed")) {
 		return;
 	}
 	adreno8_speed_now = want;
 	adreno8_speed_changes++;
 }
 
-/* Only submissions call adreno8_speed_tick(); the processor governor's tick lowers an idle GPU's vote. */
+/* Only submissions call adreno8_speed_tick(); the processor governor's tick lowers an idle GPU's vote, and ends it. */
 void
 adreno8_speed_idle_tick(void)
 {
 	uint64_t now = mach_absolute_time(), touched = annibale_cpufreq_touched(), idle, touch_age;
 
-	if (adreno8_speed_now <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
+	if (adreno8_bus_resting) {              /* its votes are gone since a tick ago at least */
+		(void)adreno8_unit_sleep();
+		return;
+	}
+	if (adreno8_speed_asked <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
 		return;
 	}
 	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &idle);
+	if (adreno8_speed_now <= 1) {
+		if (idle >= SPEED_REST_NS && adreno8_hfi_tables_sent && adreno8_context_drained("GPU rest", 1) &&
+		    adreno8_speed_vote(adreno8_speed_now, true, "GPU rest")) {
+			adreno8_bus_rests++;
+		}
+		return;
+	}
 	absolutetime_to_nanoseconds(touched != 0 && touched <= now ? now - touched : now, &touch_age);
 	if (idle >= SPEED_DOWN_NS && touch_age >= (uint64_t)adreno8_touch_ms * 1000000) {
 		uint32_t before = adreno8_speed_now;
@@ -1052,6 +1086,7 @@ adreno8_hfi_reset_for_recovery(void)
 	adreno8_hfi_tables_sent = false;
 	adreno8_hfi_seq = 0;
 	adreno8_speed_now = 1;
+	adreno8_bus_resting = false;
 	adreno8_speed_limit = 0;
 	adreno8_speed_cool_ticks = 0;
 	adreno8_speed_ticked = 0;

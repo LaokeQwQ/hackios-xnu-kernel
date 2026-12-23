@@ -44,10 +44,10 @@ def main():
     hardware = (DRIVER / "annibale_camera_hw.inc").read_text()
     constants = "\n".join(line for line in hardware.splitlines()
                           if line.startswith(("#define GPIO_", "#define FRONT_SENSOR_", "#define WIDE_SENSOR_", "#define GCC_",
-                                              "#define MCLKCC_", "#define GDSC_", "#define CAMCC_TITAN_")))
+                                              "#define MCLKCC_", "#define GDSC_", "#define CAMCC_")))
     read_close = "\n".join([
         function(profile, "cam_capture_resources_held"), function(profile, "cam_native_read"),
-        function(camera, "cam_hardware_power_down"), function(camera, "annibale_cam_open"),
+        function(hardware, "cam_clocks_down"), function(camera, "cam_hardware_power_down"), function(camera, "annibale_cam_open"),
         function(camera, "annibale_cam_close"),
     ])
     mutations = {
@@ -73,6 +73,7 @@ def main():
         (directory / "sys").mkdir()
         (directory / "sys/ioccom.h").write_text("#define _IOR(g, n, t) 0\n#define _IOWR(g, n, t) 0\n")
         shutil.copyfile(ROOT / "xnu/files/bsd/sys/annibale_camera.h", directory / "annibale_camera.h")
+        shutil.copyfile(ROOT / "xnu/files/bsd/sys/annibale_rest.h", directory / "sys/annibale_rest.h")
         shutil.copyfile(DRIVER / "annibale_camera_exposure.inc", directory / "annibale_camera_exposure.inc")
         shutil.copyfile(DRIVER / "annibale_camera_pdaf.inc", directory / "annibale_camera_pdaf.inc")
         (directory / "fixture.c").write_text("#include <errno.h>\n" + constants + "\n" + FIXTURE.read_text())
@@ -100,6 +101,17 @@ def main():
         if result.returncode == 0:
             raise AssertionError("incomplete read mutation was accepted")
         rejected.append("incomplete-read")
+        # CLK_OFF is set whenever the hardware gates a clock: it says nothing about whether a controller answers.
+        for name, register in (("mclk-clk-off", "GCC_CAM_BIST_MCLK_AHB_CBCR) & 1u) != 0"),
+                               ("domain-clk-off", "GCC_CAMERA_AHB_CBCR) & 1u) == 0")):
+            if register not in read_close:
+                raise AssertionError("mutation anchor missing: " + name)
+            test = "== 0" if name == "mclk-clk-off" else "!= 0"
+            gated = register.split(" & 1u)")[0] + " & (1u << 31)) " + test
+            result = run(directory, native, read_close.replace(register, gated), name)
+            if result.returncode == 0:
+                raise AssertionError("mutation was accepted: " + name)
+            rejected.append(name)
         print(str(len(rejected)) + " ownership/IRQ/read guard mutations rejected")
 
 

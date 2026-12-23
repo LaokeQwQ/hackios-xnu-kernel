@@ -101,3 +101,23 @@ iris_return_power_off(void)
 		return false;
 	return iris_return_collapse(VIDCC_MVS0C_GDSCR);
 }
+
+/* What iris_power_and_clocks() switched on, once both domains are off; the bus clock and the crystal's stay (gcc-sun.c). */
+static void
+iris_clocks_down(void)
+{
+	static const uint32_t branches[] = {
+		VIDCC_MVS0_SHIFT_CBCR, VIDCC_MVS0_CBCR, VIDCC_MVS0_FREERUN_EN, VIDCC_MVS0C_SHIFT_CBCR, VIDCC_MVS0C_CBCR,
+		VIDCC_MVS0C_FREERUN_CBCR,
+	};
+
+	mmio_w32(g_iris.gcc, GCC_VIDEO_AXI1_CBCR, mmio_r32(g_iris.gcc, GCC_VIDEO_AXI1_CBCR) & ~1u);
+	mmio_w32(g_iris.gcc, GCC_VIDEO_AXI0_CBCR, mmio_r32(g_iris.gcc, GCC_VIDEO_AXI0_CBCR) & ~1u);
+	for (uint32_t i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+		mmio_w32(g_iris.vidcc, branches[i], mmio_r32(g_iris.vidcc, branches[i]) & ~1u);
+	}
+	iris_rcgr_enable_xo(g_iris.vidcc, VIDCC_MVS0_CMD_RCGR, VIDCC_MVS0_CFG_RCGR);
+	mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE, mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) & ~1u);
+	mmio_w32(g_iris.vidcc, VIDCC_PLL0_USER_CTL, mmio_r32(g_iris.vidcc, VIDCC_PLL0_USER_CTL) & ~7u);
+	mmio_w32(g_iris.vidcc, VIDCC_PLL0_OPMODE, 0);
+}

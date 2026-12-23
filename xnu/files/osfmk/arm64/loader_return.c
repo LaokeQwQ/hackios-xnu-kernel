@@ -70,6 +70,7 @@ extern bool annibale_ufs_quiesce(void);
 extern void annibale_var_save_on_return(void);   /* bsd/dev/annibale_ufs.c: the data volume into the flash */
 extern int annibale_klog_write(const void *buf, uint64_t len);   /* bsd/dev/annibale/annibale_nvram.inc */
 extern uint32_t crc32(uint32_t crc, const void *buf, size_t len);
+extern bool annibale_usb_in_use(void);          /* bsd/dev/annibale/annibale_rest.c */
 void loader_checkpoint(uint64_t n);
 
 #define KLOG_MAGIC               0x474f4c4bU     /* 'KLOG' */
@@ -115,6 +116,9 @@ struct loader_live {
 	volatile uint32_t scanout_height;
 	volatile uint32_t scanout_stride;
 	volatile uint32_t scanout_format; /* 'BGRA' (0x42475241) or 'l10r' (0x6c313072), 0 = boot BGRA */
+	uint64_t magic7;                /* "XNULIVE7": the sleep of the whole chip follows */
+	volatile uint32_t system_sleeps; /* the kernel's processors sleep, and the chip may: the loader's core too, then */
+	volatile uint32_t usb_rests;    /* the loader's to write: it leaves the USB controller alone */
 };
 extern struct loader_live loader_live;
 void loader_set_scanout_pa(uint64_t pa);
@@ -517,6 +521,7 @@ loader_log_linearize(void)
 	}
 	/* the note takes the place of the oldest characters of the ring */
 	__builtin_memcpy(ring, note, sizeof(note) - 1);
+	loader_log_ring_at = 0;         /* a loader that finds the kernel hung from here on turns the ring by this much */
 	loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
 }
 
@@ -558,7 +563,20 @@ struct loader_live loader_live = {
 	.magic4 = 0x344556494c554e58ULL, .inbox = loader_inbox, .inbox_size = LOADER_INBOX_SIZE,
 	.magic5 = 0x354556494c554e58ULL,
 	.magic6 = 0x364556494c554e58ULL,
+	.magic7 = 0x374556494c554e58ULL,
 };
+
+void
+loader_live_let_system_sleep(bool may)
+{
+	loader_live.system_sleeps = may;
+}
+
+bool
+loader_live_usb_rests(void)
+{
+	return loader_live.usb_rests != 0;
+}
 
 void
 loader_set_scanout_mode(uint64_t pa, uint32_t width, uint32_t height, uint32_t stride, uint32_t format)
@@ -824,6 +842,7 @@ loader_return(void)
 		loader_panic_sync_ufs("loader_return", 1);
 	}
 
+	loader_log_puts("\nreturn: gpu");
 	adreno8_return_quiesce();       /* the GMU back in reset and its translation off without parking */
 	/*
 	 * The camera and iris return paths reclaim the shared apps SMMU with lockless MMIO, assuming
@@ -836,18 +855,26 @@ loader_return(void)
 #else
 	bool cpus_stopped = true;
 #endif
+	loader_log_puts(" ufs");
 	bool ufs_quiesced = cpus_stopped && annibale_ufs_quiesce();
+	loader_log_puts(" iris");
 	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
+	loader_log_puts(" camera");
 	bool cam_quiesced = cpus_stopped && annibale_camera_return_quiesce();
+	loader_log_puts(" modem");
 	bool modem_quiesced = annibale_modem_return_quiesce();
+	loader_log_puts(" its");
 #if defined(GENERIC_GIC_V3_IRQ)
 	bool its_quiesced = gic_v3_its_return_quiesce();
 #else
 	bool its_quiesced = true;
 #endif
+	loader_log_puts(" wifi");
 	annibale_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+	loader_log_puts(" haptic");
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
+	loader_log_puts(" display");
 	bool display_quiesced = cpus_stopped;
 	if (cpus_stopped) {
 		if (annibale_halting_poweroff) {
@@ -857,6 +884,7 @@ loader_return(void)
 		}
 	}
 
+	loader_log_puts(" done\n");
 	hv_wdt_pet_NOW();
 	/* reason 3 keeps loader memory held even if every kernel CPU is off. */
 	uint64_t held_device = !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !its_quiesced ? 11 :
@@ -958,7 +986,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
 
 /*
  * A loader that watches from another core also listens to the host, and passes on a request to
- * end the run ("xl stop") by setting loader_live.stop. Look once a second.
+ * end the run ("xl stop") by setting loader_live.stop.
  */
 static thread_call_t loader_stop_call;
 
@@ -977,7 +1005,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		annibale_modem_stop();
 		loader_return();
 	}
-	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+	clock_interval_to_deadline(annibale_usb_in_use() ? 100 : 1000, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(loader_stop_call, deadline);
 }
 

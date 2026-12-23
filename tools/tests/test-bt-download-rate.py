@@ -117,7 +117,7 @@ int main(void) {
             unsigned count;
             assert(step == (mode == 0 ? 0u : 4u));
             assert(nvm_edits(tag, sizeof(tag), edits, &count) && count == 2);
-            assert(edits[0].at == 16 && edits[0].value == 1);
+            assert(edits[0].at == 16 && edits[0].value == 0x81);      /* in-band sleep stays on */
             assert(edits[1].at == 17 && edits[1].value == (mode == 0 ? 0 : 0x0e));
         }
     }

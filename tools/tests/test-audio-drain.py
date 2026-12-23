@@ -19,6 +19,11 @@ for name in ('stop_feeder', 'reach_feeder_thread', 'reach_audio_sink', 'annibale
         end += 1
     functions.append(text[match.start():end])
 function = '\n'.join(functions)
+REST_H = '#include "%s"\n' % (ROOT / 'xnu/files/bsd/sys/annibale_rest.h')
+SPEAKER_BUSY = REST_H + r'''
+static bool speaker_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_SPEAKER); speaker_busy = busy; }
+'''
 HARNESS = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -77,18 +82,18 @@ static void say(const char *format,...) {
     reports++;
 }
 static bool annibale_adsp_gpr_ready(void) { return true; }
-static bool build_audioreach_graphs(void) { return true; }
+static bool build_audioreach_graphs(void) { assert(speaker_busy); return true; }
 static bool run_graphs(bool on) {
     assert(!locked);
     if(on) {assert(!graphs && ring_head!=ring_tail);if(refuse && refusals<3) {refusals++;return false;}graph_starts++;}
-    else if(graphs) {assert(ring_head==ring_tail && !in_flight_mask && amp_on==amp_off);graph_stops++;}
+    else if(graphs) {assert(reach_write_failed || (ring_head==ring_tail && !in_flight_mask && amp_on==amp_off));graph_stops++;}
     graphs=on;return true;
 }
 static void delay_for_interval(int a,int b) { (void)a;(void)b; }
 static void *current_thread(void) { return NULL; }
 static void thread_terminate(void *p) {
     (void)p;assert((fail || fail_submission) && reports==0u);
-    assert(reach_write_failed && !reach_stream_active);longjmp(finished,1);
+    assert(reach_write_failed && !reach_stream_active && !graphs);longjmp(finished,1);
 }
 static bool annibale_audio_volume(uint32_t *a,bool *b,uint32_t *c) { (void)a;(void)b;(void)c;return false; }
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
@@ -154,7 +159,7 @@ with tempfile.TemporaryDirectory(prefix='audio-drain-') as temp:
     folder = Path(temp)
     src = folder / 'test.c'
     binary = folder / 'test'
-    src.write_text(HARNESS.replace('PRODUCTION_FUNCTION', function))
+    src.write_text(HARNESS.replace('#include <setjmp.h>\n', '#include <setjmp.h>\n' + SPEAKER_BUSY).replace('PRODUCTION_FUNCTION', function))
     subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(binary)], check=True)
     for case in ['async', 'sync', 'loud', 'error', 'submission-failure', 'startup-failure', 'shutdown-failure', 'late', 'graph-refused']:
         result = subprocess.run([binary, case], capture_output=True, text=True, timeout=5)

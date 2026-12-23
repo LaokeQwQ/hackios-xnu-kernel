@@ -648,9 +648,68 @@ adreno8_step_gmu_start(void)
 	return true;
 }
 
+/*
+ * The GPU's own request unit (RSC). The chip's crystal goes off only while every one of these is asleep, and this
+ * one sleeps on request alone. The vendor's driver stops the firmware for it, and starts it anew for the next work
+ * (gen8_rscc_sleep_sequence()); a firmware that has given up its votes and waits for a message does not need the
+ * unit either, and keeps its state. The first word to it wakes the unit again: adreno8_queue_write().
+ */
+static bool adreno8_unit_asleep;
+uint32_t adreno8_unit_sleeps;
+
+bool
+adreno8_unit_sleep(void)
+{
+	if (adreno8_unit_asleep || !adreno8_gmu_runs || adreno8_direct_ring) {
+		return adreno8_unit_asleep;
+	}
+	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 1);
+	adreno8_settle();
+	for (unsigned i = 0; (adreno8_rd(adreno8_rscc.base + RSCC_RSC_STATUS) & RSCC_ASLEEP) == 0; i++) {
+		if (i == 200) {
+			adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+			return false;
+		}
+		delay(5);
+	}
+	adreno8_unit_asleep = true;
+	annibale_busy(ANNIBALE_BUSY_GPU, false);
+	adreno8_unit_sleeps++;
+	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+	adreno8_settle();
+	return true;
+}
+
+bool
+adreno8_unit_wake(void)
+{
+	unsigned i;
+
+	if (!adreno8_unit_asleep) {
+		return true;
+	}
+	adreno8_unit_asleep = false;
+	annibale_busy(ANNIBALE_BUSY_GPU, true);
+	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 2);
+	adreno8_settle();
+	for (i = 0; i < 2000 && ((adreno8_rd(adreno8_gmu.base + GMU_RSCC_CONTROL_ACK) & 2) == 0 ||
+	    adreno8_rd(adreno8_rscc.base + RSCC_SEQ_BUSY) != 0); i++) {
+		delay(5);
+	}
+	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+	adreno8_settle();
+	if (i == 2000) {
+		printf("adreno8: the GPU's request unit does not wake: ack %#x, busy %#x\n",
+		    adreno8_rd(adreno8_gmu.base + GMU_RSCC_CONTROL_ACK), adreno8_rd(adreno8_rscc.base + RSCC_SEQ_BUSY));
+		return false;
+	}
+	return true;
+}
+
 void
 adreno8_gmu_reset_for_recovery(void)
 {
+	(void)adreno8_unit_wake();
 	if (adreno8_gmu.base != 0) {
 		adreno8_put(&adreno8_gmu, "mask ao interrupts for recovery", GMU_AO_INTERRUPT_MASK, ~0u);
 		adreno8_put(&adreno8_gmu, "mask gmu2host interrupts for recovery", GMU_GMU2HOST_MASK, ~0u);

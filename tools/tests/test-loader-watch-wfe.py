@@ -6,7 +6,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WATCH_INC = ROOT / "xnuloader/loader_03_ufs_block_watch.inc"
-USB_INC = ROOT / "xnuloader/loader_06_usb_entry.inc"
+SLEEP_INC = ROOT / "xnuloader/loader_03a_core_sleep.inc"
 
 HARNESS = r'''
 #include <assert.h>
@@ -26,7 +26,8 @@ enum { CTX_LOG_PA = 0, CTX_KSP = 10 };
 static volatile uint64_t other_cpu_done, other_cpu_stage;
 static uint64_t loader_ctx[16];
 static int wdt_armed, charger_enabled, block_enabled = 1, uefi_list = 1;
-static unsigned block_polls, usb_polls, wfe_calls;
+static unsigned block_polls, usb_polls, wfe_calls, sleep_calls;
+static int core_asleep;
 
 static void flush_dcache(uint64_t a, uint64_t b) { (void)a; (void)b; }
 static uint64_t seconds_since(uint64_t then) { return (g_cntvct - then) / g_cntfrq; }
@@ -34,16 +35,18 @@ static void held_irq_mask(void) {}
 static void log_of_hung_kernel(const struct kernel_live *l, uint64_t s) { (void)l; (void)s; }
 static void wdt_pet(void) {}
 static void charger_poll(void) {}
-static int hc_list_is_uefis(void) { return uefi_list; }
+static int hc_is_uefis_while_running(void) { return uefi_list; }
 static void block_poll(void) { block_polls++; }
 static void usb_poll_command(void) { usb_polls++; }
 static void lc_watch_wfe_idle(void) { wfe_calls++; }
+static int core_sleep_between_rounds(const struct kernel_live *live, uint64_t started, int arrived) { (void)live; (void)started; assert(arrived); sleep_calls++; return core_asleep; }
 
 __USB_RECENT__
 __LC_WATCH__
 
 int main(void) {
     struct kernel_live live = { 1 };
+    (void)usb_resting;
     int arrived = 1;
     uint64_t started = g_cntvct, pet = g_cntvct, batt = g_cntvct, beat = 1, beat_at = g_cntvct;
     int64_t status = 0;
@@ -71,6 +74,12 @@ int main(void) {
     assert(lc_watch_round(&live, 0, started, 0, &arrived, &pet, &batt, &beat, &beat_at, &status) == 0);
     assert(block_polls == 1u && usb_polls == 1u && wfe_calls == 1u);
 
+    /* 5. The core slept through the pause -> no WFE; the two busy cases above never ask for sleep. */
+    assert(sleep_calls == 2u);
+    core_asleep = 1; block_polls = usb_polls = wfe_calls = 0;
+    assert(lc_watch_round(&live, 0, started, 0, &arrived, &pet, &batt, &beat, &beat_at, &status) == 0);
+    assert(sleep_calls == 3u && usb_polls == 1u && wfe_calls == 0u);
+
     puts("xnuloader lc_watch_round dual-mode EVNTEN+WFE backoff: PASS");
     return 0;
 }
@@ -81,7 +90,7 @@ def main() -> None:
     watch = WATCH_INC.read_text()
     w0 = watch.index("/* LC-WATCH-BEGIN")
     w1 = watch.index("/* LC-WATCH-END */", w0)
-    usb = USB_INC.read_text()
+    usb = SLEEP_INC.read_text()
     u0 = usb.index("static uint64_t usb_last_activity_ticks;")
     u1 = usb.index("\n}\n", u0) + 3
     code = HARNESS.replace("__USB_RECENT__", usb[u0:u1]).replace("__LC_WATCH__", watch[w0:w1])

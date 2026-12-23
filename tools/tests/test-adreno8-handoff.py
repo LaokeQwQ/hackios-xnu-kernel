@@ -80,6 +80,14 @@ static unsigned hmode, sent_count, fail_at, resource_replies, sleeps;
 static uint32_t captured[32][255], lengths[32], start_header;
 static bool adreno8_clock_started(void) { return true; }
 static uint64_t clock_ns;
+#define SYSCTL_DECL(parent) struct sysctl_oid
+#define SYSCTL_STRING(...) struct sysctl_oid
+#define SYSCTL_UINT(...) struct sysctl_oid
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#define scnprintf snprintf
+static bool adreno8_unit_wake(void) { return true; }
 #define GMU_HOST2GMU_SET 0
 #define GMU_GMU2HOST_INFO 4
 #define GMU_GMU2HOST_CLR 8

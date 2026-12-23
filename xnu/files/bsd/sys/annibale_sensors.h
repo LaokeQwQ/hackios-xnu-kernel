@@ -129,6 +129,12 @@ struct annibale_spu_event {
 };
 #define ANNIBALE_SENSORS_SPU_EVENT     _IOW('S', 11, struct annibale_spu_event)
 
+/* Sleeps until a sensor has reported since the count that is passed in, and answers the count now. */
+#define ANNIBALE_SENSORS_WAIT          _IOWR('S', 12, uint32_t)
+
+/* iOS's DetectionMode of the proximity sensor. With 0 nobody wants to know, and the sensor rests. */
+#define ANNIBALE_SENSORS_PROX_MODE     _IOW('S', 13, uint32_t)
+
 #ifdef KERNEL
 #ifdef __cplusplus
 extern "C" {

@@ -17,7 +17,8 @@
 #define PANEL_SETTLE_MS         120u
 #define PANEL_AWAKE_US          5000u           /* from Sleep Out to the next packet (MIPI DCS) */
 
-static TUNABLE(uint32_t, gPanelSleep, "fb_panel_sleep", 1);
+/* 0 leaves the panel lit, 1 lets it sleep, 2 also the link behind it (MiniFramebufferLinkSleep.inc) */
+static TUNABLE(uint32_t, gPanelSleep, "fb_panel_sleep", 2);
 
 static struct {
 	thread_call_t   light;          /* Display On, PANEL_SETTLE_MS after Sleep Out */
@@ -51,6 +52,16 @@ panel_light(thread_call_param_t, thread_call_param_t)
 }
 
 static void
+link_sleep_due(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(dcs.lock);
+	if (panel.asleep && !linkSleep.asleep) {
+		link_sleep();
+	}
+	IOLockUnlock(dcs.lock);
+}
+
+static void
 panel_sleep(void)
 {
 	if (gPanelSleep == 0 || dcs.state != DCS_READY || panel.asleep || panel.dark) {
@@ -66,6 +77,12 @@ panel_sleep(void)
 	panel_send(0x10);               /* (not taken: the screen is off all the same, and Sleep Out does no harm) */
 	panel.asleep = true;
 	panel.slept = mach_absolute_time();
+	if (gPanelSleep > 1 && linkSleep.ready) {
+		uint64_t due;
+
+		clock_interval_to_deadline(PANEL_SETTLE_MS, NSEC_PER_MSEC, &due);
+		thread_call_enter_delayed(linkSleep.call, due);
+	}
 	annibale_tl("fb power: panel asleep at=%llu us\n", micros(panel.slept));
 }
 
@@ -81,6 +98,10 @@ panel_wake(bool at_once)
 		while (mach_absolute_time() < due) {    /* (woken within 120 ms of falling asleep) */
 			delay(1000);
 		}
+		if (linkSleep.call != NULL) {
+			thread_call_cancel(linkSleep.call);
+		}
+		link_wake();
 		panel.asleep = false;
 		panel.dark = true;
 		panel_send(0x11);

@@ -38,6 +38,8 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/annibale_qrtr.h>
+#include <sys/annibale_rest.h>
+#include <sys/annibale_wake_pin.h>
 #include <sys/sysctl.h>
 #include <vm/vm_kern.h>
 #include <vm/memory_types.h>
@@ -984,6 +986,7 @@ channel(struct ring *r, uint32_t number, uint32_t type)
  */
 #define IPCR_LIVELY             200
 #define IPCR_QUIET_MS           100
+#define IPCR_OFF_MS             500     /* ... with the panel off */
 
 static void
 ipcr_thread(__unused void *parameter, __unused wait_result_t result)
@@ -997,7 +1000,7 @@ ipcr_thread(__unused void *parameter, __unused wait_result_t result)
 		annibale_qrtr_fresh();
 		quiet = moved != 0 ? 0 : quiet + 1;
 		to_ms = moved != 0 ? 2 : quiet < IPCR_LIVELY ? 10 : IPCR_QUIET_MS;
-		assert_wait_timeout((event_t)&dl, THREAD_UNINT, to_ms, NSEC_PER_MSEC);
+		assert_wait_deadline((event_t)&dl, THREAD_UNINT, annibale_rest_deadline(to_ms, to_ms < IPCR_QUIET_MS ? to_ms : IPCR_OFF_MS));
 		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
 			quiet = 0;
 		}

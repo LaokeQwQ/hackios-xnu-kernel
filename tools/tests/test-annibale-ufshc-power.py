@@ -26,7 +26,7 @@ def between(text, start, end):
 assert ufshc_c.index('#include "annibale_ufshc_power.inc"') < ufshc_c.index('#include "annibale_ufshc_rw.inc"')
 probe_tail = between(ufshc_c, "\thc_usable = true;\n", 'hc_say("ufs: native: usable:')
 assert "ufshc_power_resident();" in probe_tail
-slots = between(ufshc_c, "static struct hc_slot *\nhc_take(bool wait)", '#include "annibale_ufshc_rw.inc"')
+slots = between(ufshc_c, "/* One user of the controller less, under hc_lock.", '#include "annibale_ufshc_rw.inc"')
 watchdog = between(intr_inc, "static void\nhc_watchdog(", "#endif")
 hibern8 = between(ufshc_c, "static int\nufshc_hibern8_sysctl(", "SYSCTL_PROC(_kern_annibale, OID_AUTO, ufs_native_hibern8")
 ufs_registers = "\n".join(line for line in ufshc_c.splitlines()
@@ -57,9 +57,14 @@ typedef size_t vm_size_t;
 #define os_atomic_store(p, v, m) (*(p) = (v))
 #define os_atomic_andnot(p, v, m) (*(p) &= ~(v))
 #define os_atomic_or(p, v, m) (*(p) |= (v))
+#define os_atomic_inc(p, m) (++(*(p)))
 #define os_atomic_inc_orig(p, m) ((*(p))++)
 #define os_atomic_dec_orig(p, m) ((*(p))--)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define SYSCTL_UINT(...)
+#define THREAD_CALL_PRIORITY_LOW 0
+#define THREAD_CALL_OPTIONS_ONCE 0
 static int locks_held;
 static void lck_mtx_lock(int *l) {{ assert(*l == 0); *l = 1; locks_held++; }}
 static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; locks_held--; }}
@@ -83,6 +88,7 @@ static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data, u
 }}
 static unsigned sends;
 static uint32_t last_val[16];
+static unsigned late_sends;
 static unsigned reject_before_trigger[16], timeout_after_trigger[16];
 {tcs_result}
 static enum rpmh_tcs_result rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigned n) {{
@@ -105,6 +111,13 @@ static bool rpmh_arc_wait_for_diagnostic(uint32_t addr) {{
     assert(!"non-diagnostic fixture reached the diagnostic wait");
     return false;
 }}
+static bool annibale_rpmh_last(uint32_t address, uint32_t *value) {{ *value = last_val[(address - 0x30000u) / 0x10u]; return true; }}
+static bool annibale_rpmh_send_late(const uint32_t *a, const uint32_t *v, unsigned n) {{
+    assert(locks_held == 0 && n == 2);
+    for (unsigned i = 0; i < n; i++) last_val[(a[i] - 0x30000u) / 0x10u] = v[i];
+    late_sends++;
+    return true;
+}}
 #define CX  0
 #define MX  1
 #define SN0 3
@@ -116,6 +129,8 @@ static bool rpmh_arc_wait_for_diagnostic(uint32_t addr) {{
 
 {aggregate}
 
+enum annibale_busy {{ ANNIBALE_BUSY_MODEM }};
+static void annibale_busy(enum annibale_busy who, bool busy) {{ (void)who; (void)busy; }}
 {proxy_inc}
 
 /* ---- the UFS host's votes ---- */
@@ -129,7 +144,7 @@ static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t sz) {{
 static int hc_lock;
 static uint32_t hc_in_flight, hc_free = 3;
 static uint64_t hc_lock_ticks, hc_slot_waits, hc_slot_wait_ticks, hc_most_in_flight, hc_flight_hist[6];
-static bool hc_in = true, hc_closed, hc_dead, hc_usable;
+static bool hc_in = true, hc_closed, hc_dead, hc_usable, hc_link_held, hc_auto_h8_active;
 static uint32_t take_back;
 static struct {{ uint32_t *take_back; }} hc_loader = {{ &take_back }};
 static struct hc_slot {{ bool done, is_async; void *bp; uint64_t start_time; }} hc_slots[2];
@@ -138,17 +153,35 @@ static void wakeup(void *event) {{ assert(event == &hc_free && hc_lock); }}
 typedef void *thread_call_t;
 typedef void *thread_call_param_t;
 static uint64_t now_us;
-static uint64_t scheduled_us;
+static uint64_t scheduled_us, gate_us;
+static int gate_call;
+static bool panel_off;
+static bool annibale_panel_is_off(void) {{ return panel_off; }}
 #define NSEC_PER_MSEC 1000000
 static uint64_t mach_absolute_time(void) {{ return now_us; }}
 static void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) {{
     *deadline = now_us + (uint64_t)interval * scale / 1000;
 }}
 static void thread_call_enter_delayed(thread_call_t call, uint64_t deadline) {{
-    (void)call;
+    if (call == &gate_call) {{
+        gate_us = deadline;
+        return;
+    }}
     assert(hc_lock);
     scheduled_us = deadline;
 }}
+static void thread_call_enter(thread_call_t call) {{
+    assert(call == &gate_call);      /* the first look at the gate is at once */
+    gate_us = now_us;
+}}
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+static thread_call_t thread_call_allocate_with_options(thread_call_func_t f, void *p, int a, int b) {{
+    (void)f; (void)p; (void)a; (void)b;
+    return &gate_call;
+}}
+{ufs_registers}
+static uint32_t hc_read(unsigned reg);
+static uint64_t hc_us_since(uint64_t start) {{ return now_us - start; }}
 static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) {{ *ns = ticks * 1000; }}
 #define extern static
 {power_inc}
@@ -161,23 +194,28 @@ typedef unsigned wait_result_t;
 #define THREAD_UNINT 0
 #define THREAD_CONTINUE_NULL 0
 #define TIMEOUT_MS 10000
-{ufs_registers}
 static unsigned hc_watchdog_event, hc_completion_event, watchdog_wakes;
 static uint32_t hc_active_slots, hc_pending_slots, doorbell, completion, hc_nslots = 1;
-static void assert_wait_timeout(event_t event, int mode, unsigned interval, unsigned scale) {{
-    assert(event == &hc_watchdog_event && mode == THREAD_UNINT && interval == 500 && scale == NSEC_PER_MSEC);
+static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) {{
+    assert(ms == 500 && off_ms == 1000);
+    return now_us + ms * 1000ull;
+}}
+static void assert_wait_deadline(event_t event, int mode, uint64_t deadline) {{
+    assert(event == &hc_watchdog_event && mode == THREAD_UNINT && deadline == now_us + 500000);
 }}
 static void thread_block(int cont) {{
     assert(cont == THREAD_CONTINUE_NULL && ++watchdog_wakes <= 2);
     hc_closed |= watchdog_wakes == 2;
 }}
-static uint32_t hibern8_cap, hibern8_version;
+static uint32_t hibern8_cap, hibern8_version, h8_entered = 11, h8_left = 12, status_word;
 static unsigned hibern8_reads;
 static uint32_t hc_read(unsigned reg) {{
+    assert(!ufs_gated);          /* the host's clocks are off: the bus would hang */
     switch (reg) {{
     case UFSHC_UTRLCNR: return completion;
     case UFSHC_UTRLDBR: return doorbell;
-    case UFSHC_IS:
+    case UFSHC_IS: return status_word;
+    case UFSHC_UTMRLDBR:
     case UFSHC_HCS: return 0;
     }}
     assert(hc_lock != 0);
@@ -187,8 +225,8 @@ static uint32_t hc_read(unsigned reg) {{
     case 0xe4: return hibern8_version;
     case 0x18: return 0x1234;
     case 0xfc: return 0x3c;
-    case 0x2700: return 11;
-    case 0x270c: return 12;
+    case 0x2700: return h8_entered;
+    case 0x270c: return h8_left;
     case 0x2704: return 13;
     case 0x2710: return 14;
     default: assert(!"unexpected MMIO read"); return 0;
@@ -201,7 +239,6 @@ static int SYSCTL_OUT(struct sysctl_req *req, const char *text, size_t size) {{
     memcpy(req->text, text, size);
     return 0;
 }}
-static uint64_t hc_us_since(uint64_t start) {{ return now_us - start; }}
 static void thread_wakeup(event_t event) {{ assert(event == &hc_completion_event); }}
 static void hc_off(void) {{ hc_dead = true; }}
 {watchdog}
@@ -283,6 +320,11 @@ int main(void) {{
     ufshc_power_resident();
     assert(sends == before && strstr(said, "cx.lvl=0 mx.lvl=0 at level 0") != NULL);
 
+    hc_in_flight = 0;            /* the reports above were users of the controller too */
+    ufs_bw_on = false;
+    ufs_bw_ons = ufs_bw_on_ticks = 0;
+    now_us = 0;
+
     /* 5. Bandwidth: MODE_MAX peak (no average) while requests come, the keepalive floor after the gating delay. */
     ufs_bw_idle_call = &scheduled_us;
     now_us = 1000;
@@ -294,9 +336,10 @@ int main(void) {{
     now_us = 1010;
     struct hc_slot *second = hc_take(false);
     assert(second && second != first && hc_take(false) == NULL && sends == before + 6);
-    char power[128];
+    char power[256];
+#define REPORTS(s) (strncmp(power, s, strlen(s)) == 0)
     ufshc_power_report(power, sizeof(power));
-    assert(strcmp(power, "peak_requested=1 rises=1 requested_us=10 vote_errors=0") == 0);
+    assert(REPORTS("peak_requested=1 rises=1 requested_us=10 vote_errors=0"));
     lck_mtx_lock(&hc_lock);
     hc_give(second);
     lck_mtx_unlock(&hc_lock);
@@ -315,8 +358,15 @@ int main(void) {{
     hc_give(first);
     lck_mtx_unlock(&hc_lock);
     assert(scheduled_us == 101010);
+    now_us = 60000;                                     /* one more meanwhile: the call that is due finds it */
+    first = hc_take(false);
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    assert(scheduled_us == 101010);
+    now_us = scheduled_us;
     ufshc_power_idle(NULL, NULL);
-    assert(sends == before + 6);
+    assert(sends == before + 6 && scheduled_us == 110000);
     now_us = scheduled_us;
     ufshc_power_idle(NULL, NULL);
     assert(sends == before + 12 && last_val[SH0] == BCM(1, 1) && last_val[MC0] == BCM(1, 1) && last_val[CN0] == BCM(1, 1));
@@ -324,7 +374,7 @@ int main(void) {{
     ufshc_power_idle(NULL, NULL);
     assert(sends == before + 12);
     ufshc_power_report(power, sizeof(power));
-    assert(strcmp(power, "peak_requested=0 rises=1 requested_us=100010 vote_errors=0") == 0);
+    assert(REPORTS("peak_requested=0 rises=1 requested_us=109000 vote_errors=0"));
     first = hc_take(false);
     assert(first && sends == before + 18);
     lck_mtx_lock(&hc_lock);
@@ -334,20 +384,61 @@ int main(void) {{
     reject_before_trigger[SN0] = 1;
     ufshc_power_idle(NULL, NULL);
     ufshc_power_report(power, sizeof(power));
-    assert(strcmp(power, "peak_requested=0 rises=2 requested_us=150010 vote_errors=1") == 0);
-    ufs_bw_idle_call = NULL;
-    scheduled_us = 0;
+    assert(REPORTS("peak_requested=0 rises=2 requested_us=159000 vote_errors=1"));
+    assert(!ufs_bw_on);
+
+    /* 5b. In Hibern8 the branches go off and CX and MX are given back; the next request has them first. */
+    rcg(UFS_RCG_AXI, true, 5, 3); rcg(UFS_RCG_UNIPRO, true, 5, 3); rcg(UFS_RCG_ICE, true, 6, 5);
+    ufshc_power_resident();
+    assert(last_val[CX] == 5 && last_val[MX] == 5 && ufs_gate_call == &gate_call);
+    for (unsigned i = 0; i < UFS_BRANCHES; i++) *ufs_gcc_register(ufs_gcc_page, ufs_branches[i]) = 0x4001;
+    hc_auto_h8_active = true;
+    lck_mtx_lock(&hc_lock);
+    ufshc_power_may_gate();
+    lck_mtx_unlock(&hc_lock);
     first = hc_take(false);
+    panel_off = true;                                   /* the storage rests sooner with the panel off */
     lck_mtx_lock(&hc_lock);
     hc_give(first);
     lck_mtx_unlock(&hc_lock);
-    assert(scheduled_us == 0 && ufs_bw_on);
-    now_us += 500000;
+    assert(scheduled_us == now_us + 10000);
+    panel_off = false;
+    now_us = scheduled_us;
     ufshc_power_idle(NULL, NULL);
-    assert(!ufs_bw_on);
+    assert(gate_us == now_us && !annibale_ufs_at_rest());
+    ufshc_power_gate(NULL, NULL);                       /* the link is still awake: looked at again */
+    assert(!ufs_gated && last_val[CX] == 5 && !annibale_ufs_at_rest());
+    h8_entered++;
+    status_word = 1;
+    ufshc_power_gate(NULL, NULL);                       /* an interrupt is on its way */
+    assert(!ufs_gated);
+    status_word = 0;
+    ufshc_power_gate(NULL, NULL);
+    assert(ufs_gated && last_val[CX] == 0 && last_val[MX] == 0 && annibale_ufs_at_rest());
+    for (unsigned i = 0; i < UFS_BRANCHES; i++) assert(*ufs_gcc_register(ufs_gcc_page, ufs_branches[i]) == 0x4000);
+    now_us += 1000;
+    ufshc_power_report(power, sizeof(power));
+    assert(strstr(power, "gated=1 gates=1 gated_us=1000 ") != NULL);
+    first = hc_take(false);
+    assert(first && !ufs_gated && last_val[CX] == 5 && last_val[MX] == 5 && last_val[MC0] == BCM(0, 0x3fff));
+    for (unsigned i = 0; i < UFS_BRANCHES; i++) assert(*ufs_gcc_register(ufs_gcc_page, ufs_branches[i]) == 0x4001);
+    ufshc_power_gate(NULL, NULL);                       /* a late look finds a user */
+    assert(!ufs_gated && !annibale_ufs_at_rest());
+    h8_left++;
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    now_us = scheduled_us;
+    ufshc_power_idle(NULL, NULL);
+    h8_entered++;
+    ufshc_power_gate(NULL, NULL);
+    assert(ufs_gated);
+    ufshc_power_late();                                 /* a panic, or the end: no locks, and never again */
+    assert(!ufs_gated && late_sends == 1 && last_val[CX] == 5 && last_val[MX] == 5);
+    ufshc_power_gate(NULL, NULL);
+    assert(!ufs_gated && !annibale_ufs_at_rest());       /* clocks on: the chip does not sleep over it */
 
-    /* The fault watchdog is still active with the idle callout enabled. */
-    ufs_bw_idle_call = &scheduled_us;
+    /* The fault watchdog. */
     hc_free = 2;
     first = hc_take(false);
     assert(first == &hc_slots[1] && ufs_bw_on);

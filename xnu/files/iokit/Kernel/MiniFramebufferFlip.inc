@@ -374,6 +374,7 @@ static bool still_paused(void);
 
 #include "MiniFramebufferDim.inc"
 #include "MiniFramebufferDCS.inc"
+#include "MiniFramebufferLinkSleep.inc"
 #include "MiniFramebufferPanelSleep.inc"
 #include "MiniFramebufferDpuScale.inc"
 #include "MiniFramebufferDisplaySmmu.inc"
@@ -412,6 +413,9 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	}
 	if (gDim) {
 		dim_find();
+	}
+	if (gPanelSleep > 1) {
+		link_sleep_start();
 	}
 	dcs_start();
 	if (gFlip == 0) {

@@ -55,6 +55,9 @@ unsigned adreno8_step = 17, adreno8_newest_step = 17, adreno8_pause_ms = 0, adre
 static int adreno8_say(const char *fmt, ...) { (void)fmt; return 0; }
 void loader_log_line(const char *line) { (void)line; }
 static void adreno8_settle(void) {}
+/* The request unit (adreno8_gmu.c) wakes before every OOB request. */
+static bool unit_woken;
+static bool adreno8_unit_wake(void) { unit_woken = true; return true; }
 static void adreno8_sleep_us(unsigned us) { (void)us; }
 static void adreno8_hold(bool x) { (void)x; }
 static bool PE_parse_boot_argn(const char *k, void *v, unsigned s) { (void)k; (void)v; (void)s; return false; }
@@ -85,6 +88,8 @@ static void adreno8_wr(vm_offset_t addr, uint32_t val) {
         uint32_t off = (uint32_t)(addr - (vm_offset_t)gmu_regs);
         gmu_regs[off / 4] = val;
         if (off == GMU_HOST2GMU_SET && val == (1u << 30)) {
+            assert(unit_woken);
+            unit_woken = false;
             oob_set_writes++;
             if (oob_ack_enabled) {
                 gmu_regs[GMU_GMU2HOST_INFO / 4] |= (1u << 31);

@@ -30,6 +30,7 @@
 #include <sys/annibale_audio.h>
 #include <sys/annibale_camera.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -219,10 +220,8 @@ cam_hardware_power_up(void)
 		camcc_base = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
 		cci0_base = ml_io_map(CCI0_PHYS, CCI0_SIZE);
 		csid_lite_base = ml_io_map(CSID_LITE0_PHYS, CSID_LITE0_SIZE);
-		if (boot_cam_probe != 0 || boot_cam_bcm != 0) {
-			camnoc_rt_base = ml_io_map(CAMNOC_RT_PHYS, CAMNOC_RT_SIZE);
-		}
 		if (boot_cam_probe != 0) {
+			camnoc_rt_base = ml_io_map(CAMNOC_RT_PHYS, CAMNOC_RT_SIZE);
 			camnoc_nrt_base = ml_io_map(CAMNOC_NRT_PHYS, CAMNOC_NRT_SIZE);
 			cam_hf_qtb_base = ml_io_map(CAM_HF_QTB_PHYS, CAM_HF_QTB_SIZE);
 			mmss_noc_base = ml_io_map(MMSS_NOC_PHYS, MMSS_NOC_SIZE);
@@ -412,19 +411,12 @@ cam_hardware_power_down(void)
 		tlmm_set_out(GPIO_FRONT_RESET, false);
 		tlmm_set_out(GPIO_WIDE_VANA, false);
 	}
-	if (mclkcc_base != 0 && gcc_base != 0 &&
-	    (reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) & (1u << 31)) == 0) {
-		reg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);
-		reg_wr(mclkcc_base, MCLKCC_MCLK4_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK4_CBCR) & ~1u);
-	}
 	cci_ready = false;
 	wide_bus_mode = 0;
 
-	if (camcc_base != 0 && gcc_base != 0 &&
-	    (reg_rd(gcc_base, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0) {
-		reg_wr(camcc_base, CAMCC_TITAN_TOP_GDSC, reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC) | GDSC_SW_COLLAPSE);
-	}
+	cam_clocks_down();
 	cam_vote_rpmh_supplies(false);
+	annibale_busy(ANNIBALE_BUSY_CAMERA, false);
 	say("camera pipeline powered down\n");
 }
 
@@ -1024,16 +1016,7 @@ annibale_camera_return_quiesce(void)
 		tlmm_set_out(GPIO_FRONT_RESET, false);
 		tlmm_set_out(GPIO_WIDE_VANA, false);
 	}
-	if (mclkcc_base != 0 && gcc_base != 0 &&
-	    (reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) & (1u << 31)) == 0) {
-		reg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);
-		reg_wr(mclkcc_base, MCLKCC_MCLK4_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK4_CBCR) & ~1u);
-	}
-	if (camcc_base != 0 && gcc_base != 0 &&
-	    (reg_rd(gcc_base, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0) {
-		reg_wr(camcc_base, CAMCC_TITAN_TOP_GDSC,
-		    reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC) | GDSC_SW_COLLAPSE);
-	}
+	cam_clocks_down();
 	cam_is_open = false;
 	cam_sensor_streaming = false;
 	cam_ife_lite_clks_on = false;
@@ -1054,7 +1037,6 @@ annibale_camera_init(void)
 
 	int cam_arg = -1;
 	(void)PE_parse_boot_argn("cam_hw", &cam_hw_mmio, sizeof(cam_hw_mmio));
-	(void)PE_parse_boot_argn("cam_bcm", &boot_cam_bcm, sizeof(boot_cam_bcm));
 	(void)PE_parse_boot_argn("cam_rt_mhz", &boot_cam_rt_mhz, sizeof(boot_cam_rt_mhz));
 	(void)PE_parse_boot_argn("cam_probe", &boot_cam_probe, sizeof(boot_cam_probe));
 	(void)PE_parse_boot_argn("cam_keep_stream", &boot_cam_keep_stream, sizeof(boot_cam_keep_stream));

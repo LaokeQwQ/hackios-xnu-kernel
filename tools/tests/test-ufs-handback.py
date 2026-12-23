@@ -69,6 +69,7 @@ static int hc_requested, hc_known = 1;
 static uint64_t ticks;
 static bool hc_in = true, hc_closed, hc_dead, hc_link_held, uic_asleep, bad_read;
 static bool hc_auto_h8_active;
+static void ufshc_power_may_gate(void) { assert(!hc_auto_h8_active); }
 static uint32_t hc_runtime_ahit = AHIT_5_MS;
 static uint32_t hc_leave;
 static uint32_t hc_link_probe, uic_result, uic_stall, uic_power_status = 1;

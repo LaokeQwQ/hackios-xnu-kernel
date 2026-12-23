@@ -93,6 +93,18 @@ modem_ssr_forget_clients(void)
 	bzero(rmtfs_callers, sizeof(rmtfs_callers));
 }
 
+/* qcom_pas_start(): the votes of a start that failed go back. */
+static bool
+modem_start(void)
+{
+	modem_bringup_sequence();
+	if (!mpss_pas_fw_authed && mpss_proxy_held != 0 && os_atomic_load(&modem_pas_metadata, seq_cst) == MODEM_PAS_IDLE) {
+		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
+		(void)mpss_drop_proxy_votes();
+	}
+	return mpss_pas_fw_authed;
+}
+
 static void
 modem_ssr_handle_crash(void)
 {
@@ -181,13 +193,7 @@ modem_ssr_handle_crash(void)
 	if (!restart) {
 		return;
 	}
-	modem_bringup_sequence();
-	if (!mpss_pas_fw_authed) {
-		/* qcom_pas_start() unwinding: the votes of the failed start go back. */
-		if (os_atomic_load(&modem_pas_metadata, seq_cst) == MODEM_PAS_IDLE) {
-			(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
-			(void)mpss_drop_proxy_votes();
-		}
+	if (!modem_start()) {
 		mpss_offline = true;
 		printf("annibale-modem: MPSS restart %u did not start the image; left off\n", mpss_restart_count);
 	}

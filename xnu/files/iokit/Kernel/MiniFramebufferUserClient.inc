@@ -276,7 +276,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	case kFBMethodRequestPowerChange:
 		if (args->scalarInputCount == 1 && in[0] <= 1) {
-			annibale_touch_display_power(in[0] == 1);
+			annibale_panel_power(in[0] == 1);
 		}
 		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
 			IOLockLock(fOwner->fLock);
@@ -294,6 +294,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				}
 			} else if (fOwner->fScreenOffCall != NULL) {
 				/* Let the final swap latch and the delayed DCS brightness readback finish. */
+				fOwner->fScreenOffTries = 0;
 				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
 				thread_call_enter_delayed(fOwner->fScreenOffCall, fOwner->fScreenOffDeadline);
 			}
@@ -584,4 +585,29 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		fb->detach(provider);
 	}
 	fb->release();
+}
+
+/* The panel's refresh stops half a second after the display was asked to power off. */
+void
+IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
+{
+	auto *owner = static_cast<IOMobileFramebuffer *>(self);
+	IOLockLock(owner->fLock);
+	if (owner->fPowerOffRequested && owner->fScreenOffDeadline != 0 &&
+	    mach_absolute_time() >= owner->fScreenOffDeadline) {
+		owner->fScreenOffDeadline = 0;
+		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
+			IOLockLock(dcs.lock);
+			int error = flip_probe_autorefresh(0, true);
+			if (error == EBUSY && owner->fScreenOffTries++ < 50) {
+				/* (the last swap or brightness is still on its way) */
+				clock_interval_to_deadline(100, kMillisecondScale, &owner->fScreenOffDeadline);
+				thread_call_enter_delayed(owner->fScreenOffCall, owner->fScreenOffDeadline);
+			} else if (error != 0) {
+				annibale_tl("fb power: screen-off pause skipped error=%d\n", error);
+			}
+			IOLockUnlock(dcs.lock);
+		}
+	}
+	IOLockUnlock(owner->fLock);
 }

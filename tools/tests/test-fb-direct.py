@@ -623,7 +623,7 @@ static void test_domain(void)
     assert(fbs_route());
     assert(fbs_rd(0xc00u + 4u * 3u) == ((3u << 8) | fbs.cb));
     assert(fbs_rd(0xc00u + 4u * 5u) == ((3u << 8) | 82u));   /* another driver's stream is untouched */
-    assert(fbs_unroute());
+    assert(fbs_unroute(false));
     assert(fbs_rd(0xc00u + 4u * 3u) == ((3u << 8) | 1u));
     assert(fbs_route());
     printf("  [PASS] the display's context bank, its tables and its stream matches\n");
@@ -913,7 +913,10 @@ static void test_quiesce(void)
     latched();
     memset(gSplashA, 0, flip.bytes);
 
+    /* on the way out preemption is off: a mutex would be a panic */
+    unsigned locked = gRouteLocked;
     assert(fbd_quiesce(false));
+    assert(gRouteLocked == locked && !fbs.routed);
     /* the frame on screen is in the boot framebuffer, nearest neighbour, as the loader will read it */
     for (uint32_t y = 0; y < PANEL_H; y += 97) {
         const uint32_t *to = (const uint32_t *)(const void *)(gSplashA + (size_t)y * (PANEL_W * 4u));

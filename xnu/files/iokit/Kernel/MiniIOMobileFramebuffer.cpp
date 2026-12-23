@@ -53,7 +53,7 @@ micros(uint64_t absolute)
 
 extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
 extern "C" int cpu_number(void);
-extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */
+extern "C" void annibale_panel_power(bool on);         /* bsd/dev/annibale/annibale_rest.c */
 extern "C" uint32_t annibale_frames_shown;        /* (bsd/sys/annibale_input.h) */
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
@@ -336,6 +336,7 @@ public:
 	bool            fPowerOffRequested;    /* under fLock */
 	thread_call_t   fScreenOffCall;
 	uint64_t        fScreenOffDeadline;    /* under fLock */
+	unsigned        fScreenOffTries;
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
@@ -1137,26 +1138,6 @@ IOMobileFramebuffer::flipWatchdog(void)
 		flip_kick();
 	}
 	IOLockUnlock(fLock);
-}
-
-void
-IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
-{
-	auto *owner = static_cast<IOMobileFramebuffer *>(self);
-	IOLockLock(owner->fLock);
-	if (owner->fPowerOffRequested && owner->fScreenOffDeadline != 0 &&
-	    mach_absolute_time() >= owner->fScreenOffDeadline) {
-		owner->fScreenOffDeadline = 0;
-		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
-			IOLockLock(dcs.lock);
-			int error = flip_probe_autorefresh(0, true);
-			if (error != 0) {
-				annibale_tl("fb power: screen-off pause skipped error=%d\n", error);
-			}
-			IOLockUnlock(dcs.lock);
-		}
-	}
-	IOLockUnlock(owner->fLock);
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

@@ -89,6 +89,53 @@ stats_word(uint32_t offset)
 	return *(volatile uint32_t *) (rpmh_stats + offset);
 }
 
+/*
+ * kern.annibale.soc_sleep: how often and how long the chip as a whole slept since boot, by the AOP: "aosd" with its
+ * crystal off, "cxsd" with the CX rail down, "ddr" with the memory in self-refresh (Linux qcom_stats.c, rpmh_data).
+ */
+#define SOC_SLEEP_AT            0x48u
+#define SOC_SLEEP_RECORDS       3u
+#define SOC_SLEEP_RECORD        32u     /* name, count, entered, left, total (the last three two words each) */
+
+/* How long the chip has slept with its crystal off since boot. */
+uint64_t
+annibale_soc_slept_ms(void)
+{
+	uint64_t total;
+
+	lck_mtx_lock(&ddr_lock);
+	if (rpmh_stats == 0) {
+		rpmh_stats = ml_io_map(RPMH_STATS_PHYS, RPMH_STATS_SIZE);
+	}
+	total = rpmh_stats == 0 ? 0 : stats_word(SOC_SLEEP_AT + 24u) | (uint64_t) stats_word(SOC_SLEEP_AT + 28u) << 32;
+	lck_mtx_unlock(&ddr_lock);
+	return total / 19200u;
+}
+
+static int
+soc_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[160] = "";
+	size_t length = 0;
+
+	lck_mtx_lock(&ddr_lock);
+	if (rpmh_stats == 0) {
+		rpmh_stats = ml_io_map(RPMH_STATS_PHYS, RPMH_STATS_SIZE);
+	}
+	for (unsigned i = 0; rpmh_stats != 0 && i < SOC_SLEEP_RECORDS; i++) {
+		uint32_t at = SOC_SLEEP_AT + i * SOC_SLEEP_RECORD, name = stats_word(at);
+		uint64_t total = stats_word(at + 24u) | (uint64_t) stats_word(at + 28u) << 32;
+
+		length += (size_t) scnprintf(text + length, sizeof(text) - length, "%s%c%c%c%c=%u/%llums", i != 0 ? " " : "",
+		    name & 0x7fu, name >> 8 & 0x7fu, name >> 16 & 0x7fu, name >> 24 & 0x7fu, stats_word(at + 4u), total / 19200u);
+	}
+	lck_mtx_unlock(&ddr_lock);
+	return SYSCTL_OUT(req, text, length + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, soc_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, soc_sleep_sysctl, "A",
+    "Times and time the chip slept since boot, from the AOP");
+
 static int
 ddr_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {

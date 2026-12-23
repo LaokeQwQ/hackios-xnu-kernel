@@ -277,6 +277,17 @@ gic_v3_spi_unmask(uint32_t intid)
 	}
 }
 
+/* What an edge left behind while it was masked. */
+void gic_v3_spi_forget(uint32_t intid);
+
+void
+gic_v3_spi_forget(uint32_t intid)
+{
+	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+		gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+	}
+}
+
 /*
  * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to the
  * processor this runs on, and enabled. The handler runs in interrupt context, with interrupts off,

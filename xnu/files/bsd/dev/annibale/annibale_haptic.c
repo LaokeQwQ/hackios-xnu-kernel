@@ -69,6 +69,7 @@
 #include <sys/conf.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rest.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 
@@ -550,6 +551,25 @@ clear_faults(uint8_t *fault_out)
 }
 
 /*
+ * With the panel off and nothing to play, the driver module and its boost converter rest (the vendor's kernel has
+ * them on only while an effect plays); the settings stay. Resting ends with the panel's return, or with a play.
+ */
+static bool resting;
+
+static bool
+rest_block(bool rest)
+{
+	if (rest == resting) {
+		return true;
+	}
+	if (rest ? !module_enable(false) || !boost_enable(false) : !boost_enable(true) || !module_enable(true)) {
+		return false;
+	}
+	resting = rest;
+	return true;
+}
+
+/*
  * The block configured for `level': VMAX vmax-mv for level 3's drive or vmax_ios_mv for iOS's
  * (level 4), and the boost's headroom over it by the vendor's rule for a motor under 15 ohm
  * (haptics_set_vmax_mv: 500 mV, 1000 mV over 3500 mV, 1500 mV over 7000 mV); auto resonance off,
@@ -885,7 +905,7 @@ serve(void)
 		switch (state) {
 		case QUIET:
 			if (amp != 0) {
-				if (!direct_start(amp)) {
+				if (!rest_block(false) || !direct_start(amp)) {
 					break;
 				}
 				streams++;
@@ -947,6 +967,10 @@ serve(void)
 		/* asleep until haptic_write() wakes it, the next period comes, or (late, a burst coming in) a moment */
 		now = now_us();
 		if (state == QUIET && queued == 0 && !burst) {
+			if (!rest_block(annibale_panel_is_off())) {
+				broken = true;
+				break;
+			}
 			assert_wait((event_t)&stream, THREAD_INTERRUPTIBLE);
 		} else {
 			uint64_t until = state == RESTING ? rest_until_us : state == PLAYING && !waiting ? next : now + 1000;
@@ -955,7 +979,8 @@ serve(void)
 			    NSEC_PER_USEC);
 		}
 		lck_spin_lock(&stream_lock);
-		stop = stop_asked || (state == QUIET && queued == 0 && !burst && stream.burst);
+		stop = stop_asked || (state == QUIET && queued == 0 && !burst &&
+		    (stream.burst || resting != annibale_panel_is_off()));
 		lck_spin_unlock(&stream_lock);
 		if (stop) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1049,6 +1074,13 @@ annibale_haptic_init(void)
 		thread_set_thread_name(thread, "haptic");
 		thread_deallocate(thread);
 	}
+}
+
+/* The panel went on or off (annibale_rest.c). */
+void
+annibale_haptic_panel(void)
+{
+	thread_wakeup((event_t)&stream);
 }
 
 /* At the run's end and on a panic's way out: the driver module disabled, the motor silent. */

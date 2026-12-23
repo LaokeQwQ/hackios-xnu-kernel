@@ -82,6 +82,9 @@ ufshc_process_completions(void)
 {
 	uint32_t pending = os_atomic_xchg(&hc_pending_slots, 0, acquire);
 	uint32_t active = os_atomic_load(&hc_active_slots, acquire);
+	if ((pending | active) == 0) {
+		return;                         /* and the controller's clocks may be off */
+	}
 	uint32_t dbr = hc_read(UFSHC_UTRLDBR);
 	uint32_t done = pending | (active & ~dbr);
 
@@ -191,6 +194,9 @@ ufshc_process_completions(void)
 static void
 ufshc_intr(__unused void *context, __unused uint32_t intid)
 {
+	if (os_atomic_load(&ufs_gated, acquire)) {
+		return;
+	}
 	uint32_t is = hc_read(UFSHC_IS);
 	if (hc_link_probe >= 2 && hc_link_probe <= 5) {
 		is &= ~(UFSHC_IS_UHES | UFSHC_IS_UHXS);
@@ -260,9 +266,11 @@ ufshc_intr_init(void)
 	}
 	thread_deallocate(hc_completion_thread_ref);
 
-	/* Configure UTRIACR: threshold 4 completions, 80 us timeout (2 * 40 us ticks) */
-	uint32_t iacr = UTRIACR_IAEN | UTRIACR_IAPWEN | UTRIACR_CTR | UTRIACR_IACTH(4) | UTRIACR_IATOVAL(2);
-	hc_write(UFSHC_UTRIACR, iacr);
+	/*
+	 * Every completion interrupts, as with the vendor's driver (ufs-qcom.c does not ask for UFSHCD_CAP_INTR_AGGR):
+	 * aggregation holds a lone one back for its 80 us, about as long as the read itself takes.
+	 */
+	hc_write(UFSHC_UTRIACR, 0);
 
 	/* Enable interrupts: UTRCE | UE | UTPMS */
 	uint32_t ie = UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS;
@@ -274,8 +282,8 @@ ufshc_intr_init(void)
 		return false;
 	}
 
-	hc_say("ufs: native: attached GICv3 SPI %u, IE %08x, UTRIACR %08x (4 completions / 80 us)\n",
-	    UFSHC_SPI_INTID, ie, iacr);
+	hc_say("ufs: native: attached GICv3 SPI %u, IE %08x, UTRIACR %08x\n",
+	    UFSHC_SPI_INTID, ie, hc_read(UFSHC_UTRIACR));
 	return true;
 }
 
@@ -293,14 +301,11 @@ static void
 hc_watchdog(__unused void *parm, __unused wait_result_t wr)
 {
 	for (;;) {
-		assert_wait_timeout((event_t)&hc_watchdog_event, THREAD_UNINT, 500, NSEC_PER_MSEC);
+		assert_wait_deadline((event_t)&hc_watchdog_event, THREAD_UNINT, annibale_rest_deadline(500, 1000));
 		thread_block(THREAD_CONTINUE_NULL);
 
 		if (hc_dead || hc_closed) {
 			break;
-		}
-		if (ufs_bw_idle_call == NULL) {
-			ufshc_power_idle(NULL, NULL);
 		}
 		uint32_t active = os_atomic_load(&hc_active_slots, acquire);
 		if (active == 0) {

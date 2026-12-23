@@ -30,6 +30,7 @@
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_rest.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -450,6 +451,7 @@ stop_capture_graphs(void)
 		mic_graphs_started = false;
 	}
 	mic_hw_release();
+	annibale_busy(ANNIBALE_BUSY_MICROPHONE, false);
 	lck_spin_lock(amic_ring_lock);
 	mic_inflight_mask = 0;
 	mic_ring_head = 0;
@@ -805,7 +807,7 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 			lck_mtx_unlock(&amic_lock);
 			last_done = 0;
 			stall_ticks = 0;
-			assert_wait_timeout((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE, 250, NSEC_PER_MSEC);
+			assert_wait_deadline((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE, annibale_rest_deadline(250, 1000));
 			if (mic_capture_active()) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
@@ -963,9 +965,7 @@ mic_cdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __u
 		proc_name(proc_selfpid(), who, sizeof(who));
 	}
 	lck_mtx_lock(&amic_lock);
-	if (mic_open_clients > 0) {
-		mic_open_clients--;
-	}
+	mic_open_clients = 0;           /* (every open counts, and only the last close comes here) */
 	if (close_logged < 12) {
 		close_logged++;
 		say("mic close: pid %d (%s) clients %u rec %d\n",

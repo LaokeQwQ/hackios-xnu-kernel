@@ -665,12 +665,14 @@ iris_enable_gdsc(vm_offset_t base, uint32_t off, const char *name)
 	return false;
 }
 
+/* What Linux's iris driver asks for 4096x2160 at 60 pictures a second. */
+#define IRIS_MEM_KBPS           1608000u
+
 static bool
 iris_power_and_clocks(void)
 {
-	bool mmcx_ok = annibale_rpmh_arc_vote("mmcx.lvl", ANNIBALE_RPMPD_LEVEL_NOM);
-	bool mxc_ok = annibale_rpmh_arc_vote("mxc.lvl", ANNIBALE_RPMPD_LEVEL_NOM);
-	iris_say("RPMh votes mmcx=%u mxc=%u\n", (unsigned)mmcx_ok, (unsigned)mxc_ok);
+	annibale_busy(ANNIBALE_BUSY_VIDEO, true);
+	iris_say("RPMh votes %s\n", annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_VIDEO, IRIS_MEM_KBPS, false) ? "taken" : "REFUSED");
 
 	if (g_iris.gcc == 0) {
 		g_iris.gcc = ml_io_map(IRIS_GCC_PHYS, IRIS_GCC_SIZE);
@@ -1022,6 +1024,23 @@ annibale_iris_return_quiesce(void)
 		return false;
 	}
 	return true;
+}
+
+/*
+ * No session is left: the firmware ends and the unit goes off, as with the vendor's msm_vidc_core_deinit(), and the next
+ * session starts both anew. While it is on the chip does not sleep as a whole; that lasts to the end of the run if any
+ * step of this or of the start stays unconfirmed, and there is no further session then.
+ */
+void
+iris_hw_rest(void)
+{
+	if (g_iris.hw_ready && annibale_iris_return_quiesce()) {
+		iris_clocks_down();
+		(void)annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_VIDEO, 0, false);
+		g_iris.hw_attempted = false;
+		annibale_busy(ANNIBALE_BUSY_VIDEO, false);
+		iris_say("no session: off\n");
+	}
 }
 
 static bool

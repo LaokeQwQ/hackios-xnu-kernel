@@ -103,6 +103,7 @@ static efi_block_io h_bio = { &h_media, h_read, h_write, h_flush };
 static efi_block_io *find_log_partition(void) { find_calls++; seq('F'); return bio_present ? (efi_block_io *)&h_bio : NULL; }
 static void compose_logs(const char *k, uint64_t l) { (void)k; (void)l; compose_calls++; staged_len = 100; seq('C'); }
 static int hc_list_is_uefis(void) { return uefi_list; }
+static int hc_is_uefis_while_running(void) { return uefi_list; }
 static void hc_print_state(const char *w) { (void)w; }
 static int skip_ufs_arbitration = 1;
 static void write_logs(const char *klog, uint64_t klog_len);
@@ -115,7 +116,9 @@ static uint64_t kernel_return_intent;
 static uint64_t seconds_since(uint64_t then) { return (clk_now - then) / clk_freq; }
 static int wdt_armed = 1, pets, charger_polls, block_polls, hung_snaps, charger_enabled;
 static int watch_wfe_calls;
-static int usb_recently_active(void);
+static uint64_t usb_last_activity_ticks;
+static int usb_active_within(uint64_t ms) { return usb_last_activity_ticks != 0 && clk_now - usb_last_activity_ticks < clk_freq * ms / 1000; }
+static int core_sleep_between_rounds(const struct kernel_live *live, uint64_t started, int arrived) { (void)live; (void)started; (void)arrived; return 0; }
 static void lc_watch_wfe_idle(void) { watch_wfe_calls++; }
 static void wdt_pet(void) { pets++; seq('W'); }
 static void charger_poll(void) { charger_polls++; }

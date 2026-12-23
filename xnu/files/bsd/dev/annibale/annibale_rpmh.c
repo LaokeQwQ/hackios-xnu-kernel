@@ -151,6 +151,27 @@ static struct rpmh_inflight {
 } rpmh_inflight[RSC_ACTIVE_SLOTS];
 static bool rpmh_tcs0_started;
 
+/* What this kernel has last sent for each resource: RPMh does not tell a processor its own votes. */
+#define RPMH_SENT       160u
+static struct {
+	uint32_t address, value;
+} rpmh_sent[RPMH_SENT];
+static uint32_t rpmh_sent_changes;
+
+/* Under annibale_rpmh_lock. */
+static void
+rpmh_note_sent(uint32_t address, uint32_t value)
+{
+	rpmh_sent_changes++;
+	for (unsigned i = 0; i < RPMH_SENT; i++) {
+		if (rpmh_sent[i].address == address || rpmh_sent[i].address == 0) {
+			rpmh_sent[i].address = address;
+			rpmh_sent[i].value = value;
+			return;
+		}
+	}
+}
+
 struct rpmh_tcs_layout {
 	uint32_t wait, control, status, enable, command, stride;
 };
@@ -371,6 +392,7 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 		rpmh_wr(rsc_va + command, MSGID_WRITE_WAITED);
 		rpmh_wr(rsc_va + command + 4u, addrs[i]);
 		rpmh_wr(rsc_va + command + 8u, vals[i]);
+		rpmh_note_sent(addrs[i], vals[i]);
 	}
 	/* Active transfers request responses for all commands. The wait mask controls ordering within the slot. */
 	rpmh_wr(rsc_va + base + layout.wait, wait_mask);
@@ -674,6 +696,43 @@ annibale_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
 	return v > BCM_VOTE_MASK ? BCM_VOTE_MASK : (uint32_t)v;
 }
 
+/* The path: drivers/interconnect/qcom/sm8750.c, with ACV's mask from the vendor's sun.c. The first two are keepalive BCMs. */
+bool
+annibale_rpmh_multimedia(uint32_t client, uint64_t kbps, bool hf)
+{
+	static const struct {
+		const char *bcm;
+		uint32_t mask;                  /* 0: by bandwidth */
+		uint32_t buswidth, channels;
+	} path[] = {
+		{ "MC0", 0, 4, 4 }, { "SH0", 0, 16, 4 }, { "ACV", 0x8, 0, 0 }, { "SH1", 0x1, 0, 0 }, { "MM1", 0x1, 0, 0 },
+		{ "MM0", 0, 32, 2 },            /* HF */
+	};
+	unsigned count = sizeof(path) / sizeof(path[0]) - !hf;
+	uint32_t level = kbps != 0 ? ANNIBALE_RPMPD_LEVEL_NOM : 0;
+	uint64_t peak = kbps + kbps / 4u;
+	bool ok = true;
+
+	if (kbps != 0) {
+		ok = annibale_rpmh_arc_request(client, "mmcx.lvl", level);
+		ok = annibale_rpmh_arc_request(client, "mxc.lvl", level) && ok;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t x = 0, y = kbps != 0 ? path[i].mask : 0;
+
+		if (path[i].mask == 0) {
+			x = annibale_rpmh_bcm_kbps(path[i].bcm, kbps, path[i].buswidth * path[i].channels);
+			y = annibale_rpmh_bcm_kbps(path[i].bcm, peak, path[i].buswidth);
+		}
+		ok = annibale_rpmh_bcm_request(client, path[i].bcm, x, y, i < 2u) && ok;
+	}
+	if (kbps == 0) {
+		ok = annibale_rpmh_arc_request(client, "mxc.lvl", 0) && ok;
+		ok = annibale_rpmh_arc_request(client, "mmcx.lvl", 0) && ok;
+	}
+	return ok;
+}
+
 bool
 annibale_rpmh_arc_vote(const char *name, uint32_t min_level)
 {
@@ -805,3 +864,5 @@ out:
 	return result == RPMH_TCS_UNCONFIRMED ?
 	       ANNIBALE_RPMH_IPA_ICC_UNCONFIRMED : ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;
 }
+
+#include "annibale_rpmh_sleep.inc"

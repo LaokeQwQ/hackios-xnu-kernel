@@ -4,7 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-SOURCE = Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/mhi"
+BSD = Path(__file__).resolve().parents[2] / "xnu/files/bsd"
+SOURCE = BSD / "dev/mhi"
 FIXTURE = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -91,6 +92,17 @@ static void lck_mtx_unlock(int *l) { (void)l; }
 static uint64_t mach_absolute_time(void) { return now; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static bool PE_parse_boot_argn(const char *n, void *v, int s) { assert(!strcmp(n, "wifi_card_sleep") && s == 4); *(uint32_t *)v = option; return true; }
+#include <sys/annibale_rest.h>
+#include <sys/annibale_wake_pin.h>
+/* ---- the CLKREQ pin, and what the link says to the chip's sleep */
+static bool pin_wakes = true, pin_high = true, busy_pcie;
+static unsigned armed, disarmed;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_PCIE); busy_pcie = busy; }
+bool annibale_wake_pin_setup(struct annibale_wake_pin *p) { assert(p->gpio == 103 && p->pdc == 131 && p->intid == 750); if (pin_wakes) p->pin = 1; return pin_wakes; }
+void annibale_wake_pin_arm(struct annibale_wake_pin *p) { assert(p->pin); if (!p->armed) armed++; p->armed = true; }
+void annibale_wake_pin_disarm(struct annibale_wake_pin *p) { if (p->armed) disarmed++; p->armed = false; }
+/* a fall after the look must be seen by the interrupt: it is armed first */
+bool annibale_wake_pin_high(const struct annibale_wake_pin *p) { assert(p->armed); return pin_high; }
 #define printf(...) (said++)
 #include "mhi_pcie_sleep.inc"
 #undef printf
@@ -113,6 +125,7 @@ static void fresh(void)
     space(root, 0); space(card, 0);
     memset(&card_sleep, 0, sizeof(card_sleep));
     state = 2; bell = dead = false; said = bells = m2_given = 0; option = 1;
+    clkreq.pin = 0; clkreq.armed = false; pin_wakes = pin_high = true; armed = disarmed = 0; busy_pcie = true;
     mhi_pcie_wake();
     assert(bell && card_sleep.votes == 1);
 }
@@ -148,6 +161,15 @@ int main(void)
     mhi_pcie_may_sleep(false); assert(bell && state == 2 && !l1(card) && card_sleep.votes == 1);
     req.write = 0; assert(card_sleep_sysctl(NULL, NULL, 0, &req) == 0 && strstr(req.text, "failed=0"));
 
+    /* the chip's sleep: not before the link's, only with CLKREQ let go, and the pin wakes for as long as it lasts */
+    fresh(); assert(mhi_pcie_link_may_sleep() && !armed);           /* annibale_busy() speaks for it */
+    mhi_pcie_may_sleep(true); assert(!busy_pcie);
+    assert(mhi_pcie_link_may_sleep() && armed == 1 && disarmed == 0);
+    mhi_pcie_link_woken(); assert(disarmed == 1 && !clkreq.armed);
+    pin_high = false; assert(!mhi_pcie_link_may_sleep() && !clkreq.armed); pin_high = true;
+    mhi_pcie_may_sleep(false); assert(busy_pcie && !mhi_pcie_link_may_sleep());
+    fresh(); pin_wakes = false; mhi_pcie_may_sleep(true); assert(l1(root) && busy_pcie);    /* a pin that cannot wake */
+
     /* the end of a run, from sleep, with the lock held by a processor that was stopped */
     fresh(); mhi_pcie_may_sleep(true); state = 3; card_state(3); locked = 1;
     mhi_pcie_sleep_end(); assert(state == 2 && !l1(root) && !l1(card)); locked = 0;
@@ -171,10 +193,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mhi-card-sleep-") as directory:
         source, binary = Path(directory) / "sleep.c", Path(directory) / "sleep"
         source.write_text(FIXTURE)
-        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(SOURCE),
+        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(SOURCE), "-I", str(BSD),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
-    print("the card's sleep: link set-up, M1/M2/M0, votes, late requests, a card that does not wake: PASS")
+    print("the card's sleep: link set-up, M1/M2/M0, votes, late requests, the chip's sleep, a card that does not wake: PASS")
 
 
 if __name__ == "__main__":

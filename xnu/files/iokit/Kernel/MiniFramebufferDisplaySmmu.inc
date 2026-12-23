@@ -691,22 +691,29 @@ fbs_route(void)
 	return done;
 }
 
-/* The bootloader's bank back, for the loader's own screen and for the next kernel. */
+/*
+ * The bootloader's bank back, for the loader's own screen and for the next kernel. `alone': on the way out,
+ * where no other processor runs and preemption is off, so that the mutex may not be taken and need not be.
+ */
 static bool
-fbs_unroute(void)
+fbs_unroute(bool alone)
 {
 	bool done = true;
 
 	if (!fbs.routed) {
 		return true;
 	}
-	annibale_apps_smmu_lock();
+	if (!alone) {
+		annibale_apps_smmu_lock();
+	}
 	for (uint32_t i = 0; i < fbs.slot_count; i++) {
 		fbs_wr(FBS_SMMU_S2CR(fbs.slots[i]), fbs.saved_s2cr[i]);
 		done = done && fbs_rd(FBS_SMMU_S2CR(fbs.slots[i])) == fbs.saved_s2cr[i];
 	}
 	done = fbs_sync(FBS_SMMU_TLBGSYNC, FBS_SMMU_TLBGSTATUS) && done;
-	annibale_apps_smmu_unlock();
+	if (!alone) {
+		annibale_apps_smmu_unlock();
+	}
 	fbs.routed = !done;
 	return done;
 }

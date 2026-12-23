@@ -199,7 +199,6 @@ static uint32_t cached_cpas_ver = 0;
 static uint32_t cached_cpas_cap = 0;
 static uint32_t cached_csid_ver = 0;
 static uint32_t cached_ife_ver = 0;
-static uint32_t boot_cam_bcm = 0u;
 static uint32_t boot_cam_rt_mhz = 200u;
 static uint32_t boot_cam_probe = 0u;
 static uint32_t boot_cam_keep_stream = 1u;
@@ -353,25 +352,55 @@ rcgr_enable_xo(vm_offset_t base, uint32_t cmd_off, uint32_t cfg_off)
 	}
 }
 
+/*
+ * What cam_hardware_power_up() switched on, in reverse. Whether the two clock controllers answer is the enable bit of
+ * their bus clock: its CLK_OFF bit is set whenever the hardware gates it between two accesses. While Titan's domain is on
+ * neither the crystal nor the memory rests when the processors do.
+ */
+static void
+cam_clocks_down(void)
+{
+	static const uint32_t branches[] = {
+		CAMCC_CCI0_CBCR, CAMCC_IFE_LITE_CPHY_RX_CBCR, CAMCC_CAMNOC_RT_IFE_LITE_CBCR, CAMCC_IFE_LITE_CSID_CBCR,
+		CAMCC_IFE_LITE_CBCR, CAMCC_IFE_LITE_AHB_CBCR, CAMCC_QDSS_DEBUG_XO_CBCR, CAMCC_CAMNOC_XO_CBCR,
+		CAMCC_CAMNOC_DCD_XO_CBCR, CAMCC_CAMNOC_AXI_NRT_CBCR, CAMCC_CAMNOC_AXI_RT_CBCR, CAMCC_ICP_AHB_CBCR,
+		CAMCC_CORE_AHB_CBCR, CAMCC_CPAS_FAST_AHB_CBCR, CAMCC_CPAS_AHB_CBCR,
+	};
+	uint32_t waited = 0;
+
+	if (gcc_base == 0) {
+		return;
+	}
+	if (mclkcc_base != 0 && (reg_rd(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR) & 1u) != 0) {
+		reg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);
+		reg_wr(mclkcc_base, MCLKCC_MCLK4_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK4_CBCR) & ~1u);
+	}
+	if (camcc_base == 0 || (reg_rd(gcc_base, GCC_CAMERA_AHB_CBCR) & 1u) == 0) {
+		return;
+	}
+	for (size_t i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+		reg_wr(camcc_base, branches[i], reg_rd(camcc_base, branches[i]) & ~1u);
+	}
+	reg_wr(gcc_base, GCC_CAMERA_SF_AXI_CBCR, reg_rd(gcc_base, GCC_CAMERA_SF_AXI_CBCR) & ~1u);
+	reg_wr(gcc_base, GCC_CAMERA_HF_AXI_CBCR, reg_rd(gcc_base, GCC_CAMERA_HF_AXI_CBCR) & ~1u);
+	reg_wr(camcc_base, CAMCC_TITAN_TOP_GDSC, reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC) | GDSC_SW_COLLAPSE);
+	while ((reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC) & GDSC_PWR_ON) != 0) {
+		if (waited++ == 100) {
+			say("Titan's domain stays on (0x%08x)\n", reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC));
+			break;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+}
+
+#define CAM_MEM_KBPS            2100000u        /* the largest picture at 30 a second, raw and processed */
+
 static void
 cam_vote_rpmh_supplies(bool enable)
 {
 	if (enable) {
-		bool mmcx_ok = annibale_rpmh_arc_vote("mmcx.lvl", ANNIBALE_RPMPD_LEVEL_NOM);
-		bool mxc_ok = annibale_rpmh_arc_vote("mxc.lvl", ANNIBALE_RPMPD_LEVEL_NOM);
-		say("rpmh arc mmcx_return=%u mxc_return=%u\n", mmcx_ok ? 1u : 0u, mxc_ok ? 1u : 0u);
-		if (boot_cam_bcm != 0) {
-			/* MM0/SH0/MC0/ACV are shared with MDSS display in APPS DRV; never unvote on close. */
-			bool mm1 = annibale_rpmh_bcm_vote("MM1", 0, 0x00004001u); /* enable_mask=0x1: qnm_camnoc_hf/sf */
-			bool mm0 = annibale_rpmh_bcm_vote("MM0", 2100ULL * 1000000ULL, 0);
-			bool sh1 = annibale_rpmh_bcm_vote("SH1", 0, 0x00004001u); /* enable_mask=0x1: qnm_mnoc_hf */
-			bool sh0 = annibale_rpmh_bcm_vote("SH0", 2100ULL * 1000000ULL, 0);
-			bool mc0 = annibale_rpmh_bcm_vote("MC0", 2100ULL * 1000000ULL, 0);
-			bool acv = annibale_rpmh_bcm_vote("ACV", 0, (0x8u << 14) | 0x8u);
-			say("rpmh bcm on mm1=%u mm0=%u sh1=%u sh0=%u mc0=%u acv=%u\n",
-			    mm1 ? 1u : 0u, mm0 ? 1u : 0u, sh1 ? 1u : 0u,
-			    sh0 ? 1u : 0u, mc0 ? 1u : 0u, acv ? 1u : 0u);
-		}
+		annibale_busy(ANNIBALE_BUSY_CAMERA, true);
+		say("rpmh votes %s\n", annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_CAMERA, CAM_MEM_KBPS, true) ? "taken" : "REFUSED");
 	}
 	for (size_t i = 0; i < sizeof(cam_vrm_rails) / sizeof(cam_vrm_rails[0]); i++) {
 		size_t idx = enable ? i : (sizeof(cam_vrm_rails) / sizeof(cam_vrm_rails[0]) - 1u - i);
@@ -388,6 +417,9 @@ cam_vote_rpmh_supplies(bool enable)
 		}
 		say("rpmh regulator=%s enable=%u returned=%u\n", cam_vrm_rails[idx].name,
 		    enable ? 1u : 0u, regulator_ok ? 1u : 0u);
+	}
+	if (!enable) {
+		(void)annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_CAMERA, 0, true);
 	}
 }
 

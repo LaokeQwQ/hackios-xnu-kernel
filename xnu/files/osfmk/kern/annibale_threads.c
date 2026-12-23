@@ -156,10 +156,9 @@ annibale_thread_dump_main(task_t task, int pid)
 
 /*
  * Which threads keep the processors awake: for kern.annibale.thread_wakes. Calls back for every thread with the
- * times it was switched to and the times a timer woke it from idle within 5 ms of the wake before
- * (thread_timer_wakeups_bin_*), so that the difference of two rounds names them. The list's lock is held.
+ * times it was switched to and the time it ran, so that the difference of two rounds names them. The list's lock is held.
  */
-typedef void (*annibale_thread_count_fn)(void *context, uint64_t tid, int pid, uint32_t switches, uint32_t timer_wakes,
+typedef void (*annibale_thread_count_fn)(void *context, uint64_t tid, int pid, uint32_t switches, uint64_t ran,
     const char *name);
 extern void bsd_getthreadname(struct uthread *uth, char *buffer);
 void annibale_thread_counts(annibale_thread_count_fn each, void *context);
@@ -177,7 +176,29 @@ annibale_thread_counts(annibale_thread_count_fn each, void *context)
 			bsd_getthreadname(get_bsdthread_info(thread), name);
 		}
 		each(context, thread_tid(thread), task_pid(get_threadtask(thread)), thread->c_switch,
-		    thread->thread_timer_wakeups_bin_1 + thread->thread_timer_wakeups_bin_2, name);
+		    recount_thread_time_mach(thread), name);
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+}
+
+/* For kern.annibale.task_io: what each task has read from and written to storage since its start. */
+typedef void (*annibale_task_io_fn)(void *context, int pid, uint64_t read_bytes, uint64_t reads, uint64_t write_bytes,
+    uint64_t writes);
+void annibale_task_io(annibale_task_io_fn each, void *context);
+
+void
+annibale_task_io(annibale_task_io_fn each, void *context)
+{
+	task_t task;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, task, task_t, tasks) {
+		io_stat_info_t io = task->task_io_stats;
+
+		if (io != NULL) {
+			each(context, task_pid(task), io->disk_reads.size, io->disk_reads.count,
+			    io->total_io.size - io->disk_reads.size, io->total_io.count - io->disk_reads.count);
+		}
 	}
 	lck_mtx_unlock(&tasks_threads_lock);
 }

@@ -33,6 +33,7 @@
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 
@@ -713,6 +714,7 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 		}
 	}
 
+	annibale_busy(ANNIBALE_BUSY_PCIE, true);
 	mhi_pcie_pause("B: PERST and the card's enable driven low");
 	wr(PIN_IO(PIN_PERST), 0);
 	wr(PIN_CTL(PIN_PERST), CTL_OUT_LOW_2MA);

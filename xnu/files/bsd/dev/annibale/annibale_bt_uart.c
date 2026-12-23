@@ -10,6 +10,7 @@
 #include <machine/machine_routines.h>
 #include <sys/sysctl.h>
 
+#include <sys/annibale_wake_pin.h>
 #include "annibale_bt_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -112,7 +113,10 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 #define S_RX_FIFO_WR_ERR        (1u << 25)
 #define OPCODE_SHIFT            27
 #define UART_START_TX           1u
-#define UART_START_READ         1u
+#define UART_READ               (1u << OPCODE_SHIFT | 1u << 6 | 1u << 5)        /* without breaks and framing errors */
+#define RFR_MANUAL              (1u << 31)      /* SE_UART_MANUAL_RFR */
+#define RFR_NOT_READY           (1u << 1)
+#define RFR_READY               (1u << 0)
 #define PROTOCOL_UART           2u
 
 static vm_offset_t gcc, tlmm, se;
@@ -416,7 +420,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_M_IRQ_EN, 0);
 	wr(se + SE_GENI_DMA_MODE, rd(se + SE_GENI_DMA_MODE) & ~1u);
 	packing(BT_BAUD);
-	wr(se + SE_GENI_RX_WATERMARK, 2);
+	wr(se + SE_GENI_RX_WATERMARK, 0);       /* an interrupt with more words than this: in-band sleep sends single bytes */
 	wr(se + SE_GENI_RX_RFR_WM, rx_depth - 2);
 	/* set_termios: 8N1, the chip's CTS honoured, RFR automatic, stale after 16 characters' time */
 	wr(se + SE_UART_LOOPBACK, 0);
@@ -432,7 +436,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_CLK_SEL, se_clock_select);
 	wr(se + SE_GENI_M_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
-	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+	wr(se + SE_GENI_S_CMD0, UART_READ);
 	rx_len = 0;
 	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
 	sample_rom_tx(ROM_RX_START);
@@ -447,7 +451,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 void
 annibale_bt_uart_flow_control(bool enabled)
 {
-	wr(se + SE_UART_MANUAL_RFR, enabled ? 0 : ((1u << 31) | (1u << 1)));
+	wr(se + SE_UART_MANUAL_RFR, enabled ? 0 : RFR_MANUAL | RFR_NOT_READY);
 	wr(se + SE_UART_TX_TRANS_CFG, enabled ? 0 : (1u << 1));
 }
 
@@ -512,7 +516,7 @@ annibale_bt_uart_set_baud(uint32_t baud)
 	wr(se + SE_GENI_CLK_SEL, select);
 	wr(se + SE_GENI_M_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
-	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+	wr(se + SE_GENI_S_CMD0, UART_READ);
 	se_hz = clock_hz;
 	se_clock_select = select;
 	current_baud = baud;
@@ -536,7 +540,7 @@ annibale_bt_uart_irq_clear(void)
 		wr(se + SE_GENI_S_IRQ_CLEAR, s_irq);
 	}
 	if (s_irq & CMD_DONE) {
-		wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+		wr(se + SE_GENI_S_CMD0, UART_READ);
 	}
 }
 
@@ -577,13 +581,51 @@ annibale_bt_uart_unmask_irq(void)
 	}
 }
 
+/*
+ * The receiver stops while both sides sleep, in the order of the vendor's msm_geni_serial.c: the chip is held back,
+ * the receiver stopped, the pin watched in its place, and only then may the chip send again. An engine whose clock goes
+ * away while it receives counts its FIFO wrong from then on.
+ */
+bool
+annibale_bt_uart_rest(struct annibale_wake_pin *rx_pin)
+{
+	extern void gic_v3_spi_mask(uint32_t intid);
+
+	wr(se + SE_UART_MANUAL_RFR, RFR_MANUAL);
+	us(10);
+	wr(se + SE_UART_MANUAL_RFR, RFR_MANUAL | RFR_NOT_READY);
+	us(10);                                 /* (a byte on its way, 3.3 us at 3 Mbaud) */
+	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
+	if (rx_len != 0 || (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) != 0 ||
+	    (rd(se + SE_GENI_STATUS) & (GENI_M_ACTIVE | GENI_S_ACTIVE)) != 0) {
+		annibale_bt_uart_resume();
+		return false;
+	}
+	gic_v3_spi_mask(ANNIBALE_BT_UART_INTID);
+	annibale_wake_pin_arm(rx_pin);
+	wr(se + SE_UART_MANUAL_RFR, RFR_MANUAL | RFR_READY);
+	return true;
+}
+
+void
+annibale_bt_uart_resume(void)
+{
+	if ((rd(se + SE_GENI_STATUS) & GENI_S_ACTIVE) == 0) {
+		wr(se + SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
+		wr(se + SE_GENI_S_CMD0, UART_READ);
+	}
+	wr(se + SE_UART_MANUAL_RFR, 0);
+}
+
 uint32_t
 annibale_bt_uart_poll(void)
 {
-	uint32_t status = rd(se + SE_GENI_RX_FIFO_STATUS), words = status & 0x1ffffff, got = 0;
+	uint32_t status, words, got = 0;
 
-	/* 先清除硬件中断状态 */
+	/* first, so that what arrives after the FIFO's status was read raises a new one */
 	annibale_bt_uart_irq_clear();
+	status = rd(se + SE_GENI_RX_FIFO_STATUS);
+	words = status & 0x1ffffff;
 
 	/* words left in the FIFO when the buffer is full hold RFR, so the chip waits rather than loses bytes */
 	for (uint32_t i = 0; i < words; i++) {

@@ -23,6 +23,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/ioccom.h>
 
 #define ANNIBALE_TOUCH_DEVICE    "/dev/annibale-touch"
 
@@ -42,6 +43,15 @@ extern uint32_t annibale_frames_shown;
 #define ANNIBALE_BUTTON_VOLUME_DOWN 3
 #define ANNIBALE_BUTTON_HOME     4
 
+/*
+ * What iOS asks of the touch controller: the low byte of its "TouchDetectionMode". Any other value than the last two
+ * is a display that is on. When the last one to have the device open closes it, that is assumed again.
+ */
+#define ANNIBALE_TOUCH_SET_MODE  _IOW('T', 1, uint32_t)
+#define ANNIBALE_TOUCH_MODE_ON   0x01
+#define ANNIBALE_TOUCH_MODE_TAP  0xfe    /* the display is off, and a tap shall wake it */
+#define ANNIBALE_TOUCH_MODE_NONE 0xff
+
 struct annibale_touch {
 	uint64_t time;                  /* mach_absolute_time() when the sample was posted */
 	uint32_t type;                  /* ANNIBALE_TOUCH_* or ANNIBALE_BUTTON_DOWN/UP */
@@ -58,6 +68,7 @@ bool annibale_platform_is_annibale(void);
 void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+void annibale_goodix_mode(uint32_t mode); /* ANNIBALE_TOUCH_MODE_* */
 void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */

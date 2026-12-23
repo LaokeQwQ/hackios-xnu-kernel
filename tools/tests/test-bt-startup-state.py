@@ -22,8 +22,14 @@ STUBS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/annibale_rest.h>
 static void bt_say(const char *fmt, ...) {
     (void)fmt;
+}
+static bool busy;
+void annibale_busy(enum annibale_busy who, bool yes) {
+    assert(who == ANNIBALE_BUSY_BLUETOOTH && !(yes && busy));
+    busy = yes;
 }
 #define KERN_SUCCESS 0
 typedef int thread_t, wait_result_t, kern_ctl_ref, errno_t, kern_return_t;
@@ -76,7 +82,7 @@ static int kernel_thread_start(void (*start)(void *, wait_result_t), void *arg, 
     return 0;
 }
 static void bring_up(uint32_t steps) {
-    assert(steps == 4);
+    assert(steps == 4 && busy);         /* the chip does not sleep under a loop that polls the UART */
     runs++;
     if (bringup_ok) {
         __atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
@@ -124,7 +130,7 @@ int main(int argc, char **argv) {
     printf("%s workers=%u executed=%u ready=%u ended=%u connect=%d open=%d up=%d waits_ms=%u\n",
            argv[1], creates, runs, bt_serving, bt_ended, err, open_err, bt_kctl_up, waits);
     assert(creates == !!success_at && runs == (success_at && allocation_ok));
-    assert(bt_serving == (int)bringup_ok);
+    assert(bt_serving == (int)bringup_ok && busy == bringup_ok);     /* (in-band sleep goes on from there) */
     assert((err == 0) == bringup_ok && (open_err == 0) == bringup_ok);
     assert(bt_ended == !bringup_ok && bt_kctl_up == bringup_ok && waits == 0);
     return 0;
@@ -147,7 +153,7 @@ with tempfile.TemporaryDirectory(prefix="bt-startup-state-") as tmp:
     exe = src.with_suffix("")
     src.write_text("\n".join([STUBS, *functions, CASES]))
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-pthread", str(src), "-o", str(exe)], check=True)
+                    "-pthread", "-I", str(DRIVERS.parents[1]), str(src), "-o", str(exe)], check=True)
     for scenario in ("allocation-failure", "rom-failure", "download-failure", "reset-failure",
                      "success", "recover", "fallback", "late"):
         subprocess.run([str(exe), scenario], check=True, timeout=10)

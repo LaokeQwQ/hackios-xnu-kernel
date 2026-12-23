@@ -21,6 +21,9 @@ SOURCE = r'''
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define SYSCTL_DECL(x) extern int x
 #define SYSCTL_STRING(tree, n, name, ...) extern int name##_unused
+#define SYSCTL_UINT(tree, n, name, ...) extern int name##_unused
+static bool unit_stuck;
+static bool adreno8_unit_wake(void) { return !unit_stuck; }
 typedef uintptr_t vm_offset_t;
 struct block { vm_offset_t base; };
 static uint32_t table[1024], command[1024], response[1024], debug[1024], regs[4];
@@ -196,6 +199,7 @@ int main(void) {
     for (unsigned i = ADRENO8_HFI_HEADER(3); i < 210; i++) assert(table[i] == 0);
     assert(adreno8_queue_write(msg, 3));
     assert(cmd[11] == 4 && command[0] == msg[0] && command[2] == msg[2] && command[3] == 0xfafafafa);
+    reset(0); unit_stuck = true; assert(!adreno8_queue_write(msg, 3) && cmd[11] == 0); unit_stuck = false;
     reset(0); cmd[10] = 4;
     assert(!adreno8_queue_write(msg, 3) && cmd[11] == 0); /* Four free words cannot consume the empty marker. */
     reset(0); cmd[10] = 8; cmd[11] = 1020;
@@ -315,6 +319,8 @@ STAGE_SOURCE = r'''
 #include <stdarg.h>
 #include "adreno8_wire_private.h"
 static uint32_t adreno8_speed_now = 1, adreno8_speed_changes;
+static uint32_t adreno8_bus_rests;
+static bool adreno8_bus_resting;
 typedef uintptr_t vm_offset_t;
 struct block { vm_offset_t base; };
 struct adreno8_bcm_db { uint32_t unit; uint16_t width; uint8_t vcd, reserved; };
@@ -368,13 +374,15 @@ static int adreno8_say(const char *format, ...) { return 0; }
 #define printf adreno8_say
 static bool adreno8_cx_ready(void) { return true; }
 static bool __attribute__((unused)) adreno8_context_drained(const char *what, uint32_t limit_us) {
-    assert(!strcmp(what, "GPU speed") && limit_us == 20000);
+    assert((!strcmp(what, "GPU speed") && limit_us == 20000) || (!strcmp(what, "GPU rest") && limit_us == 1));
     wait_idle_calls++;
     gpu_idle_for_speed = context_idle_ok;
     return context_idle_ok;
 }
 static void adreno8_announce(const char *format, ...) {}
 static uint32_t adreno8_rd(vm_offset_t address) { return 0; }
+static unsigned unit_sleep_calls;
+static bool adreno8_unit_sleep(void) { unit_sleep_calls++; return true; }
 static void adreno8_put(struct block *b, const char *name, uint32_t offset, uint32_t value) {
     if (offset == GMU_GMU2HOST_MASK) mask_written = value;
 }
@@ -409,7 +417,7 @@ static uint32_t adreno8_rpmh_lookup(const char *name, uint16_t *levels, unsigned
 static bool adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t words, const char *what) {
     assert(send_count < 8 && words <= 255);
     if (id == 30) assert(adreno8_reset_required);
-    if (id == 30 && adreno8_hfi_tables_sent) {
+    if (id == 30 && adreno8_hfi_tables_sent && strcmp(what, "GPU memory")) {
         assert(gpu_idle_for_speed);
         gpu_idle_for_speed = false;
     }
@@ -598,6 +606,15 @@ int main(void) {
     adreno8_hurry_speed = 0; adreno8_speed_hurry(); clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
     assert(send_count == 2);
     adreno8_touch_speed = 0; adreno8_target = 350;
+    /* A second without a submission gives the memory's bandwidth back (row 0), the next idle tick puts the request
+     * unit to sleep, and the next submission's tick asks for the bandwidth again first. */
+    adreno8_speed_now = 1; adreno8_speed_ticked = clock_now; touched_at = 0; send_count = 0;
+    clock_now += 999999999; adreno8_speed_idle_tick(); assert(send_count == 0);
+    clock_now += 1; adreno8_speed_idle_tick();
+    assert(send_count == 1 && sent[0][1] == 1 && sent[0][2] == 0 && unit_sleep_calls == 0);
+    adreno8_speed_idle_tick(); assert(send_count == 1 && unit_sleep_calls == 1);
+    send_count = 0; clock_now += 100000000; adreno8_speed_tick();
+    assert(send_count >= 1 && sent[0][1] == 1 && sent[0][2] == adreno8_speeds[0].bus);
     puts("HFI version, perf/BW payloads, ACV threshold, AB=0, minimum DCVS and the load, touch and temperature speed rules: PASS");
 }
 '''
@@ -649,7 +666,7 @@ speed_mutations = [
     ("load target ignored", "MAX(adreno8_target, 100u)", "SPEED_TARGET_PERMILLE"),
     ("missing reading kept at speed", "if (!annibale_gpu_temperature(&tenths) ||", "if ((annibale_gpu_temperature(&tenths), false) ||"),
     ("speed vote without rate limit", "since < SPEED_TICK_NS", "since < 0"),
-    ("bus row of the slowest speed", "adreno8_speeds[want - 1].bus", "adreno8_speeds[0].bus"),
+    ("bus row of the slowest speed", "adreno8_speeds[speed - 1].bus", "adreno8_speeds[0].bus"),
     ("speed change without pipeline idle drain", 'if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US))', "if (false)"),
 ]
 for label, before, after in vote_mutations + speed_mutations:

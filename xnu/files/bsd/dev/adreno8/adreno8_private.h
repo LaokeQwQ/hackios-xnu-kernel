@@ -7,6 +7,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_rest.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
@@ -339,6 +340,9 @@ uint32_t
 adreno8_set(struct adreno8_block *b, const char *name, uint32_t offset, uint32_t bits);
 bool
 adreno8_wait_for(struct adreno8_block *b, uint32_t offset, uint32_t mask, uint32_t value, uint32_t ms);
+extern uint32_t adreno8_unit_sleeps;
+bool adreno8_unit_sleep(void);
+bool adreno8_unit_wake(void);
 uint32_t
 adreno8_rpmh_lookup(const char *name, uint16_t *levels, unsigned *level_count, const uint8_t **data, unsigned *data_length);
 void

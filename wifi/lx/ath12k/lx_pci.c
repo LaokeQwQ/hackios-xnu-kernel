@@ -497,6 +497,7 @@ bus_looks(void *argument)
 			lx_memory_say();
 		}
 		bus.in_pass = true;
+		lx_clock_read();
 		wmi_rx_wrap(ab);
 		for (unsigned i = 0; i < ab->hw_params->ce_count && i < nitems(ce_locks); i++) {
 			spin_lock_bh(&ce_locks[i]);

@@ -527,13 +527,13 @@ fbd_start(uint32_t displayW, uint32_t displayH, uint32_t panelW, uint32_t panelH
 		IOLog("MiniIOMobileFramebuffer: direct: the display stopped at our tables (frames %u -> %u, FSR %#x "
 		    "at %#llx): the bootloader's bank back\n", frames_before, frames_after, fsr,
 		    (unsigned long long) fault_at);
-		fbs_unroute();
+		fbs_unroute(false);
 		fbd.failed = true;
 		return false;
 	}
 	if (gFbDirect == 1 && !fbd_island_stage()) {
 		IOLog("MiniIOMobileFramebuffer: direct: no island overlay: the copy path keeps the frames\n");
-		fbs_unroute();
+		fbs_unroute(false);
 		fbd.failed = true;
 		return false;
 	}
@@ -745,7 +745,7 @@ fbd_quiesce(bool poweroff)
 	fbd.ready = false;
 	fbd.current = NULL;
 	fbd.previous = NULL;
-	bool unrouted = fbs_unroute();
+	bool unrouted = fbs_unroute(true);
 
 	if (!drawn || !taken || !unrouted) {
 		annibale_tl("fb return: direct scanout handed back drawn=%u taken=%u unrouted=%u\n",

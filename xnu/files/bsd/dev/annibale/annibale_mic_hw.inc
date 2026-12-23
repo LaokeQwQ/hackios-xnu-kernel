@@ -540,11 +540,8 @@ mic_apply_combo(const struct mic_combo *c)
 }
 
 static bool
-start_capture_graphs(void)
+start_graphs(void)
 {
-	if (mic_graphs_started) {
-		return true;
-	}
 	if (!mic_hw_prepare()) return false;
 	if (mic_sweep && mic_combo_idx < (uint32_t)(sizeof(mic_combos) / sizeof(mic_combos[0]))) {
 		mic_apply_combo(&mic_combos[mic_combo_idx]);
@@ -570,6 +567,26 @@ start_capture_graphs(void)
 	mic_graphs_started = true;
 	say("AudioReach capture graphs SG_MIC (0x4007) & SG_CAPTURE (0x4003) started\n");
 	mic_dump_regs();
+	return true;
+}
+
+static void mic_hw_release(void);
+
+static bool
+start_capture_graphs(void)
+{
+	if (!mic_graphs_started) {
+		annibale_busy(ANNIBALE_BUSY_MICROPHONE, true);
+		if (!start_graphs()) {
+			if (mic_graphs_opened == 3u) {  /* (either may run already) */
+				(void)mic_graph_cmd(OP_GRAPH_STOP, SG_CAPTURE, "STOP SG_CAPTURE");
+				(void)mic_graph_cmd(OP_GRAPH_STOP, SG_MIC, "STOP SG_MIC");
+			}
+			mic_hw_release();
+			annibale_busy(ANNIBALE_BUSY_MICROPHONE, false);
+			return false;
+		}
+	}
 	return true;
 }
 

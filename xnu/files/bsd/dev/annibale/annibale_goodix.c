@@ -31,6 +31,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rest.h>
+#include <sys/annibale_wake_pin.h>
 #include <sys/systm.h>
 
 extern void annibale_tl(const char *format, ...) __printflike(1, 2);
@@ -49,11 +51,13 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define GOODIX_MAX_TOUCHES      10
 #define GOODIX_STATUS_TOUCH     0x80
 #define GOODIX_STATUS_REQUEST   0x40
+#define GOODIX_STATUS_GESTURE   0x20
 #define GOODIX_REQUEST_RESET    3
 
 static uint8_t spi_tx[8 + GOODIX_MAX_READ], spi_rx[8 + GOODIX_MAX_READ];
 static uint32_t touch_address, command_address;
-static const char *report_rate = "240";        /* what the status line says (touch_rate=480) */
+static const char *report_rate = "240";        /* what the status line says */
+static bool twice_the_rate;                     /* boot-arg touch_rate=480 */
 static uint32_t max_x = 10800, max_y = 24000;   /* the device tree's; the chip may say otherwise */
 
 static bool
@@ -191,6 +195,9 @@ goodix_probe(bool verbose)
  * bytes at the command address -- state, acknowledgement, length, command, its data, and the sum of
  * the bytes from the length on -- then the acknowledgement looked for, 0x80 when done.
  */
+#define GOODIX_CMD_SLEEP        0x84            /* no data; only a reset ends it, and the next one */
+#define GOODIX_CMD_GESTURE      0xa6            /* data: a bit clear for each gesture to look for */
+#define GOODIX_ONLY_SINGLE_TAP  0xefff
 #define GOODIX_CMD_HIGH_RATE    0xc0            /* data 1: report 480 times a second instead of 240 (Xiaomi's game mode) */
 #define GOODIX_ACK_OK           0x80
 #define GOODIX_ACK_BUSY         0x02
@@ -201,15 +208,17 @@ goodix_command(uint8_t command, uint16_t data, unsigned data_bytes)
 	uint8_t buffer[16], answer[16];
 	uint32_t sum;
 
-	if (command_address == 0 || data_bytes < 1 || data_bytes > 2) {
+	if (command_address == 0 || data_bytes > 2) {
 		return false;
 	}
 	memset(buffer, 0, sizeof(buffer));
 	buffer[2] = 4 + data_bytes;
 	buffer[3] = command;
-	buffer[4] = (uint8_t)data;
-	buffer[5] = (uint8_t)(data >> 8);
-	sum = buffer[2] + buffer[3] + buffer[4] + (data_bytes == 2 ? buffer[5] : 0);
+	sum = buffer[2] + buffer[3];
+	for (unsigned i = 0; i < data_bytes; i++) {
+		buffer[4 + i] = (uint8_t)(data >> 8 * i);
+		sum += buffer[4 + i];
+	}
 	buffer[4 + data_bytes] = (uint8_t)sum;
 	buffer[5 + data_bytes] = (uint8_t)(sum >> 8);
 	for (int attempt = 0; attempt < 6; attempt++) {
@@ -237,6 +246,21 @@ static bool
 goodix_coordinate_mode(void)
 {
 	return goodix_command(0x90, 0x0002, 2) && goodix_command(0x91, 0x01, 1);
+}
+
+/* After a reset: what the chip shall do from then on. */
+static bool
+goodix_start(void)
+{
+	if (!goodix_coordinate_mode()) {
+		return false;
+	}
+	if (twice_the_rate) {
+		bool done = goodix_command(GOODIX_CMD_HIGH_RATE, 1, 1);
+
+		report_rate = done ? "480 (acknowledged)" : "240 (480 NOT ACKNOWLEDGED)";
+	}
+	return true;
 }
 
 /* What has been seen so far: said once a minute, so that the end of the log always tells. */
@@ -339,7 +363,7 @@ goodix_poll(void)
 		if ((report[2] & 0xf) == GOODIX_REQUEST_RESET || report[2] == GOODIX_REQUEST_RESET) {
 			printf("goodix: the chip asks to be reset\n");
 			touch_reset();
-			goodix_coordinate_mode();
+			goodix_start();
 		}
 		return;
 	}
@@ -506,6 +530,13 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler
 extern void gic_v3_spi_mask(uint32_t intid);
 
 static void
+int_rang(void)
+{
+	__atomic_add_fetch(&int_rung, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)(uintptr_t)&int_rung);
+}
+
+static void
 int_arrived(__unused void *context, uint32_t intid)
 {
 	if (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) {
@@ -515,8 +546,7 @@ int_arrived(__unused void *context, uint32_t intid)
 		gic_v3_spi_mask(intid);
 		int_wakes = false;
 	}
-	__atomic_add_fetch(&int_rung, 1, __ATOMIC_RELEASE);
-	thread_wakeup((event_t)(uintptr_t)&int_rung);
+	int_rang();
 }
 
 static void
@@ -529,12 +559,30 @@ int_wake_on(void)
 	printf("goodix: %s\n", int_wakes ? "a report interrupts" : "no interrupt; looking at the pin");
 }
 
-/* Until another report than the `seen` ones is announced, or for ms milliseconds. */
-static void
-int_wait(uint32_t seen, uint32_t ms)
+static uint32_t mode_asked = ANNIBALE_TOUCH_MODE_ON;
+
+void
+annibale_goodix_mode(uint32_t mode)
 {
-	assert_wait_timeout((event_t)(uintptr_t)&int_rung, THREAD_UNINT, ms, NSEC_PER_MSEC);
-	if (__atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != seen) {
+	__atomic_store_n(&mode_asked, mode, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)(uintptr_t)&int_rung);
+}
+
+/* ANNIBALE_TOUCH_MODE_ON, _TAP or _NONE */
+static uint32_t
+mode_wanted(void)
+{
+	uint32_t mode = __atomic_load_n(&mode_asked, __ATOMIC_ACQUIRE);
+
+	return mode == ANNIBALE_TOUCH_MODE_TAP || mode == ANNIBALE_TOUCH_MODE_NONE ? mode : ANNIBALE_TOUCH_MODE_ON;
+}
+
+/* Until another report than the `seen` ones is announced, another mode is asked for, or the deadline (0: none). */
+static void
+int_wait(uint32_t seen, uint32_t mode, uint64_t deadline)
+{
+	assert_wait_deadline((event_t)(uintptr_t)&int_rung, THREAD_UNINT, deadline);
+	if (__atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != seen || mode_wanted() != mode) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {
 		thread_block(THREAD_CONTINUE_NULL);
@@ -620,6 +668,80 @@ goodix_any_contact_down(void)
 	return false;
 }
 
+/* The chip saw something while it looked for a tap only. */
+static bool
+goodix_tapped(void)
+{
+	const uint8_t zero = 0;
+	uint8_t head[8];
+	bool good;
+
+	if (!goodix_read(touch_address, head, sizeof(head))) {
+		touch_reset();          /* (the line stays low until the report is taken) */
+		goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2);
+		return false;
+	}
+	if (head[0] == 0) {
+		return false;
+	}
+	good = goodix_checksum_ok(head, sizeof(head));
+	goodix_write(touch_address, &zero, 1);
+	if (good && (head[0] & GOODIX_STATUS_REQUEST)) {
+		touch_reset();
+	}
+	goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2);          /* wanted again after each */
+	return good && (head[0] & GOODIX_STATUS_GESTURE);       /* (a touch report is from before the rest) */
+}
+
+/*
+ * While iOS wants no touches the chip does not scan for them: it looks for a tap by itself, more rarely, or sleeps
+ * (Android's brl_gesture() and brl_suspend()). The pin wakes the phone then, and only a reset gets the chip back.
+ */
+static void
+goodix_rest(void)
+{
+	static struct annibale_wake_pin int_pin = { .gpio = PIN_INT, .pdc = 109, .intid = 32 + 609 + 11, .fell = int_rang };
+	uint32_t mode, now = ANNIBALE_TOUCH_MODE_ON;
+	bool wakes = annibale_wake_pin_setup(&int_pin);
+
+	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (contact[id].down) {
+			contact[id].down = false;
+			annibale_touch_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y);
+		}
+	}
+	while ((mode = mode_wanted()) != ANNIBALE_TOUCH_MODE_ON) {
+		uint32_t rung = __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE);
+
+		if (mode != now) {
+			if (now != ANNIBALE_TOUCH_MODE_ON) {
+				touch_reset();
+			}
+			now = mode;
+			if (!(mode == ANNIBALE_TOUCH_MODE_TAP ? goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2) :
+			    goodix_command(GOODIX_CMD_SLEEP, 0, 0))) {
+				printf("goodix: rest %#x was not acknowledged\n", mode);
+			}
+		}
+		if (mode == ANNIBALE_TOUCH_MODE_TAP && wakes) {
+			annibale_wake_pin_arm(&int_pin);
+		}
+		int_wait(rung, mode, 0);
+		if (int_pin.armed) {
+			annibale_wake_pin_disarm(&int_pin);
+		}
+		if (mode == ANNIBALE_TOUCH_MODE_TAP && __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != rung && goodix_tapped() &&
+		    mode_wanted() == ANNIBALE_TOUCH_MODE_TAP) {
+			annibale_touch_post(ANNIBALE_TOUCH_DOWN, 0, 32768, 32768);
+			annibale_touch_post(ANNIBALE_TOUCH_UP, 0, 32768, 32768);
+		}
+	}
+	touch_reset();
+	if (!goodix_start()) {
+		printf("goodix: coordinate mode was not acknowledged after a rest\n");
+	}
+}
+
 /*
  * Idle look interval while the panel is off. The latched edge only says that a report came; the
  * chip keeps just its latest frame, so a look must come while the finger is still down, or a
@@ -628,18 +750,6 @@ goodix_any_contact_down(void)
  * transfer unless an edge was latched.
  */
 #define GOODIX_PANEL_OFF_MS     30u
-
-static bool goodix_panel_off;
-
-/* MiniIOMobileFramebuffer's power requests: the panel turning off slows the idle looks. */
-void
-annibale_touch_display_power(bool on)
-{
-	__atomic_store_n(&goodix_panel_off, !on, __ATOMIC_RELEASE);
-	if (on) {
-		thread_wakeup((event_t)&goodix_panel_off);
-	}
-}
 
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
@@ -667,7 +777,13 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 		return;
 	}
-	if (!goodix_coordinate_mode()) {
+	{
+		uint32_t rate = 0;
+
+		/* the chip reports twice as often (Xiaomi's game mode; 240 times a second otherwise) */
+		twice_the_rate = PE_parse_boot_argn("touch_rate", &rate, sizeof(rate)) && rate == 480;
+	}
+	if (!goodix_start()) {
 		printf("goodix: coordinate mode was not acknowledged\n");
 		thread_terminate(current_thread());
 		return;
@@ -676,20 +792,12 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	int_wake_on();
 	printf("goodix: %s touch screen ready; polling active=%u us idle=%u us (hold=%u ms)\n",
 	    chip_name(), sched.active_us, sched.idle_us, sched.hold_us / 1000u);
-	{
-		uint32_t rate = 0;
-
-		/* boot-arg touch_rate=480: the chip reports twice as often (Xiaomi's game mode; 240 otherwise) */
-		if (PE_parse_boot_argn("touch_rate", &rate, sizeof(rate)) && rate == 480) {
-			bool done = goodix_command(GOODIX_CMD_HIGH_RATE, 1, 1);
-
-			report_rate = done ? "480 (acknowledged)" : "240 (480 NOT ACKNOWLEDGED)";
-			printf("goodix: reports 480 times a second (command %#x at %#x): %s\n", GOODIX_CMD_HIGH_RATE, command_address,
-			    done ? "acknowledged" : "NOT ACKNOWLEDGED");
-		}
-	}
 	last_poll_us = last_status_us = micros_now();
 	for (;;) {
+		if (mode_wanted() != ANNIBALE_TOUCH_MODE_ON) {
+			goodix_rest();
+			sched.next_deadline_us = 0;
+		}
 		uint64_t looked = micros_now(), read_at = looked;
 
 		/* the interrupt line is low while a report waits, or an edge was latched since the last look.
@@ -712,7 +820,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				annibale_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (!(int_latched && __atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) &&
+		} else if (!(int_latched && annibale_panel_is_off()) &&
 		    looked - last_poll_us >= (int_wakes && answered != 0 && !goodix_any_contact_down() ? GOODIX_RESTING_MS * 1000u : GOODIX_FALLBACK_US)) {
 			/* with the panel off, the latched edge stands in for the fallback read */
 			chip_poll();
@@ -731,17 +839,15 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    sched.active_us, sched.idle_us, report_rate);
 		}
 		if (int_wakes && answered != 0) {       /* (trusted once it has brought a report) */
-			int_wait(answered, goodix_any_contact_down() ? GOODIX_FALLBACK_US / 1000u : GOODIX_RESTING_MS);
+			uint32_t ms = goodix_any_contact_down() ? GOODIX_FALLBACK_US / 1000u : GOODIX_RESTING_MS;
+
+			int_wait(answered, ANNIBALE_TOUCH_MODE_ON, annibale_rest_deadline(ms, ms));
 			sched.next_deadline_us = 0;
 			continue;
 		}
 		uint32_t pause_us = goodix_poll_next_sleep_us(&sched, looked, read_at, waiting, goodix_any_contact_down());
-		if (__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE) && !sched.in_active) {
-			assert_wait_timeout((event_t)&goodix_panel_off, THREAD_UNINT, GOODIX_PANEL_OFF_MS, NSEC_PER_MSEC);
-			if (!__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) {
-				thread_wakeup((event_t)&goodix_panel_off);  /* the panel came on before the wait began */
-			}
-			thread_block(THREAD_CONTINUE_NULL);
+		if (annibale_panel_is_off() && !sched.in_active) {
+			sleep_us(GOODIX_PANEL_OFF_MS * 1000u);
 			sched.next_deadline_us = 0;
 		} else {
 			sleep_us(pause_us);

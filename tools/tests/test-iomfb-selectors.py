@@ -113,7 +113,7 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 static void thread_call_cancel(FakeCall *call) { call->pendingDeadline = 0; }
 static void thread_call_enter_delayed(FakeCall *call, uint64_t deadline) { call->pendingDeadline = deadline; }
 static bool flip_resume_probe(const char *) { resumeCalls++; return resumeOK; }
-static void annibale_touch_display_power(bool) {}
+static void annibale_panel_power(bool) {}
 static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "test"); }
 static int proc_selfpid(void) { return 1; }
 static int proc_pid(void *p) { (void)p; return 1; }
@@ -135,6 +135,7 @@ struct FakeOwner {
     bool fPowerOffRequested;
     FakeCall *fScreenOffCall;
     uint64_t fScreenOffDeadline;
+    unsigned fScreenOffTries = 7;
     uint32_t fWidth, fHeight;
     volatile int32_t fSwapID;
     MiniIOSurface *defaultSurface(void) { return NULL; }
@@ -181,7 +182,7 @@ main(void)
     assert(!owner.fPowerOffRequested && !call.pendingDeadline && !resumeCalls);
     gFBIdleProbe = 3;
     assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
-    assert(owner.fPowerOffRequested && call.pendingDeadline > mach_absolute_time() && !resumeCalls);
+    assert(owner.fPowerOffRequested && !owner.fScreenOffTries && call.pendingDeadline > mach_absolute_time() && !resumeCalls);
     power = 1;
     resumeOK = false;
     assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnIOError);

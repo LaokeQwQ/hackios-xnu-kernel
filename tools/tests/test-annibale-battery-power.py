@@ -48,6 +48,7 @@ typedef unsigned long clock_sec_t;
 typedef unsigned clock_usec_t;
 static uint64_t now;
 static uint64_t mach_absolute_time(void) { return now; }
+uint64_t annibale_soc_slept_ms(void) { return 31000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *us) { *s = 123456; *us = 789000; }
 static void lck_mtx_lock(unsigned *lock) { assert((*lock)++ == 0); }
@@ -99,8 +100,8 @@ int main(void)
     battery_power_sample(asked, 100, &s);
     assert(battery_power_report_sysctl(NULL, NULL, 0, &r) == 0);
     assert(strstr(r.text, "active=0 rows=2 limit=512\n"));
-    assert(strstr(r.text, "\n6 123456789 0 0 4431000 -110000 4215 100 100 1 4\n"));
-    assert(strstr(r.text, "\n6 123456789 5000000 710000 4431000 -110000 4215 100 100 1 4\n"));
+    assert(strstr(r.text, "\n6 123456789 0 0 4431000 -110000 4215 100 100 1 4 31000\n"));
+    assert(strstr(r.text, "\n6 123456789 5000000 710000 4431000 -110000 4215 100 100 1 4 31000\n"));
     assert(capture(1) == 0 && battery_power.count == 0);
     for (unsigned i = 0; i < POWER_SAMPLE_COUNT + 1; i++)
         battery_power_sample(now, 100, &s);

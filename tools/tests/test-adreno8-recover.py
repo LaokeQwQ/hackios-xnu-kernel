@@ -24,6 +24,7 @@ SYS_STUBS = {
     "#define KERN_SUCCESS 0\n",
     "mach/vm_param.h": "#ifndef PAGE_SIZE\n#define PAGE_SIZE 16384u\n#endif\n#define PAGE_MASK (PAGE_SIZE - 1u)\n",
     "pexpert/pexpert.h": "",
+    "sys/annibale_rest.h": (ROOT / "xnu/files/bsd/sys/annibale_rest.h").read_text(),
     "sys/stat.h": "",
     "sys/systm.h": "",
     "sys/proc.h": "static inline int proc_selfpid(void) { return 42; }\n"
@@ -134,6 +135,9 @@ bool annibale_platform_is_annibale(void) { return true; }
 int adreno8_say(const char *fmt, ...) { (void)fmt; return 0; }
 void adreno8_sleep_us(uint32_t us) { g_clock_ns += (uint64_t)us * 1000ull; }
 void adreno8_settle(void) {}
+uint64_t adreno8_retired_total;
+static unsigned unit_wakes;
+bool adreno8_unit_wake(void) { unit_wakes++; return true; }
 void adreno8_to_memory(vm_offset_t a, vm_size_t s) { (void)a; (void)s; }
 uint32_t adreno8_rd(vm_offset_t a) { return *(volatile uint32_t *)a; }
 void adreno8_wr(vm_offset_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
@@ -343,7 +347,8 @@ int main(void) {
     assert(g_hang_dumps == 1);
     g_hfi_fault = false;
     g_gmu_regs[GMU_FW_INIT_RESULT / 4] = GMU_FW_STARTED;
-    assert(annibale_gpu_recover());
+    unit_wakes = 0;
+    assert(annibale_gpu_recover() && unit_wakes != 0);
     assert(g_cm3_resets == 1 && g_init_res_clears == 1 && g_sync_calls == 1);
     assert(g_fw_calls == 1 && g_gmu_start_calls == 1 && g_cp_calls == 1 && g_scratch_calls == 1);
     assert(g_irq_resumes == 1 && g_gmu_regs[GMU_GMU2HOST_MASK / 4] == ~1u);

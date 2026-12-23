@@ -36,6 +36,12 @@ uint32_t annibale_bt_uart_poll(void);
 void annibale_bt_uart_irq_clear(void);
 void annibale_bt_uart_enable_irq(void);
 void annibale_bt_uart_unmask_irq(void);
+/* the receiver stopped and its pin armed instead; false (and nothing changed) if bytes are there or on their way */
+struct annibale_wake_pin;
+bool annibale_bt_uart_rest(struct annibale_wake_pin *rx_pin);
+void annibale_bt_uart_resume(void);
+/* in-band sleep: between the chip's WAKE_IND and its SLEEP_IND (annibale_bt_sleep.inc) */
+extern bool annibale_bt_chip_sends;
 /* the received bytes nobody has taken yet, oldest first; valid until the next poll or take */
 const uint8_t *annibale_bt_uart_rx(uint32_t *length);
 void annibale_bt_uart_take(uint32_t length);

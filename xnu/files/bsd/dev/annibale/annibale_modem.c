@@ -10,6 +10,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -24,6 +25,8 @@
 #include <sys/kauth.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/annibale_ipcc.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_qmi.h>
 #include <sys/annibale_mpss_discovery.h>
@@ -69,6 +72,7 @@ extern void annibale_ipa_configure_pdp(uint8_t mux_id, uint32_t ipv4_addr, uint3
     uint32_t dns1, uint32_t dns2, uint32_t mtu);
 extern void annibale_ipa_set_pdp_family_up(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu);
 extern void annibale_ipa_modem_step(void);
+extern bool annibale_ipa_modem_polls(void);
 extern void annibale_ipa_modem_stop(void);
 extern bool annibale_ipa_return_safe(void);
 extern bool annibale_fw_exists(const char *name);
@@ -369,6 +373,10 @@ static uint64_t wds_pending_deadline;
 static uint32_t modem_wds_manual_arg, modem_loc_probe_arg;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick;
+#define MODEM_TICK_MS   25u
+static volatile uint32_t modem_rung;    /* the modem's doorbells and the baseband clients' kicks so far */
+static bool modem_rings;                /* the doorbells arrive */
+void annibale_modem_kick(void);
 static uint16_t dms_pending_txn, dms_pending_message;
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
@@ -1038,92 +1046,7 @@ modem_sms_send(const struct annibale_modem_sms_cmd *sms)
 
 /* ---- Background bringup & polling thread ----------------------------------------------------------- */
 
-static void
-modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
-{
-	for (unsigned w = 0; w < 75 && rootvnode == NULLVP; w++) {
-		modem_sleep_ms(200);
-	}
-
-	smem_base = (volatile uint32_t *)ml_io_map_unmappable(SM8750_SMEM_PHYS, SM8750_SMEM_SIZE, VM_WIMG_WCOMB);
-	ipcc_base = ml_io_map(SM8750_IPCC_MPROC_PHYS, SM8750_IPCC_MPROC_SIZE);
-	tcsr_lock_base = ml_io_map(SM8750_TCSR_SPINLOCK_PHYS, 0x1000);
-
-	modem_open_qmi_clients();
-	modem_start_local_services();
-	annibale_tftp_start(0u);
-	modem_bringup_sequence();
-	bool smp2p_seen = false;
-	uint32_t smp2p_last_val = 0, smp2p_last_flags = 0;
-	for (unsigned tick = 0; !mpss_stopping; tick++) {
-		bool newly_open = false, retry_hello = false, is_open = false;
-		uint32_t rcid_snap = 0, intent_snap = 0;
-
-		modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
-		    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
-		modem_ssr_tick(&smp2p_last_val);
-
-		if (newly_open) {
-			lck_mtx_lock(&modem_lock);
-			if (modem_status.state < MODEM_STATE_GLINK_UP) {
-				modem_status.state = MODEM_STATE_GLINK_UP;
-				modem_sync_sysctls();
-			}
-			lck_mtx_unlock(&modem_lock);
-			annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
-			printf("annibale-modem: SMEM GLINK IPCRTR up with MPSS (node %u, rcid=%u, intents=%u)\n",
-			    QRTR_NODE_MPSS, rcid_snap, intent_snap);
-		} else if (retry_hello) {
-			annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
-		}
-
-		lck_mtx_lock(&modem_lock);
-		modem_tick = tick;
-		if (is_open && (tick % 20 == 0)) {
-			modem_enroll_poll();
-			modem_qmi_poll_services();
-			modem_uim_config_poll();
-			modem_wds_diag_poll();
-			modem_nas_subscription_poll();
-			modem_pdc_poll();
-		}
-		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick &&
-		    modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
-			loc_probe_stopped = true;
-			printf("annibale-modem: QMI LOC probe auto-STOP\n");
-		}
-		lck_mtx_unlock(&modem_lock);
-
-		modem_nas_subscription_close(false);
-		modem_pdc_close(false);
-		if (is_open) {
-			annibale_qrtr_fresh();
-			annibale_ipa_modem_step();
-			annibale_bb_poll();
-			annibale_pds_worker_step();
-			annibale_tftp_poll(mpss_glink_poll_rx);
-		}
-		if (modem_wds_manual_arg == 1) {
-			modem_wds_route_reconcile();
-		}
-		if (tick % 400 == 0) {
-			modem_mpss_discovery_report(tick, mpss_restart_count);
-			rmtfs_diag_report(mpss_restart_count);
-			if (modem_bb_arg != 0) {
-				annibale_bb_report();
-			}
-		}
-		modem_sleep_ms(annibale_bb_pending() ? 2 : is_open ? 25 : 200);
-	}
-	modem_nas_subscription_close(true);
-	modem_pdc_close(true);
-	modem_wds_route_remove();
-	lck_mtx_lock(&mpss_glink_lock);
-	mpss_glink.ipcrtr_open = false;
-	mpss_glink.ready = false;
-	lck_mtx_unlock(&mpss_glink_lock);
-	mpss_qrtr_stop();
-}
+#include "annibale_modem_worker.inc"
 
 /* ---- /dev/annibale-modem character device ----------------------------------------------------------- */
 

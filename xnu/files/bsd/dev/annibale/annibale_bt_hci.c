@@ -13,12 +13,14 @@
  *
  * Every line starts with "bt: "; a step that fails says what it read, then "bt: stop: ...", and the thread ends.
  * The ROM starts at 115200. With bt_baud=3000000, select the download rate before the rampatch and
- * carry it into NVM tag 17. Tag 17 and tag 27 keep controller sleep disabled.
+ * carry it into NVM tag 17. As in btqca.c, tags 17 and 27 have the controller sleep when both sides are silent
+ * (annibale_bt_sleep.inc).
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_rest.h>
 #include <sys/sysctl.h>
 
 #include "annibale_bt_private.h"
@@ -112,6 +114,9 @@ hci_event(uint8_t *ev, uint32_t max, uint64_t deadline)
 				uint8_t ack = 0xfc;
 
 				(void)annibale_bt_uart_write(&ack, 1);
+				annibale_bt_chip_sends = true;
+			} else if (rx[skip] == 0xfe) {
+				annibale_bt_chip_sends = false;
 			}
 			skip++;
 		}
@@ -298,15 +303,14 @@ nvm_edits(const uint8_t *data, uint32_t size, struct edit *edit, unsigned *count
 		if (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {
 			uint32_t baud = annibale_bt_uart_get_baud();
 			uint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;
-			bt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: in-band sleep off, %u baud\n", data[d],
-			    data[d + 1], data[d] & 0x7f, code, baud);
-			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] & 0x7f) };
+			bt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: in-band sleep, %u baud\n", data[d],
+			    data[d + 1], data[d] | 0x80, code, baud);
+			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] | 0x80) };
 			edit[(*count)++] = (struct edit){ d + 1, code };
 			hci = true;
-		} else if (id == NVM_TAG_DEEP_SLEEP && len >= 2 && *count + 2 <= 12) {
-			bt_say("bt: nvm: tag 27 (deep sleep) %02x %02x -> %02x 00\n", data[d], data[d + 1], data[d] & 0xfe);
-			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] & 0xfe) };
-			edit[(*count)++] = (struct edit){ d + 1, 0 };
+		} else if (id == NVM_TAG_DEEP_SLEEP && len >= 1 && *count + 1 <= 12) {
+			bt_say("bt: nvm: tag 27 (deep sleep) %02x -> %02x\n", data[d], data[d] | 1);
+			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] | 1) };
 		} else if (id == NVM_TAG_BD_ADDR && len == 6 && *count + 6 <= 12) {
 			uint8_t bd[6];
 
@@ -706,9 +710,12 @@ bt_thread(void *parameter, __unused wait_result_t result)
 {
 	uint32_t steps = (uint32_t)(uintptr_t)parameter;
 
+	annibale_busy(ANNIBALE_BUSY_BLUETOOTH, true);   /* (polled) */
 	bring_up(steps);
 	if (steps >= 4) {
 		annibale_bt_ios_ended();
+	} else {
+		annibale_busy(ANNIBALE_BUSY_BLUETOOTH, false);
 	}
 	thread_terminate(current_thread());
 }
