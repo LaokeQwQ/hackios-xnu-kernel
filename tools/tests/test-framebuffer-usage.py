@@ -24,7 +24,9 @@ HARNESS = r"""
 #define bzero(ptr, n) memset(ptr, 0, n)
 #endif
 #define PAGE_SIZE 16384u
+#define NSEC_PER_USEC 1000ULL
 #define NSEC_PER_MSEC 1000000ULL
+static uint32_t refreshHz() { return 120; }
 #define NSEC_PER_SEC 1000000000ULL
 static uint64_t now = NSEC_PER_SEC;
 static uint64_t mach_absolute_time() { return now; }
@@ -69,6 +71,8 @@ struct IOMobileFramebuffer {
     uint32_t fPanelWidth=520, fPanelHeight=640, fRowBytes=528*4;
     uint8_t *fBase=nullptr;
     bool *fLock=&held;
+    bool fLastAllDirty=true;
+    int fLastBy0=0, fLastBy1=640;
     struct { int y0=0, h=0; } fIsland;
     fb_overlay_state fOverlay={};
     @METHODS@
@@ -123,12 +127,15 @@ int main() {
     std::vector<uint32_t> target[2]={ref,ref};
     flip.ready=true;
     for (unsigned i=0; i<2; ++i) flip.va[i]=(uint8_t*)target[i].data();
+    uint32_t sid=0;
     auto draw=[&](bool changed=true) {
+        ++sid;
+        if (ov.measure_swaps) fb.overlayNoteSwapBegin(sid,now-2500000);
         const unsigned next=1-flip.shown;
         fb.fBase=flip.va[next];
         flip.drew=changed;
         fb.overlayPrepareMirror();
-        fb.overlayAfterLayers();
+        fb.overlayAfterLayers(sid,now-900000,now-900000,now-500000);
         if (!changed) return;
         if (ov.enabled) {
             const auto &layout=ov.layout;
@@ -151,7 +158,7 @@ int main() {
         flip.shown=next;
     };
     draw(false);
-    assert(!battery_samples && !perf_samples);
+    assert(!battery_samples && !perf_samples && !ov.measure_swaps && !ov.work.count);
     draw(); draw();
     assert(ov.usage.soh==94 && ov.usage.cycles==137 && ov.usage.uah==1223400);
     assert(ov.usage.on_ms==8260000 && ov.usage.known_ms==32703000);
@@ -168,13 +175,23 @@ int main() {
     assert(battery_samples==2 && display_samples==2 && fallback_samples==2);
     now+=NSEC_PER_SEC;
     dpuScale.active=true;
-    fb.overlayAfterLayers();
+    fb.overlayAfterLayers(sid,now-900000,now-900000,now-500000);
     assert(battery_samples==2);
     dpuScale.active=false;
-    assert(mode(1)==0 && mode()==1);
+    assert(!ov.work.count);
+    assert(mode(1)==0 && mode()==1 && ov.measure_swaps);
+    assert(ov.metrics.refresh_hz == 120 && ov.metrics.budget_us == 8333);
     draw(); draw();
     assert(perf_samples==1 && battery_samples==2);
+    assert(ov.work.count==2 && ov.work.ca_us[1]==1600 && ov.work.fb_us[1]==500);
+    auto &slot=ov.swap_begins[(sid+1)&(FB_OVERLAY_SWAP_SLOTS-1)];
+    slot.busy=true;
+    const uint32_t old_id=slot.swap_id;
+    draw(); // Both producer and consumer skip a contested slot, never spin.
+    assert(slot.busy && slot.swap_id==old_id && ov.work.ca_us[2]==0);
+    slot.busy=false;
     assert(mode(2)==0);
+    assert(!ov.work.count && !ov.measure_swaps);
     for (auto orientation: {3u,4u,1u}) {
         fb.overlaySetInterfaceOrientation(orientation);
         draw(); draw();

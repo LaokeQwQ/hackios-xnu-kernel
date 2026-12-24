@@ -411,9 +411,9 @@ public:
 	void overlayPrepareMirror(void);
 	struct fb_pixel_mirror * overlayMirror(void);
 	void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
-	void overlayNoteFrame(uint32_t microseconds, uint64_t frame_at);
+	void overlayNoteSwapBegin(uint32_t swap_id, uint64_t began);
 	void overlaySample(uint64_t now);
-	void overlayAfterLayers(void);
+	void overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
 	int overlaySetMode(int mode);
 	void overlaySetInterfaceOrientation(uint32_t orientation);
 
@@ -764,15 +764,12 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 		if (fLastFrame != 0) {
 			uint32_t refreshes = has_latch ? latch_frame - fLastFrameRefresh : 0;
 			bool counted = fLastFrameRefresh != 0 && refreshes > 0 && refreshes <= 240;
-			uint64_t interval_ns;
 
 			if (counted) {
 				nanos = (uint64_t) refreshes * NSEC_PER_SEC / refreshHz();
 			} else {
 				absolutetime_to_nanoseconds(frame_at - fLastFrame, &nanos);
 			}
-			interval_ns = nanos;
-			overlayNoteFrame((uint32_t) (interval_ns / NSEC_PER_USEC), frame_at);
 			nanos /= NSEC_PER_MSEC;
 			if (nanos >= FRAME_PAUSE) {
 				fFramePauses++;
@@ -912,7 +909,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		drew_panel = true;
 	} else {
 		showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
-		overlayAfterLayers();
+		overlayAfterLayers(swap_id, began, ready, copy_began);
 		drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
 		frameInfoHold(swap_id);
 		flip_present(swap_id);

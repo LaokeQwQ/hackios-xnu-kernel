@@ -32,6 +32,16 @@ HARNESS = r"""
 #include <string.h>
 #ifdef _WIN32
 #define bzero(p, n) memset((p), 0, (n))
+static size_t fixture_strlcpy(char *dst, const char *src, size_t capacity) {
+    size_t length = strlen(src);
+    if (capacity) {
+        size_t copied = length < capacity ? length : capacity - 1;
+        memcpy(dst, src, copied);
+        dst[copied] = 0;
+    }
+    return length;
+}
+#define strlcpy fixture_strlcpy
 #endif
 
 #define kIOReturnSuccess 0
@@ -143,6 +153,10 @@ struct FakeOwner {
     unsigned fScreenOffTries = 7;
     uint32_t fWidth, fHeight;
     volatile int32_t fSwapID;
+    struct { bool measure_swaps; } fOverlay;
+    uint32_t measured;
+    uint64_t timestamp;
+    void overlayNoteSwapBegin(uint32_t sid, uint64_t t) { measured = sid; timestamp = t; }
     MiniIOSurface *defaultSurface(void) { return NULL; }
     bool fFrameInfoOffered;
     void present(const uint8_t *s) { (void)s; }
@@ -212,6 +226,19 @@ main(void)
     assert(a.scalarOutputCount == 1 && out[0] == 1);
     a.scalarOutputCount = 0;
     assert(uc.externalMethod(kFBMethodIsMainDisplay, &a, NULL, NULL, NULL) == kIOReturnBadArgument);
+
+    /* No swap timestamp while hidden or on the low-cost power page. */
+    assert(uc.externalMethod(kFBMethodSwapBegin, &a, NULL, NULL, NULL) == kIOReturnBadArgument);
+    assert(!owner.fSwapID);
+    a.scalarOutputCount = 1;
+    assert(uc.externalMethod(kFBMethodSwapBegin, &a, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(out[0] == 1 && !owner.measured && !owner.timestamp);
+    owner.fOverlay.measure_swaps = true;
+    assert(uc.externalMethod(kFBMethodSwapBegin, &a, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(out[0] == 2 && owner.measured == 2 && owner.timestamp == mach_absolute_time());
+    owner.fOverlay.measure_swaps = false;
+    assert(uc.externalMethod(kFBMethodSwapBegin, &a, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(out[0] == 3 && owner.measured == 2);
 
     /* Selector 88: SetDisplayType stores displayType, rejects missing scalar. */
     uint64_t in88[1] = { 0 };

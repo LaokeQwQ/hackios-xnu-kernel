@@ -24,76 +24,68 @@ static uint32_t channel(uint32_t px, unsigned shift) {
 }
 
 static void test_frame_stats(void) {
-    struct fb_overlay_frame_ring ring = {};
+    struct fb_overlay_work_ring ring = {};
     uint64_t t = 1000000ull;
+    uint32_t fps = 1, p95 = 1, ca = 1, fb = 1;
 
-    assert(fb_overlay_fps_window_x100(&ring, t) == 0);
-    assert(fb_overlay_frame_interval_live(8333));
-    assert(fb_overlay_frame_interval_live(120000));
-    assert(fb_overlay_frame_interval_live(249999));
-    assert(!fb_overlay_frame_interval_live(250000));
-    assert(!fb_overlay_frame_interval_live(0));
+    fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
+    assert(fps == 0 && p95 == 0 && ca == 0 && fb == 0);
 
-    /* 120 fps steady burst over 500 ms */
-    for (unsigned i = 0; i < 60; i++) {
-        t += 8333;
-        fb_overlay_frame_record(&ring, 8333, t);
+    /* 10 Hz clock-second partial tick (large_area=false, 2.0 ms work) must report 120 FPS, never 10 FPS */
+    for (unsigned i = 0; i < 10; i++) {
+        t += 100000;
+        fb_overlay_work_record(&ring, 1200, 800, 8333, false, t);
     }
-    uint32_t fps120 = fb_overlay_fps_window_x100(&ring, t);
-    assert(fps120 >= 11990 && fps120 <= 12010);
+    fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
+    assert(fps == 12000 && p95 == 2000 && ca == 1200 && fb == 800);
 
-    /* Stale after > 500 ms with no new frame */
-    assert(fb_overlay_fps_window_x100(&ring, t + 500001) == 0);
+    /* Static screen > 2 s retains 120 FPS instead of dropping to 0 */
+    fb_overlay_work_summary(&ring, t + 2000000, 120, &fps, &p95, &ca, &fb);
+    assert(fps == 12000 && p95 == 2000 && ca == 1200 && fb == 800);
 }
 
 static void test_frame_window_and_pauses(void) {
-    struct fb_overlay_frame_ring ring = {};
+    struct fb_overlay_work_ring ring = {};
     uint64_t t = 2000000ull;
+    uint32_t fps = 0, p95 = 0, ca = 0, fb = 0;
 
-    /* 10 fps sustained (100 ms intervals) stays accurately reported as 10 fps */
-    for (unsigned i = 0; i < 10; i++) {
-        t += 100000;
-        fb_overlay_frame_record(&ring, 100000, t);
-    }
-    assert(fb_overlay_fps_window_x100(&ring, t) == 1000);
-
-    /* Switching from 10 fps to 120 fps recovers completely within 500 ms (no 4.8 s tail) */
-    for (unsigned i = 0; i < 61; i++) {
+    /* 9 fast 3.0 ms frames + 1 slow 25.0 ms hitch: per-frame floor prevents average from masking the hitch */
+    for (unsigned i = 0; i < 9; i++) {
         t += 8333;
-        fb_overlay_frame_record(&ring, 8333, t);
+        fb_overlay_work_record(&ring, 2000, 1000, 8333, true, t);
     }
-    uint32_t recovered = fb_overlay_fps_window_x100(&ring, t);
-    assert(recovered >= 11990 && recovered <= 12010);
+    t += 25000;
+    fb_overlay_work_record(&ring, 19000, 6000, 8333, true, t);
+    fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
+    assert(fps >= 9950 && fps <= 10050);
+    assert(p95 == 25000);
 
-    /* Single 120 ms hitch during 30 fps gameplay IS counted (not silently hidden) */
+    /* Continuous 30 FPS full-screen game (large_area=true, 33.3 ms gap, light 5 ms compositor work) -> 30 FPS */
     memset(&ring, 0, sizeof(ring));
     t = 5000000ull;
-    for (unsigned i = 0; i < 12; i++) {
+    for (unsigned i = 0; i < 18; i++) {
         t += 33333;
-        fb_overlay_frame_record(&ring, 33333, t);
+        fb_overlay_work_record(&ring, 3000, 2000, 8333, true, t);
     }
-    t += 120000;
-    fb_overlay_frame_record(&ring, 120000, t);
-    uint32_t with_hitch = fb_overlay_fps_window_x100(&ring, t);
-    assert(with_hitch > 2000 && with_hitch < 2700);
+    fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
+    assert(fps >= 2980 && fps <= 3020);
+    assert(p95 == 5000);
 
-    /* Single >= 250 ms idle gap starts a fresh gesture burst without dragging FPS down */
+    /* Continuous 60 FPS full-screen game -> 60 FPS */
     memset(&ring, 0, sizeof(ring));
-    t = 9000000ull;
-    fb_overlay_frame_record(&ring, 800000, t);
-    assert(ring.count == 0 && ring.pause_streak == 1);
-    t += 8333;
-    fb_overlay_frame_record(&ring, 8333, t);
-    assert(ring.count == 1 && ring.pause_streak == 0);
-    assert(fb_overlay_fps_window_x100(&ring, t) >= 11990);
+    t = 8000000ull;
+    for (unsigned i = 0; i < 32; i++) {
+        t += 16667;
+        fb_overlay_work_record(&ring, 3000, 2000, 8333, true, t);
+    }
+    fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
+    assert(fps >= 5980 && fps <= 6020);
 
-    /* Consecutive >= 250 ms intervals (sustained ~3.3 fps) report low rate via 1 s fallback window */
-    t += 300000;
-    fb_overlay_frame_record(&ring, 300000, t);
-    t += 300000;
-    fb_overlay_frame_record(&ring, 300000, t);
-    uint32_t slow = fb_overlay_fps_window_x100(&ring, t);
-    assert(slow >= 330 && slow <= 340);
+    /* Single full-screen tap after > 250 ms idle pause does not pull down FPS */
+    t += 500000;
+    fb_overlay_work_record(&ring, 2500, 1500, 8333, true, t);
+    fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
+    assert(fps == 12000);
 }
 
 static void test_opaque_blend(void) {
@@ -186,7 +178,12 @@ static void test_layout_rotation(void) {
 
 static void fill_input(struct fb_overlay_render_input *input, uint32_t chart_fps) {
     memset(input, 0, sizeof(*input));
-    input->fps_x100 = 11730;
+    input->fps_x100 = chart_fps;
+    input->refresh_hz = 120;
+    input->p95_us = 6500;
+    input->ca_us = 2800;
+    input->fb_us = 1500;
+    input->budget_us = 8333;
     input->cpu_pct = 42;
     input->gpu_pct = 68;
     input->mem_pct = 71;
@@ -225,7 +222,7 @@ static void test_render(void) {
     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
     assert(channel(pixels[0], 24) == 0);
     assert(channel(pixels[75 * FB_OVERLAY_RENDER_WIDTH + 220], 24) > 100);
-    assert(count_where(pixels, 18, 8, 135, 50, false, false, true) > 80);
+    assert(count_where(pixels, 18, 25, 135, 64, false, false, true) > 80);
     unsigned green_120 = count_where(pixels, 244, 16, 416, 56, true, false, false);
     assert(green_120 > 120);
 
@@ -238,8 +235,10 @@ static void test_render(void) {
     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
     unsigned red_30 = count_where(pixels, 244, 16, 416, 56, false, true, false);
     assert(red_30 > 120);
-    /* 30 fps should occupy a clearly visible band (~1/4 height), far shorter than 120 fps */
     assert(red_30 * 2 < green_120);
+
+    memset(&input, 0, sizeof(input));
+    fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
 
     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH - 1, FB_OVERLAY_RENDER_HEIGHT, &input);
     delete[] pixels;
