@@ -19,7 +19,8 @@ def section(source, begin, end):
     return source[pos:source.index(end, pos)]
 
 
-fixture = (bsd / "sys/annibale_sta.h").read_text() + r"""
+fixture = r"""
+#include "annibale_sta.h"
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -196,7 +197,9 @@ int main(void) {
 with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / ("channels.exe" if os.name == "nt" else "channels")
     src = exe.with_suffix(".c")
+    # Keep static inline helpers in a header, as in the driver itself.
+    src.with_name("annibale_sta.h").write_bytes((bsd / "sys/annibale_sta.h").read_bytes())
     src.write_text(fixture)
-    subprocess.run([*shlex.split(os.getenv("CC", "gcc" if os.name == "nt" else "cc")), "-std=c11", "-pthread", "-O2", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([*shlex.split(os.getenv("CC", "gcc" if os.name == "nt" else "cc")), "-std=c11", "-pthread", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
                     str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=30)

@@ -655,10 +655,10 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi);
 		}
 		break;
-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
+	case 2: {                               /* AUTH_TYPE reports the current association, not just the lower method */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+		} answer = { .version = 1, .lower = 1, .upper = state->open_network ? 0 : 8 };
 
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -744,6 +744,9 @@ assoc_26(const struct apple80211req *request, struct apple80211_assoc *asked)
 	}
 	error = copyin(request->req_data, sent, offsetof(struct apple80211_assoc_26, rest));
 	if (error == 0) {
+		if (sent->key_length == 0 && (sent->auth_lower > 0xffffu || sent->auth_upper > 0xffffu)) {
+			error = EINVAL;
+		}
 		asked->version = sent->version;
 		asked->mode = sent->mode;
 		asked->auth_lower = (uint16_t)sent->auth_lower;
@@ -795,7 +798,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	what->ssid_length = (uint8_t)asked->ssid_length;
 	memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
+	if (annibale_sta_open_intent(asked->auth_lower, asked->auth_upper, asked->key_cipher, asked->key_length)) {
 		what->security = ANNIBALE_STA_OPEN;
 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = ANNIBALE_STA_WPA2_PSK;

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise VHT selection and the association request with simulated 5 GHz channels."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -19,6 +21,9 @@ code = r'''
 #include <stdbool.h>
 #include <string.h>
 #include <assert.h>
+#ifdef _WIN32
+#define bzero(p, n) memset((p), 0, (n))
+#endif
 enum { NUM_NL80211_BANDS = 2, NL80211_BAND_5GHZ = 1,
        IEEE80211_CHAN_DISABLED = 1, IEEE80211_CHAN_NO_80MHZ = 2, IEEE80211_CHAN_NO_160MHZ = 4,
        IEEE80211_CHAN_NO_HT40PLUS = 8, IEEE80211_CHAN_NO_HT40MINUS = 16,
@@ -46,6 +51,7 @@ struct lx_radio {
     struct wiphy *wiphy;
     struct { struct cfg80211_chan_def def; } *channel;
     struct { struct { unsigned basic_rates; } bss_conf; } *vif;
+    bool open_network;
     unsigned width, want_length;
     uint8_t want[32], rsn[24];
 };
@@ -76,6 +82,18 @@ static void check(unsigned primary, unsigned encoding, unsigned seg0, unsigned s
     assert(ht && (ht[2] & 12) == 12 && vht && vht[1] == 12);
     assert((vht[2] & 76) == (width == 160 ? 68 : 0));
     assert((vht[5] & 192) == (width == 160 ? 192 : 0));
+    const uint8_t *rsn = lx_element(out, n, 48);
+    assert(rsn && rsn[1] == 20 && !memcmp(rsn, r.rsn, 22));
+    uint8_t saved[300];
+    memcpy(saved, out, n);
+    r.open_network = true;
+    unsigned m = request_elements(&r, out, 0);
+    assert(m + 22 == n && lx_element(out, m, 48) == NULL);
+    unsigned start = (unsigned)(rsn - out);
+    assert(!memcmp(out, saved, start));
+    assert(!memcmp(out + start, saved + start + 22, m - start));
+    r.open_network = false;
+    assert(request_elements(&r, out, 4) == n && !memcmp(out, saved, n));
 }
 int main(void) {
     band.n_channels = 8;
@@ -105,6 +123,8 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / 'channel'
-    subprocess.run(['clang', '-std=gnu11', '-Wall', '-Werror', '-fsanitize=address,undefined',
+    cc = shlex.split(os.environ.get('CC', 'gcc' if os.name == 'nt' else 'clang'))
+    check = [] if os.name == 'nt' else ['-fsanitize=address,undefined']
+    subprocess.run([*cc, '-std=gnu11', '-UNDEBUG', '-Wall', '-Werror', *check,
                     '-x', 'c', '-', '-o', binary], input=code, text=True, check=True)
     subprocess.run([binary], check=True)

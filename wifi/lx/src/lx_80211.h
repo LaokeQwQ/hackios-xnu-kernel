@@ -118,7 +118,8 @@ struct lx_radio {
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
 	struct ieee80211_key_conf *pairwise_key, *group_key;
-	volatile bool joined;			/* keys set: frames pass */
+	bool open_network;			/* explicit open intent and verified open BSS */
+	volatile bool joined;			/* association complete; protected links also require keys */
 	volatile bool joining;
 	bool beacon_missed;			/* ath12k is waiting for the associated AP's beacon */
 	bool loss_pending;			/* the station thread still owns peer teardown */

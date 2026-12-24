@@ -47,21 +47,39 @@ annibale_wcomb_zero(volatile uint8_t *dst, uint32_t len)
 	}
 }
 
+/* The bound is on mapped pages, not payload bytes. A segment may start
+ * anywhere within a page. End the first full window at a page boundary;
+ * subsequent full windows then need no extra leading or trailing page. */
+static inline uint32_t
+annibale_carveout_piece(uint64_t phys, uint64_t remaining)
+{
+	uint64_t room = ANNIBALE_CARVEOUT_MAP_CHUNK - (phys & (uint64_t)PAGE_MASK);
+
+	return (uint32_t)(remaining < room ? remaining : room);
+}
+
+static inline bool
+annibale_carveout_fits(uint64_t phys, uint64_t len)
+{
+	return (uint64_t)PAGE_MASK < ANNIBALE_CARVEOUT_MAP_CHUNK &&
+	       len <= UINT64_MAX - (uint64_t)PAGE_MASK &&
+	       phys <= UINT64_MAX - len - (uint64_t)PAGE_MASK;
+}
+
 static inline vm_offset_t
 annibale_carveout_map_range(uint64_t phys, uint64_t len, vm_size_t *map_sz_out, uint64_t *va_off_out)
 {
 	uint64_t pa_start, pa_end, span_sz;
 	vm_size_t map_sz;
 
-	if (len == 0 || len > UINT64_MAX - (uint64_t)PAGE_MASK ||
-	    phys > UINT64_MAX - len - (uint64_t)PAGE_MASK) {
+	if (len == 0 || !annibale_carveout_fits(phys, len)) {
 		return 0;
 	}
 	pa_start = phys & ~(uint64_t)PAGE_MASK;
 	pa_end = (phys + len + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
 	span_sz = pa_end - pa_start;
 	map_sz = (vm_size_t)span_sz;
-	if (pa_end <= pa_start || (uint64_t)map_sz != span_sz) {
+	if (pa_end <= pa_start || span_sz > ANNIBALE_CARVEOUT_MAP_CHUNK || (uint64_t)map_sz != span_sz) {
 		return 0;
 	}
 	*map_sz_out = map_sz;
@@ -74,15 +92,15 @@ annibale_carveout_copy(uint64_t phys, const uint8_t *src, uint32_t len)
 {
 	uint32_t done = 0;
 
+	if (len && (!src || !annibale_carveout_fits(phys, len))) {
+		return false;
+	}
 	while (done < len) {
-		uint32_t chunk = len - done;
+		uint32_t chunk = annibale_carveout_piece(phys + done, len - done);
 		vm_size_t map_sz = 0;
 		uint64_t va_off = 0;
 		vm_offset_t va;
 
-		if (chunk > ANNIBALE_CARVEOUT_MAP_CHUNK) {
-			chunk = (uint32_t)ANNIBALE_CARVEOUT_MAP_CHUNK;
-		}
 		va = annibale_carveout_map_range(phys + done, chunk, &map_sz, &va_off);
 		if (va == 0) {
 			return false;
@@ -100,10 +118,11 @@ annibale_carveout_zero(uint64_t phys, uint64_t len)
 {
 	uint64_t done = 0;
 
+	if (len && !annibale_carveout_fits(phys, len)) {
+		return false;
+	}
 	while (done < len) {
-		uint64_t rem = len - done;
-		uint32_t chunk = rem > ANNIBALE_CARVEOUT_MAP_CHUNK ?
-		    (uint32_t)ANNIBALE_CARVEOUT_MAP_CHUNK : (uint32_t)rem;
+		uint32_t chunk = annibale_carveout_piece(phys + done, len - done);
 		vm_size_t map_sz = 0;
 		uint64_t va_off = 0;
 		vm_offset_t va;
@@ -166,15 +185,17 @@ annibale_carveout_stream_write(void *ctx, uint64_t offset, const uint8_t *data, 
 	uint32_t done = 0;
 
 	if (st == NULL || (len > 0 && data == NULL) ||
-	    offset > st->total_len || (uint64_t)len > st->total_len - offset) {
+	    offset > st->total_len || (uint64_t)len > st->total_len - offset ||
+	    !annibale_carveout_fits(st->base_phys, st->total_len)) {
 		return false;
 	}
+	uint64_t first = annibale_carveout_piece(st->base_phys, st->total_len);
 	while (done < len) {
 		uint64_t pos = offset + done;
-		uint64_t win_off = (pos / ANNIBALE_CARVEOUT_MAP_CHUNK) * ANNIBALE_CARVEOUT_MAP_CHUNK;
-		uint64_t rem_total = st->total_len - win_off;
-		uint64_t win_len = rem_total > ANNIBALE_CARVEOUT_MAP_CHUNK ?
-		    ANNIBALE_CARVEOUT_MAP_CHUNK : rem_total;
+		/* Use the same partition for sequential and out-of-order callbacks. */
+		uint64_t win_off = pos < first ? 0 :
+		    pos - (pos - first) % ANNIBALE_CARVEOUT_MAP_CHUNK;
+		uint64_t win_len = annibale_carveout_piece(st->base_phys + win_off, st->total_len - win_off);
 
 		if (st->win_va == 0 || st->win_off != win_off) {
 			annibale_carveout_stream_close(st);

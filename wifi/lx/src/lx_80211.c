@@ -8,8 +8,8 @@
  * What is here: the radio as the driver describes it when it registers; the regulatory domain
  * the driver hands over, applied to the radio's channels the way cfg80211 applies it; one
  * interface in station mode; a scan of every channel the domain allows; and the joining of one
- * network that is protected with WPA2 and a passphrase -- found by its name, authenticated to
- * (open system), associated with, the keys agreed in the four-way handshake (lx_wpa.c) and
+ * explicitly open network or one protected with WPA2 and a passphrase -- selected, authenticated to
+ * (open system), associated with, and for WPA2, keys agreed in the four-way handshake (lx_wpa.c) and
  * given to the driver --, after which Ethernet frames pass between the kernel and the driver
  * (the firmware puts them into 802.11 and ciphers them: the driver's "frame mode" Ethernet).
  *
@@ -24,6 +24,7 @@
  * The name of the network to join and its passphrase are never said, only their lengths.
  */
 #include "lx_80211.h"
+#include "lx_open.h"
 
 int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
 
@@ -606,8 +607,9 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struc
 	bool first = network->times == 0 || (radio->scan == 1 && network->last < radio->scan_started);
 	if (first) {
 		network->says_channel = 0;
-		network->elements_length = 0;
 	}
+	/* Do not pair a fresh capability field with an earlier beacon's IEs. */
+	network->elements_length = 0;
 	network->times++;
 	network->last = lx_os_nanoseconds();
 	network->interval = (uint16_t)(frame[32] | frame[33] << 8);
@@ -816,6 +818,9 @@ static void
 ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 {
 	if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
+		if (__atomic_load_n(&radio->open_network, __ATOMIC_ACQUIRE)) {
+			return; /* Never dispatch open-link data to the WPA2 client. */
+		}
 		if (radio->reached < IEEE80211_STA_ASSOC && skb->len <= sizeof(radio->pending_eapol)) {
 			lx_os_lock();
 			if (radio->reached < IEEE80211_STA_ASSOC) {
@@ -858,6 +863,11 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
 		status = f[26] | f[27] << 8;
 		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
+		if (__atomic_load_n(&radio->open_network, __ATOMIC_ACQUIRE) &&
+		    (!lx_open_association(f[24] | f[25] << 8, f + 30, length - 30) ||
+		     memcmp(f + 16, radio->target.address, ETH_ALEN) != 0)) {
+			answer = ANSWER_REFUSED;
+		}
 		lx_os_lock();
 		radio->aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fff);
 		radio->answer_length = length - 30 < ELEMENTS_MOST ? length - 30 : ELEMENTS_MOST;

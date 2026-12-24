@@ -138,7 +138,7 @@ heard_one(const struct annibale_sta_bss *bss, __unused void *context)
 static void
 sta_save_standing(const struct annibale_sta_join *what)
 {
-	if (what == NULL || what->ssid_length == 0 || what->ssid_length > sizeof(what->ssid)) {
+	if (!annibale_sta_reconnectable(what)) {
 		return;
 	}
 	vfs_context_t ctx = vfs_context_kernel();
@@ -174,7 +174,7 @@ sta_load_standing(struct annibale_sta_join *out)
 	int err = vn_rdwr(UIO_READ, vp, (caddr_t)out, (int)sizeof(*out), 0,
 	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 	(void)vnode_close(vp, 0, ctx);
-	return err == 0 && resid == 0 && out->ssid_length > 0 && out->ssid_length <= sizeof(out->ssid);
+	return err == 0 && resid == 0 && annibale_sta_reconnectable(out);
 }
 
 static bool
@@ -234,8 +234,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 							}
 						}
 						lck_mtx_unlock(&sta_lock);
-						annibale_wifi_tell("wifi: loaded standing network \"%.*s\" from " STANDING_PATH "\n",
-						    (int)saved.ssid_length, (const char *)saved.ssid);
+						annibale_wifi_tell("wifi: loaded standing network (%u bytes)\n", saved.ssid_length);
 					}
 				} else if (++standing_tries < 30) {
 					delay_for_interval(500, NSEC_PER_MSEC);
@@ -334,11 +333,17 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				error = ops->join(&join);
 			}
 			lck_mtx_lock(&sta_lock);
+			/* A late disk restore must not replace an explicit open choice. */
 			if (error == 0) {
+				standing_checked = true;
+			}
+			bool remember = error == 0 && !asked_join && !asked_leave && !asked_power &&
+			    annibale_sta_reconnectable(&join);
+			if (remember) {
 				standing = join;
 			}
 			lck_mtx_unlock(&sta_lock);
-			if (error == 0) {
+			if (remember) {
 				sta_save_standing(&join);
 			}
 			bzero(&join, sizeof(join));
@@ -529,6 +534,9 @@ annibale_sta_ask_scan(const struct annibale_sta_scan *what)
 int
 annibale_sta_ask_join_standing(const struct annibale_sta_join *what)
 {
+	if (!annibale_sta_reconnectable(what)) {
+		return ENOTSUP;
+	}
 	int error = annibale_sta_ask_join(what);
 
 	lck_mtx_lock(&sta_lock);

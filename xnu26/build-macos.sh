@@ -61,8 +61,10 @@ export KERNEL_UUID=${KERNEL_UUID:-c71f02b3-2965-3ecc-9398-8915830464c4}
 # The Wi-Fi driver's object (tools/mk-ath12k.sh) is linked into the kernel when it is there; make does not see it
 # change, so the linked kernel is thrown away when it has.
 LX=$XNU26_ROOT/xnu-deps/build/ath12k/out/ath12k.o
+lx_id_tool="$XNU26_ROOT/tools/ath_build_id.py"
 if [ -z "$NO_WIFI" ] && [ -d "$XNU26_ROOT/wifi/lx" ]; then
-  if [ ! -f "$LX" ] || [ "$XNU26_ROOT/tools/mk-ath12k.sh" -nt "$LX" ] ||
+  if [ ! -f "$LX" ] || ! python3 -B "$lx_id_tool" --object "$LX" >/dev/null ||
+     [ "$XNU26_ROOT/tools/mk-ath12k.sh" -nt "$LX" ] ||
      [ "$XNU26_ROOT/xnu/files/bsd/sys/annibale_lx.h" -nt "$LX" ] ||
      [ "$XNU26_ROOT/xnu/files/bsd/sys/annibale_qmi.h" -nt "$LX" ] ||
      [ "$XNU26_ROOT/xnu/files/bsd/sys/annibale_sta.h" -nt "$LX" ] ||
@@ -71,7 +73,13 @@ if [ -z "$NO_WIFI" ] && [ -d "$XNU26_ROOT/wifi/lx" ]; then
     bash "$XNU26_ROOT/tools/mk-ath12k.sh" || exit 1
   fi
 fi
-if [ -f "$LX" ]; then now="$LX $(stat -f %m "$LX")"; else LX= now=; fi
+if [ -f "$LX" ]; then
+  # A same-second relink must invalidate the old kernel too.
+  lx_digest=$(shasum -a 256 "$LX") || exit 1
+  now="$lx_digest"
+else
+  LX= now=
+fi
 if [ -d "$objroot" ] && [ "$(cat "$objroot/annibale-objects" 2>/dev/null)" != "$now" ]; then
   rm -f "$objroot"/*/mach.*.unstripped "$objroot"/*/mach.*.unstripped.noctf    # (the link's output, and its copy)
   echo "$now" > "$objroot/annibale-objects"

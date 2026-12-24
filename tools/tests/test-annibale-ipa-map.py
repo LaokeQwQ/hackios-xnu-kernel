@@ -52,6 +52,18 @@ helpers_src = "\n\n".join([
     extract_c_function(IPA_C.with_name("annibale_ipa_mdt.inc").read_text(), "annibale_load_mdt_image("),
 ])
 
+# Host RAM has no device to maintain. Preserve the real instruction on ARM.
+clean = '__asm__ volatile("dc civac, %0" :: "r"(line) : "memory");'
+assert helpers_src.count(clean) == 1
+helpers_src = helpers_src.replace(clean, """
+#if defined(__aarch64__) || defined(__arm64__)
+    """ + clean + """
+#else
+    (void)line;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+""")
+
 harness = f'''
 #include <assert.h>
 #include <stdbool.h>
@@ -59,6 +71,19 @@ harness = f'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Match the Darwin ABI used by the extracted kernel format strings. */
+#if defined(__linux__) && defined(__LP64__)
+typedef unsigned long long ipa_u64_t;
+typedef long long ipa_i64_t;
+_Static_assert(sizeof(ipa_u64_t) == sizeof(uint64_t), "64-bit fixture");
+_Static_assert(sizeof(ipa_i64_t) == sizeof(int64_t), "signed 64-bit fixture");
+#define uint64_t ipa_u64_t
+#define int64_t ipa_i64_t
+#endif
+#if !defined(__aarch64__) && !defined(__arm64__) && !defined(__builtin_arm_dsb)
+#define __builtin_arm_dsb(n) __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
@@ -142,7 +167,10 @@ static vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t sz, unsigned i
         return 0;
     }}
     assert(pa >= mock_base && (pa - mock_base) + sz <= MOCK_CAP);
-    assert(sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
+    if (sz > IPA_CARVEOUT_MAP_CHUNK)
+        fprintf(stderr, "oversize window: %zu bytes mapped, limit %zu bytes\\n",
+            sz, (size_t)IPA_CARVEOUT_MAP_CHUNK);
+    assert(sz <= IPA_CARVEOUT_MAP_CHUNK);
     map_open = true;
     active_map_pa = pa;
     active_map_sz = sz;
@@ -420,6 +448,67 @@ static void test_k90_modem_mdt(const char *path, const char *prefix, uint32_t pa
     free(mdt);
 }}
 
+static void test_window_bound(const uint8_t *bytes) {{
+    const uint32_t cap = (uint32_t)IPA_CARVEOUT_MAP_CHUNK, length = cap * 2 + 39;
+    const uint32_t skew[] = {{ 0, 1, 7, PAGE_SIZE / 2, PAGE_SIZE - 1 }};
+    for (uint32_t i = 0; i < PAGE_SIZE; ++i) {{
+        uint32_t first = annibale_carveout_piece(mock_base + i, length);
+        assert(first == cap - i && first > 0);
+        assert(annibale_carveout_piece(mock_base + i + first, length - first) == cap);
+        assert(annibale_carveout_piece(mock_base + i, 17) == 17);
+    }}
+    for (unsigned j = 0; j < sizeof(skew) / sizeof(skew[0]); ++j) {{
+        reset_env();
+        uint32_t off = PAGE_SIZE + skew[j], split = cap - skew[j];
+        uint64_t base = mock_base + off;
+        uint8_t *addr = mock_carveout + off;
+        assert(annibale_carveout_copy(base, bytes, length));
+        assert(map_calls == 3 && unmap_calls == 3 && !map_open && max_map_sz == cap);
+        assert(memcmp(addr, bytes, length) == 0 && addr[-1] == 0x5a && addr[length] == 0x5a);
+        assert(annibale_carveout_zero(base, length));
+        assert(map_calls == 6 && unmap_calls == 6 && !map_open);
+        for (uint32_t n = 0; n < length; ++n) assert(addr[n] == 0);
+        assert(addr[-1] == 0x5a && addr[length] == 0x5a);
+
+        struct annibale_carveout_stream s = {{ .base_phys = base, .total_len = length }};
+        /* Begin in the second window, seek backward and straddle both edges. */
+        assert(annibale_carveout_stream_write(&s, split, bytes + split, cap));
+        assert(s.win_off == split && s.win_map_sz == cap);
+        assert(annibale_carveout_stream_write(&s, 0, bytes, split + 1));
+        assert(s.win_off == split && s.win_map_sz == cap);
+        assert(annibale_carveout_stream_write(&s, split + cap - 1, bytes + split + cap - 1,
+                                             length - (split + cap - 1)));
+        assert(s.win_off == split + cap && s.win_map_sz <= cap);
+        assert(annibale_carveout_stream_write(&s, length, NULL, 0));
+        assert(!annibale_carveout_stream_write(&s, length, bytes, 1));
+        annibale_carveout_stream_close(&s);
+        annibale_carveout_stream_close(&s);
+        assert(!map_open && map_calls == 10 && unmap_calls == 10);
+        assert(memcmp(addr, bytes, length) == 0 && addr[-1] == 0x5a && addr[length] == 0x5a);
+
+        memset(addr, 0, length);
+        fail_on_map_call = map_calls + 2;
+        assert(!annibale_carveout_stream_write(&s, 0, bytes, length));
+        assert(!map_open && !s.win_va && unmap_calls + 1 == map_calls);
+        assert(memcmp(addr, bytes, split) == 0 && addr[split] == 0);
+        assert(annibale_carveout_stream_write(&s, split, bytes + split, length - split));
+        annibale_carveout_stream_close(&s);
+        assert(!map_open && unmap_calls + 1 == map_calls && max_map_sz == cap);
+        assert(memcmp(addr, bytes, length) == 0 && addr[-1] == 0x5a && addr[length] == 0x5a);
+    }}
+    reset_env();
+    assert(!annibale_carveout_copy(mock_base, NULL, 1));
+    assert(!annibale_carveout_zero(UINT64_MAX - cap, length));
+    assert(!annibale_carveout_copy(UINT64_MAX - cap, bytes, length));
+    struct annibale_carveout_stream invalid = {{ .base_phys = UINT64_MAX - cap, .total_len = length }};
+    assert(!annibale_carveout_stream_write(&invalid, 0, bytes, 1));
+    size_t sz = 0;
+    uint64_t off = 0;
+    assert(!annibale_carveout_map_range(mock_base + 1, cap, &sz, &off));
+    assert(map_calls == 0 && !map_open);
+    puts("PASS: every page offset, five copy/zero/seek/retry cases, 4 MiB physical limit");
+}}
+
 int main(int argc, char **argv) {{
     mock_carveout = calloc(1, MOCK_CAP);
     assert(mock_carveout != NULL);
@@ -469,7 +558,7 @@ int main(int argc, char **argv) {{
     assert(pas_init_calls == 1 && mock_setup.calls == 1 && mock_setup.phys == mock_base);
     assert(mock_setup.size == MOCK_REGION_REPORTED);
     assert(!map_open && map_calls == unmap_calls && map_calls >= 8);
-    assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
+    assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK);
     assert(memcmp(mock_carveout, b00, phs1[0].filesz) == 0);
     assert(mock_carveout[seg1_off - 1] == 0x5a);
     assert(memcmp(mock_carveout + seg1_off, b01, seg1_filesz) == 0);
@@ -490,7 +579,7 @@ int main(int argc, char **argv) {{
     assert(!annibale_load_mdt_image("modem", 4, 0, mock_base, MOCK_REGION_REPORTED, &used_pas));
     assert(!map_open && map_calls == 3 && unmap_calls == 2);
 
-    /* Case 3: Verify 48,660,480-byte issue-#4 segment streams across 12 bounded windows without exceeding 4 MiB + PAGE_SIZE. */
+    /* Case 3: Verify 48,660,480-byte issue-#4 segment streams across 12 bounded windows without exceeding 4 MiB including page rounding. */
     uint8_t *big = malloc(48660480u);
     assert(big != NULL);
     for (size_t i = 0; i < 48660480u; i++) big[i] = (uint8_t)(i * 13u + 7u);
@@ -499,12 +588,13 @@ int main(int argc, char **argv) {{
     for (uint64_t off = 0; off < 48660480ULL; off += 262144u) {{
         uint32_t ask = (48660480ULL - off) > 262144u ? 262144u : (uint32_t)(48660480ULL - off);
         assert(annibale_carveout_stream_write(&big_stream, off, big + off, ask));
-        assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
+        assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK);
     }}
     annibale_carveout_stream_close(&big_stream);
     assert(!map_open && map_calls == 12 && unmap_calls == 12);
     assert(memcmp(mock_carveout, big, 48660480u) == 0);
     assert(mock_carveout[48660480u] == 0x5a);
+    test_window_bound(big);
     free(big);
 
     free(b00);
@@ -531,18 +621,23 @@ int main(int argc, char **argv) {{
         puts("PASS: OS3.0.303.0 K90 PAS4 and PAS38 MDT setup arguments");
     }}
     free(mock_carveout);
-    printf("PASS: annibale_ipa chunked page-aligned carveout map tests (ASan+UBSan)\\n");
+    printf("PASS: annibale_ipa chunked page-aligned carveout map tests\\n");
     return 0;
 }}
 '''
 
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp) / "test.c"
-    exe = Path(tmp) / "test"
-    src.write_text(harness)
-    subprocess.run([
-        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        str(src), "-o", str(exe),
-    ], check=True)
-    subprocess.run([str(exe), *sys.argv[1:]], check=True)
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "test.c"
+        exe = Path(tmp) / "test"
+        src.write_text(harness)
+        subprocess.run([
+            "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            str(src), "-o", str(exe),
+        ], check=True)
+        subprocess.run([str(exe), *sys.argv[1:]], check=True)
+
+
+if __name__ == "__main__":
+    main()

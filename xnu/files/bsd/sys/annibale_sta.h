@@ -44,7 +44,15 @@ struct annibale_sta_scan {
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
-enum { ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK };
+/* Value 1 is the persisted WPA2 format. Zero-initialized and legacy
+ * unspecified requests are never evidence of explicit open-network intent. */
+enum { ANNIBALE_STA_UNSPECIFIED, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_OPEN };
+
+static inline bool
+annibale_sta_open_intent(uint32_t lower, uint32_t upper, uint32_t cipher, uint32_t length)
+{
+	return lower == 1 && upper == 0 && cipher == 0 && length == 0;
+}
 
 struct annibale_sta_join {
 	uint8_t ssid[32], ssid_length;
@@ -54,6 +62,17 @@ struct annibale_sta_join {
 	uint8_t passphrase[64], passphrase_length;      /* ... or, if this is not empty, the passphrase itself */
 };
 
+/* Do not remember an open campus/guest network as the kernel default.
+ * The system Wi-Fi UI owns any later explicit selection. */
+static inline bool
+annibale_sta_reconnectable(const struct annibale_sta_join *what)
+{
+	return what && what->security == ANNIBALE_STA_WPA2_PSK &&
+	    what->ssid_length > 0 && what->ssid_length <= sizeof(what->ssid) &&
+	    (what->passphrase_length == 0 || (what->passphrase_length >= 8 &&
+	    what->passphrase_length < sizeof(what->passphrase)));
+}
+
 enum annibale_sta_phase { ANNIBALE_STA_OFF, ANNIBALE_STA_IDLE, ANNIBALE_STA_SCANNING, ANNIBALE_STA_JOINING, ANNIBALE_STA_JOINED };
 
 struct annibale_sta_state {
@@ -61,6 +80,7 @@ struct annibale_sta_state {
 	enum annibale_sta_phase phase;
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
+	bool open_network;                      /* internal station state, set only for an explicit open association */
 };
 
 #define ANNIBALE_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */

@@ -20,7 +20,8 @@ def section(source, begin, end):
     return source[start:source.index(end, start)]
 
 
-fixture = (root / "xnu/files/bsd/sys/annibale_sta.h").read_text() + r"""
+fixture = r"""
+#include "annibale_sta.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,7 +218,9 @@ int main(void) {
 with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / ("scan.exe" if os.name == "nt" else "scan")
     src = exe.with_suffix(".c")
+    # Keep static inline helpers in a header, as in the driver itself.
+    src.with_name("annibale_sta.h").write_bytes((root / "xnu/files/bsd/sys/annibale_sta.h").read_bytes())
     src.write_text(fixture)
-    subprocess.run([*shlex.split(os.getenv("CC", "gcc" if os.name == "nt" else "cc")), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([*shlex.split(os.getenv("CC", "gcc" if os.name == "nt" else "cc")), "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
                     str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=20)

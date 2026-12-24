@@ -137,10 +137,16 @@ DFLAGS="-Isrc/ath12k -Isrc -include $W/include/lx_prelude.h -include $W/ath12k/l
 	-DLX_POOL_MB=80u -DLX_RINGS_MB=48u -DLX_ALIGN_NATURAL
 	-DKBUILD_MODNAME=\"ath12k\"
 	-DLX_ANNIBALE_LX_H=\"$K/annibale_lx.h\" -DLX_ANNIBALE_QMI_H=\"$K/annibale_qmi.h\""
-# Timestamp-based incremental skip: if out/ath12k.o exists and is newer than all inputs, return early
-if [ -f out/ath12k.o ] && [ -d "$W" ] && [ -d src/ath12k ]; then
+# Timestamps can survive an archive extraction. The station ID also
+# accounts for inline headers and files missing from old dependency files.
+ID_TOOL=$ROOT/tools/ath_build_id.py
+LX_ID=$(python3 -B "$ID_TOOL")
+DFLAGS="$DFLAGS -DK90_LX_INPUT_ID=\"$LX_ID\""
+REBUILD_STATION=1
+if [ -f out/ath12k.o ] && python3 -B "$ID_TOOL" --object out/ath12k.o >/dev/null; then
+	REBUILD_STATION=
 	if [ -z "$(find "$ROOT/tools/mk-ath12k.sh" "$W" src/ath12k "$AWDL" "$K" -newer out/ath12k.o 2>/dev/null | head -1)" ]; then
-		echo "mk-ath12k.sh: out/ath12k.o is up to date"
+		echo "mk-ath12k.sh: current station input ID matches"
 		exit 0
 	fi
 fi
@@ -149,7 +155,7 @@ rm -f obj/*.err
 compile() {		# compile SOURCE OBJECT [FLAGS]: only when the object is older than anything it was made of
 	local src=$1 obj=$2
 	shift 2
-	if [ -f "$obj" ] && [ -f "$obj.d" ] && [ -z "$(find $(sed -e 's/^[^:]*://' -e 's/\\$//' "$obj.d") "$ROOT/tools/mk-ath12k.sh" -newer "$obj" 2>/dev/null | head -1)" ]; then
+	if [ -z "$REBUILD_STATION" ] && [ -f "$obj" ] && [ -f "$obj.d" ] && [ -z "$(find $(sed -e 's/^[^:]*://' -e 's/\\$//' "$obj.d") "$ROOT/tools/mk-ath12k.sh" -newer "$obj" 2>/dev/null | head -1)" ]; then
 		return
 	fi
 	$CC $CFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
@@ -209,8 +215,10 @@ done
 [ -z "$missing" ] || exit 1
 $CC -c out/stubs.s -o out/stubs.o
 printf '_lx_prepare\n_lx_ring_report\n_lx_start\n_lx_stop\n_lx_transmit\n' > out/exported.txt
-$LD -r -arch arm64 -exported_symbols_list out/exported.txt out/all.o out/stubs.o -o out/ath12k.o 2> out/ld.err ||
+$LD -r -arch arm64 -exported_symbols_list out/exported.txt out/all.o out/stubs.o -o out/ath12k.next.o 2> out/ld.err ||
 	{ cat out/ld.err; exit 1; }
+python3 -B "$ID_TOOL" --object out/ath12k.next.o >/dev/null
+mv -f out/ath12k.next.o out/ath12k.o
 rm -f out/all.o
 echo "mk-ath12k.sh: out/ath12k.o: $(size out/ath12k.o | awk 'NR == 2 { print $1 + $2 }') bytes of code and data from" \
 	"$(echo $DRIVER | wc -w) of the driver's files; $(wc -l < out/stubs.txt) functions of the others are stubs (out/stubs.txt);" \
