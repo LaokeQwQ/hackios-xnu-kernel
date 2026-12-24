@@ -1102,6 +1102,7 @@ struct rw_g32_vattr_meta;
 	iosurface:(CFTypeRef)surface plane:(NSUInteger)plane;
 - (void)annibaleApplyDescriptorSwizzle:(id)descriptor;
 @property (readonly) struct rwa_texture *mesaTexture;
+@property (readonly) struct rwa_texture *mesaShaderTexture;
 @property (readonly) struct rwa_texture *annibaleRotationStorage;
 - (void)annibaleSetRotationStorage:(struct rwa_texture *)storage;
 /* The buffer a texture made by -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]
@@ -1133,12 +1134,8 @@ struct rw_g32_vattr_meta;
 			   descriptor:(MTLDepthStencilDescriptor *)descriptor;
 @end
 
-/*
- * MTLArgumentEncoder. Not a writer: the records live in the compiler library with the
- * destination buffer, because the frontend has already resolved every member of every set
- * to a binding and Metal's 8-byte handles are an Apple GPU's descriptors (air_metal.h).
- * The implementation below carries the whole of why.
- */
+/* The frontend resolves members to bindings. Keep records with the destination
+ * buffer in the compiler library, not as Apple GPU handles (air_metal.h). */
 @interface AnnibaleMetalArgumentEncoder : NSObject
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device
 			       layout:(const struct rwa_argbuf_layout *)layout

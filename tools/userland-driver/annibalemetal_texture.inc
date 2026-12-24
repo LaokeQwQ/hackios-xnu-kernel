@@ -178,6 +178,13 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 }
 
 - (struct rwa_texture *)mesaTexture { return _texture; }
+/* A rotated display attachment renders in logical transposed space (_texture) and stores
+ * back to the physical IOSurface (_rotationStorage); Apple GPUs sample and read the
+ * physical storage directly when the texture is bound as a shader input or blit copy. */
+- (struct rwa_texture *)mesaShaderTexture
+{
+	return _rotationStorage != NULL ? _rotationStorage : _texture;
+}
 
 - (id)device                       { return _owner; }
 - (NSUInteger)width                { return _shape.width; }

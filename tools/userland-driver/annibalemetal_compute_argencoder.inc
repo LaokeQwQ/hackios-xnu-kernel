@@ -828,7 +828,7 @@
 		return;
 	}
 	if (mesa.argbuf_encode_texture([_destination mesaBuffer], _offset, (unsigned)index,
-				       [texture mesaTexture], why, sizeof(why)) != 0) {
+				       [texture mesaShaderTexture], why, sizeof(why)) != 0) {
 		rw_print("%s\n", why);
 	}
 }

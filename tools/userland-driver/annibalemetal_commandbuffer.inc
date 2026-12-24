@@ -611,7 +611,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 	if (work->depth != nil)   /* slot 8: depth values, rwa_texture_thumbnail */
 		rw_thumb([work->depth mesaTexture], work->depth, commit_count, index, after ? "out" : "pre", 8);
 	for (unsigned i = 0; after && i < work->textureCount; i++)
-		rw_thumb([work->textures[i] mesaTexture], work->textures[i], commit_count, index, "in", i);
+		rw_thumb([work->textures[i] mesaShaderTexture], work->textures[i], commit_count, index, "in", i);
 	for (unsigned i = 0; !after && i < work->vertexBufferCount; i++)
 		rw_thumb_words("vertex", i, work->vertexBuffers[i], work->vertexBufferOffsets[i],
 			       commit_count, index);
@@ -728,7 +728,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		}
 	}
 	for (unsigned i = 0; i < work->textureCount; i++) {
-		fragment_textures[i] = [work->textures[i] mesaTexture];
+		fragment_textures[i] = [work->textures[i] mesaShaderTexture];
 		if (fragment_textures[i] == NULL && work->textures[i] != nil) {
 			rw_print("texture %u of this draw is a %s with no texture in the compiler "
 			         "library, so it cannot be bound\n", i,
@@ -739,7 +739,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		fragment_samplers[i] = [work->samplers[i] mesaSampler];
 	}
 	for (unsigned i = 0; i < work->vertexTextureCount; i++)
-		vertex_textures[i] = [work->vertexTextures[i] mesaTexture];
+		vertex_textures[i] = [work->vertexTextures[i] mesaShaderTexture];
 	for (unsigned i = 0; i < work->vertexSamplerCount; i++)
 		vertex_samplers[i] = [work->vertexSamplers[i] mesaSampler];
 	struct rwa_draw draw = {

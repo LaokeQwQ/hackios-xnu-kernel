@@ -88,16 +88,21 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 			work->copySlices[1], work->copyOrigins[1], work->copySize,
 			bytes ? bytes + work->copyOffsets[0] : NULL, work->copyLength, why, why_size);
 	}
-	if (work->copyKind == RW_COPY_TEXTURE) {
+	if (work->copyKind == RW_COPY_TEXTURE || work->copyKind == RW_BLIT_TEXTURE) {
+		BOOL isResolve = work->copyKind == RW_BLIT_TEXTURE;
+		struct rwa_texture *src = isResolve ? [work->textures[0] mesaTexture]
+						    : [work->textures[0] mesaShaderTexture];
+		struct rwa_texture *dst = isResolve ? [work->textures[1] mesaTexture]
+						    : [work->textures[1] mesaShaderTexture];
 		if (mesa.texture_copy_nowait != NULL && !rw_sync_draws()) {
-			return mesa.texture_copy_nowait([work->textures[0] mesaTexture], work->copyLevels[0],
-				work->copySlices[0], work->copyOrigins[0], [work->textures[1] mesaTexture],
+			return mesa.texture_copy_nowait(src, work->copyLevels[0],
+				work->copySlices[0], work->copyOrigins[0], dst,
 				work->copyLevels[1], work->copySlices[1], work->copyOrigins[1],
 				work->copySize, why, why_size);
 		}
 		if (mesa.texture_copy) {
-			return mesa.texture_copy([work->textures[0] mesaTexture], work->copyLevels[0],
-				work->copySlices[0], work->copyOrigins[0], [work->textures[1] mesaTexture],
+			return mesa.texture_copy(src, work->copyLevels[0],
+				work->copySlices[0], work->copyOrigins[0], dst,
 				work->copyLevels[1], work->copySlices[1], work->copyOrigins[1],
 				work->copySize, why, why_size);
 		}

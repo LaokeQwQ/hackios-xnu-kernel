@@ -8,9 +8,9 @@
 @class AnnibaleMetalComputePipeline;
 @class AnnibaleMetalRenderPipeline;
 
-enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
-	                   RW_COPY_BUFFER_TEXTURE, RW_COPY_ERROR, RW_COPY_CLEAR,
-	                   RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, RW_COPY_FILL,
+enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_BLIT_TEXTURE,
+	                   RW_COPY_MIPMAP, RW_COPY_BUFFER_TEXTURE, RW_COPY_ERROR,
+	                   RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, RW_COPY_FILL,
 	                   RW_COPY_SIGNAL_EVENT, RW_COPY_WAIT_EVENT,
 	                   RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE };
 
@@ -19,8 +19,6 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 - (void)setSignaledValue:(uint64_t)value;
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)timeoutMS;
 @end
-
-#define RW_BLIT_TEXTURE RW_COPY_TEXTURE
 
 #define RW_UNSTORED_COLOR(i)            (1u << (16 + (i)))
 #define RW_UNSTORED_DEPTH_STENCIL       (1u << 24)

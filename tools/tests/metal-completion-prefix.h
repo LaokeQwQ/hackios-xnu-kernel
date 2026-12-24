@@ -284,10 +284,12 @@ static dispatch_semaphore_t annibale_queue_semaphore(AnnibaleMetalCommandQueue *
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device texture:(struct rwa_texture *)texture
                                shape:(const struct rwa_texture_shape *)shape iosurface:(CFTypeRef)surface plane:(NSUInteger)plane;
 - (struct rwa_texture *)mesaTexture;
+- (struct rwa_texture *)mesaShaderTexture;
 @end
 @implementation AnnibaleMetalTexture
 #include "texture-extracts.inc"
 - (struct rwa_texture *)mesaTexture { return _texture; }
+- (struct rwa_texture *)mesaShaderTexture { return _rotationStorage != NULL ? _rotationStorage : _texture; }
 - (struct rwa_texture *)annibaleRotationStorage { return _rotationStorage; }
 @end
 #include "work-extract.inc"

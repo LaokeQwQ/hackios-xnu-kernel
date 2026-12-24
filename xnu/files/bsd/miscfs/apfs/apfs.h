@@ -49,6 +49,7 @@ struct apfs_graft;
 
 #define APFS_SYNTH_MAX     128      /* (64 leaves 10 past the boot-time system entries; the analysis model binds alone need 24) */
 #define APFS_SYNTH_NAMELEN 256       /* (96 cannot hold the longest weight filename the analysis models' binds need) */
+#define APFS_DIRSTAT_MAX   512      /* directories with APFS_IOC_MAINTAIN_DIR_STATS enabled in memory */
 /*
  * Object ids from here up are synthetic: the last few of the 60 bits an id has.  (Not
  * 0x0FFFFFFF00000000: the iOS root volume numbers its own objects from there.)
@@ -176,6 +177,9 @@ struct apfs_mount {
 	 */
 	struct apfs_synth *am_synth;        /* APFS_SYNTH_MAX of them, made at the first */
 	uint32_t           am_nsynth;
+	uint64_t          *am_dirstats;     /* APFS_DIRSTAT_MAX object ids with dir stats enabled; under am_lock */
+	uint32_t           am_ndirstats;
+	uint32_t           am_dirstat_next;
 	struct apfs_wmount *am_w;           /* a writable mount's transaction; NULL: read only */
 	/*
 	 * Grafts (apfs_graft.inc): a volume shown in a directory of another one, the way iOS puts

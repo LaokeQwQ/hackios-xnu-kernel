@@ -11,11 +11,20 @@ the native allocator does not promise; it is excluded from the default cases.
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 APFS = "xnu/files/bsd/miscfs/apfs/apfs_vfsops_mount.inc"
+VFS_CONF_PATCH = "xnu26/patches/20-bsd%vfs%vfs_conf.c.patch"
+
+
+def patch_fs_type(name):
+    text = (ROOT / VFS_CONF_PATCH).read_text()
+    m = re.search(rf"^\+\s*{name}\s*=\s*(0x[0-9a-fA-F]+|\d+)", text, re.M)
+    assert m, f"{name} not found in {VFS_CONF_PATCH}"
+    return int(m.group(1), 0)
 
 
 def function(source, name):
@@ -89,7 +98,7 @@ static dev_t vnode_specrdev(vnode_t vp) { return vp->dev; }
 
 
 CASES = r'''
-static struct vtable apfs_type = {26}, ramfs_type = {18}, bindfs_type = {20};
+static struct vtable apfs_type = {FT_APFS_VAL}, ramfs_type = {FT_RAMFS_VAL}, bindfs_type = {23};
 static void reset(void) { TAILQ_INIT(&mountlist); mntid_gen = 0; list_locked = 0; }
 static void add(mount_t mp, struct vtable *type, const char *root, const char *file,
                 dev_t dev, uint32_t container, uint32_t volume) {
@@ -99,6 +108,7 @@ static void add(mount_t mp, struct vtable *type, const char *root, const char *f
     mp->mnt_kern_flag = type == &bindfs_type ? 0 : MNTK_PATH_FROM_ID;
     if (type == &apfs_type) assign_apfs_identity(mp, dev, container, volume);
     else vfs_getnewfsid(mp);
+    assert(mp->mnt_vfsstat.f_fsid.val[0] > 0);
     TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
 }
 static int query(fsid_t id, uint64_t ino, const char *expected) {
@@ -210,7 +220,10 @@ def main():
     source += function((args.xnu_root / "bsd/vfs/vfs_lookup.c").read_text(), "vfs_getbyid")
     source += "\nstatic void assign_apfs_identity(mount_t mp, dev_t dev, uint32_t container, uint32_t volume) {\n"
     source += "struct vfsstatfs *sp = &mp->mnt_vfsstat; struct { struct { uint32_t index; } am_vol; } value = {{volume}}, *am = &value; struct vnode node = {.dev=dev}, *devvp = &node;\n"
-    source += identity + "\n}\n" + CASES
+    source += identity + "\n}\n"
+    source += (CASES
+               .replace("FT_APFS_VAL", str(patch_fs_type("FT_APFS")))
+               .replace("FT_RAMFS_VAL", str(patch_fs_type("FT_RAMFS"))))
     scenarios = ["multi-container-root", "multi-container-file", "multi-volume-root", "file-only-second", "legacy-devid", "different-device", "native-filesystems", "remount-current-id", "restart-same-order", "unknown-mount", "unknown-inode", "unmounting", "no-path-capability", "busy", "iterref-failure"]
     if args.case:
         scenarios = [args.case]
