@@ -271,8 +271,11 @@ class AppleSPUTimesync : public IOService
 {
 	OSDeclareDefaultStructors(AppleSPUTimesync);
 
+	static OSDictionary *copyTimesync(void);
+
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	OSPtr<OSObject> copyProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AppleSPUTimesync, IOService);
@@ -287,37 +290,62 @@ public:
 
 OSDefineMetaClassAndStructors(AppleSPU, IOService);
 
+/*
+ * One moment on the four clocks, in nanoseconds. SBWakeLogger passes each value to
+ * CFNumberGetValue without a check, so SpringBoard crashes at the next wake when a
+ * key is missing; AppleSPULib and liblog_aop read these keys too. The events posted
+ * here carry AP time, which makes the SPU clock the AP clock.
+ */
+OSDictionary *
+AppleSPUTimesync::copyTimesync(void)
+{
+	uint64_t ap, continuous;
+	clock_sec_t seconds;
+	clock_nsec_t nanoseconds;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ap);
+	absolutetime_to_nanoseconds(mach_continuous_time(), &continuous);
+	clock_get_calendar_nanotime(&seconds, &nanoseconds);
+
+	const struct {
+		const char *key;
+		uint64_t value;
+	} clocks[] = {
+		{ "ap", ap },
+		{ "ap-cont", continuous },
+		{ "spu", ap },
+		{ "calendar", (uint64_t)seconds * NSEC_PER_SEC + nanoseconds },
+	};
+	const unsigned int count = sizeof(clocks) / sizeof(clocks[0]);
+	OSDictionary *timesync = OSDictionary::withCapacity(count);
+	for (unsigned int i = 0; timesync != nullptr && i < count; i++) {
+		OSNumber *number = OSNumber::withNumber(clocks[i].value, 64);
+		if (number == nullptr || !timesync->setObject(clocks[i].key, number)) {
+			OSSafeReleaseNULL(timesync);
+		}
+		OSSafeReleaseNULL(number);
+	}
+	return timesync;
+}
+
+OSPtr<OSObject>
+AppleSPUTimesync::copyProperty(const OSSymbol *aKey) const
+{
+	return aKey->isEqualTo("timesync") ? copyTimesync() : IOService::copyProperty(aKey);
+}
+
 bool
 AppleSPUTimesync::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	OSDictionary *timesync = OSDictionary::withCapacity(4);
-	OSNumber *spu = OSNumber::withNumber((uint64_t)0, 64);
-	OSNumber *ap = OSNumber::withNumber((uint64_t)0, 64);
-	OSNumber *ap_cont = OSNumber::withNumber((uint64_t)0, 64);
-	OSNumber *calendar = OSNumber::withNumber((uint64_t)0, 64);
-	if (timesync != nullptr) {
-		if (spu != nullptr) {
-			timesync->setObject("spu", spu);
-		}
-		if (ap != nullptr) {
-			timesync->setObject("ap", ap);
-		}
-		if (ap_cont != nullptr) {
-			timesync->setObject("ap-cont", ap_cont);
-		}
-		if (calendar != nullptr) {
-			timesync->setObject("calendar", calendar);
-		}
-		setProperty("timesync", timesync);
-		timesync->release();
+	OSDictionary *timesync = copyTimesync();
+	if (timesync == nullptr) {
+		return false;
 	}
-	if (spu != nullptr) spu->release();
-	if (ap != nullptr) ap->release();
-	if (ap_cont != nullptr) ap_cont->release();
-	if (calendar != nullptr) calendar->release();
+	setProperty("timesync", timesync);
+	timesync->release();
 	registerService(kIOServiceSynchronous);
 	return true;
 }
