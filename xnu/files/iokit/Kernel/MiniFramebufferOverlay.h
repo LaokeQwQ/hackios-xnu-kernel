@@ -22,6 +22,7 @@
 #define FB_OVERLAY_FRAME_MAX_US         999999u
 #define FB_OVERLAY_AVG_WINDOW_US        500000u
 #define FB_OVERLAY_STREAM_PAUSE_US      250000u
+#define FB_OVERLAY_SAMPLE_MS            125u
 #define FB_OVERLAY_DEFAULT_HZ           120u
 #define FB_OVERLAY_DEFAULT_BUDGET_US    8333u
 
@@ -41,6 +42,8 @@ struct fb_overlay_work_ring {
 	uint32_t count;
 	uint32_t large_streak;
 	uint64_t last_at_us;
+	uint64_t bucket_eff_us;
+	uint32_t bucket_frames;
 };
 
 static inline uint32_t
@@ -97,6 +100,24 @@ fb_overlay_work_record(struct fb_overlay_work_ring *ring, uint32_t ca_us, uint32
 	if (ring->count < FB_OVERLAY_FRAMES) {
 		ring->count++;
 	}
+	ring->bucket_eff_us += eff;
+	ring->bucket_frames++;
+}
+
+static inline bool
+fb_overlay_work_take_bucket_fps_x100(struct fb_overlay_work_ring *ring, uint32_t refresh_hz,
+    uint32_t *out_fps_x100)
+{
+	if (ring->bucket_frames == 0 || ring->bucket_eff_us == 0) {
+		return false;
+	}
+	uint32_t cap = (refresh_hz != 0 ? refresh_hz : FB_OVERLAY_DEFAULT_HZ) * 100u;
+	uint64_t fps = (uint64_t)ring->bucket_frames * 100000000ull / ring->bucket_eff_us;
+
+	*out_fps_x100 = fps > cap ? cap : (uint32_t)fps;
+	ring->bucket_eff_us = 0;
+	ring->bucket_frames = 0;
+	return true;
 }
 
 static inline void
@@ -207,11 +228,15 @@ struct fb_overlay_state {
 	struct fb_pixel_mirror mirror;
 	uint64_t sample_at;
 	uint64_t sample_period;
+	uint64_t usage_period;
 	uint64_t last_gpu_us;
 	uint64_t cpu_idle[FB_OVERLAY_MAX_CPUS];
 	bool cpu_idle_valid[FB_OVERLAY_MAX_CPUS];
 	struct fb_overlay_swap_slot swap_begins[FB_OVERLAY_SWAP_SLOTS];
 	struct fb_overlay_work_ring work;
+	uint32_t chart_history[FB_OVERLAY_FRAMES];
+	uint32_t chart_next;
+	uint32_t chart_count;
 	struct fb_overlay_metrics metrics;
 	struct fb_usage_snapshot usage;
 };

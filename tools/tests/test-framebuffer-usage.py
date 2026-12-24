@@ -190,6 +190,37 @@ int main() {
     draw(); // Both producer and consumer skip a contested slot, never spin.
     assert(slot.busy && slot.swap_id==old_id && ov.work.ca_us[2]==0);
     slot.busy=false;
+    assert(ov.sample_period==125*NSEC_PER_MSEC && ov.usage_period==NSEC_PER_SEC);
+    assert(!ov.chart_count && ov.work.bucket_frames==3);
+    now+=124*NSEC_PER_MSEC;
+    fb.overlaySample(now);
+    assert(!ov.chart_count && ov.work.bucket_frames==3);
+    now+=NSEC_PER_MSEC;
+    fb.overlaySample(now);
+    assert(ov.chart_count==1 && ov.chart_history[0]==12000 && !ov.work.bucket_frames);
+    // A sample with no frame must not advance the chart.
+    now+=125*NSEC_PER_MSEC;
+    fb.overlaySample(now);
+    assert(ov.chart_count==1 && ov.chart_next==1);
+    // Fill, wrap, then read back oldest first. Distinct durations make
+    // stale/rotated slots and an incorrect FPS calculation observable.
+    for (unsigned i=0; i<FB_OVERLAY_FRAMES+3; ++i) {
+        now+=125*NSEC_PER_MSEC;
+        fb_overlay_work_record(&ov.work,10000+i*300,0,8333,false,now/1000);
+        fb.overlaySample(now);
+    }
+    struct fb_overlay_render_input chart={};
+    fb_overlay_make_input(&fb,&chart);
+    assert(chart.chart_count==FB_OVERLAY_FRAMES);
+    for (unsigned i=0; i<chart.chart_count; ++i)
+        assert(chart.chart_fps_x100[i]==100000000u/(10000+(i+3)*300));
+    assert(mode(2)==0);
+    assert(!ov.chart_count && !ov.chart_next);
+    fb_overlay_make_input(&fb,&chart);
+    assert(chart.power_page && !chart.chart_count);
+    assert(mode(1)==0);
+    fb_overlay_make_input(&fb,&chart);
+    assert(!chart.power_page && !chart.chart_count);
     assert(mode(2)==0);
     assert(!ov.work.count && !ov.measure_swaps);
     for (auto orientation: {3u,4u,1u}) {
