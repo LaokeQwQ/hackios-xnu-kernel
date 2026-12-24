@@ -14,6 +14,10 @@ k = args.source_root / 'tools/userland-driver'
 b = (k / 'annibalemetal_blit.inc').read_text()
 s = (k / 'annibalemetal_renderencoder_spi.inc').read_text()
 r = (k / 'annibalemetal_renderencoder.inc').read_text()
+t = (k / 'annibalemetal_texture.inc').read_text()
+shader_tex = t[t.index('- (struct rwa_texture *)mesaShaderTexture\n'):].split('\n}', 1)[0] + '\n}\n'
+copy_tex_branch = b[b.index('\tif (work->copyKind == RW_COPY_TEXTURE || work->copyKind == RW_BLIT_TEXTURE) {'):
+                    b.index('\tsnprintf(why, why_size, "this compiler library does not implement')]
 blit = b[b.index('static void\nrw_record_resolve_blits('):].split('\n}', 1)[0] + '\n}\n'
 end = s[s.index('- (void)endEncoding\n'):].split('\n}', 1)[0] + '\n}\n'
 rot = r[r.index('- (void)recordRotatedColor:(id)texture load:(BOOL)load\n'):].split('\n}', 1)[0] + '\n}\n'
@@ -185,8 +189,32 @@ static void store_contract(void) {
   [e setColorStoreAction:MTLStoreActionDontCare atIndex:9]; assert(e->_storeDiscards == 0);
   [e release];
 }
+static void shader_copy_contract(void) {
+  int logical_a = 1, storage_a = 2, logical_b = 3;
+  AnnibaleMetalTexture *rot = [AnnibaleMetalTexture new];
+  rot->_texture = (struct rwa_texture *)&logical_a;
+  rot->_rotationStorage = (struct rwa_texture *)&storage_a;
+  AnnibaleMetalTexture *plain = [AnnibaleMetalTexture new];
+  plain->_texture = (struct rwa_texture *)&logical_b;
+  assert([rot mesaTexture] == (struct rwa_texture *)&logical_a);
+  assert([rot mesaShaderTexture] == (struct rwa_texture *)&storage_a);
+  assert([plain mesaShaderTexture] == (struct rwa_texture *)&logical_b);
+  AnnibaleMetalWork *w = [AnnibaleMetalWork new];
+  w->textures[0] = rot; w->textures[1] = plain; w->textureCount = 2;
+  char why[64] = {0};
+  w->copyKind = RW_COPY_TEXTURE;
+  last_copy_src = last_copy_dst = NULL;
+  assert(fixture_copy_texture(w, why, sizeof(why)) == 0);
+  assert(last_copy_src == (struct rwa_texture *)&storage_a && last_copy_dst == (struct rwa_texture *)&logical_b);
+  w->copyKind = RW_BLIT_TEXTURE;
+  last_copy_src = last_copy_dst = NULL;
+  assert(fixture_copy_texture(w, why, sizeof(why)) == 0);
+  assert(last_copy_src == (struct rwa_texture *)&logical_a && last_copy_dst == (struct rwa_texture *)&logical_b);
+  [w release]; [rot release]; [plain release];
+}
 int main(void) { @autoreleasepool {
   store_contract();
+  shader_copy_contract();
   for (int resolve=0; resolve<2; resolve++) for (int rotate=0; rotate<2; rotate++)
     for (int accept=0; accept<2; accept++) for (int alias=0; alias<2; alias++)
       for (int absent=0; absent<2; absent++) run(resolve, rotate, accept, alias, absent, false);
@@ -206,7 +234,24 @@ pre = r'''
 static bool rw_log_verbose;
 static void rw_print(const char *fmt, ...) { (void)fmt; }
 static bool rw_same_texture(id first, id second) { return first == second; }
-enum { RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
+enum { RW_COPY_TEXTURE, RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
+struct rwa_texture;
+static struct rwa_texture *last_copy_src, *last_copy_dst;
+static bool rw_sync_draws(void) { return false; }
+static int fixture_texture_copy(struct rwa_texture *src, unsigned sl, unsigned ss, const unsigned so[3],
+                                struct rwa_texture *dst, unsigned dl, unsigned ds, const unsigned d0[3],
+                                const unsigned sz[3], char *why, size_t n) {
+  (void)sl; (void)ss; (void)so; (void)dl; (void)ds; (void)d0; (void)sz; (void)why; (void)n;
+  last_copy_src = src; last_copy_dst = dst; return 0;
+}
+static struct {
+  int (*texture_copy_nowait)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+                             struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+                             const unsigned[3], char *, size_t);
+  int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+                      struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+                      const unsigned[3], char *, size_t);
+} mesa = { .texture_copy_nowait = fixture_texture_copy, .texture_copy = fixture_texture_copy };
 enum { MTLLoadActionDontCare, MTLLoadActionLoad, MTLLoadActionClear };
 enum { MTLStoreActionDontCare, MTLStoreActionStore };
 enum { MTLTextureType3D = 7 };
@@ -222,7 +267,12 @@ enum { MTLTextureType3D = 7 };
 - (id)parentTexture;
 @end
 static unsigned destroyed;
-@interface AnnibaleMetalTexture : NSObject<MTLTexture> { @public bool rotates, surface; unsigned samples; } @end
+@interface AnnibaleMetalTexture : NSObject<MTLTexture> {
+  @public bool rotates, surface; unsigned samples;
+  struct rwa_texture *_texture, *_rotationStorage;
+}
+- (struct rwa_texture *)mesaTexture;
+@end
 @implementation AnnibaleMetalTexture
 - (NSUInteger)width { return 80; }
 - (NSUInteger)pixelFormat { return 80; }
@@ -234,12 +284,13 @@ static unsigned destroyed;
   (void)format; (void)type; (void)levels; (void)slices; return nil;
 }
 - (id)parentTexture { return nil; }
-- (void *)annibaleRotationStorage { return rotates ? self : NULL; }
+- (struct rwa_texture *)mesaTexture { return _texture; }
+- (void *)annibaleRotationStorage { return rotates ? (void *)self : (void *)_rotationStorage; }
 - (void)dealloc { destroyed++; [super dealloc]; }
 @end
 static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture *)texture)->surface; }
 @interface AnnibaleMetalWork : NSObject { @public
-  unsigned copyKind, textureCount, copyLevels[2], copySlices[2], copySize[3];
+  unsigned copyKind, textureCount, copyLevels[2], copySlices[2], copyOrigins[2][3], copySize[3];
   id textures[2], color[8], resolve[8], depth, stencil, depthStencilState;
   unsigned colorCount, discards; float clearColor[8][4], clearDepth;
   unsigned clearStencil; BOOL clears, clearsDepth, clearsStencil;
@@ -466,7 +517,10 @@ def extract(path, marker):
 
 with tempfile.TemporaryDirectory() as d:
     c = Path(d) / 'test.m'
-    c.write_text(pre + blit + '\n' + spi_helper + '\n@implementation Enc\n' + rot + imported +
+    c.write_text(pre + '\n@interface AnnibaleMetalTexture (ShaderTex)\n- (struct rwa_texture *)mesaShaderTexture;\n@end\n@implementation AnnibaleMetalTexture (ShaderTex)\n' + shader_tex + '@end\n' +
+                 'static int fixture_copy_texture(AnnibaleMetalWork *work, char *why, size_t why_size) {\n' +
+                 copy_tex_branch + '\treturn -1;\n}\n' +
+                 blit + '\n' + spi_helper + '\n@implementation Enc\n' + rot + imported +
                  clear + end + spi_methods + '\n' + droppable + store_actions + '\n@end\n' + main)
     exe = c.with_suffix('')
     subprocess.run(['clang', '-fno-objc-arc', '-fsanitize=address,undefined', '-framework', 'Foundation', str(c), '-o', str(exe)], check=True)

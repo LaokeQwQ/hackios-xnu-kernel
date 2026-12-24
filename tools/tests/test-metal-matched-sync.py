@@ -112,6 +112,7 @@ static struct {
 - (struct rwa_render *)render;
 - (struct rwa_compute *)compute;
 - (struct rwa_texture *)mesaTexture;
+- (struct rwa_texture *)mesaShaderTexture;
 - (struct rwa_buffer *)mesaBuffer;
 - (struct rwa_sampler *)mesaSampler;
 @end
@@ -119,6 +120,7 @@ static struct {
 - (struct rwa_render *)render { return (void *)self; }
 - (struct rwa_compute *)compute { return (void *)self; }
 - (struct rwa_texture *)mesaTexture { return (void *)self; }
+- (struct rwa_texture *)mesaShaderTexture { return (void *)self; }
 - (struct rwa_buffer *)mesaBuffer { return (void *)self; }
 - (struct rwa_sampler *)mesaSampler { return (void *)self; }
 - (NSUInteger)width { return 194; }

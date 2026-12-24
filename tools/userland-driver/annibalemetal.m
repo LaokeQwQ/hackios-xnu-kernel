@@ -1102,6 +1102,7 @@ struct rw_g32_vattr_meta;
 	iosurface:(CFTypeRef)surface plane:(NSUInteger)plane;
 - (void)annibaleApplyDescriptorSwizzle:(id)descriptor;
 @property (readonly) struct rwa_texture *mesaTexture;
+@property (readonly) struct rwa_texture *mesaShaderTexture;
 @property (readonly) struct rwa_texture *annibaleRotationStorage;
 - (void)annibaleSetRotationStorage:(struct rwa_texture *)storage;
 /* The buffer a texture made by -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]
