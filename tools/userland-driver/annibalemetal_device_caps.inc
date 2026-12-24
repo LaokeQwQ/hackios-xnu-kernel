@@ -647,10 +647,11 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	/* 16 MiB covers what the window server composites: a full-screen BGRA image is 11 MB, about a
-	 * millisecond to copy when the kernel does not take the pages. The first limit, 64 KiB, left
-	 * backboardd's 114688-byte buffer over a 640x155 image undrawn (lock3cpu4, 2026-10-30). */
-	enum { NOCOPY_LIMIT = 16 << 20 };
+	/* 1440-wide BGRA video can occupy more than 16 MiB before import.
+	 * The 3170- and 3122-row frames are 0x116c000 and 0x1128000 after
+	 * 16 KiB page rounding. Allow up to 18 MiB, including a 3200-row
+	 * surface, without opening the copy fallback to arbitrary GPU sizes. */
+	enum { NOCOPY_LIMIT = 18u << 20 };
 
 	(void)options;
 	if (bytes == NULL || length == 0 || length > NOCOPY_LIMIT) {
