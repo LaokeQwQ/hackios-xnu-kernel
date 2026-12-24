@@ -387,7 +387,10 @@ rw_work_time(int kind, uint64_t began)
 		"ones (committed 3, scheduled 4, completed 6)\n",
 		(unsigned)RW_CB_COMMITTED, (unsigned)RW_CB_SCHEDULED,
 		(unsigned)RW_CB_COMPLETED, (unsigned)RW_CB_ERROR);
-	__atomic_store_n(&_status, RW_CB_ENQUEUED, __ATOMIC_RELEASE);   /* nothing is pending yet */
+	/* Metal command buffers start in MTLCommandBufferStatusNotEnqueued (0) until
+	 * -enqueue or -commit is called; clients such as Skia/Skiko check status == 0
+	 * before creating a blit encoder on an uncommitted command buffer. */
+	__atomic_store_n(&_status, RW_CB_NOT_ENQUEUED, __ATOMIC_RELEASE);
 	_owesSlot = YES;
 	[queue annibaleTookSlot];
 	return self;
@@ -503,7 +506,13 @@ rw_work_time(int kind, uint64_t began)
 	[_work addObject:work];
 }
 
-- (void)enqueue { }
+- (void)enqueue
+{
+	NSUInteger expected = RW_CB_NOT_ENQUEUED;
+
+	__atomic_compare_exchange_n(&_status, &expected, RW_CB_ENQUEUED, false,
+				    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
 
 /* One Mesa context serves every command buffer of the process, and it is not thread safe. Each of
  * the four backboardd crashes on 2026-10-30 (SIGSEGV in fd6_vsc_update_sizes and nearby fd6 code)
@@ -858,7 +867,9 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 {
 	rw_print("command buffer failed: %s\n", reason);
 	[_error release];
-	_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:4
+	/* MTLCommandBufferErrorInternal (1). Code 4 is MTLCommandBufferErrorAccessRevoked,
+	 * which causes AppleMetalGLRenderer to call abort() on the first failed flush. */
+	_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:1
 				  userInfo:@{ NSLocalizedDescriptionKey:
 					      [NSString stringWithUTF8String:reason] }] retain];
 	_failed = YES;
