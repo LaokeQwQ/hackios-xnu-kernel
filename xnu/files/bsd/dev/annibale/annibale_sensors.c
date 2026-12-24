@@ -31,6 +31,7 @@
 
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -43,6 +44,7 @@
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rpmh.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_sensors.h>
 
 extern int annibale_spu_set_virtual_id(uint64_t value);
@@ -157,11 +159,22 @@ static struct annibale_sensors_state sensor_state = {
 	.poll_count = 0,
 };
 
+static uint32_t sensor_reports;         /* for ANNIBALE_SENSORS_WAIT: samples of all sensors so far, under sensors_lck */
+
+static void
+sensor_reported_locked(void)
+{
+	sensor_reports++;
+	thread_wakeup((event_t)&sensor_reports);
+}
+
 /* Call under sensors_lck after a producer supplies a sample for the named channels. */
 static void
 record_environment_locked(unsigned channels, bool from_ssc)
 {
 	uint64_t now = mach_absolute_time();
+
+	sensor_reported_locked();
 	if (channels & ENV_ALS) {
 		als_received_at = now;
 		front_raw_channels = channels & (ENV_CLEAR | ENV_IR);
@@ -401,6 +414,7 @@ poll_hardware_sensors(void)
 		sensor_state.back_als_lux = (back_raw * 678) / 1000;
 		back_als_raw = back_raw;
 		back_received_at = mach_absolute_time();
+		sensor_reported_locked();
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_BACK_OK;
 		lck_mtx_unlock(&sensors_lck);
 	}
@@ -762,6 +776,21 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 	case ANNIBALE_SENSORS_SET_SPU_ID:
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return annibale_spu_set_virtual_id(*(const uint64_t *)data);
+	case ANNIBALE_SENSORS_WAIT: {
+		wait_result_t woken = THREAD_AWAKENED;
+
+		lck_mtx_lock(&sensors_lck);
+		while (sensor_reports == *(uint32_t *)data && woken == THREAD_AWAKENED) {
+			woken = lck_mtx_sleep(&sensors_lck, LCK_SLEEP_DEFAULT, (event_t)&sensor_reports, THREAD_ABORTSAFE);
+		}
+		*(uint32_t *)data = sensor_reports;
+		lck_mtx_unlock(&sensors_lck);
+		return woken == THREAD_AWAKENED ? 0 : EINTR;
+	}
+	case ANNIBALE_SENSORS_PROX_MODE:
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		os_atomic_store(&ssc_unwanted, *(const uint32_t *)data == 0 ? 1u << SSC_PROX : 0u, relaxed);
+		return 0;
 	case ANNIBALE_SENSORS_SPU_EVENT: {
 		const struct annibale_spu_event *event = (const struct annibale_spu_event *)data;
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
@@ -858,7 +887,7 @@ sensors_thread(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		sensors_ssc_tick();
 		poll_hardware_sensors();
-		delay_for_interval(250, NSEC_PER_MSEC);
+		annibale_rest(250, 1000);
 	}
 }
 
@@ -918,6 +947,7 @@ annibale_sensors_init(void)
 	    sensor_state.sample.als_lux, sensor_state.sample.prox_near);
 
 	if (kernel_thread_start(sensors_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "sensors");
 		thread_deallocate(thread);
 	}
 }

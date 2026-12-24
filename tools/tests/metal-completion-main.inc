@@ -88,10 +88,10 @@ static void asynchronous(BOOL fails, BOOL timeout, BOOL legacy) {
     require(wait_count(&wait_entries, 1), "completion waits on submitted work");
     require(phase(buffer) < RW_CB_PHASE_FINISHED, "pending GPU work has no completion");
     NSError *original = [[buffer error] retain];
-    if (fails) require([original code] == 4, "encoding error recorded before completion");
+    if (fails) require([original code] == 1, "encoding error recorded before completion");
     resolve_fence(1, !timeout); drain(buffer);
     require([buffer status] == (fails || timeout ? RW_CB_ERROR : RW_CB_COMPLETED), "real GPU outcome sets command status");
-    if (fails) require([buffer error] == original && [[buffer error] code] == 4, "original error survives fence timeout");
+    if (fails) require([buffer error] == original && [[buffer error] code] == 1, "original error survives fence timeout");
     if (timeout && !fails) require([[buffer error] code] == 3, "GPU timeout supplies an error");
     require(callback_count == 1 && scheduled_count == 1, "each initial handler delivered once");
     require(queue->returned == 1, "queue slot returned exactly once");
@@ -183,6 +183,23 @@ static void phase_reads(void) {
     for (unsigned i = 0; i < 4; i++) pthread_join(readers[i], NULL);
     [buffer release]; pending_release();
 }
+static void enqueue_status(void) {
+    AnnibaleMetalCommandBuffer *buffer = make_buffer(NO);
+    require([buffer status] == RW_CB_NOT_ENQUEUED, "new command buffer starts NotEnqueued");
+    [buffer enqueue];
+    require([buffer status] == RW_CB_ENQUEUED, "enqueue transitions NotEnqueued to Enqueued");
+    [buffer enqueue];
+    require([buffer status] == RW_CB_ENQUEUED, "repeated enqueue stays Enqueued");
+    commit_thread = pthread_self(); [buffer commit];
+    require(wait_count(&wait_entries, 1), "enqueued command buffer still submits");
+    [buffer enqueue];
+    require([buffer status] >= RW_CB_COMMITTED, "enqueue after commit does not regress status");
+    resolve_fence(1, YES); [buffer waitUntilCompleted];
+    require([buffer status] == RW_CB_COMPLETED, "enqueued command buffer completes");
+    [buffer enqueue];
+    require([buffer status] == RW_CB_COMPLETED, "enqueue after completion does not regress status");
+    [buffer release]; pending_release();
+}
 int main(int argc, char **argv) { @autoreleasepool {
     require(argc == 2, "one bounded scenario per process");
     owner = [AnnibaleMetalDevice new]; queue = [[AnnibaleMetalCommandQueue alloc] initWithDevice:owner];
@@ -204,6 +221,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else if (!strcmp(argv[1], "resources")) resources();
     else if (!strcmp(argv[1], "rotation-failure")) rotation_failure();
     else if (!strcmp(argv[1], "phase")) phase_reads();
+    else if (!strcmp(argv[1], "enqueue-status")) enqueue_status();
     else require(NO, "known scenario");
     dispatch_sync(queue->handlerQueue, ^{});
     require(wait_count(&cb_destroyed, queue->took), "every completion item and callback releases command ownership");

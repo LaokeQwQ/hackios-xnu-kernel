@@ -26,6 +26,18 @@ extern bool             psci_smp_others_stopped(void);
 extern void             psci_smp_stop_here(void);
 extern void             psci_smp_cpu_idle(void);
 extern int              psci_smp_report(char *buf, size_t size);
+/* How far an idle processor goes: it waits, it sleeps on its own, with its cluster, with all of them. */
+enum { PSCI_DEPTH_WFI, PSCI_DEPTH_CORE, PSCI_DEPTH_CLUSTER, PSCI_DEPTH_SYSTEM };
+extern int              psci_smp_idle_depth(void);
+extern int              psci_smp_set_idle(int depth);
+/*
+ * Both on a processor with its interrupts off that must not wait for a lock: MAY is asked by the last one to sleep
+ * whether the chip may too (without it, no); if it answered yes, WOKEN is called by the first one to come back.
+ * With a no, SOON says that nothing will announce the change of mind, which is a matter of milliseconds.
+ */
+extern void             psci_smp_let_system_sleep(bool (*may)(bool *soon), void (*woken)(void));
+/* The interrupts that ended it, each with its count; 0: none any more. */
+extern size_t           psci_smp_wakers(char *text, size_t size);
 
 /* osfmk/arm64/gic_v3_irq.c */
 #define GIC_SIGNAL_KINDS        13      /* SIGP bits 0..11, then the signals with none (SIGPnop) */

@@ -227,6 +227,16 @@ hc_list_is_uefis(void)
 	       (hc_rd(HC_UTRLRSR) & 1) != 0);
 }
 
+/* The same between two looks at a running kernel. It stops the controller's clocks while its own list is in, and no
+ * register may be read then: the shared page says whose list it is. */
+static int
+hc_is_uefis_while_running(void)
+{
+	flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+	    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
+	return !block_shared.kernel_native.list_in && hc_list_is_uefis();
+}
+
 static void
 hc_print_state(const char *when)
 {
@@ -796,7 +806,10 @@ held_irq_mask(void)
 }
 /* LC-IRQ-END */
 
-static int usb_recently_active(void);
+static int usb_active_within(uint64_t milliseconds);
+static int core_sleep_between_rounds(const struct kernel_live *live, uint64_t started, int arrived);
+static void core_sleep_run_over(void);
+static void usb_rest_run_over(void);
 
 static void
 lc_watch_wfe_idle(void)
@@ -851,7 +864,7 @@ lc_watch_round(const struct kernel_live *live, uint64_t slide, uint64_t started,
 		*last_pet = READ_SYSREG(CNTVCT_EL0);
 	}
 	/* Qualcomm's UEFI charger stack owns the PMIC/GLINK side; keep XNU's cache live. */
-	if (charger_enabled && seconds_since(*last_battery) >= 5 && hc_list_is_uefis()) {
+	if (charger_enabled && seconds_since(*last_battery) >= 5 && hc_is_uefis_while_running()) {
 		/* (not while the kernel's own transfer list is in: Qualcomm's DXEs are not to touch the storage) */
 		charger_poll();
 		*last_battery = READ_SYSREG(CNTVCT_EL0);
@@ -860,7 +873,7 @@ lc_watch_round(const struct kernel_live *live, uint64_t slide, uint64_t started,
 		block_poll();
 	}
 	usb_poll_command();
-	if (block_enabled && hc_list_is_uefis()) {
+	if (block_enabled && hc_is_uefis_while_running()) {
 		/*
 		 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 		 * request waited 60-75 us on average before this core noticed it, more than a
@@ -871,10 +884,10 @@ lc_watch_round(const struct kernel_live *live, uint64_t slide, uint64_t started,
 			for (volatile int i = 0; i < 300; i++) {
 			}
 		}
-	} else if (usb_recently_active()) {
+	} else if (usb_active_within(100)) {
 		for (volatile int i = 0; i < 2000; i++) {
 		}
-	} else {
+	} else if (!core_sleep_between_rounds(live, started, *arrived)) {
 		lc_watch_wfe_idle();
 	}
 	return 0;
@@ -993,6 +1006,8 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		}
 		ui_watch_kernel_boot(live, slide);
 	}
+	core_sleep_run_over();
+	usb_rest_run_over();
 	if (evnten_on) {
 		__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (saved_cntkctl));
 	}

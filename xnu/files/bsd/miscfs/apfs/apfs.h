@@ -246,6 +246,7 @@ struct apfs_link {
 #define APFS_MP(mp)       ((struct apfs_mount *)vfs_fsprivate(mp))
 const struct apfs_synth *apfs_synth_find(struct apfs_mount *am, uint64_t parent,
     const char *name, size_t len);      /* with am_lock held */
+uint64_t apfs_dir_nchildren(struct apfs_mount *am, const struct apfs_node *an);
 
 #define APFS_VP(vp)       ((struct apfs_node *)vnode_fsnode(vp))
 #define APFS_VP_MOUNT(vp) (APFS_VP(vp)->an_mount)

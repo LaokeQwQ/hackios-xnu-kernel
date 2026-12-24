@@ -128,3 +128,77 @@ annibale_thread_dump(task_t task, int pid, uint64_t exec_base, const char *exec_
 
 	annibale_tl("tl: td pid %d printed %u\n", pid, printed);
 }
+
+/* The backtrace of the task's first thread only, the one that runs an application's main run loop. */
+void
+annibale_thread_dump_main(task_t task, int pid)
+{
+	thread_t thread;
+	vm_map_t map;
+
+	task_lock(task);
+	thread = queue_empty(&task->threads) ? THREAD_NULL : (thread_t)queue_first(&task->threads);
+	if (thread == THREAD_NULL || thread->machine.upcb == NULL) {
+		task_unlock(task);
+		return;
+	}
+	annibale_tl("tl: td %d slide %#x\n", pid, task->task_shared_region_slide);
+	annibale_tl("tl: td %d tid %llu state %d pc %#llx\n", pid, (unsigned long long)thread_tid(thread),
+	    thread->state, (unsigned long long)get_saved_state_pc(thread->machine.upcb));
+	thread_reference(thread);
+	map = task->map;
+	vm_map_reference(map);
+	task_unlock(task);
+	annibale_td_backtrace(pid, map, thread);
+	thread_deallocate(thread);
+	vm_map_deallocate(map);
+}
+
+/*
+ * Which threads keep the processors awake: for kern.annibale.thread_wakes. Calls back for every thread with the
+ * times it was switched to and the time it ran, so that the difference of two rounds names them. The list's lock is held.
+ */
+typedef void (*annibale_thread_count_fn)(void *context, uint64_t tid, int pid, uint32_t switches, uint64_t ran,
+    const char *name);
+extern void bsd_getthreadname(struct uthread *uth, char *buffer);
+void annibale_thread_counts(annibale_thread_count_fn each, void *context);
+
+void
+annibale_thread_counts(annibale_thread_count_fn each, void *context)
+{
+	thread_t thread;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&threads, thread, thread_t, threads) {
+		char name[MAXTHREADNAMESIZE] = "";
+
+		if (get_bsdthread_info(thread) != NULL) {
+			bsd_getthreadname(get_bsdthread_info(thread), name);
+		}
+		each(context, thread_tid(thread), task_pid(get_threadtask(thread)), thread->c_switch,
+		    recount_thread_time_mach(thread), name);
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+}
+
+/* For kern.annibale.task_io: what each task has read from and written to storage since its start. */
+typedef void (*annibale_task_io_fn)(void *context, int pid, uint64_t read_bytes, uint64_t reads, uint64_t write_bytes,
+    uint64_t writes);
+void annibale_task_io(annibale_task_io_fn each, void *context);
+
+void
+annibale_task_io(annibale_task_io_fn each, void *context)
+{
+	task_t task;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, task, task_t, tasks) {
+		io_stat_info_t io = task->task_io_stats;
+
+		if (io != NULL) {
+			each(context, task_pid(task), io->disk_reads.size, io->disk_reads.count,
+			    io->total_io.size - io->disk_reads.size, io->total_io.count - io->disk_reads.count);
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+}

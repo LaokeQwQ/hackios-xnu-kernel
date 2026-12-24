@@ -36,7 +36,9 @@ typedef struct ring *kern_channel_ring_t;
 typedef struct slot *kern_channel_slot_t;
 typedef struct packet *kern_buflet_t, *kern_packet_t, *kern_pbufpool_t;
 static struct channel a, b;
-static bool bt_serving = true, bt_discard_partial;
+static bool bt_serving = true;
+#define PZERO 0
+static uint64_t bt_stat_tx_bad_packets, bt_stat_rx_attach_fail;
 #define BT_RING (128u << 10)
 enum { BAUD_IDLE, BAUD_WAITING, BAUD_LATE };
 static int bt_baud_owner;
@@ -55,6 +57,7 @@ static void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out
     *out = tick + (uint64_t)n * scale;
 }
 static void replace(void);
+static void begin_close(void);
 
 /* The gate controls the test, not the driver. msleep uses a different wait
  * queue and atomically drops the simulated driver mutex, just as on XNU. */
@@ -127,7 +130,7 @@ static kern_channel_slot_t kern_channel_get_next_slot(kern_channel_ring_t r,
         return r->advanced < 2 ? &r->slots[r->advanced] : NULL;
     if (!s) return &r->slots[0];
     if (s == &r->slots[1]) return NULL;
-    if (switch_tx && r == &a.tx) replace();
+    if (switch_tx && r == &a.tx) begin_close();
     return &r->slots[1];
 }
 static kern_packet_t kern_channel_slot_get_packet(kern_channel_ring_t r, kern_channel_slot_t s)
@@ -141,6 +144,8 @@ static kern_buflet_t kern_packet_get_next_buflet(kern_packet_t p, kern_buflet_t 
     return p;
 }
 static uint8_t *kern_buflet_get_data_address(kern_buflet_t p) { return p->bytes; }
+static unsigned kern_packet_get_data_length(kern_packet_t p) { return p->length; }
+static unsigned kern_buflet_get_data_limit(kern_buflet_t p) { return sizeof(p->bytes); }
 static unsigned kern_buflet_get_data_length(kern_buflet_t p) { return p->length; }
 static unsigned kern_buflet_get_data_offset(kern_buflet_t p) { return p->offset; }
 static int kern_buflet_set_data_offset(kern_buflet_t p, unsigned n) { p->offset = n; return 0; }
@@ -152,7 +157,7 @@ static int kern_pbufpool_alloc_nosleep(kern_pbufpool_t pool, unsigned n, kern_pa
     assert(!locked && n == 1);
     ++allocations;
     *p = pool;
-    if (switch_rx && pool == &a.pool && bt_ring_out == 1024) replace();
+    if (switch_rx && pool == &a.pool && bt_ring_out == 1024) begin_close();
     return 0;
 }
 static void kern_pbufpool_free(kern_pbufpool_t pool, kern_packet_t p)
@@ -182,6 +187,11 @@ static int bt_ios_put(const uint8_t *p, uint32_t n)
     if (sends == 1 && pause_tx) pause_callback();
     return fail_tx ? EIO : 0;
 }
+static void bt_pump_signal(void) { assert(!locked); }
+static void bt_ring_drop_session_locked(void) {
+    assert(locked);
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+}
 static uint32_t bt_ring_peek(uint8_t *p, uint32_t n)
 {
     assert(locked);
@@ -199,8 +209,19 @@ static void prepare(kern_channel_t ch)
     assert(!btsk_ring_init(NULL, NULL, ch, &ch->tx, true, &ctx));
     assert(!btsk_ring_init(NULL, NULL, ch, &ch->rx, false, &ctx));
 }
+/* Simulate pre_disconnect closing admission between two sync slots. The
+ * callback owns a reference; final teardown waits until it has returned. */
+static void begin_close(void)
+{
+    lck_mtx_lock(bt_ring_lock);
+    assert(btsk_active_ch == &a && btsk_busy && !btsk_closing);
+    btsk_closing = true;
+    btsk_up = 0;
+    lck_mtx_unlock(bt_ring_lock);
+}
 static void replace(void)
 {
+    prepare(&b);
     assert(!locked && !btsk_connected(NULL, NULL, &b));
     lck_mtx_lock(bt_ring_lock);
     bt_ring_in = bt_ring_staged = 10;
@@ -225,7 +246,7 @@ static void *issue(void *arg)
 static void *handoff(void *arg)
 {
     assert(!arg);
-    if (pause_tx) replace();
+    if (close_active) btsk_disconnected(NULL, NULL, &a);
     else close_old();
     pthread_mutex_lock(&gate);
     done = true;
@@ -240,8 +261,10 @@ static bool in_flight(void)
     pthread_mutex_lock(&gate);
     while (!paused) pthread_cond_wait(&reached, &gate);
     pthread_mutex_unlock(&gate);
-    /* A notify may still be outstanding when B has already taken over. */
-    if (pause_notify && !close_active) replace();
+    /* The live driver serializes sessions. Reject B during A's callback
+     * rather than replacing the channel while the ring is still in use. */
+    void *ctx = NULL;
+    assert(btsk_pre_connect(NULL, NULL, &b, 0, &b, &ctx) == EBUSY);
     assert(!pthread_create(&closer, NULL, handoff, NULL));
     pthread_mutex_lock(&gate);
     while (!waited && !done) pthread_cond_wait(&reached, &gate);
@@ -267,8 +290,13 @@ int main(int argc, char **argv)
     assert(pause_tx || pause_notify || switch_tx || switch_rx || reject_at);
     btsk_bufsz = 2048;
     prepare(&a);
+    bool notify_test = pause_notify;
+    pause_notify = false;
     assert(!btsk_connected(NULL, NULL, &a));
-    prepare(&b);
+    pause_notify = notify_test;
+    void *ctx = NULL;
+    assert(btsk_pre_connect(NULL, NULL, &b, 0, &b, &ctx) == EBUSY);
+    notices = 0;
     for (unsigned i = 0; i != 2; ++i) {
         a.tx.slots[i].pkt.bytes[2] = (uint8_t)(i + 1);
         a.tx.slots[i].pkt.offset = 2;
@@ -282,8 +310,8 @@ int main(int argc, char **argv)
             btsk_kick_tx();
             assert(!btsk_sync_tx(NULL, NULL, &a.tx, 0) && !tx_notices && attempts == 1);
             bt_baud_owner = BAUD_IDLE;
-            replace();
             close_old();
+            replace();
             btsk_kick_tx();
             assert(!tx_notices && btsk_up && btsk_active_ch == &b);
             return 0;
@@ -301,6 +329,10 @@ int main(int argc, char **argv)
             const unsigned delays[] = {20, 40, 80, 160, 160, 160};
             expected = sizeof(delays) / sizeof(delays[0]);
             for (unsigned step = 0; step < expected; ++step) {
+                uint64_t next = 0, sooner = tick + 1;
+                assert(!btsk_tx_due_locked(&next) && next == tick + (uint64_t)delays[step] * NSEC_PER_MSEC);
+                uint64_t prev = sooner;
+                assert(!btsk_tx_due_locked(&sooner) && sooner == prev);
                 tick += (uint64_t)delays[step] * NSEC_PER_MSEC - 1;
                 for (unsigned j = 0; j < 200; ++j) {
                     btsk_kick_tx();
@@ -336,17 +368,20 @@ int main(int argc, char **argv)
         memset(bytes, 0x33, sizeof(bytes));
         assert(!btsk_sync_rx(NULL, NULL, &a.rx, 0));
         assert(frees == 1 && a.rx.advanced == 1 && a.rx.slots[0].pkt.length == 1024);
-        assert(a.rx.slots[0].pkt.bytes[0] == 0x33 && !bt_ring_out);
+        assert(a.rx.slots[0].pkt.bytes[0] == 0x33 && bt_ring_out == 1024);
     }
     if ((pause_tx || switch_tx) && (sends != 1 || a.tx.advanced != 1)) {
         fprintf(stderr, "%s: sent %u slots, advanced %u\n", argv[1], sends, a.tx.advanced);
         return 1;
     }
-    if (close_active) replace();
-    if (!pause_notify) close_old();
+    if (switch_tx || switch_rx) close_old();
+    pause_notify = false;
+    replace();
+    close_old(); /* A stale close must leave B alone. */
     assert(btsk_up && btsk_active_ch == &b);
-    assert(btsk_sync_tx(NULL, NULL, &a.tx, 0) == ENXIO);
-    assert(!btsk_sync_rx(NULL, NULL, &a.rx, 0) && !bt_ring_out);
+    assert(btsk_sync_tx(NULL, NULL, &a.tx, 0) == ENOTCONN);
+    unsigned was = reclaims;
+    assert(btsk_sync_rx(NULL, NULL, &a.rx, 0) == ENOTCONN && !bt_ring_out && reclaims == was);
     unsigned alloc_before = allocations;
     fail_attach = true;
     assert(!btsk_sync_rx(NULL, NULL, &b.rx, 0) && !bt_ring_out && !b.rx.advanced);
@@ -374,14 +409,19 @@ int main(int argc, char **argv)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=DRIVERS / "annibale_bt_ios.c",
-                        help="driver or pre-split copy to test")
+                        help="driver and sibling implementation files to test")
     source = parser.parse_args().source
     ios = source.read_text(encoding="utf-8")
-    if '#include "annibale_bt_skywalk.inc"' in ios:
-        ios = source.with_name("annibale_bt_skywalk.inc").read_text(encoding="utf-8")
+    for header in ("annibale_bt_skywalk.inc", "annibale_bt_skywalk_state.inc"):
+        assert f'#include "{header}"' in ios, header
+    inc = source.with_name("annibale_bt_skywalk_state.inc").read_text(encoding="utf-8")
     state = ios[ios.index("static kern_pbufpool_t btsk_rx_pp;"):ios.index("static uint32_t btsk_said;")]
+    state += source.with_name("annibale_bt_skywalk.inc").read_text(encoding="utf-8")
+    shared = inc[:inc.index("struct bt_termios64")]
+    state += "\n".join(line for line in shared.splitlines() if "btsk_tx_slots" not in line and "bt_spec_requested" not in line)
+    state += "\n" + inc[inc.index("static bool\nbt_sk_enter("):inc.index("static errno_t\nbt_kctl_setopt_impl(")]
     lifecycle = ios[ios.index("static errno_t\nbtsk_pre_connect("):ios.index("static errno_t\nbtsk_slot_init(")]
-    sync = ios[ios.index("static bool\nbtsk_retry_ready("):ios.index("static bool\nbtsk_uuid(")]
+    sync = ios[ios.index("static errno_t\nbtsk_sync_tx("):ios.index("static bool\nbtsk_uuid(")]
     with tempfile.TemporaryDirectory(prefix="bt-skywalk-") as td:
         src = Path(td) / "skywalk.c"
         exe = src.with_suffix(".exe" if os.name == "nt" else "")

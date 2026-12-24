@@ -38,7 +38,7 @@ def main():
     profile = (DRIVER / "annibale_camera_profile.inc").read_text()
     constants = "\n".join(line for line in hardware.splitlines()
                           if line.startswith(("#define GPIO_", "#define FRONT_SENSOR_", "#define WIDE_SENSOR_", "#define GCC_",
-                                              "#define MCLKCC_", "#define GDSC_", "#define CAMCC_TITAN_")))
+                                              "#define MCLKCC_", "#define GDSC_", "#define CAMCC_")))
     fixture = native_test.FIXTURE.read_text()
     for name in ("cam_smmu_configure_bypass", "cam_smmu_route", "cam_smmu_release"):
         fixture = fixture.replace(native_test.function(fixture, name), "")
@@ -54,7 +54,7 @@ def main():
                               'printf("%u native capture/read/close scenarios passed\\n", cases);\n    camera_smmu_cases();')
     read_close = "\n".join([
         native_test.function(profile, "cam_capture_resources_held"), native_test.function(profile, "cam_native_read"),
-        native_test.function(camera, "cam_hardware_power_down"), native_test.function(camera, "annibale_cam_open"),
+        native_test.function(hardware, "cam_clocks_down"), native_test.function(camera, "cam_hardware_power_down"), native_test.function(camera, "annibale_cam_open"),
         native_test.function(camera, "annibale_cam_close"),
     ])
     mutations = {
@@ -100,6 +100,7 @@ def main():
         (directory / "sys").mkdir()
         (directory / "sys/ioccom.h").write_text("#define _IOR(g, n, t) 0\n")
         shutil.copyfile(ROOT / "xnu/files/bsd/sys/annibale_camera.h", directory / "annibale_camera.h")
+        shutil.copyfile(ROOT / "xnu/files/bsd/sys/annibale_rest.h", directory / "sys/annibale_rest.h")
         shutil.copyfile(DRIVER / "annibale_camera_exposure.inc", directory / "annibale_camera_exposure.inc")
         shutil.copyfile(DRIVER / "annibale_camera_pdaf.inc", directory / "annibale_camera_pdaf.inc")
         shutil.copyfile(Path(__file__).with_name("annibale-camera-smmu.fixture.c"), directory / "annibale-camera-smmu.fixture.c")

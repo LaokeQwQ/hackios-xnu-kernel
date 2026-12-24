@@ -150,6 +150,10 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 - (void)annibaleApplyDescriptorSwizzle:(id)descriptor
 {
+	/* A memoryless render target has memory here all the same, for the pass that has to be split and the one
+	 * that is drawn without tiles; its load and store actions, which Metal requires to be DontCare or Clear,
+	 * and DontCare, keep it out of memory otherwise. */
+	_memoryless = descriptor != nil && [(MTLTextureDescriptor *)descriptor storageMode] == MTLStorageModeMemoryless;
 	if (descriptor == nil || ![descriptor respondsToSelector:@selector(swizzle)])
 		return;
 	MTLTextureSwizzleChannels sw = [(MTLTextureDescriptor *)descriptor swizzle];
@@ -205,6 +209,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
  * storage mode this reports and the calls that work on it say the same thing. */
 - (NSUInteger)storageMode
 {
+	if (_memoryless) return MTLStorageModeMemoryless;
 	return _shape.sample_count > 1 ? 2 : 0;   /* MTLStorageModePrivate : Shared */
 }
 - (NSUInteger)cpuCacheMode         { return 1; }
@@ -770,18 +775,19 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 }
 
 /*
- * The row and base alignment CoreAnimation gives the images it shares with the window server.
- * QuartzCore starts from 32 bytes (CADeviceInfo init_alignment), raises it to this answer when its
- * Metal renderer starts, and hands the raised value to every process that connects afterwards
- * (CARenderServerGetNeededAlignment). _MTLDevice answers 4 for this device's feature profile, so
- * rows stayed at 32 bytes: SpringBoard's 50x83 BGRA images came as 224 bytes a row, which the
- * A830 cannot sample in place, and rw_surface_through_copy copied them before every submission.
- * A process that connected before the renderer started keeps the old value; those surfaces still
- * go through the copy.
+ * The row alignment CoreAnimation expects of a read-only IOSurface texture. Answering 64 here
+ * made CADisplayLink/backboardd reject every surface whose rows are only 16- or 32-byte aligned
+ * before -newTextureWithDescriptor:iosurface:plane: is called, so rw_surface_through_copy could
+ * not step in: the *#06# IMEI page's 308x70 barcode IOSurface has 1248 bytes a row (39*32) and
+ * was logged as "doesn't have the proper data alignment! Expected 64 ..." and dropped. NX789J's
+ * AdrenoMetal frontend answers 16 for the same reason (its SF Symbols had 160/288-byte rows),
+ * and its runtime still samples unaligned pitches through a copy. Do the same: 16 lets any
+ * IOSurface the driver can describe reach the copy path, which is what the A830's 64-byte
+ * linear pitch needs.
  */
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
 {
-	return MAX([super iosurfaceReadOnlyTextureAlignmentBytes], 64);
+	return MAX([super iosurfaceReadOnlyTextureAlignmentBytes], 16);
 }
 
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes

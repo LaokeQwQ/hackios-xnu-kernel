@@ -617,6 +617,7 @@ static void keep_evict_bounded() {
     assert(c.keep(big, 0x90000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
     assert(garbage.memory_count == 8 && releases_in_lock == 0);
     gpuGarbageFlush(&garbage);
+    c.clientClose(); c.free();
     /* Fill pool with many tiny entries plus large entries so > GPU_KEEP_EVICT_MAX evictions would be required. */
     reset(); c = client(); gGPUKeep = 1;
     for (unsigned i = 0; i < 200; ++i) {

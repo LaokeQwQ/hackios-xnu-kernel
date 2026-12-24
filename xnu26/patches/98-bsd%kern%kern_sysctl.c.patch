@@ -1,19 +1,69 @@
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 94a949b572cc..040ce150a4c6 100644
+index 94a949b..a95500d 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2357,12 +2357,9 @@ STATIC int
+@@ -2353,16 +2353,39 @@ SYSCTL_STRING(_kern, OID_AUTO, macosversion,
+     &macosversion[0], MACOS_VERS_LEN, "The currently running macOS build version");
+ #endif
+ 
++SYSCTL_DECL(_kern_annibale);
++
++static size_t
++sysctl_bootargs_legacy_len(const char *args)
++{
++	size_t len = strlen(args);
++
++	if (len < BOOT_LINE_LENGTH) {
++		return len;
++	}
++	len = BOOT_LINE_LENGTH - 1;
++	if (args[len] != '\0' && args[len] != ' ' && args[len] != '\t') {
++		while (len > 0 && args[len - 1] != ' ' && args[len - 1] != '\t') {
++			len--;
++		}
++	}
++	while (len > 0 && (args[len - 1] == ' ' || args[len - 1] == '\t')) {
++		len--;
++	}
++	return len;
++}
++
+ STATIC int
  sysctl_sysctl_bootargs
  (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
 -	int error;
--	char buf[BOOT_LINE_LENGTH];
 +	const char *args = PE_boot_args();
-
+ 	char buf[BOOT_LINE_LENGTH];
++	size_t len = sysctl_bootargs_legacy_len(args);
+ 
 -	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
 -	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
 -	return error;
-+	return SYSCTL_OUT(req, args, strlen(args) + 1);
++	memcpy(buf, args, len);
++	buf[len] = '\0';
++	return sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
  }
-
+ 
  SYSCTL_PROC(_kern, OID_AUTO, bootargs,
+@@ -2370,6 +2393,20 @@ SYSCTL_PROC(_kern, OID_AUTO, bootargs,
+     NULL, 0,
+     sysctl_sysctl_bootargs, "A", "bootargs");
+ 
++STATIC int
++sysctl_annibale_bootargs
++(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	const char *args = PE_boot_args();
++
++	return SYSCTL_OUT(req, args, strlen(args) + 1);
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, bootargs,
++    CTLFLAG_LOCKED | CTLFLAG_RD | CTLFLAG_KERN | CTLTYPE_STRING,
++    NULL, 0,
++    sysctl_annibale_bootargs, "A", "full boot command line");
++
+ STATIC int
+ sysctl_kernelcacheuuid(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {

@@ -13,7 +13,19 @@
 
 #ifndef FB_DPU_SCALE_HOST_TEST
 static TUNABLE(uint32_t, gDpuScale, "fb_dpu_scale", 0);
+/*
+ * Boot-arg fb_direct (MiniFramebufferDirect.inc) scans a surface out where it lies. It needs exactly
+ * the scaled pipe configuration below, and the splash slots to fall back into for the frames the
+ * hardware cannot take, so it turns this on with it.
+ */
+static TUNABLE(uint32_t, gFbDirect, "fb_direct", 1);
 #endif
+
+static inline bool
+dpu_scale_enabled(void)
+{
+	return gDpuScale != 0 || gFbDirect != 0;
+}
 
 #define FLIP_SSPP_SRC_UNPACK_PATTERN    0x034u
 #define FLIP_SSPP_SW_PIX_EXT_C0_LR      0x100u
@@ -235,7 +247,7 @@ dpu_scale_init(void)
 	dpuScale.capable = false;
 	dpuScale.active = false;
 	dpuScale.frames = 0;
-	if (gDpuScale == 0 || flip.pipes != 0x3u || flip.offset[0] != 0 || flip.offset[1] != 0) {
+	if (!dpu_scale_enabled() || flip.pipes != 0x3u || flip.offset[0] != 0 || flip.offset[1] != 0) {
 		return;
 	}
 	dpu_pipe_save(0, &dpuScale.boot[0]);
@@ -263,7 +275,7 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 {
 	struct dpu_scale_plan_t plan;
 
-	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable) {
+	if (!dpu_scale_enabled() || !flip.ready || !dpuScale.capable) {
 		return false;
 	}
 	if ((uint64_t) src_h * (uint64_t) stride > (uint64_t) flip.slot_bytes) {
@@ -361,7 +373,7 @@ flip_dpu_scale_prepare(uint8_t * dst_buf, const uint8_t * pixels, uint32_t surf_
     int32_t px0, int32_t py0, int32_t px1, int32_t py1, uint32_t panel_w, uint32_t panel_h,
     uint32_t * copy_stride_out, bool * whole_surf_out)
 {
-	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable || dst_buf == NULL || pixels == NULL) {
+	if (!dpu_scale_enabled() || !flip.ready || !dpuScale.capable || dst_buf == NULL || pixels == NULL) {
 		return false;
 	}
 	if (px0 != 0 || py0 != 0 || px1 != (int32_t) panel_w || py1 != (int32_t) panel_h) {

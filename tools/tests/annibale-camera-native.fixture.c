@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include "annibale_camera.h"
+#include <sys/annibale_rest.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define NSEC_PER_USEC 1000u
@@ -82,8 +83,33 @@ static uint32_t cam_native_exp_writes, cam_native_focus_steps, cam_native_applie
 static bool cam_capture_resources_held(void);
 static void fake_dma(void);
 
+/* The clock controllers (GCC, MCLKCC, CAMCC): what was set, and the writes in order. Unset registers read 0. */
+struct power_reg { vm_offset_t base; uint32_t offset, value; };
+static struct power_reg power_regs[64], power_log[64];
+static unsigned power_reg_count, power_log_count, delays;
+static bool stuck_domain;
+
+static struct power_reg *power_reg(vm_offset_t base, uint32_t offset)
+{
+    for (unsigned i = 0; i < power_reg_count; i++)
+        if (power_regs[i].base == base && power_regs[i].offset == offset) return &power_regs[i];
+    CHECK(power_reg_count < 64);
+    power_regs[power_reg_count] = (struct power_reg){base, offset, 0};
+    return &power_regs[power_reg_count++];
+}
+
+static void power_write(vm_offset_t base, uint32_t offset, uint32_t value)
+{
+    CHECK(power_log_count < 64);
+    power_log[power_log_count++] = (struct power_reg){base, offset, value};
+    if (base == camcc_base && offset == CAMCC_TITAN_TOP_GDSC && (value & GDSC_SW_COLLAPSE) != 0 && !stuck_domain)
+        value &= ~GDSC_PWR_ON;
+    power_reg(base, offset)->value = value;
+}
+
 static uint32_t reg_rd(vm_offset_t base, uint32_t offset)
 {
+    if (base >= 2 && base <= 4) return power_reg(base, offset)->value;
     if (base != csid_lite_base) return 0;
     CHECK(offset < sizeof(regs));
     if (offset == 0x08c && cam_sensor_streaming && regs[0x1700 / 4] == 1 && taken &&
@@ -96,6 +122,7 @@ static uint32_t reg_rd(vm_offset_t base, uint32_t offset)
 
 static void reg_wr(vm_offset_t base, uint32_t offset, uint32_t value)
 {
+    if (base >= 2 && base <= 4) power_write(base, offset, value);
     if (base != csid_lite_base) { shared_power_writes++; return; }
     CHECK(offset < sizeof(regs));
     if (offset == 0x084) { top_clear = value; return; }
@@ -163,7 +190,7 @@ static void reg_wr(vm_offset_t base, uint32_t offset, uint32_t value)
 }
 
 static void csid_wr(uint32_t offset, uint32_t value) { reg_wr(csid_lite_base, offset, value); }
-static void delay_for_interval(uint32_t n __unused, uint32_t unit __unused) { }
+static void delay_for_interval(uint32_t n __unused, uint32_t unit __unused) { delays++; }
 static uint64_t mach_absolute_time(void) { return 1000u + completed_frames; }
 static uint64_t kvtophys(vm_offset_t va)
 {
@@ -304,6 +331,13 @@ static void csid_lite_hardware_stop(void) { power_stops++; }
 static void tlmm_set_out(uint32_t pin __unused, bool high __unused) { gpio_writes++; }
 static void cam_vote_rpmh_supplies(bool enable) { CHECK(!enable); power_stops++; }
 static bool cam_hardware_power_up(void) { return power_up_ok; }
+static unsigned busy_releases;
+/* A power down lets the chip sleep again, once, after the pipeline stopped and its votes are gone. */
+void annibale_busy(enum annibale_busy who, bool busy)
+{
+    CHECK(who == ANNIBALE_BUSY_CAMERA && !busy);
+    CHECK(power_stops == 2u * ++busy_releases);
+}
 
 #include "annibale_camera_exposure.inc"
 #include "camera-production-slots.inc"
@@ -385,9 +419,11 @@ static void reset_fixture(void)
     clocks_owned = phy_owned = smmu_owned = delivered = vblank_eof_seen = false;
     address_writes = resets = cache_flushes = completed_frames = vblank_polls = 0;
     clock_starts = clock_stops = phy_starts = phy_stops = 0;
-    route_stops = smmu_restores = region_frees = profile_frees = power_stops = 0;
+    route_stops = smmu_restores = region_frees = profile_frees = power_stops = busy_releases = 0;
     gpio_writes = shared_power_writes = 0;
     memset(table_writes, 0, sizeof(table_writes));
+    power_reg_count = power_log_count = delays = 0;
+    stuck_domain = false;
     stale_reset = stale_buf = missing_finish_reset = fail_global_reset = false;
     wrong_address = stuck_fifo = fail_smmu_stop = fail_smmu_restore = false;
     fail_phy_stop = fail_clock_stop = bad_contiguity = invalid_status = false;
@@ -475,6 +511,62 @@ static void check_stream(unsigned frame)
     memcpy(&header, output, sizeof(header));
     CHECK(header.sequence == frame && header.width == profile_data.width && header.stride == profile_data.stride);
     CHECK(output[sizeof(header)] == 0x2fu + frame && output[sizeof(header) + profile_data.stride] == 0x2fu + frame);
+}
+
+/* Everything cam_hardware_power_up() switched on, with the bus clocks' CBCRs reading `bus`. */
+static const uint32_t cam_branches[] = {
+    CAMCC_CCI0_CBCR, CAMCC_IFE_LITE_CPHY_RX_CBCR, CAMCC_CAMNOC_RT_IFE_LITE_CBCR, CAMCC_IFE_LITE_CSID_CBCR,
+    CAMCC_IFE_LITE_CBCR, CAMCC_IFE_LITE_AHB_CBCR, CAMCC_QDSS_DEBUG_XO_CBCR, CAMCC_CAMNOC_XO_CBCR,
+    CAMCC_CAMNOC_DCD_XO_CBCR, CAMCC_CAMNOC_AXI_NRT_CBCR, CAMCC_CAMNOC_AXI_RT_CBCR, CAMCC_ICP_AHB_CBCR,
+    CAMCC_CORE_AHB_CBCR, CAMCC_CPAS_FAST_AHB_CBCR, CAMCC_CPAS_AHB_CBCR,
+};
+#define CAM_BRANCHES (sizeof(cam_branches) / sizeof(cam_branches[0]))
+
+static void clocks_on(uint32_t bus)
+{
+    reset_fixture();
+    power_reg(gcc_base, GCC_CAM_BIST_MCLK_AHB_CBCR)->value = bus;
+    power_reg(gcc_base, GCC_CAMERA_AHB_CBCR)->value = bus;
+    power_reg(gcc_base, GCC_CAMERA_SF_AXI_CBCR)->value = 1;
+    power_reg(gcc_base, GCC_CAMERA_HF_AXI_CBCR)->value = 1;
+    power_reg(mclkcc_base, MCLKCC_MCLK1_CBCR)->value = 1;
+    power_reg(mclkcc_base, MCLKCC_MCLK4_CBCR)->value = 1;
+    for (unsigned i = 0; i < CAM_BRANCHES; i++) power_reg(camcc_base, cam_branches[i])->value = 1;
+    power_reg(camcc_base, CAMCC_TITAN_TOP_GDSC)->value = GDSC_PWR_ON;
+}
+
+static int logged(vm_offset_t base, uint32_t offset)
+{
+    for (unsigned i = 0; i < power_log_count; i++)
+        if (power_log[i].base == base && power_log[i].offset == offset) return (int)i;
+    return -1;
+}
+
+static unsigned camera_clock_cases(void)
+{
+    /* Enabled and gated by the hardware between accesses (CLK_OFF): all of it still goes off. */
+    clocks_on(0x88000003u);
+    cam_hardware_power_down();
+    CHECK(!(reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & 1u) && !(reg_rd(mclkcc_base, MCLKCC_MCLK4_CBCR) & 1u));
+    for (unsigned i = 0; i < CAM_BRANCHES; i++) CHECK(reg_rd(camcc_base, cam_branches[i]) == 0);
+    CHECK(reg_rd(gcc_base, GCC_CAMERA_SF_AXI_CBCR) == 0 && reg_rd(gcc_base, GCC_CAMERA_HF_AXI_CBCR) == 0);
+    CHECK(reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC) == GDSC_SW_COLLAPSE && delays == 0);
+    int collapse = logged(camcc_base, CAMCC_TITAN_TOP_GDSC);
+    CHECK(logged(gcc_base, GCC_CAMERA_SF_AXI_CBCR) >= 0 && logged(gcc_base, GCC_CAMERA_SF_AXI_CBCR) < collapse);
+    CHECK(logged(gcc_base, GCC_CAMERA_HF_AXI_CBCR) >= 0 && logged(gcc_base, GCC_CAMERA_HF_AXI_CBCR) < collapse);
+
+    /* A bus clock that is not enabled: that clock controller is left alone. */
+    clocks_on(0x88000002u);
+    cam_hardware_power_down();
+    CHECK(power_log_count == 0 && shared_power_writes == 0 && busy_releases == 1);
+
+    /* A domain that stays on ends the wait. */
+    clocks_on(0x88000003u);
+    stuck_domain = true;
+    cam_hardware_power_down();
+    CHECK(reg_rd(camcc_base, CAMCC_TITAN_TOP_GDSC) == (GDSC_PWR_ON | GDSC_SW_COLLAPSE));
+    CHECK(delays == 100 && busy_releases == 1);
+    return 3;
 }
 
 int main(void)
@@ -727,6 +819,7 @@ int main(void)
     CHECK(annibale_cam_close(0, 0, 0, NULL) == 0);
     cases++;
 
+    cases += camera_clock_cases();
     printf("%u native capture/read/close scenarios passed\n", cases);
     return 0;
 }

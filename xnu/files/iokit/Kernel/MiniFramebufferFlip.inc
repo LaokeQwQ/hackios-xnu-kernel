@@ -91,6 +91,7 @@ static struct {
 	int32_t         stale0, stale1;         /* the rows the buffer off screen lacks: what the last flip changed */
 	uint64_t        flips, late;
 	uint32_t        pending_swap;             /* the swap whose flush the panel has not taken yet */
+	uint64_t        due;                      /* when the panel should take it, 0: not known */
 	uint64_t        taken;                    /* mach_absolute_time when CTL_FLUSH was observed clear */
 	uint32_t        taken_frame;              /* INTF_FRAME_COUNT at that same observation */
 	bool            taken_valid;
@@ -102,6 +103,10 @@ static struct {
 	thread_call_t   probe_timer;
 	uint64_t        probe_deadline;
 } flip;
+
+#define FLIP_WATCH_MS           25          /* ~3 refreshes at 120 Hz */
+#define FLIP_LATCH_US           40          /* the flush bits read clear this long after the refresh that took them */
+#define FLIP_LATE_US            20000
 
 static inline uint32_t
 flip_rd(uint32_t off)
@@ -247,11 +252,36 @@ flip_note_taken(void)
 	flip.taken_valid = true;
 }
 
+/*
+ * When to look again whether the flip that is out has been taken: just after the refresh that should
+ * take it, a little later while it is late, and every FLIP_WATCH_MS where that is all that is known.
+ */
+static uint64_t
+flip_look_again(void)
+{
+	uint64_t now = mach_absolute_time(), step, late;
+
+	nanoseconds_to_absolutetime(FLIP_LATCH_US * NSEC_PER_USEC, &step);
+	if (flip.due != 0 && flip.due + step > now) {
+		return flip.due + step;
+	}
+	nanoseconds_to_absolutetime(FLIP_LATE_US * NSEC_PER_USEC, &late);
+	if (flip.due != 0 && now - flip.due < late) {
+		return now + 4 * step;
+	}
+	nanoseconds_to_absolutetime(FLIP_WATCH_MS * NSEC_PER_MSEC, &step);
+	return now + step;
+}
+
 /* Until CTL has taken the last flush (its bits clear at the refresh that latches them), LIMIT_US at most. */
 static bool
 flip_taken(uint32_t limit_us, bool may_sleep)
 {
 	flip.taken_valid = false;
+	if (may_sleep && flip.pending && flip.due > mach_absolute_time() &&
+	    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0) {
+		clock_delay_until(flip_look_again());
+	}
 	for (uint32_t waited = 0; waited < limit_us; waited += may_sleep && waited >= 200 ? 1000 : 50) {
 		if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0) {
 			flip_note_taken();
@@ -298,19 +328,27 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
  * condition may be read without fLock; the watchdog itself takes fLock around the registers, as
  * show() does.
  */
-#define FLIP_WATCH_MS           25          /* ~3 refreshes at 120 Hz */
 #define FLIP_WATCH_DUMP_MS      2000        /* a pending this old is a stall, not a late frame */
 #define FLIP_WATCH_KICK_MS      1000        /* a stuck flip is pointed again this often */
 #define FLIP_WATCH_CEASE_MS     8000        /* after this much pointing again, stop writing the ctl */
 
-/* The pipes onto buffer WHICH, taken at the next refresh. */
+/*
+ * The pipes onto buffer WHICH, taken at the next refresh -- or onto the surface the window server
+ * handed over, where fb_direct has one on the screen (MiniFramebufferDirect.inc): the pipes then read
+ * the display's own addresses instead of the splash region's physical ones.
+ */
+static uint64_t fbd_scanout_base(uint64_t splash);
+static bool fbd_active(void);
+
 static void
 flip_program(int which)
 {
+	uint64_t base = fbd_scanout_base(flip.pa[which]);
+
 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
 		if (flip.pipes & (1u << p)) {
-			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (flip.pa[which] + flip.offset[p]));
+			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (base + flip.offset[p]));
 		}
 	}
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
@@ -324,15 +362,24 @@ flip_point(int which)
 {
 	flip_program(which);
 	flip.shown = which;
-	dpu_scale_report_scanout(flip.pa[which]);
+	if (!fbd_active()) {
+		dpu_scale_report_scanout(flip.pa[which]);
+	}
 }
 
-static bool flip_resume_probe_locked(const char * reason, bool retry_brightness);
+static bool flip_resume_probe_locked(const char * reason, bool retry_brightness, bool at_once = false);
 static bool flip_resume_probe(const char * reason);
+static bool flip_restore_autorefresh(void);
+static bool still_paused(void);
 
 #include "MiniFramebufferDim.inc"
 #include "MiniFramebufferDCS.inc"
+#include "MiniFramebufferLinkSleep.inc"
+#include "MiniFramebufferPanelSleep.inc"
 #include "MiniFramebufferDpuScale.inc"
+#include "MiniFramebufferDisplaySmmu.inc"
+#include "MiniFramebufferDirect.inc"
+#include "MiniFramebufferStill.inc"
 
 /*
  * A stuck flip pointed again, in two writes: the flip itself first (a SRC write that never
@@ -367,12 +414,15 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	if (gDim) {
 		dim_find();
 	}
+	if (gPanelSleep > 1) {
+		link_sleep_start();
+	}
 	dcs_start();
 	if (gFlip == 0) {
 		return;
 	}
 	flip_look(fb);
-	uint32_t slot_bytes = (gDpuScale != 0 && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;
+	uint32_t slot_bytes = (dpu_scale_enabled() && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;
 
 	b = (fb + slot_bytes + 0xfffff) & ~0xfffffULL;
 	if (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
@@ -409,7 +459,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.flush |= FLIP_CTL_FLUSH_CTL;
 	flip.pa[0] = fb;
 	flip.pa[1] = b;
-	flip.va[0] = (gDpuScale != 0 && slot_bytes > bytes) ? (uint8_t *) ml_io_map_wcomb((vm_offset_t) fb, slot_bytes) : fbBase;
+	flip.va[0] = (dpu_scale_enabled() && slot_bytes > bytes) ? (uint8_t *) ml_io_map_wcomb((vm_offset_t) fb, slot_bytes) : fbBase;
 	if (flip.va[0] == NULL) {
 		flip.va[0] = fbBase;
 		slot_bytes = bytes;
@@ -437,6 +487,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.stale1 = (int32_t) rows;
 	flip.band0 = INT32_MAX;
 	flip.band1 = INT32_MIN;
+	PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
 	flip.ready = true;
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
 	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
@@ -498,6 +549,7 @@ flip_present(uint32_t swap)
 	flip_point(flip.shown ^ 1);
 	flip.pending = true;
 	flip.pending_swap = swap;
+	flip.due = 0;
 	flip.stale0 = flip.band0;
 	flip.stale1 = flip.band1;
 	flip.band0 = INT32_MAX;
@@ -524,15 +576,23 @@ flip_restore_autorefresh(void)
 		return false;
 	}
 	__atomic_store_n(&flip.probe_auto, 0, __ATOMIC_RELEASE);
+	still.paused = false;
 	return true;
 }
 
 /* The timed probe restores before any client can submit a frame or DCS packet. */
 static bool
-flip_resume_probe_locked(const char * reason, bool retry_brightness)
+flip_resume_probe_locked(const char * reason, bool retry_brightness, bool at_once)
 {
+	panel_wake(at_once);
+	if (at_once) {
+		panel_rate(false);              /* (for whoever has the panel next) */
+	}
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
 		return true;
+	}
+	if (still.paused) {
+		return flip_restore_autorefresh();
 	}
 	bool restored = flip_restore_autorefresh();
 	if (restored) {
@@ -594,6 +654,9 @@ flip_sample_refresh(uint32_t base)
 static int
 flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 {
+	if (still.paused && !flip_restore_autorefresh()) {
+		return EIO;
+	}
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0) {
 		return EBUSY;
 	}
@@ -629,12 +692,8 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 		return EBUSY;
 	}
 	struct flip_refresh_sample before = (timed || until_wake) ? flip_refresh_sample{} : flip_sample_refresh(base);
-	flip.probe_te = flip_rd(base + FLIP_INTF_TEAR_VSYNC);
-	__atomic_store_n(&flip.probe_auto, refresh, __ATOMIC_RELEASE);
-	/* MiCode's SM8750 command encoder disconnects external TE while disabling auto-refresh. */
-	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te & ~FLIP_EXTERNAL_TE);
-	flip_wr(base + FLIP_INTF_AUTOREFRESH, refresh & ~FLIP_AUTOREFRESH_ENABLE);
-	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
+	panel_rate(false);
+	flip_pause_refresh(refresh);
 	uint32_t paused = flip_rd(base + FLIP_INTF_AUTOREFRESH);
 	if (timed || until_wake) {
 		if (paused != (refresh & ~FLIP_AUTOREFRESH_ENABLE)) {
@@ -647,6 +706,9 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 		}
 		annibale_tl("fb power: pause cfg=%08x frame=%u at=%llu us\n", paused,
 		    flip_rd(base + FLIP_INTF_FRAME_COUNT), micros(mach_absolute_time()));
+		if (until_wake) {
+			panel_sleep();
+		}
 		return 0;
 	}
 	IOSleep(25);
@@ -683,7 +745,7 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
-	flip_resume_probe_locked("loader", false);
+	flip_resume_probe_locked("loader", false, true);
 	if (!flip_restore_autorefresh() || !dim_quiesce()) {
 		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
 		return false;
@@ -695,6 +757,14 @@ MiniIOMobileFramebufferQuiesce(void)
 	if (!flip_taken(40000, false)) {
 		annibale_tl("fb return: previous flush still pending\n");
 		return false;
+	}
+	if (fbd_active() || fbs.routed) {
+		bool handed_back = fbd_quiesce(false);
+
+		loader_set_scanout_pa(0);
+		flip.shown = 0;
+		flip.ready = false;
+		return handed_back;
 	}
 	bool scaled = flip_dpu_scale_restore(false);
 	if (!scaled && flip.shown == 1) {
@@ -733,9 +803,12 @@ MiniIOMobileFramebufferQuiesce(void)
 extern "C" void
 MiniIOMobileFramebufferPowerOff(void)
 {
-	flip_resume_probe_locked("poweroff", false);
+	flip_resume_probe_locked("poweroff", false, true);
 	flip_restore_autorefresh();
 	dim_poweroff();
+	if (fbd_active() || fbs.routed) {
+		fbd_quiesce(true);
+	}
 	if (flip.ready) {
 		flip_taken(40000, false);
 		if (!flip_dpu_scale_restore(true)) {

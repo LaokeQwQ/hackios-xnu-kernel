@@ -16,6 +16,8 @@
 #include <sys/fsctl.h>
 #include "apfs_write.h"
 
+_Static_assert(APFS_BSD_TRACKED == UF_TRACKED, "UF_TRACKED mismatch");
+
 #define APFS_XATTR_MAX              (1024 * 1024)      /* the longest attribute set through here */
 /*
  * Blocks a write leaves free for pages already accepted: those get their blocks only when
@@ -458,17 +460,12 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		apfs_node_refresh(am, an);
 		cas->actual_flags = an->an_ino.bsd_flags;
 		if (cas->actual_flags == cas->expected_flags) {
-			uint32_t doc;
-
 			a.set = APFS_WA_FLAGS;
 			a.flags = cas->new_flags;
 			if (!compressible && !(cas->actual_flags & UF_COMPRESSED)) {
 				a.flags &= ~UF_COMPRESSED;
 			}
 			error = apfs_w_setattr(w, an->an_id, &a);
-			if (error == 0 && (a.flags & UF_TRACKED)) {
-				error = apfs_w_docid(w, an->an_id, &doc);
-			}
 			if (error == 0) {
 				apfs_node_refresh(am, an);
 				apfs_wdirty(am, true);
@@ -516,7 +513,6 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	struct apfs_mount *am = an->an_mount;
 	struct apfs_wtx *w = apfs_wtx_of(am);
 	struct apfs_wattr a = { 0 };
-	bool track = false;
 	int error = 0;
 
 	if (w == NULL) {
@@ -567,7 +563,6 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 		}
 		a.set |= APFS_WA_FLAGS;
 		a.flags = vap->va_flags;
-		track = (vap->va_flags & UF_TRACKED) != 0;
 		VATTR_SET_SUPPORTED(vap, va_flags);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
@@ -605,11 +600,6 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	}
 	apfs_lock_exclusive(am);
 	error = apfs_w_setattr(w, an->an_id, &a);
-	if (error == 0 && track) {
-		uint32_t doc;
-
-		error = apfs_w_docid(w, an->an_id, &doc);
-	}
 	if (error == 0) {
 		apfs_node_refresh(am, an);
 		apfs_wdirty(am, true);

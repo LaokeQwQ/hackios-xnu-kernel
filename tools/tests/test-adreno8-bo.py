@@ -401,7 +401,11 @@ int main(int argc, char **argv) {
     }
     unsigned before_commit = clean_count;
     bool seen, guard_seen;
+    tlbiva_count = tlb_all_count = 0;
     assert(adreno8_bo_commit());
+    /* every page the commit changed leaves the TLB, at its own address above 4 GiB (G43) */
+    for (uint64_t at = address; at < next + 8192; at += 4096) assert(tlb_invalidated(at));
+    assert(tlb_all_count == (mode == TWO_LEAVES) && (tlb_all_count || tlbiva_count == (next + 8192 - address) / 4096));
     /* the commit cleans the entries from the first page entered to the last guard page, not the tables */
     assert(cleaned_since(before_commit, first, mapped, &seen) == (next + 8192 - address) / 4096 * sizeof(uint64_t));
     /* (TWO_LEAVES's first event is too long for the fixture's snapshot) */
@@ -446,7 +450,9 @@ int main(int argc, char **argv) {
     }
     old_writes = writes; old_clean = clean_count;
     /* no wait for the GPU here: the caller unmaps once every submission that could read the BO retired */
+    tlbiva_count = tlb_all_count = 0;
     assert(adreno8_bo_unmap(address, size) && idle_calls == 1);
+    for (uint64_t at = 0; at < size; at += 4096) assert(tlb_invalidated(address + at));
     assert(*first == ADRENO8_PTE_EXTERNAL && writes > old_writes && clean_count > old_clean);
     assert(cleaned_since(old_clean, first, ADRENO8_PTE_EXTERNAL, &seen) == size / 4096 * sizeof(uint64_t) &&
         (seen || mode == TWO_LEAVES));
@@ -494,8 +500,12 @@ MUTATIONS = (
     ("a leaf without a table counted in use", "free_bytes += 512u * SMMU_GRANULE;", "free_bytes += 0;"),
     ("a release keeps its bytes", "bo_held_bytes -= size + SMMU_GRANULE;", "bo_held_bytes -= size;"),
 )
-# adreno8_smmu.c's search, which the fixture compiles from the production source
+# adreno8_smmu.c's search and invalidation, which the fixture compiles from the production source
 SMMU_MUTATIONS = (
+    ("invalidation at the low half of the address", "uint64_t start = va & ~mask;",
+     "uint64_t start = va & ~(uint32_t)mask;"),
+    ("last page not invalidated", "for (uint64_t addr = start; addr < end; addr += SMMU_GRANULE) {",
+     "for (uint64_t addr = start; addr + SMMU_GRANULE < end; addr += SMMU_GRANULE) {"),
     ("a level-2 table is not remembered",
      "\tif (level == 2 && index < sizeof(space->leaf_slot) / sizeof(space->leaf_slot[0])) {\n"
      "\t\tspace->leaf_slot[index] = (uint16_t)space->table_count;\n\t}\n", ""),

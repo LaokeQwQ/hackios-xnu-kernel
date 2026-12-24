@@ -31,7 +31,7 @@ bt_sk_enter(kern_channel_ring_t ring, bool tx)
 	bool entered = false;
 
 	lck_mtx_lock(bt_ring_lock);
-	if (btsk_up && !btsk_closing && btsk_active_ch != NULL &&
+	if (ring != NULL && btsk_up && !btsk_closing && btsk_active_ch != NULL &&
 	    ring == (tx ? btsk_txring : btsk_rxring)) {
 		btsk_busy++;
 		entered = true;
@@ -76,6 +76,26 @@ bt_sk_kick(void)
 	lck_mtx_unlock(bt_ring_lock);
 }
 
+/* Same lifetime guarantee as RX. Do not notify from a Skywalk TX callback. */
+static void
+btsk_kick_tx(void)
+{
+	kern_channel_ring_t ring = NULL;
+	uint64_t next = 0;
+
+	lck_mtx_lock(bt_ring_lock);
+	if (!btsk_closing && btsk_tx_due_locked(&next)) {
+		ring = btsk_txring;
+		btsk_tx_retry = 0;
+		btsk_busy++;
+	}
+	lck_mtx_unlock(bt_ring_lock);
+	if (ring != NULL) {
+		(void)kern_channel_notify(ring, 0);
+		bt_sk_leave();
+	}
+}
+
 static errno_t
 bt_sk_pre_connect(kern_nexus_t nexus, nexus_port_t port, kern_channel_t channel, void **ch_ctx)
 {
@@ -89,6 +109,8 @@ bt_sk_pre_connect(kern_nexus_t nexus, nexus_port_t port, kern_channel_t channel,
 	error = kern_nexus_get_pbufpool(nexus, &tx_pp, &rx_pp);
 	lck_mtx_lock(bt_ring_lock);
 	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
+		error = ENXIO;
+	} else if (error == 0 && (channel == NULL || rx_pp == NULL)) {
 		error = ENXIO;
 	} else if (error == 0 && (btsk_pending_ch != NULL || btsk_active_ch != NULL || btsk_closing)) {
 		error = EBUSY;
@@ -107,10 +129,11 @@ bt_sk_connected(kern_channel_t channel)
 	errno_t error = 0;
 
 	lck_mtx_lock(bt_ring_lock);
-	if (btsk_pending_ch != channel) {
+	if (channel == NULL || btsk_pending_ch != channel || btsk_pending_pp == NULL) {
 		error = ENXIO;
 	} else {
 		bt_ring_drop_session_locked();
+		btsk_tx_reset_locked();
 		btsk_active_ch = channel;
 		btsk_rx_pp = btsk_pending_pp;
 		btsk_pending_ch = NULL;
@@ -136,16 +159,18 @@ bt_sk_pre_disconnect(kern_channel_t channel)
 	if (btsk_pending_ch == channel) {
 		btsk_pending_ch = NULL;
 		btsk_pending_pp = NULL;
+		btsk_txring = btsk_rxring = NULL;
 	}
 	if (btsk_active_ch == channel) {
 		active = true;
 		btsk_closing = true;
 		btsk_up = 0;
+		btsk_tx_reset_locked();
 	}
 	while (active && btsk_busy != 0) {
 		(void)msleep(&btsk_busy, bt_ring_lock, PZERO, "btskclose", NULL);
 	}
-	if (active) {
+	if (active && btsk_active_ch == channel) {
 		bt_ring_drop_session_locked();
 	}
 	lck_mtx_unlock(bt_ring_lock);
@@ -158,15 +183,20 @@ bt_sk_disconnected(kern_channel_t channel)
 	if (btsk_pending_ch == channel) {
 		btsk_pending_ch = NULL;
 		btsk_pending_pp = NULL;
+		btsk_txring = btsk_rxring = NULL;
 	}
 	if (btsk_active_ch == channel) {
 		btsk_closing = true;
 		btsk_up = 0;
+		btsk_tx_reset_locked();
 		while (btsk_busy != 0) {
 			(void)msleep(&btsk_busy, bt_ring_lock, PZERO, "btskdrop", NULL);
 		}
 		if (btsk_active_ch == channel) {
 			bt_ring_drop_session_locked();
+		} else {
+			lck_mtx_unlock(bt_ring_lock);
+			return;
 		}
 		btsk_active_ch = NULL;
 		btsk_rx_pp = NULL;
@@ -187,15 +217,19 @@ bt_sk_ring_init(kern_channel_t channel, kern_channel_ring_t ring, boolean_t is_t
 		if (btsk_pending_ch == channel) {
 			btsk_pending_ch = NULL;
 			btsk_pending_pp = NULL;
+			btsk_txring = btsk_rxring = NULL;
 		}
 		lck_mtx_unlock(bt_ring_lock);
 		return EINVAL;
 	}
-	if (channel != btsk_pending_ch && channel != btsk_active_ch) {
+	if (!channel || btsk_closing || (channel != btsk_pending_ch && channel != btsk_active_ch)) {
 		lck_mtx_unlock(bt_ring_lock);
 		return ENOTCONN;
 	}
 	if (is_tx_ring) {
+		if (ring != btsk_txring) {
+			btsk_tx_reset_locked();
+		}
 		btsk_txring = ring;
 	} else {
 		btsk_rxring = ring;
@@ -212,6 +246,7 @@ bt_sk_ring_fini(kern_channel_ring_t ring)
 {
 	lck_mtx_lock(bt_ring_lock);
 	if (ring == btsk_txring) {
+		btsk_tx_reset_locked();
 		btsk_txring = NULL;
 	}
 	if (ring == btsk_rxring) {
@@ -225,12 +260,29 @@ bt_sk_sync_tx(kern_channel_ring_t ring)
 {
 	kern_channel_slot_t slot, last = NULL;
 	errno_t error = 0;
+	bool retry = false;
 
 	if (!bt_sk_enter(ring, true)) {
 		return ENOTCONN;
 	}
+	lck_mtx_lock(bt_ring_lock);
+	bool ready = btsk_retry_ready();
+	if (ready) {
+		btsk_tx_retry = 0;
+	}
+	lck_mtx_unlock(bt_ring_lock);
+	if (!ready) {
+		bt_sk_leave();
+		return 0;
+	}
 	for (slot = kern_channel_get_next_slot(ring, NULL, NULL); slot != NULL;
 	    slot = kern_channel_get_next_slot(ring, slot, NULL)) {
+		lck_mtx_lock(bt_ring_lock);
+		bool active = btsk_up && !btsk_closing && btsk_txring == ring;
+		lck_mtx_unlock(bt_ring_lock);
+		if (!active) {
+			break;
+		}
 		kern_packet_t packet = kern_channel_slot_get_packet(ring, slot);
 		kern_buflet_t buflet = packet != 0 ? kern_packet_get_next_buflet(packet, NULL) : NULL;
 		uint32_t total = packet != 0 ? kern_packet_get_data_length(packet) : 0;
@@ -248,6 +300,13 @@ bt_sk_sync_tx(kern_channel_ring_t ring)
 				break;
 			}
 			error = bt_ios_put(base + offset, total);
+			lck_mtx_lock(bt_ring_lock);
+			retry = btsk_backpressure_locked(ring, error);
+			lck_mtx_unlock(bt_ring_lock);
+			if (retry) {
+				error = 0; /* Advance only the accepted prefix. */
+				break;
+			}
 			if (error != 0) {
 				if (error == EIO || error == ETIMEDOUT || error == EINVAL) {
 					last = slot;
@@ -261,6 +320,9 @@ bt_sk_sync_tx(kern_channel_ring_t ring)
 		kern_channel_advance_slot(ring, last);
 	}
 	bt_sk_leave();
+	if (retry) {
+		bt_pump_signal();
+	}
 	return error;
 }
 
@@ -270,10 +332,11 @@ bt_sk_sync_rx(kern_channel_ring_t ring)
 	kern_channel_slot_t slot, last = NULL;
 	kern_pbufpool_t pool;
 
-	(void)kern_channel_reclaim(ring);
+	bool signal = false;
 	if (!bt_sk_enter(ring, false)) {
 		return ENOTCONN;
 	}
+	(void)kern_channel_reclaim(ring);
 	lck_mtx_lock(bt_ring_lock);
 	pool = btsk_rx_pp;
 	lck_mtx_unlock(bt_ring_lock);
@@ -288,7 +351,10 @@ bt_sk_sync_rx(kern_channel_ring_t ring)
 		uint8_t *base;
 		uint32_t n, room;
 
-		if (kern_pbufpool_alloc_nosleep(pool, 1, &packet) != 0 || packet == 0) {
+		lck_mtx_lock(bt_ring_lock);
+		bool empty = bt_ring_in == bt_ring_out || !btsk_up || ring != btsk_rxring;
+		lck_mtx_unlock(bt_ring_lock);
+		if (empty || kern_pbufpool_alloc_nosleep(pool, 1, &packet) != 0 || packet == 0) {
 			break;
 		}
 		buflet = kern_packet_get_next_buflet(packet, NULL);
@@ -298,7 +364,7 @@ bt_sk_sync_rx(kern_channel_ring_t ring)
 			room = MIN(room, kern_buflet_get_data_limit(buflet));
 		}
 		lck_mtx_lock(bt_ring_lock);
-		n = base != NULL ? bt_ring_peek(base, room) : 0;
+		n = base != NULL && btsk_up && ring == btsk_rxring ? bt_ring_peek(base, room) : 0;
 		if (n == 0) {
 			lck_mtx_unlock(bt_ring_lock);
 			kern_pbufpool_free(pool, packet);
@@ -312,7 +378,9 @@ bt_sk_sync_rx(kern_channel_ring_t ring)
 			bt_stat_rx_attach_fail++;
 			break;
 		}
+		bool full = bt_ring_staged - bt_ring_out == BT_RING;
 		bt_ring_out += n;
+		signal |= full || (btsk_tx_retry == ENOBUFS && btsk_retry_ready());
 		lck_mtx_unlock(bt_ring_lock);
 		last = slot;
 	}
@@ -320,6 +388,9 @@ bt_sk_sync_rx(kern_channel_ring_t ring)
 		kern_channel_advance_slot(ring, last);
 	}
 	bt_sk_leave();
+	if (signal) {
+		bt_pump_signal();
+	}
 	return 0;
 }
 

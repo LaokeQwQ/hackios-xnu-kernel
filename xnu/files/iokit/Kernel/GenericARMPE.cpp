@@ -102,6 +102,12 @@ GenericARMCPU::start(IOService * provider)
 	info.phys_id = physID;
 	info.cluster_id = topology->cluster_id;
 	info.cluster_type = topology->cluster_type;
+	/*
+	 * Left 0, delay_for_interval() never spins: each microsecond a driver waits for a register or half a bit of a
+	 * bus is then a timer and two thread switches (ml_delay_should_spin()). The timers of an idle core are also set
+	 * this much early and waited out awake (SetIdlePop()), which bounds it from above.
+	 */
+	info.powergate_latency = 12 * NSEC_PER_USEC;
 	setCPUState(kIOCPUStateUninitalized);
 	if (ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler) != KERN_SUCCESS) {
 		IOLog("GenericARMCPU: ml_processor_register failed\n");

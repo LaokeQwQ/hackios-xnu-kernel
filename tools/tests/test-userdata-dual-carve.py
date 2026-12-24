@@ -69,19 +69,34 @@ def apfs_block0(blocks):
     return bytes(b)
 
 
+def f2fs_superblock(total_blocks, segs_main, main_blkaddr=512, log_bps=9):
+    b = bytearray(BS)
+    struct.pack_into('<I', b, 1024 + 0, 0xf2f52010)
+    struct.pack_into('<I', b, 1024 + 16, 12)
+    struct.pack_into('<I', b, 1024 + 20, log_bps)
+    struct.pack_into('<Q', b, 1024 + 36, total_blocks)
+    struct.pack_into('<I', b, 1024 + 68, segs_main)
+    struct.pack_into('<I', b, 1024 + 92, main_blkaddr)
+    return bytes(b)
+
+
 VAR_FIRST = 120 * GIB // BS
 INSTALLED = [(0, 'boot', FIRST_USABLE, 1000), (33, 'userdata', 1001, 100 * GIB // BS - 1),
              (34, 'darwin', 100 * GIB // BS, VAR_FIRST - 1), (35, 'darwin_var', VAR_FIRST, LAST_USABLE)]
 
 
 class Carve(unittest.TestCase):
-    def run_tool(self, parts, *args, block0=None, backup_attrs=None):
+    def run_tool(self, parts, *args, block0=None, backup_attrs=None, meta=None, seg_info=None):
         d = tempfile.mkdtemp(prefix='carve-')
         head, tail = gpt(parts, backup_attrs)
         Path(d, 'gpt-head.bin').write_bytes(head)
         Path(d, 'gpt-tail.bin').write_bytes(tail)
         if block0 is not None:
             Path(d, 'darwin_var-block0.bin').write_bytes(block0)
+        if meta is not None:
+            Path(d, 'userdata-meta-before.bin').write_bytes(meta)
+        if seg_info is not None:
+            Path(d, 'segment_info-before.txt').write_text(seg_info)
         r = subprocess.run([sys.executable, str(SCRIPT), d, *args], capture_output=True, text=True)
         return r, d
 
@@ -153,6 +168,35 @@ class Carve(unittest.TestCase):
         self.assertLess(e['userdata']['last'], e['darwin']['first'])
         self.assertLess(e['darwin']['last'], e['darwin_var']['first'])
         self.assertEqual(e['darwin']['last'] - e['darwin']['first'] + 1, 16 * GIB // BS)
+
+    def test_f2fs_tail_segments_refused_with_guidance(self):
+        parts = [(0, 'boot', FIRST_USABLE, 1000), (33, 'userdata', 1001, LAST_USABLE)]
+        part_blocks = LAST_USABLE - 1001 + 1
+        segs_main = (part_blocks - 512) // 512
+        cut_segs = (16 + 104) * GIB // BS // 512
+        new_segs = segs_main - cut_segs
+        meta = f2fs_superblock(part_blocks, segs_main)
+        seg_info = f'{new_segs - 2} 1|512 1|512 1|12 0|0 1|40\n'
+        r, d = self.run_tool(parts, '--root-gib', '16', '--var-gib', '104', meta=meta, seg_info=seg_info)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('2 segments past new boundary', r.stderr)
+        self.assertIn('fstrim', r.stderr)
+        self.assertIn('--var-gib', r.stderr)
+        self.assertIn('format userdata', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(d, 'gpt-head.new')))
+
+    def test_f2fs_empty_tail_segments_allowed(self):
+        parts = [(0, 'boot', FIRST_USABLE, 1000), (33, 'userdata', 1001, LAST_USABLE)]
+        part_blocks = LAST_USABLE - 1001 + 1
+        segs_main = (part_blocks - 512) // 512
+        cut_segs = (16 + 104) * GIB // BS // 512
+        new_segs = segs_main - cut_segs
+        meta = f2fs_superblock(part_blocks, segs_main)
+        seg_info = f'{new_segs - 2} 1|512 1|512 0|0 0|0 0|0\n'
+        r, d = self.run_tool(parts, '--root-gib', '16', '--var-gib', '104', meta=meta, seg_info=seg_info)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('all tail segments are empty and safe to shrink', r.stdout)
+        self.entries(d)
 
     @unittest.skipUnless((BACKUP_GPT / 'sda-head.bin').exists(), 'no LUN 0 GPT backup in annibale-backup/')
     def test_real_backup(self):

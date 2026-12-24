@@ -120,17 +120,6 @@ usb_start(void)
  * efi.h has no request id: attribution assumes one unfinished request per endpoint and one
  * terminal per request. Firmware behavior still requires device validation. */
 static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
-static uint64_t usb_last_activity_ticks;
-
-static int
-usb_recently_active(void)
-{
-	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
-	if (usb_last_activity_ticks == 0 || freq == 0) {
-		return 0;
-	}
-	return (READ_SYSREG(CNTVCT_EL0) - usb_last_activity_ticks) < (freq / 10ULL);
-}
 static int usb_out_owned;       /* the OUT buffer is with the controller, its end unconfirmed */
 static int usb_in_owned;        /* the IN buffer is with the controller, its end unconfirmed */
 static int usb_out_lost;        /* structurally isolated: an external reset is the recovery boundary */
@@ -644,6 +633,8 @@ menu_host_command(const char *cmd)
 	}
 }
 
+#include "loader_06c_usb_rest.inc"
+
 /*
  * One command from the host. While a kernel runs on another core (running_live) only what does
  * not disturb it: questions, the screen, the log so far, "oem stop" and "oem sh". While memory and devices
@@ -658,6 +649,7 @@ fb_command(char *cmd)
 	int live = running_live != NULL;
 
 	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+	usb_rest_heard();
 	menu_host_command(cmd);
 	{
 		if (live && download_to_inbox && starts_with(cmd, "download:")) {
@@ -685,6 +677,10 @@ fb_command(char *cmd)
 				}
 				fb_reply("OKAY", "");
 			}
+		} else if (starts_with(cmd, "oem core-sleep ")) {
+			core_sleep_command(cmd + 15);
+		} else if (starts_with(cmd, "oem usb-rest ")) {
+			usb_rest_command(cmd + 13);
 		} else if (starts_with(cmd, "oem sh ")) {
 			oem_shell(cmd + 7);
 		} else if (starts_with(cmd, "getvar:")) {
@@ -696,6 +692,8 @@ fb_command(char *cmd)
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "boot-menu")) {   /* "active": result says idle, yet the menu boots on its own */
 				fb_reply("OKAY", boot_menu_active ? "active" : "off");
+			} else if (str_eq(var, "core-sleep")) {
+				core_sleep_report();
 			} else if (str_eq(var, "watchdog")) {
 				fb_reply("OKAY", wdt_armed ? "armed" : "off");
 			} else if (str_eq(var, "slot-retry-count:a") || str_eq(var, "slot-retry-count:b")) {
@@ -929,10 +927,7 @@ fb_command(char *cmd)
 			} else {
 				const char *err = slot_set_active_other();
 				fb_reply(err ? "FAIL" : "OKAY", err ? err : "");
-				if (!err) {
-					ui_android_transition();
-					reboot();
-				}
+				if (!err) ui_reboot_android();
 			}
 		} else if (starts_with(cmd, "oem log")) {
 			if (running_live != NULL) {
@@ -983,8 +978,8 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
+	if (USB == NULL || usb_rest_round()) {
+		return;         /* this run was not started over USB, or the controller rests */
 	}
 	/* LC-POLL-BEGIN -- extracted verbatim by tools/test-loader-lifecycle.py: the queue rules
 	 * around the ownership flags of the LC-USB block; a queued request ends only through the
@@ -1159,7 +1154,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	int menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();
 	if (menu_choice == MENU_CHOICE_ANDROID) {
 		const char *err = slot_set_active_other();
-		if (!err) reboot();
+		if (!err) ui_reboot_android();
 		print("slot: Android boot failed: %s\n", err);
 		set_result("android-slot-failed", 0, 0);
 	}

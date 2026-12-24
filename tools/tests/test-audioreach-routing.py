@@ -18,6 +18,13 @@ reach_text = REACH_SOURCE.read_text()
 amp_text = AMP_SOURCE.read_text()
 
 
+REST_H = '#include "%s"\n' % (ROOT / 'xnu/files/bsd/sys/annibale_rest.h')
+SPEAKER_BUSY = REST_H + r'''
+static bool speaker_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_SPEAKER); speaker_busy = busy; }
+'''
+
+
 def extract_function(source, name):
     match = re.search(r'(?:static )?(?:bool|void|uint32_t)\s+' + name + r'\([^;]*?\)\s*\{', source)
     assert match, f"Function {name} not found"
@@ -259,6 +266,8 @@ FEEDER_HARNESS = r'''
 
 #define PERIOD_FRAMES 960
 #define QUIET_PERIODS 250
+#define IDLE_ROUNDS 40u
+#define AMP_RETRY_PERIODS 50u
 #define SLOTS 8
 #define IN_FLIGHT 4
 #define RING_FRAMES 32768u
@@ -300,7 +309,8 @@ static void lck_spin_lock(void *p) { (void)p; assert(!locked); locked = true; }
 static void lck_spin_unlock(void *p) { (void)p; assert(locked); locked = false; }
 static void say(const char *format, ...) { (void)format; }
 static bool annibale_adsp_gpr_ready(void) { return true; }
-static bool build_audioreach_graphs(void) { return true; }
+static bool run_graphs(bool on) { (void)on; return true; }
+static bool build_audioreach_graphs(void) { assert(speaker_busy); return true; }
 static void delay_for_interval(int a, int b) { (void)a; (void)b; }
 static void *current_thread(void) { return NULL; }
 
@@ -441,11 +451,13 @@ def run_graph_test():
         extract_function(reach_text, 'gpr_graph_open'),
         extract_function(reach_text, 'gpr_send_command'),
         extract_function(reach_text, 'gpr_graph_cmd'),
+        extract_function(reach_text, 'run_graphs'),
         extract_function(reach_text, 'build_audioreach_graphs'),
     ]
     constants = '\n'.join(line for line in reach_text.splitlines() if line.startswith('#define ') and
                           re.match(r'#define \w+\s+(?:0x[0-9a-fA-F]+|[0-9]+)u?\s*(?:/\*.*)?$', line))
-    src = constants + '\n' + GRAPH_HARNESS.replace('GRAPH_FUNCTIONS', ''.join(funcs))
+    src = constants + '\n' + GRAPH_HARNESS.replace('#include <stdlib.h>\n', '#include <stdlib.h>\n' + SPEAKER_BUSY)
+    src = src.replace('GRAPH_FUNCTIONS', ''.join(funcs))
     with tempfile.TemporaryDirectory(prefix='graph-test-') as td:
         c_path = Path(td) / 'test.c'
         bin_path = Path(td) / 'test'
@@ -457,11 +469,13 @@ def run_graph_test():
 
 def run_feeder_test():
     funcs = [
+        extract_function(reach_text, 'stop_feeder'),
         extract_function(reach_text, 'reach_feeder_thread'),
         extract_function(reach_text, 'reach_audio_sink'),
         extract_function(reach_text, 'annibale_audio_reach_is_active'),
     ]
-    src = FEEDER_HARNESS.replace('FEEDER_FUNCTIONS', ''.join(funcs))
+    src = FEEDER_HARNESS.replace('#include <setjmp.h>\n', '#include <setjmp.h>\n' + SPEAKER_BUSY)
+    src = src.replace('FEEDER_FUNCTIONS', ''.join(funcs))
     with tempfile.TemporaryDirectory(prefix='feeder-test-') as td:
         c_path = Path(td) / 'test.c'
         bin_path = Path(td) / 'test'

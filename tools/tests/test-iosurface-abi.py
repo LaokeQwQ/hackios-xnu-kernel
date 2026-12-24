@@ -419,7 +419,10 @@ struct Memory {
     void release() { delete this; }
 };
 
-static Memory *surfaceMemory(vm_size_t size) {
+static bool surfaceForDisplay(OSDictionary *) { return false; }
+static bool MiniIOMobileFramebufferWantsContinuous(uint32_t, uint32_t) { return true; }
+static Memory *surfaceMemory(vm_size_t size, bool continuous) {
+    assert(!continuous);
     lastSurfaceMemoryAlloc = size;
     return new Memory;
 }
@@ -434,6 +437,7 @@ struct minisurf_shared {
     uint64_t registryID;
     uint32_t seed;
     uint32_t valuesSeed;
+    uint32_t valuesSize;
     uint8_t  pixelSizeCasting;
     uint8_t  displayable;
     uint8_t  sysMemOnly;
@@ -480,6 +484,10 @@ struct MiniIOSurface : public OSObject {
         if (values) values->release();
     }
     struct minisurf_shared *shared() { return &sharedState; }
+    void updateValuesState() {
+        sharedState.valuesSeed = sharedState.valuesSeed ? ((sharedState.valuesSeed + 2) | 1) : 1u;
+        sharedState.valuesSize = values != NULL ? 16u : 0u;
+    }
 };
 
 static MiniIOSurface *gSurfaceTable[MINISURF_TABLE_SIZE] = {NULL};
@@ -502,6 +510,7 @@ int main(void)
         IOReturn err = 0;
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
+        assert(s->shared()->valuesSeed == 1 && s->shared()->valuesSize > 0);
         assert(s->info.allocSize == 12763136);
         assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 12763136);
         s->release();
@@ -518,6 +527,7 @@ int main(void)
         IOReturn err = 0;
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
+        assert(s->shared()->valuesSeed == 1 && s->shared()->valuesSize > 0);
         assert(s->info.allocSize == 12763136);
         assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 12763136);
         s->release();

@@ -29,6 +29,7 @@ static char message[256];
 static uint8_t buffer[BT_UART_RX_BYTES], later[BT_UART_RX_BYTES];
 static uint32_t available, remaining;
 static uint64_t clock_now;
+static bool annibale_bt_chip_sends;
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
 static uint64_t mach_absolute_time(void) { return ++clock_now; }
 static void delay_for_interval(uint64_t n, uint64_t units) { clock_now += n * units; }

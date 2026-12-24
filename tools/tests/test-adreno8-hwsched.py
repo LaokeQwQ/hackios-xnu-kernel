@@ -19,6 +19,12 @@ source = r'''
 #include <string.h>
 #include "adreno8_wire_private.h"
 #include "adreno8_hwsched_private.h"
+#define SYSCTL_DECL(parent)
+#define SYSCTL_STRING(...)
+#define SYSCTL_UINT(...)
+static bool adreno8_unit_wake(void) { return true; }
+#define scnprintf(...) snprintf(__VA_ARGS__)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 typedef uintptr_t vm_offset_t;
 struct block { vm_offset_t base; };
 static struct block adreno8_gmu;
@@ -246,7 +252,7 @@ int main(void) {
     reset(NORMAL); hwsched_ack_value = 7; check_boot();
     reset(NORMAL); adreno8_gpu8_ifpc = true;
     assert(adreno8_hwsched_start() && adreno8_hwsched_ready());
-    assert((captured[0][0] & 0xff) == 11 && captured[0][1] == 9 && captured[0][2] == 1 && captured[0][3] == 0);
+    assert((captured[0][0] & 0xff) == 11 && captured[0][1] == 9 && captured[0][2] == 1 && captured[0][3] == 0x1680);
     assert(captured[4][1] == 2 && captured[4][2] == 0 && captured[4][3] == 0);
     reset(NORMAL); adreno8_gpu8_preempt = true;
     assert(adreno8_hwsched_start() && adreno8_hwsched_ready());

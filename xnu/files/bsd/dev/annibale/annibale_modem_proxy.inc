@@ -49,6 +49,7 @@ mpss_proxy_request(unsigned i, bool on)
 static uint32_t
 mpss_take_proxy_votes(void)
 {
+	annibale_busy(ANNIBALE_BUSY_MODEM, true);       /* (the chip's sleep would take them away) */
 	for (unsigned i = 0; i < MPSS_PROXY_VOTES; i++) {
 		if (mpss_proxy_request(i, true)) {
 			mpss_proxy_held |= 1u << i;
@@ -65,6 +66,9 @@ mpss_drop_proxy_votes(void)
 		if ((mpss_proxy_held & (1u << i)) != 0 && mpss_proxy_request(i, false)) {
 			mpss_proxy_held &= ~(1u << i);
 		}
+	}
+	if (mpss_proxy_held == 0) {
+		annibale_busy(ANNIBALE_BUSY_MODEM, false);
 	}
 	return mpss_proxy_held == 0;
 }

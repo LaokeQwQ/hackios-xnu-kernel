@@ -88,7 +88,7 @@ cam_diag_bus_debug_enable(void)
 		/* cam_vfe_bus_ver3_start_wm: constraint error detection in debug_status_1. */
 		csid_wr(0x177cu, 0xb00u);
 	}
-	if (boot_cam_bcm != 0 && boot_cam_probe != 0 && camnoc_rt_base != 0) {
+	if (camnoc_rt_base != 0) {
 		reg_wr(camnoc_rt_base, 0x18u, 1u);
 		reg_wr(camnoc_rt_base, 0x08u, 1u);
 	}

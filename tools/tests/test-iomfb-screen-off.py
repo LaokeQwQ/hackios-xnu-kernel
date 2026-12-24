@@ -17,19 +17,19 @@ def body(text, signature):
 
 def source():
     uc = (KERNEL / "MiniFramebufferUserClient.inc").read_text()
-    fb = (KERNEL / "MiniIOMobileFramebuffer.cpp").read_text()
     dcs = (KERNEL / "MiniFramebufferDCS.inc").read_text()
     selector = uc.split("case kFBMethodRequestPowerChange:", 1)[1].split("case kFBMethodNotifications:", 1)[0]
     constants = "\n".join(line for line in dcs.splitlines() if line.startswith(
         ("#define DCS_SETTLE_MS ", "#define DCS_CHECKS ", "#define DCS_LOGGED_WRITES ", "#define DCS_PANEL_MIN ")))
     return (HARNESS.replace("@CONSTANTS@", constants).replace("@POWER@", selector)
-            .replace("@OFF@", body(fb, "void\nIOMobileFramebuffer::screenOff("))
+            .replace("@OFF@", body(uc, "void\nIOMobileFramebuffer::screenOff("))
             .replace("@RUN@", body(dcs, "static void\ndcs_run("))
             .replace("@CHECK@", body(dcs, "static void\ndcs_check(")))
 
 
 HARNESS = r"""
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 @CONSTANTS@
@@ -56,7 +56,7 @@ static struct {
 static struct { uint32_t probe_auto; } flip;
 struct IOMobileFramebuffer {
     Lock *fLock = &ownerLock;
-    uint32_t fLastFrameRefresh = 0, fLayersShown = 0;
+    uint32_t fLastFrameRefresh = 0, fLayersShown = 0, fScreenOffTries = 0;
     uint64_t fLastFrame = 0, fScreenOffDeadline = 0;
     Call *fScreenOffCall = &offCall;
     bool fTraceNextPowerLatch = false, fPowerOffRequested = false;
@@ -77,7 +77,8 @@ static void IOLockLock(Lock *lock) {
     lock->held = true;
 }
 static void IOLockUnlock(Lock *lock) { assert(lock->held); lock->held = false; }
-static void annibale_touch_display_power(bool on) { assert(ownerLock.held); ++touches; touchOn = on; }
+static bool still_paused() { return false; }
+static void annibale_panel_power(bool on) { assert(ownerLock.held); ++touches; touchOn = on; }
 static uint64_t mach_absolute_time() { return now; }
 static uint64_t micros(uint64_t t) { return t * 1000; }
 static void clock_interval_to_deadline(uint32_t ms, uint32_t scale, uint64_t *deadline) {

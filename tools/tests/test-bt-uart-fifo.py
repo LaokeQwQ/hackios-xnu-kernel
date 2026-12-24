@@ -146,7 +146,7 @@ static void wr(uintptr_t addr, uint32_t value) {
     } else if (off == SE_GENI_S_IRQ_CLEAR) {
         reg[SE_GENI_S_IRQ_STATUS / 4] &= ~value;
     } else if (off == SE_GENI_S_CMD0) {
-        assert(value == (UART_START_READ << OPCODE_SHIFT));
+        assert(value == UART_READ);
         starts++;
     }
 }

@@ -22,6 +22,10 @@ HARNESS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "annibale_iris_private.h"
+#include <sys/annibale_rest.h>
+#define KERNEL 1        /* for this header alone */
+#include <sys/annibale_rpmh.h>
+#undef KERNEL
 typedef uintptr_t vm_size_t;
 #define PAGE_SIZE 16384u
 #define KMA_KOBJECT 1
@@ -118,11 +122,30 @@ static int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo,
     return named("auth_transport_fail") ? -1 : 0;
 }
 static unsigned noc_acks, bridge_step, domains_off;
+/* What iris_clocks_down() reads and writes once both domains are off: everything starts switched on. */
+static uint32_t vidcc_regs[0x10000u / 4u], gcc_regs[0x100000u / 4u];
+static unsigned clock_writes, busy_offs;
+void annibale_busy(enum annibale_busy who, bool busy)
+{
+    assert(who == ANNIBALE_BUSY_VIDEO && !busy);
+    busy_offs++;
+}
 static uint32_t last_request;
+/* The rails and the way to the memory are given back after the clocks. */
+static uint64_t memory_kbps = 1608000;
+bool annibale_rpmh_multimedia(uint32_t client, uint64_t kbps, bool hf)
+{
+    assert(client == ANNIBALE_RPMH_CLIENT_VIDEO && !hf && kbps == 0 && clock_writes != 0);
+    memory_kbps = kbps;
+    return true;
+}
 
 static uint32_t mmio_r32(vm_offset_t base, uint32_t off)
 {
+    if (base == 4) return gcc_regs[off / 4u];
     if (base == 2) {
+        if (domains_off == 3 && off != VIDCC_MVS0_GDSCR + 4 && off != VIDCC_MVS0C_GDSCR + 4)
+            return vidcc_regs[off / 4u];
         if (off == VIDCC_MVS0_GDSCR + 4 || off == VIDCC_MVS0C_GDSCR + 4) {
             unsigned bit = off == VIDCC_MVS0_GDSCR + 4 ? 1 : 2;
             if (domains_off & bit)
@@ -139,7 +162,7 @@ static uint32_t mmio_r32(vm_offset_t base, uint32_t off)
             return named("pipe_busy") && off == 0x7c ? 0 : (1u << 22);
         if (off == 0xe0004 || off == 0xb0060 || off == 0xe0030) {
             assert(last_request == off - 4);
-            if (named("noc_timeout") && off == 0xe0030) return 2;
+            if ((named("noc_timeout") || named("rest_unconfirmed")) && off == 0xe0030) return 2;
             return 1;
         }
         return 0;
@@ -154,6 +177,13 @@ static uint32_t mmio_r32(vm_offset_t base, uint32_t off)
 }
 static void mmio_w32(vm_offset_t base, uint32_t off, uint32_t value)
 {
+    if (base == 4 || (base == 2 && domains_off == 3)) {
+        assert(domains_off == 3);
+        clock_writes++;
+        if (base == 4) gcc_regs[off / 4u] = value;
+        else vidcc_regs[off / 4u] = off == VIDCC_MVS0_CMD_RCGR ? value & ~1u : value;   /* UPDATE takes */
+        return;
+    }
     if (base == 2) {
         assert((value & 1) && stopped && stage == 2);
         if (off == VIDCC_MVS0_GDSCR) {
@@ -193,6 +223,7 @@ void iris_sleep_us(uint32_t us)
     else assert(us == 10 || us == 200 || us == 2000);
 }
 
+static void iris_rcgr_enable_xo(vm_offset_t base, uint32_t cmd_off, uint32_t cfg_off);
 #include "annibale_iris_poweroff.inc"
 
 __HW_FUNCTIONS__
@@ -222,7 +253,7 @@ static bool annibale_modem_return_quiesce(void) { return true; }
 static void MiniIOMobileFramebufferPowerOff(void) { display_calls++; }
 static bool MiniIOMobileFramebufferQuiesce(void) { display_calls++; return !named("display_unquiesced"); }
 #define GENERIC_GIC_V3_IRQ 1
-static bool gic_v3_its_queue_close(void) { return !named("its_unquiesced"); }
+static bool gic_v3_its_return_quiesce(void) { return !named("its_unquiesced"); }
 static void hv_wdt_pet_NOW(void) { }
 static void loader_jump(uint64_t reason, uint64_t code)
 {
@@ -255,10 +286,44 @@ int main(int argc, char **argv)
     registers[0x830u / 4u] = 0x80001947u;
     registers[0xc2cu / 4u] = registers[0xc30u / 4u] = 0x351u;
     registers[209u * 4096u / 4u] = 0x27u;
-    bool expect_power_off = named("power_off");
-    if (expect_power_off || named("clock_invalid") || named("pipe_busy") || named("noc_timeout") || named("domain_timeout")) {
+    bool resting = !strncmp(case_name, "rest_", 5);
+    bool expect_power_off = named("power_off") || named("rest_confirmed");
+    if (expect_power_off || named("rest_unconfirmed") || named("rest_not_ready") || named("clock_invalid") || named("pipe_busy") || named("noc_timeout") || named("domain_timeout")) {
         g_iris.vidcc = 2;
         g_iris.mmio = 3;
+    }
+    if (resting) {
+        g_iris.gcc = 4;
+        g_iris.hw_attempted = true;
+        g_iris.hw_ready = !named("rest_not_ready");
+        const uint32_t on[] = { VIDCC_MVS0_SHIFT_CBCR, VIDCC_MVS0_FREERUN_EN, VIDCC_MVS0C_SHIFT_CBCR,
+            VIDCC_MVS0C_FREERUN_CBCR, VIDCC_PLL0_MODE, VIDCC_PLL0_USER_CTL, VIDCC_PLL0_OPMODE };
+        /* (the two core CBCRs read "running" until then: the power off looks at their CLK_OFF) */
+        vidcc_regs[VIDCC_MVS0_CBCR / 4u] = vidcc_regs[VIDCC_MVS0C_CBCR / 4u] = 1;
+        for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) vidcc_regs[on[i] / 4u] = 7;
+        gcc_regs[GCC_VIDEO_AXI0_CBCR / 4u] = gcc_regs[GCC_VIDEO_AXI1_CBCR / 4u] = 1;
+        /* The other CPUs run, but no session is left to use the unit: the model's quiesce order holds. */
+        stopped = 1;
+        iris_hw_rest();
+        bool off = named("rest_confirmed");
+        assert(busy_offs == (off ? 1u : 0u));
+        assert((memory_kbps == 0) == off);
+        assert(g_iris.hw_attempted == !off);
+        assert((clock_writes != 0) == off);
+        for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+            uint32_t value = vidcc_regs[on[i] / 4u];
+            if (!off) assert(value == 7);
+            else if (on[i] == VIDCC_PLL0_OPMODE) assert(value == 0);
+            else if (on[i] == VIDCC_PLL0_USER_CTL) assert((value & 7u) == 0);
+            else assert((value & 1u) == 0);
+        }
+        assert((vidcc_regs[VIDCC_MVS0_CBCR / 4u] & 1u) == !off && (vidcc_regs[VIDCC_MVS0C_CBCR / 4u] & 1u) == !off);
+        assert((gcc_regs[GCC_VIDEO_AXI0_CBCR / 4u] & 1u) == !off && (gcc_regs[GCC_VIDEO_AXI1_CBCR / 4u] & 1u) == !off);
+        if (off) assert(!g_iris.hw_ready && !g_iris.dma_shutdown_unconfirmed && !g_iris.smmu_owned);
+        if (named("rest_not_ready")) assert(shutdown_calls == 0 && mmio_writes == 0 && g_iris.pas_authed);
+        if (named("rest_unconfirmed")) assert(g_iris.dma_shutdown_unconfirmed);
+        printf("PASS %s\n", case_name);
+        return 0;
     }
     bool expected = true;
     if (named("never_started") || named("camera_unquiesced") ||
@@ -374,14 +439,15 @@ CASES = ['never_started', 'smmu_only', 'pending_auth', 'authed_only', 'success',
          'sctlr_rejected', 'tlb_timeout', 'tlb_delayed', 'auth_success',
          'auth_init_fail', 'auth_mem_fail', 'auth_transport_fail', 'auth_firmware_fail',
          'camera_unquiesced', 'power_off', 'pipe_busy', 'noc_timeout', 'domain_timeout', 'clock_invalid',
-         'stop_timeout', 'display_unquiesced', 'its_unquiesced', 'ufs_unquiesced']
+         'stop_timeout', 'display_unquiesced', 'its_unquiesced', 'ufs_unquiesced',
+         'rest_confirmed', 'rest_unconfirmed', 'rest_not_ready']
 
 
 def function(source, name):
     match = re.search(r'(?:static )?(?:bool|void)\n' + re.escape(name) + r'\(void\)\n\{', source)
     if not match:
         # iris_pas_call has arguments on one line.
-        match = re.search(r'static bool\n' + re.escape(name) + r'\([^\n]*\)\n\{', source)
+        match = re.search(r'static (?:bool|void)\n' + re.escape(name) + r'\([^\n]*\)\n\{', source)
     if not match:
         raise AssertionError('Source boundary changed: ' + name)
     end = source.index('\n}\n', match.end()) + 3
@@ -392,7 +458,8 @@ def run(root, hardware, returning, directory):
     directory.mkdir(parents=True, exist_ok=True)
     types = hardware[hardware.index('struct iris_mbn_seg {'):hardware.index('static inline uint32_t')]
     body = '\n'.join(function(hardware, name) for name in
-        ['iris_pas_call', 'iris_pas_authenticate', 'iris_smmu_return_quiesce', 'annibale_iris_return_quiesce'])
+        ['iris_pas_call', 'iris_pas_authenticate', 'iris_smmu_return_quiesce', 'annibale_iris_return_quiesce',
+         'iris_rcgr_enable_xo', 'iris_hw_rest'])
     # ARM barriers are represented by host fences; instruction encoding is checked by the kernel build.
     body = body.replace('__asm__ volatile("dsb sy" ::: "memory");',
                         '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
@@ -447,6 +514,12 @@ def verify(args, directory):
             cases = run(args.source_root, modified, returning, directory / name)
             results['variants'][name] = cases
             if all(c['passed'] for c in cases): failures.append(name + '_accepted')
+        name = 'rest_without_confirmation'
+        old = 'if (g_iris.hw_ready && annibale_iris_return_quiesce())'
+        if hardware.count(old) != 1: raise AssertionError('Rest boundary changed')
+        modified = hardware.replace(old, 'if (g_iris.hw_ready && (annibale_iris_return_quiesce(), true))', 1)
+        results['variants'][name] = run(args.source_root, modified, returning, directory / name)
+        if all(c['passed'] for c in results['variants'][name]): failures.append(name + '_accepted')
         old = '\tg_iris.pas_shutdown_required = true;\n\tg_iris.dma_shutdown_unconfirmed = true;\n\t__asm__ volatile("dsb sy" ::: "memory");\n'
         if hardware.count(old) != 1: raise AssertionError('Authentication boundary changed')
         modified = hardware.replace(old, '', 1)
@@ -465,7 +538,7 @@ def verify(args, directory):
     if args.baseline_ref:
         count = sum(not c['passed'] for c in results['variants']['original_return'])
         print(f'PASS: original loader return rejected in {count} cases')
-    if args.mutations: print('PASS: 9 compiled protection variants rejected')
+    if args.mutations: print('PASS: 10 compiled protection variants rejected')
 
 
 def main():

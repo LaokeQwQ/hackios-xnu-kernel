@@ -86,7 +86,8 @@ def prepare(folder):
     blocks = ['#include "fixture-prefix.h"', enum,
               extract(SOURCE / 'annibalemetal_commandbuffer.inc', '@implementation AnnibaleMetalCommandBuffer')]
     for marker in ['- (instancetype)initWithAnnibaleQueue:', '- (void)annibaleReturnSlot', '- (void)dealloc',
-                   '- (void)recordWork:', '- (void)failWith:', '- (NSUInteger)status', '- (NSError *)error', '- (id)device']:
+                   '- (void)recordWork:', '- (void)enqueue', '- (void)failWith:', '- (NSUInteger)status',
+                   '- (NSError *)error', '- (id)device']:
         blocks.append(extract(SOURCE / 'annibalemetal_commandbuffer.inc', marker))
     blocks.append('''
 - (unsigned)fixturePhase { return __atomic_load_n(&_phase, __ATOMIC_ACQUIRE); }
@@ -178,7 +179,7 @@ def main():
     binary, compilation = build(folder)
     scenarios = ['normal', 'error', 'error-timeout', 'timeout', 'legacy-error', 'legacy-timeout', 'legacy-gpu-timeout',
                  'oom', 'worker-failure', 'interleave', 'clear-timeout', 'fallback-lock', 'resources', 'phase',
-                 'rotation-failure']
+                 'rotation-failure', 'enqueue-status']
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda name: execute(folder, name, [str(binary), name]), scenarios))
     summary = {'compile': compilation, 'scenarios': dict(zip(scenarios, results))}

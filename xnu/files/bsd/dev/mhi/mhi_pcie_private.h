@@ -29,6 +29,13 @@ bool mhi_pcie_ipcr(void);
 void *mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa);
 void mhi_pcie_wlfw(void);
 void mhi_pcie_wake(void);
+/* the card's sleep (mhi_pcie_sleep.inc): its registers past 0xfe0 are reached between mhi_pcie_awake() and _rest() */
+void mhi_pcie_awake(void);
+void mhi_pcie_rest(void);
+void mhi_pcie_may_sleep(bool yes);                              /* the driver is up / goes down */
+void mhi_pcie_sleep_end(void);                                  /* the run ends */
+bool mhi_pcie_link_may_sleep(void);                             /* the whole chip's sleep: annibale_rest.c */
+void mhi_pcie_link_woken(void);
 void annibale_bt_uart_park(vm_offset_t tlmm_base);
 void annibale_bt_start(bool before_wlan_firmware);
 bool mhi_pcie_reset_bt(void);
@@ -43,6 +50,7 @@ const uint8_t *mhi_pcie_radio_file(const char *name, uint64_t *size);   /* by Li
 uint32_t mhi_pcie_msi_status(unsigned g);                       /* RC0 DesignWare MSI status register */
 int mhi_pcie_msi_report(char *text, unsigned size);             /* Read-only RC0 and GIC snapshot */
 void mhi_pcie_msi_ack(unsigned g, uint32_t mask);                /* W1C clear MSI interrupt status */
+void mhi_pcie_msi_target(uint64_t address);                     /* the card's MSIs from its next power-up; 0: the sink */
 
 static inline uint32_t
 mhi_pcie_rd(vm_offset_t address)

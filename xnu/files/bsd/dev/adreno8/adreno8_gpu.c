@@ -14,6 +14,7 @@
 #include "adreno8_gpu_private.h"
 #include "adreno8_context_private.h"
 #include "adreno8_bo_private.h"
+#include <sys/annibale_llcc.h>
 
 extern void loader_log_line(const char *line);
 extern struct adreno8_block adreno8_smmu;
@@ -208,6 +209,7 @@ gpu_oob_get(void)
 	if (!(adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready()) ||
 	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
 		return gpu_fail("OOB prerequisites");
+	(void)adreno8_unit_wake();
 	/* gen8_gmu_oob_set(oob_gpu): request bit 30, response bit 31. */
 	adreno8_reset_required = true;
 	oob_requested = true;
@@ -253,6 +255,7 @@ adreno8_gpu_oob_acquire(void)
 		return false;
 	if (oob_held)
 		return GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS));
+	(void)adreno8_unit_wake();
 	/* gen8_gmu_oob_set(oob_gpu): request bit 30, response bit 31. */
 	gpu_gmu_write(GMU_HOST2GMU_SET, 1u << 30);
 	adreno8_settle();
@@ -431,7 +434,13 @@ gpu_register_config(void)
 	gpu_gmu_write(GMU(GEN8_GMUCX_POWER_COUNTER_ENABLE), 1);
 	if (!gpu_protect())
 		return false;
-	/* No LLCC slices are allocated; vendor LLCC helpers return in this case. */
+	/* _llc_configure_gpu_scid(): the GPU's share of the system cache, for its five read blocks and three write ones */
+	if (annibale_llcc_activate(ANNIBALE_LLCC_GPU)) {
+		gpu_write(GEN8_GBIF_SCACHE_CNTL1, ANNIBALE_LLCC_GPU * (1u | 1u << 6 | 1u << 12 | 1u << 18 | 1u << 24));
+		gpu_write(GEN8_GBIF_SCACHE_CNTL0, ANNIBALE_LLCC_GPU * (1u << 10 | 1u << 16 | 1u << 22) | 1u << 8);
+		printf("adreno8: GPU slice of the system cache on, its page tables' %s\n",
+		    annibale_llcc_activate(ANNIBALE_LLCC_GPUHTW) ? "too" : "off");
+	}
 	for (unsigned pipe = 1; pipe <= 7; pipe++) {
 		if (adreno8_direct_ring && pipe == A8_PIPE_LPAC)
 			continue;

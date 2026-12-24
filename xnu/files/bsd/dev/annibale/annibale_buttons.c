@@ -22,22 +22,21 @@
  * drivers/spmi/spmi-pmic-arb.c and which bsd/dev/annibale_haptic.c first spoke to from here;
  * the windows and the channel arithmetic below are that file's.
  *
- * The button polling path only reads. Nothing is written to either chip, neither a register of a PMIC nor the
+ * Of the two chips only the interrupt registers of these two peripherals are written, never a supply's or the
  * configuration of the pin: the PMICs make the phone's supplies, and a wrong write there can
  * switch one off. The firmware reads the same keys itself (volume down and volume up choose
  * between fastboot and recovery under it as under annibale) and has left both inputs as they are
  * needed; the driver checks that before it believes them, and where it finds something else it
- * says so and leaves that key alone. The only thing written is the command word that asks the
- * arbiter for a read.
+ * says so and leaves that key alone.
  *
  * What a press is: the PON's "real time status" has a bit per key, set while the key is held
  * (after the block's own debouncing) -- of the split "generation 3" kind this is, whose HLOS half
  * (subtype 0x09) keeps RESIN at bit 6 and KPDPWR at bit 7 (qpnp-power-on.c, QPNP_PON_GEN3_*);
  * the GPIO's status register has the level of the pad, and the key is active low. A thread reads
- * the two registers 60 times a second, and a key has changed when two looks in a row say so. A
- * key that reads as held before it has ever been seen released is not believed (a pin that is not
- * what it was taken for must not become a volume key held down for the whole session). No
- * interrupt is used; what one would take is said at the end of this file.
+ * the two registers after an interrupt, and 60 times a second while a key moves or is held; a key
+ * has changed when two looks in a row say so. A key that reads as held before it has ever been
+ * seen released is not believed (a pin that is not what it was taken for must not become a volume
+ * key held down for the whole session). The interrupt: annibale_buttons_irq.inc.
  *
  * The mapping: the phone has what the iPhone X has, whose user space runs here -- a side button
  * and two volume keys, no home button. Power is the side button (ANNIBALE_BUTTON_LOCK).
@@ -57,12 +56,15 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rest.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -317,7 +319,6 @@ find_channel(struct peripheral *p, uint32_t channels)
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
 #define POLL_MS                 16
-#define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 
 static struct button {
 	const char *    name;
@@ -492,6 +493,15 @@ pin_input(void)
 	volume_up.last = !(status & GPIO_LEVEL);
 }
 
+#include "annibale_buttons_irq.inc"
+
+/* Nothing is down, and the last two looks at every key agree: only an edge can bring news. */
+static bool
+button_rests(const struct button *b)
+{
+	return !b->usable || (b->live && !b->down && !b->last);
+}
+
 static void
 say_summary(void)
 {
@@ -506,6 +516,7 @@ static void
 buttons_thread(void *parameter, __unused wait_result_t result)
 {
 	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
+	uint64_t minute, summary_at;
 	bool pon_known, pin_known;
 
 	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
@@ -572,19 +583,23 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
+	printf("buttons: step 5: watching%s%s%s: power is the side button\n", power.usable ? " power" : "",
+	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "");
+	key_interrupts_on();
+	nanoseconds_to_absolutetime(60 * (uint64_t)NSEC_PER_SEC, &minute);
+	summary_at = mach_absolute_time() + minute / 6;         /* once early on as well: a short run is to say what the reads cost too */
+	for (uint32_t answered = 0;;) {
+		key_interrupts_rearm(&answered);
 		buttons_poll();
-		/* once early on as well: a short run is to say what the reads cost too */
-		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
+		if (mach_absolute_time() >= summary_at) {
+			summary_at = mach_absolute_time() + minute;
 			say_summary();
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		key_wait(answered, button_rests(&power) && button_rests(&volume_up) && button_rests(&volume_down));
 	}
 out:
 	if (steps < 5) {
@@ -612,15 +627,7 @@ annibale_buttons_init(void)
 		steps = 5;
 	}
 	if (kernel_thread_start(buttons_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "buttons");
 		thread_deallocate(thread);
 	}
 }
-
-/*
- * Interrupts would take what looking does not pay for: the arbiter's periph_irq through the interrupt controller, the
- * channels' interrupt registers in the "chnls" window 0x1000 apart (v7 moved them from v5's
- * 0x10000), and -- writes to the PMIC -- a bit per key in the power-on block's and the pin's
- * "interrupt type", "polarity" and "enable set", which the firmware may well have left set for
- * its own reading of the keys: step 4 prints what is there. The latched status is cleared by a
- * write to the peripheral, which this read-only driver does not make; that is why it looks.
- */

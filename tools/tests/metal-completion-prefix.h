@@ -64,6 +64,8 @@ static inline void rwa_deferred_drain_locked(struct rwa_device *device) { (void)
 static struct pipe_fence_handle fences[32];
 static unsigned submitted, recorded, wait_entries, finish_entries, raw_destroyed, cb_destroyed;
 static unsigned texture_alive, device_alive, writebacks;
+static int64_t rw_buffers_alive, rw_textures_alive;
+static void rw_watch_wake(void) { }
 static void reference(struct pipe_screen *screen, struct pipe_fence_handle **slot, struct pipe_fence_handle *source) {
     (void)screen;
     if (source) require(__atomic_add_fetch(&source->refs, 1, __ATOMIC_ACQ_REL) > 1, "retain live fence");
@@ -289,9 +291,11 @@ static dispatch_semaphore_t annibale_queue_semaphore(AnnibaleMetalCommandQueue *
 - (struct rwa_texture *)annibaleRotationStorage { return _rotationStorage; }
 @end
 #include "work-extract.inc"
+static void rw_capture_outputs(AnnibaleMetalWork *work) { (void)work; }
 
 @interface AnnibaleMetalCommandBuffer : RWFixtureCommandBufferBase
 - (id)initWithAnnibaleQueue:(AnnibaleMetalCommandQueue *)queue;
+- (void)enqueue;
 - (void)commit;
 - (void)recordWork:(AnnibaleMetalWork *)work;
 - (void)annibaleReturnSlot;

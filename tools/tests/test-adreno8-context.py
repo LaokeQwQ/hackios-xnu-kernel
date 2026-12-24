@@ -53,6 +53,17 @@ enum { NORMAL, DELAY_EOP, RETIRE_ONLY, NACK_REGISTER, NACK_POINTERS, NACK_CLOSE,
 static int adreno8_say(const char *format, ...) { (void)format; return 0; }
 static void adreno8_announce(const char *format, ...) { (void)format; }
 #define printf adreno8_say
+/* kern.annibale.gpu_fault, which nobody reads here */
+#define SYSCTL_DECL(parent) struct sysctl_oid
+#define SYSCTL_PROC(...) struct sysctl_oid
+#define SYSCTL_STRING(...) struct sysctl_oid
+#define SYSCTL_UINT(...) struct sysctl_oid
+static bool unit_woken;
+static bool adreno8_unit_wake(void) { unit_woken = true; return true; }
+#define scnprintf snprintf
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
 static void adreno8_settle(void) {}
 static uint64_t mach_absolute_time(void) { return clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t value, uint64_t *out) { *out = value; }
@@ -217,7 +228,7 @@ static void adreno8_wr(vm_offset_t address, uint32_t value) {
     }
     *(uint32_t *)address = value;
     if (address != adreno8_gmu.base + GMU_HOST2GMU_SET) return;
-    if (value == 4) { if (mode != HOLD) consume_context(); return; }
+    if (value == 4) { assert(unit_woken); unit_woken = false; if (mode != HOLD) consume_context(); return; }
     assert(value == 1);
     uint32_t *q = table + ADRENO8_HFI_HEADER(0);
     unsigned read = q[10], size = (commands[read] >> 8) & 0xff;

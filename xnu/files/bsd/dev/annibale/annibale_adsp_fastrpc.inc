@@ -893,13 +893,28 @@ adsp_fastrpc_service(void)
 }
 
 #ifndef ADSP_FASTRPC_HOST_TEST
+/* Is either session within a step that has a time limit or is tried again? At rest both wait for the DSP's next call. */
+static bool
+adsp_fastrpc_timed(void)
+{
+	const struct adsp_fastrpc_sess *sessions[] = { &adsp_fastrpc_root, &adsp_fastrpc_sns };
+
+	for (unsigned i = 0; i < 2; i++) {
+		if (sessions[i]->pending_tx != FASTRPC_TX_NONE ||
+		    (sessions[i]->stage != FASTRPC_STAGE_WAIT_LISTENER_NEXT2 && sessions[i]->stage != FASTRPC_STAGE_FAILED)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 __dead2 static void
 adsp_fastrpc_thread_main(void *param __unused, wait_result_t wr __unused)
 {
 	for (;;) {
 		adsp_fastrpc_service();
-		/* A reply queued after the pass above clears the wait; otherwise wake for timers in 10 ms. */
-		assert_wait_timeout((event_t)&adsp_fastrpc_wake, THREAD_UNINT, 10, NSEC_PER_MSEC);
+		/* A reply queued after the pass above clears the wait; otherwise wake for the time limits. */
+		assert_wait_timeout((event_t)&adsp_fastrpc_wake, THREAD_UNINT, adsp_fastrpc_timed() ? 10 : 1000, NSEC_PER_MSEC);
 		if (adsp_fastrpc_has_pending()) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {

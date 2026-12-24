@@ -52,6 +52,8 @@ setNumber(OSDictionary * dict, const char * key, uint64_t value)
  * the panel's own brightness set over DSI (fb_dcs).
  */
 IOReturn MiniAppleARMBacklightFramebufferProperties(OSObject * properties);
+/* Whether a display surface of this size is to be one run of physical memory (MiniFramebufferDirect.inc). */
+bool MiniIOMobileFramebufferWantsContinuous(uint32_t width, uint32_t height);
 void MiniIOMobileFramebufferDim(uint32_t level);
 int MiniIOMobileFramebufferDimShown(void);
 bool MiniIOMobileFramebufferDCS(uint32_t value);

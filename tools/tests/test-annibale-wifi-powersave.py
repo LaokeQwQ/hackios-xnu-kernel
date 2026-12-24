@@ -30,6 +30,7 @@ struct lx_radio {
     struct { int mtx; } *wiphy;
     struct vif *vif;
     struct ops *ops;
+    volatile bool joined;
 };
 static struct lx_radio *the_radio;
 static void mutex_lock(int *m) { assert(!*m); *m = 1; }
@@ -63,8 +64,12 @@ int main(void)
     typeof(*radio.wiphy) wiphy = {0};
     radio.wiphy = &wiphy;
     the_radio = &radio;
-    assert(boundary_powersave(true) == 0);
+    /* on from the start, but told to the driver only once a network is joined */
+    assert(power_save && boundary_powersave(true) == 0 && transitions == 0);
+    radio.joined = true;
+    station_power_save(&radio, power_save);
     assert(saving && transitions == 1);
+    assert(boundary_powersave(true) == 0 && transitions == 1);
     assert(boundary_powersave(false) == 0);
     assert(!saving && transitions == 2);
     bss_changed(&radio, BSS_CHANGED_ASSOC | BSS_CHANGED_QOS);
@@ -77,4 +82,4 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(["cc", "-std=gnu17", "-Wall", "-Werror", "-x", "c", "-", "-o", binary],
                    input=model + dispatch + power + cases, text=True, check=True)
     subprocess.run([binary], check=True)
-    print("Wi-Fi power save: both transitions reached the link; association stayed on the interface")
+    print("Wi-Fi power save: on by default once joined; both transitions reached the link; association stayed on the interface")

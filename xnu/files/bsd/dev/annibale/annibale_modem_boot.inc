@@ -1043,7 +1043,7 @@ modem_worker_glink_tick(unsigned tick, bool *smp2p_seen, uint32_t *smp2p_val, ui
 	if (smem_base == NULL || mpss_stopping || mpss_offline) {
 		return;
 	}
-	if (tick % 4u == 0) {
+	if (tick % 4u == 0 || modem_rings) {
 		uint32_t sv = 0, sf = 0;
 		if (smp2p_mpss_read_slave(&sv, &sf) &&
 		    (!*smp2p_seen || sv != *smp2p_val || sf != *smp2p_flags)) {

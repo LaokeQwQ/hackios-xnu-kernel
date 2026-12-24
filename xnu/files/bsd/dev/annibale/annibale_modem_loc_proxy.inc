@@ -10,12 +10,17 @@
 #define PDS_LOC_SET_MEAS    0x0088u
 #define PDS_LOC_SESSION_ID  1u
 
+#define PDS_MEAS_RING_CAP   16u
+
 static int pds_want_active;
 static uint32_t pds_want_interval_ms = 1000u;
+static uint32_t pds_active_interval_ms, pds_start_pending_interval_ms;
 static int pds_mode_confirmed, pds_started;
 static int pds_meas_configured;
 static uint16_t pds_mode_txn, pds_start_txn, pds_stop_txn, pds_meas_txn;
 static uint64_t pds_mode_deadline, pds_start_deadline, pds_stop_deadline, pds_meas_deadline;
+static uint64_t pds_ctrl_retry_at, pds_meas_retry_at;
+static uint32_t pds_ctrl_err_count, pds_meas_err_count;
 static struct bb_pds_fix pds_fix_ring[4];
 static uint32_t pds_fix_head, pds_fix_tail;
 static uint32_t pds_fix_events, pds_fix_bad, pds_fix_published;
@@ -30,8 +35,22 @@ struct pds_meas_batch {
 	uint32_t signal_type, clock_ms;
 	struct bb_pds_measurement measurements[24];
 };
-static struct pds_meas_batch pds_meas_ring[4];
+struct pds_meas_chunk {
+	uint8_t system, count, seq, total;
+	uint32_t signal_type, clock_ms;
+	struct bb_pds_measurement measurements[16];
+};
+static struct pds_meas_chunk pds_meas_ring[PDS_MEAS_RING_CAP];
 static uint32_t pds_meas_head, pds_meas_tail;
+static struct {
+	bool active;
+	uint8_t total;
+	uint8_t last_seq;
+	uint8_t last_sub_seq;
+	uint8_t last_sub_total;
+	uint8_t chunk_count;
+	struct pds_meas_chunk chunks[PDS_MEAS_RING_CAP];
+} pds_meas_asm;
 
 static bool
 pds_f32_finite(uint32_t bits)
@@ -51,10 +70,35 @@ pds_rd32(const uint8_t *p)
 	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+static uint64_t
+pds_rd64(const uint8_t *p)
+{
+	return (uint64_t)pds_rd32(p) | ((uint64_t)pds_rd32(p + 4) << 32);
+}
+
 static uint16_t
 pds_rd16(const uint8_t *p)
 {
 	return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+}
+
+static uint64_t
+pds_backoff_deadline(uint32_t err_count)
+{
+	uint32_t shift = err_count > 0 ? (err_count - 1u) : 0u;
+	uint64_t deadline = 0;
+
+	if (shift > 5u) {
+		shift = 5u;
+	}
+	clock_interval_to_deadline(1u << shift, NSEC_PER_SEC, &deadline);
+	return deadline;
+}
+
+static bool
+pds_should_log_err(uint32_t err_count)
+{
+	return err_count <= 3u || (err_count & (err_count - 1u)) == 0u;
 }
 
 static bool
@@ -274,43 +318,29 @@ pds_meas_scan(const uint8_t *tlvs, uint16_t tlen, uint8_t type, uint16_t top[4],
 	return v[0];
 }
 
-static bool
-pds_meas_convert(const uint8_t *tlvs, uint16_t tlen)
+static void
+pds_meas_asm_reset(void)
 {
-	uint16_t lsys = 0, lsig = 0, lrec = 0;
-	const uint8_t *vsys = annibale_qmi_find_tlv(tlvs, tlen, 0x03u, &lsys);
-	const uint8_t *vsig = annibale_qmi_find_tlv(tlvs, tlen, 0x1eu, &lsig);
-	const uint8_t *vrec = annibale_qmi_find_tlv(tlvs, tlen, 0x1bu, &lrec);
-	uint32_t loc_system, signal_mask;
-	uint8_t system, signal_type;
-	struct pds_meas_batch batch;
+	pds_meas_asm.active = false;
+	pds_meas_asm.total = 0;
+	pds_meas_asm.last_seq = 0;
+	pds_meas_asm.last_sub_seq = 0;
+	pds_meas_asm.last_sub_total = 0;
+	pds_meas_asm.chunk_count = 0;
+}
 
-	if (vsys == NULL || lsys != 4u || vsig == NULL || lsig != 8u) {
-		pds_meas_unsupported++;
+static bool
+pds_meas_append_tlv(const uint8_t *v, uint16_t len, struct pds_meas_batch *batch)
+{
+	if (v == NULL) {
+		return true;
+	}
+	if (len < 1u || (uint32_t)len != 1u + 90u * v[0]) {
 		return false;
 	}
-	loc_system = pds_rd32(vsys);
-	signal_mask = pds_rd32(vsig);
-	if (loc_system == 1u && signal_mask == 0x1u) {
-		system = 1u;
-		signal_type = 1u;
-	} else if (loc_system == 6u && signal_mask == 0x200u) {
-		system = 4u;
-		signal_type = 10u;
-	} else {
-		pds_meas_unsupported++;
-		return false;
-	}
-	if (lrec < 1u || vrec == NULL || (uint32_t)lrec != 1u + 90u * vrec[0]) {
-		pds_meas_bad++;
-		return false;
-	}
-	memset(&batch, 0, sizeof(batch));
-	batch.system = system;
-	batch.signal_type = signal_type;
-	for (uint32_t i = 0; i < vrec[0] && batch.count < 24u; i++) {
-		const uint8_t *record = vrec + 1u + 90u * i;
-		struct bb_pds_measurement *m = &batch.measurements[batch.count];
+	for (uint32_t i = 0; i < v[0] && batch->count < 24u; i++) {
+		const uint8_t *record = v + 1u + 90u * i;
+		struct bb_pds_measurement *m = &batch->measurements[batch->count];
 		uint16_t cn0 = pds_rd16(record + 27u);
 		uint32_t time_ms = pds_rd32(record + 35u);
 		uint32_t status = pds_rd32(record + 19u);
@@ -341,20 +371,154 @@ pds_meas_convert(const uint8_t *tlvs, uint16_t tlen)
 			}
 		}
 		m->flags |= BB_PDS_MEAS_CN0_VALID;
-		if (batch.clock_ms == 0) {
-			batch.clock_ms = time_ms ? time_ms : 1u;
+		if (batch->clock_ms == 0) {
+			batch->clock_ms = time_ms ? time_ms : 1u;
 		}
-		batch.count++;
+		batch->count++;
 	}
-	if (batch.count == 0) {
-		return false;
-	}
-	if (pds_meas_head - pds_meas_tail >= sizeof(pds_meas_ring) / sizeof(pds_meas_ring[0])) {
-		pds_meas_bad++;
-		return false;
-	}
-	pds_meas_ring[pds_meas_head++ % 4u] = batch;
 	return true;
+}
+
+static bool
+pds_meas_asm_push_batch(const struct pds_meas_batch *batch)
+{
+	uint32_t off = 0;
+
+	while (off < batch->count) {
+		uint32_t take = batch->count - off;
+		if (take > 16u) {
+			take = 16u;
+		}
+		if (pds_meas_asm.chunk_count >= PDS_MEAS_RING_CAP) {
+			return false;
+		}
+		struct pds_meas_chunk *c = &pds_meas_asm.chunks[pds_meas_asm.chunk_count++];
+		memset(c, 0, sizeof(*c));
+		c->system = batch->system;
+		c->count = (uint8_t)take;
+		c->signal_type = batch->signal_type;
+		c->clock_ms = batch->clock_ms;
+		memcpy(c->measurements, batch->measurements + off, take * sizeof(c->measurements[0]));
+		off += take;
+	}
+	return true;
+}
+
+static bool
+pds_meas_convert(const uint8_t *tlvs, uint16_t tlen)
+{
+	uint16_t lseq = 0, ltotal = 0, lsub = 0, lsub_total = 0;
+	uint16_t lsys = 0, lsig = 0, lrec = 0, lext = 0;
+	const uint8_t *vseq = annibale_qmi_find_tlv(tlvs, tlen, 0x01u, &lseq);
+	const uint8_t *vtotal = annibale_qmi_find_tlv(tlvs, tlen, 0x02u, &ltotal);
+	const uint8_t *vsub = annibale_qmi_find_tlv(tlvs, tlen, 0x36u, &lsub);
+	const uint8_t *vsub_total = annibale_qmi_find_tlv(tlvs, tlen, 0x37u, &lsub_total);
+	const uint8_t *vsys = annibale_qmi_find_tlv(tlvs, tlen, 0x03u, &lsys);
+	const uint8_t *vsig = annibale_qmi_find_tlv(tlvs, tlen, 0x1eu, &lsig);
+	const uint8_t *vrec = annibale_qmi_find_tlv(tlvs, tlen, 0x1bu, &lrec);
+	const uint8_t *vext = annibale_qmi_find_tlv(tlvs, tlen, 0x2eu, &lext);
+	uint8_t seq, total, sub_seq = 0, sub_total = 0;
+	bool has_sub = (vsub != NULL || vsub_total != NULL);
+	uint32_t loc_system;
+	uint64_t signal_mask;
+	uint8_t system = 0, signal_type = 0;
+	struct pds_meas_batch batch;
+	bool supported = false, sub_cont = false;
+
+	if (vseq == NULL || lseq != 1u || vtotal == NULL || ltotal != 1u) {
+		pds_meas_asm_reset();
+		return false;
+	}
+	seq = vseq[0];
+	total = vtotal[0];
+	if (seq == 0 || total == 0 || seq > total) {
+		if (seq > total && total != 0) {
+			pds_meas_bad++;
+		}
+		pds_meas_asm_reset();
+		return false;
+	}
+	if (has_sub) {
+		if (vsub == NULL || lsub != 1u || vsub_total == NULL || lsub_total != 1u ||
+		    vsub[0] == 0 || vsub_total[0] == 0 || vsub[0] > vsub_total[0]) {
+			pds_meas_bad++;
+			pds_meas_asm_reset();
+			return false;
+		}
+		sub_seq = vsub[0];
+		sub_total = vsub_total[0];
+	}
+	if (pds_meas_asm.active && pds_meas_asm.total == total && seq == pds_meas_asm.last_seq &&
+	    has_sub && pds_meas_asm.last_sub_total != 0 && sub_total == pds_meas_asm.last_sub_total &&
+	    sub_seq == (uint8_t)(pds_meas_asm.last_sub_seq + 1u)) {
+		sub_cont = true;
+	}
+	if (!pds_meas_asm.active || pds_meas_asm.total != total || seq < pds_meas_asm.last_seq ||
+	    (seq == pds_meas_asm.last_seq && !sub_cont)) {
+		pds_meas_asm_reset();
+		pds_meas_asm.active = true;
+		pds_meas_asm.total = total;
+	}
+	pds_meas_asm.last_seq = seq;
+	pds_meas_asm.last_sub_seq = sub_seq;
+	pds_meas_asm.last_sub_total = sub_total;
+
+	if (vsys == NULL || lsys != 4u || vsig == NULL || lsig != 8u) {
+		pds_meas_unsupported++;
+	} else {
+		loc_system = pds_rd32(vsys);
+		signal_mask = pds_rd64(vsig);
+		if (loc_system == 1u && signal_mask == 0x1ull) {
+			system = 1u;
+			signal_type = 1u;
+			supported = true;
+		} else if (loc_system == 6u && signal_mask == 0x200ull) {
+			system = 4u;
+			signal_type = 10u;
+			supported = true;
+		} else {
+			pds_meas_unsupported++;
+		}
+	}
+
+	if (supported) {
+		memset(&batch, 0, sizeof(batch));
+		batch.system = system;
+		batch.signal_type = signal_type;
+		if (!pds_meas_append_tlv(vrec, lrec, &batch) ||
+		    !pds_meas_append_tlv(vext, lext, &batch)) {
+			pds_meas_bad++;
+			pds_meas_asm_reset();
+			return false;
+		}
+		if (batch.count > 0 && !pds_meas_asm_push_batch(&batch)) {
+			pds_meas_bad++;
+			pds_meas_asm_reset();
+			return false;
+		}
+	}
+
+	if (seq == total && (!has_sub || sub_seq == sub_total)) {
+		uint32_t total_chunks = pds_meas_asm.chunk_count;
+		bool committed = false;
+		if (total_chunks > 0) {
+			uint32_t used = pds_meas_head - pds_meas_tail;
+			if (PDS_MEAS_RING_CAP - used < total_chunks) {
+				pds_meas_bad++;
+			} else {
+				for (uint32_t i = 0; i < total_chunks; i++) {
+					struct pds_meas_chunk c = pds_meas_asm.chunks[i];
+					c.seq = (uint8_t)(i + 1u);
+					c.total = (uint8_t)total_chunks;
+					pds_meas_ring[pds_meas_head++ % PDS_MEAS_RING_CAP] = c;
+				}
+				committed = true;
+			}
+		}
+		pds_meas_asm_reset();
+		return committed;
+	}
+	return false;
 }
 
 static void
@@ -437,6 +601,37 @@ pds_meas_diag(const uint8_t *tlvs, uint16_t tlen)
 }
 
 static void
+pds_record_ctrl_result(const char *label, uint16_t result, uint16_t error,
+    uint32_t *err_count, uint64_t *retry_at)
+{
+	if (result == 0) {
+		*err_count = 0;
+		*retry_at = 0;
+		printf("annibale-modem: PDS LOC %s result=%u err=%u\n", label, result, error);
+		return;
+	}
+	(*err_count)++;
+	*retry_at = pds_backoff_deadline(*err_count);
+	if (pds_should_log_err(*err_count)) {
+		printf("annibale-modem: PDS LOC %s result=%u err=%u\n", label, result, error);
+	}
+}
+
+static bool
+pds_send_ctrl(uint16_t msg, const uint8_t *tlvs, uint16_t tlen, uint16_t *txn_out,
+    uint64_t *deadline_out, uint32_t *err_count, uint64_t *retry_at)
+{
+	if (modem_qmi_send_ex(SLOT_LOC, msg, tlvs, tlen, txn_out) != 0) {
+		*txn_out = 0;
+		(*err_count)++;
+		*retry_at = pds_backoff_deadline(*err_count);
+		return false;
+	}
+	clock_interval_to_deadline(5u, NSEC_PER_SEC, deadline_out);
+	return true;
+}
+
+static void
 annibale_pds_loc_rx(uint8_t flags, uint16_t txn, uint16_t msg, const uint8_t *tlvs, uint16_t tlen)
 {
 	if (flags == 0x02u) {
@@ -450,28 +645,31 @@ annibale_pds_loc_rx(uint8_t flags, uint16_t txn, uint16_t msg, const uint8_t *tl
 			if (result == 0) {
 				pds_mode_confirmed = 1;
 			}
-			printf("annibale-modem: PDS LOC mode result=%u err=%u\n", result, error);
+			pds_record_ctrl_result("mode", result, error, &pds_ctrl_err_count, &pds_ctrl_retry_at);
 		} else if (msg == PDS_LOC_START && pds_start_txn != 0 && txn == pds_start_txn) {
 			pds_start_txn = 0;
 			pds_start_deadline = 0;
 			if (result == 0) {
 				pds_started = 1;
+				pds_active_interval_ms = pds_start_pending_interval_ms;
 			}
-			printf("annibale-modem: PDS LOC start result=%u err=%u\n", result, error);
+			pds_start_pending_interval_ms = 0;
+			pds_record_ctrl_result("start", result, error, &pds_ctrl_err_count, &pds_ctrl_retry_at);
 		} else if (msg == PDS_LOC_STOP && pds_stop_txn != 0 && txn == pds_stop_txn) {
 			pds_stop_txn = 0;
 			pds_stop_deadline = 0;
 			if (result == 0) {
 				pds_started = 0;
+				pds_active_interval_ms = 0;
 			}
-			printf("annibale-modem: PDS LOC stop result=%u err=%u\n", result, error);
+			pds_record_ctrl_result("stop", result, error, &pds_ctrl_err_count, &pds_ctrl_retry_at);
 		} else if (msg == PDS_LOC_SET_MEAS && pds_meas_txn != 0 && txn == pds_meas_txn) {
 			pds_meas_txn = 0;
 			pds_meas_deadline = 0;
 			if (result == 0) {
 				pds_meas_configured = 1;
 			}
-			printf("annibale-modem: PDS LOC measurement config result=%u err=%u\n", result, error);
+			pds_record_ctrl_result("measurement config", result, error, &pds_meas_err_count, &pds_meas_retry_at);
 		}
 		return;
 	}
@@ -530,33 +728,39 @@ annibale_loc_slot_rx(bool current, uint8_t flags, uint16_t txn, uint16_t msg, co
 void
 annibale_pds_set_wanted(int active, uint32_t interval_ms)
 {
+	int want_active = active != 0;
+
 	lck_mtx_lock(&modem_lock);
-	pds_want_active = active != 0;
-	if (interval_ms != 0) {
-		pds_want_interval_ms = interval_ms;
+	uint32_t want_interval = interval_ms != 0 ? interval_ms : pds_want_interval_ms;
+	if (want_active != pds_want_active || (want_active && want_interval != pds_want_interval_ms)) {
+		pds_ctrl_retry_at = 0;
+		pds_ctrl_err_count = 0;
 	}
+	pds_want_active = want_active;
+	pds_want_interval_ms = want_interval;
 	lck_mtx_unlock(&modem_lock);
 }
 
 /*
  * Runs after annibale_bb_poll on the modem worker, with no lock held.  One control request is
- * outstanding on LOC at a time; position indications are copied out under modem_lock and queued
- * to the bridge after releasing it.
+ * outstanding on LOC at a time; position and measurement indications are copied out under
+ * modem_lock and queued to the bridge after releasing it.
  */
 static void
 annibale_pds_worker_step(void)
 {
 	struct bb_pds_fix fixes[4];
-	struct pds_meas_batch measurement;
 	unsigned nfix = 0;
-	bool have_measurement = false;
 
 	lck_mtx_lock(&modem_lock);
 	if (!loc_reg_ok) {
 		pds_mode_confirmed = pds_started = 0;
 		pds_meas_configured = 0;
+		pds_active_interval_ms = pds_start_pending_interval_ms = 0;
 		pds_mode_txn = pds_start_txn = pds_stop_txn = pds_meas_txn = 0;
 		pds_mode_deadline = pds_start_deadline = pds_stop_deadline = pds_meas_deadline = 0;
+		pds_ctrl_retry_at = pds_meas_retry_at = 0;
+		pds_ctrl_err_count = pds_meas_err_count = 0;
 		pds_fix_head = pds_fix_tail = 0;
 		modem_loc_diag.gnss_meas = modem_loc_diag.gnss_signal = modem_loc_diag.gnss_used = 0;
 		modem_loc_diag.gnss_cn0_max = modem_loc_diag.gnss_cn0_top4 = 0;
@@ -564,63 +768,66 @@ annibale_pds_worker_step(void)
 		pds_meas_epoch_meas = pds_meas_epoch_signal = 0;
 		memset(pds_meas_epoch_top, 0, sizeof(pds_meas_epoch_top));
 		pds_meas_head = pds_meas_tail = 0;
+		pds_meas_asm_reset();
 	}
 	if (qmi_slots[SLOT_LOC].online && loc_reg_ok) {
 		uint64_t now = mach_absolute_time();
 		if (pds_mode_txn != 0 && now >= pds_mode_deadline) {
 			pds_mode_txn = pds_mode_deadline = 0;
+			pds_ctrl_err_count++;
+			pds_ctrl_retry_at = pds_backoff_deadline(pds_ctrl_err_count);
 			printf("annibale-modem: PDS LOC mode timeout\n");
 		}
 		if (pds_start_txn != 0 && now >= pds_start_deadline) {
 			pds_start_txn = pds_start_deadline = 0;
+			pds_start_pending_interval_ms = 0;
+			pds_ctrl_err_count++;
+			pds_ctrl_retry_at = pds_backoff_deadline(pds_ctrl_err_count);
 			printf("annibale-modem: PDS LOC start timeout\n");
 		}
 		if (pds_stop_txn != 0 && now >= pds_stop_deadline) {
 			pds_stop_txn = pds_stop_deadline = 0;
+			pds_ctrl_err_count++;
+			pds_ctrl_retry_at = pds_backoff_deadline(pds_ctrl_err_count);
 			printf("annibale-modem: PDS LOC stop timeout\n");
 		}
 		if (pds_meas_txn != 0 && now >= pds_meas_deadline) {
 			pds_meas_txn = pds_meas_deadline = 0;
+			pds_meas_err_count++;
+			pds_meas_retry_at = pds_backoff_deadline(pds_meas_err_count);
 			printf("annibale-modem: PDS LOC measurement config timeout\n");
 		}
-		if (!pds_meas_configured && pds_meas_txn == 0) {
-			static const uint8_t meas_tlvs[] = { 0x10, 0x08, 0x00, 0x1f, 0, 0, 0, 0, 0, 0, 0 };
-			if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_SET_MEAS, meas_tlvs, sizeof(meas_tlvs), &pds_meas_txn) != 0) {
-				pds_meas_txn = 0;
-			} else {
-				clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_meas_deadline);
-			}
-		}
-		if (pds_want_active) {
-			if (!pds_mode_confirmed && pds_mode_txn == 0) {
-				static const uint8_t mode_tlvs[] = { 0x01, 0x04, 0x00, 0x04, 0, 0, 0 };
-				if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_SET_MODE, mode_tlvs, sizeof(mode_tlvs), &pds_mode_txn) != 0) {
-					pds_mode_txn = 0;
-				} else {
-					clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_mode_deadline);
+		bool ctrl_busy = pds_mode_txn != 0 || pds_start_txn != 0 || pds_stop_txn != 0 || pds_meas_txn != 0;
+		if (!ctrl_busy) {
+			if (!pds_want_active && pds_started) {
+				if (now >= pds_ctrl_retry_at) {
+					static const uint8_t stop_tlvs[] = { 0x01, 0x01, 0x00, PDS_LOC_SESSION_ID };
+					pds_send_ctrl(PDS_LOC_STOP, stop_tlvs, sizeof(stop_tlvs),
+					    &pds_stop_txn, &pds_stop_deadline, &pds_ctrl_err_count, &pds_ctrl_retry_at);
 				}
-			} else if (pds_mode_confirmed && !pds_started && pds_start_txn == 0) {
-				uint8_t start_tlvs[] = { 0x01, 0x01, 0x00, PDS_LOC_SESSION_ID,
-					0x10, 0x04, 0x00, 0x01, 0, 0, 0, 0x12, 0x04, 0x00, 0x01, 0, 0, 0,
-					0x13, 0x04, 0x00, 0, 0, 0, 0 };
-				start_tlvs[21] = (uint8_t)pds_want_interval_ms;
-				start_tlvs[22] = (uint8_t)(pds_want_interval_ms >> 8);
-				start_tlvs[23] = (uint8_t)(pds_want_interval_ms >> 16);
-				start_tlvs[24] = (uint8_t)(pds_want_interval_ms >> 24);
-				if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_START, start_tlvs, sizeof(start_tlvs), &pds_start_txn) != 0) {
-					pds_start_txn = 0;
-				} else {
-					clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_start_deadline);
+			} else if (!pds_meas_configured && now >= pds_meas_retry_at) {
+				static const uint8_t meas_tlvs[] = { 0x10, 0x08, 0x00, 0x1f, 0, 0, 0, 0, 0, 0, 0 };
+				pds_send_ctrl(PDS_LOC_SET_MEAS, meas_tlvs, sizeof(meas_tlvs),
+				    &pds_meas_txn, &pds_meas_deadline, &pds_meas_err_count, &pds_meas_retry_at);
+			} else if (pds_want_active && now >= pds_ctrl_retry_at) {
+				if (!pds_mode_confirmed) {
+					static const uint8_t mode_tlvs[] = { 0x01, 0x04, 0x00, 0x04, 0, 0, 0 };
+					pds_send_ctrl(PDS_LOC_SET_MODE, mode_tlvs, sizeof(mode_tlvs),
+					    &pds_mode_txn, &pds_mode_deadline, &pds_ctrl_err_count, &pds_ctrl_retry_at);
+				} else if (!pds_started || (pds_want_interval_ms != 0 && pds_want_interval_ms != pds_active_interval_ms)) {
+					uint32_t interval_ms = pds_want_interval_ms ? pds_want_interval_ms : 1000u;
+					uint8_t start_tlvs[] = { 0x01, 0x01, 0x00, PDS_LOC_SESSION_ID,
+						0x10, 0x04, 0x00, 0x01, 0, 0, 0, 0x12, 0x04, 0x00, 0x01, 0, 0, 0,
+						0x13, 0x04, 0x00, 0, 0, 0, 0 };
+					start_tlvs[21] = (uint8_t)interval_ms;
+					start_tlvs[22] = (uint8_t)(interval_ms >> 8);
+					start_tlvs[23] = (uint8_t)(interval_ms >> 16);
+					start_tlvs[24] = (uint8_t)(interval_ms >> 24);
+					if (pds_send_ctrl(PDS_LOC_START, start_tlvs, sizeof(start_tlvs),
+					    &pds_start_txn, &pds_start_deadline, &pds_ctrl_err_count, &pds_ctrl_retry_at)) {
+						pds_start_pending_interval_ms = interval_ms;
+					}
 				}
-			} else if (pds_start_txn == 0 && pds_started && pds_want_interval_ms != 0) {
-				/* The first implementation keeps the LOC subscription active until stop. */
-			}
-		} else if (pds_started && pds_stop_txn == 0) {
-			static const uint8_t stop_tlvs[] = { 0x01, 0x01, 0x00, PDS_LOC_SESSION_ID };
-			if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_STOP, stop_tlvs, sizeof(stop_tlvs), &pds_stop_txn) != 0) {
-				pds_stop_txn = 0;
-			} else {
-				clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_stop_deadline);
 			}
 		}
 	}
@@ -628,24 +835,27 @@ annibale_pds_worker_step(void)
 		fixes[nfix++] = pds_fix_ring[pds_fix_tail % 4u];
 		pds_fix_tail++;
 	}
-	if (pds_meas_tail != pds_meas_head) {
-		measurement = pds_meas_ring[pds_meas_tail % 4u];
-		pds_meas_tail++;
-		have_measurement = true;
-	}
 	lck_mtx_unlock(&modem_lock);
 	for (unsigned i = 0; i < nfix; i++) {
 		annibale_bb_pds_publish(&fixes[i]);
 		pds_fix_published++;
 	}
-	if (have_measurement) {
-		uint32_t first = measurement.count > 16u ? 16u : measurement.count;
-		annibale_bb_pds_publish_measurements(measurement.system, measurement.signal_type,
-		    measurement.clock_ms, measurement.measurements, first);
-		if (measurement.count > first) {
-			annibale_bb_pds_publish_measurements(measurement.system, measurement.signal_type,
-			    measurement.clock_ms, measurement.measurements + first, measurement.count - first);
+	for (unsigned drained = 0; drained < PDS_MEAS_RING_CAP; drained++) {
+		struct pds_meas_chunk chunk;
+		bool have_chunk = false;
+
+		lck_mtx_lock(&modem_lock);
+		if (loc_reg_ok && pds_meas_tail != pds_meas_head) {
+			chunk = pds_meas_ring[pds_meas_tail % PDS_MEAS_RING_CAP];
+			pds_meas_tail++;
+			have_chunk = true;
 		}
+		lck_mtx_unlock(&modem_lock);
+		if (!have_chunk) {
+			break;
+		}
+		annibale_bb_pds_publish_measurements(chunk.system, chunk.signal_type,
+		    chunk.clock_ms, chunk.measurements, chunk.count, chunk.seq, chunk.total);
 	}
 	static uint32_t pds_fix_diag_events;
 	if (pds_fix_events != pds_fix_diag_events &&

@@ -10,7 +10,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 GPU_CPP = (ROOT / "xnu/files/iokit/Kernel/AnnibaleGPU.cpp").read_text()
-CPUFREQ_C = (ANNIBALE / "annibale_cpufreq.c").read_text()
+CPUFREQ_C = (ANNIBALE / "annibale_cpufreq.c").read_text().replace(
+    '#include "annibale_cpufreq_frames.inc"\n', (ANNIBALE / "annibale_cpufreq_frames.inc").read_text())
 LOCORE_PATCH = (ROOT / "xnu26/patches/80-osfmk%arm64%locore.s.patch").read_text()
 WORK_INTERVAL_PATCH = (ROOT / "xnu26/patches/14-bsd%kern%sys_work_interval.c.patch").read_text()
 
@@ -48,10 +49,10 @@ thermal_constants = "\n".join(line for line in CPUFREQ_C.splitlines() if line.st
 thermal_state = next(line for line in CPUFREQ_C.splitlines() if line.startswith("static uint8_t batt_thermal_state;"))
 thermal_block = CPUFREQ_C[
     CPUFREQ_C.index("static uint32_t\nbatt_level_limit(") :
-    CPUFREQ_C.index("/* The level the governor wants")
+    CPUFREQ_C.index("/* The level late frames ask for")
 ]
 perf_want_match = re.search(
-    r"/\* The level the governor wants.*?\nstatic uint32_t\nperf_want\(.*?\n\}",
+    r"/\* The level late frames ask for.*?\nstatic uint32_t\nperf_want\(.*?\n\}",
     CPUFREQ_C, flags=re.S,
 )
 assert perf_want_match is not None
@@ -188,6 +189,7 @@ c_harness = rf'''
 #define RISE_TICKS 4
 #define NO_READING (-10000)
 #define MIN(a,b) ((a)<(b)?(a):(b))
+#define MAX(a,b) ((a)>(b)?(a):(b))
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -219,7 +221,17 @@ struct sched_perfcontrol_callbacks {{
     void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, struct perfcontrol_thread_data *, uint64_t *);
 }};
 
-static uint32_t mode = 1;
+static uint32_t mode = 1, overrun_levels, late_percent = 75, rush_percent, rush_mhz = 2500, rushes;
+typedef void *thread_call_t, *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+#define THREAD_CALL_PRIORITY_KERNEL_HIGH 0
+static uint64_t call_at;
+static thread_call_func_t call_fn;
+static thread_call_t thread_call_allocate_with_priority(thread_call_func_t f, thread_call_param_t p, int priority) {{ (void)priority; call_fn = f; return (void *)((uintptr_t)p + 1); }}
+static bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline) {{ (void)call; call_at = deadline; return false; }}
+static bool thread_call_cancel(thread_call_t call) {{ (void)call; call_at = 0; return true; }}
+static bool parked;
+static bool park_parked(uint32_t d) {{ return d == 1 && parked; }}
 static uint64_t mock_now;
 static unsigned wakeups;
 static uint64_t mach_absolute_time(void) {{ return mock_now; }}
@@ -243,6 +255,7 @@ int main(void) {{
     wi_run_gap_abs = 50000000ULL;
     governing = true;
     for (int d = 0; d < 2; d++) {{
+        perf_domain[d].mean_khz = 1000000;
         perf_domain[d].ours = true;
         perf_domain[d].known = true;
         perf_domain[d].count = 4;
@@ -280,9 +293,9 @@ int main(void) {{
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000ULL, 109000000ULL, 112000000ULL);
     assert(wi_overrun_until == mock_now + wi_overrun_abs);
     assert(wakeups == 2); /* > 8 ms since first wake */
-    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 500, true, true) == 3);
+    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 500, true, true, false) == 3);
     // Use the production cutoff and ensure an overrun still respects it.
-    assert(perf_want(0, 100, mock_now, 300000000ULL, true, CUT_TENTHS, true, true) == 0);
+    assert(perf_want(0, 100, mock_now, 300000000ULL, true, CUT_TENTHS, true, true, false) == 0);
 
     // Domain 0 is capped at zero. With domain 1 already at boost,
     // only a ceiling request can raise a level.
@@ -300,17 +313,46 @@ int main(void) {{
     // The warm battery cap removes the last possible upshift. Neither
     // notification path should wake or consume the next eligible slot.
     mock_battery = BATT_WARM_C;
-    assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true) == 2);
+    assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true, false) == 2);
     perfctl_publish_wake_targets();
     mock_now += wi_wake_gap_abs;
     perfctl_maybe_wake(mock_now, false);
     perfctl_maybe_wake(mock_now, true);
     assert(wakeups == 3);
     mock_battery = BATT_WARM_RELEASE_C - 1;
-    assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true) == 3);
+    assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true, false) == 3);
     perfctl_publish_wake_targets();
     perfctl_maybe_wake(mock_now, true);
     assert(wakeups == 4);
+    // cpufreq_late=100: the same frame is in time; one past its deadline is late whatever the share.
+    late_percent = 100; wi_overrun_until = 0;
+    annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000ULL, 109000000ULL, 112000000ULL);
+    assert(wi_overrun_until == 0);
+    annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000ULL, 112000001ULL, 112000000ULL);
+    assert(wi_overrun_until == mock_now + wi_overrun_abs);
+    late_percent = 75;
+    // Thermal CUT_TENTHS (750) overrides overrun ceiling boost down to limit 0.
+    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 760, true, true, false) == 0);
+
+    // A frame not finished after cpufreq_rush percent of its time gets the rush clock, and gives it back when it is.
+    perfctl_rush_init();
+    rush_percent = 50; mock_now = 1000000000ULL; wi_rush_until = 0; perf_domain[0].limit = 3; perf_domain[0].push = 0;
+    annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, mock_now, 0, mock_now + 8000000ULL);
+    assert(call_at == mock_now + 4000000ULL);
+    mock_now = call_at;
+    perfctl_rush((thread_call_param_t)0, NULL); perfctl_rush((thread_call_param_t)1, NULL);
+    assert(wi_rush_until == mock_now + wi_max_boost_abs && rushes == 1);
+    assert(perf_want(0, 0, mock_now, 0, true, 500, false, false, true) == 2 && perf_domain[0].rushed);
+    annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 1000000000ULL, mock_now, 1008000000ULL);
+    assert(wi_rush_until == 0 && call_at == 0);
+
+    // Frames that ask for the boost wake the governor for a domain below it, and not for the parked one.
+    perf_domain[0].now = perf_domain[0].boost; perf_domain[1].now = 0;
+    unsigned before = wakeups;
+    mock_now += 100000000ULL; parked = true; perfctl_publish_wake_targets();
+    perfctl_maybe_wake(mock_now, false); assert(wakeups == before);
+    mock_now += 100000000ULL; parked = false; perfctl_publish_wake_targets();
+    perfctl_maybe_wake(mock_now, false); assert(wakeups == before + 1);
 
     // IRQ-off state_update tracks UI quantum expiries cleanly.
     struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_USER_INITIATED }};

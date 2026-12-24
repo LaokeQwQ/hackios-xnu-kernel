@@ -58,7 +58,7 @@ extern "C" {
 void annibale_pds_set_wanted(int active, uint32_t interval_ms);
 void annibale_bb_pds_publish(const struct bb_pds_fix *fix);
 void annibale_bb_pds_publish_measurements(uint8_t system, uint32_t signal_type, uint32_t clock_ms,
-    const struct bb_pds_measurement *measurements, uint32_t count);
+    const struct bb_pds_measurement *measurements, uint32_t count, uint8_t seq, uint8_t total);
 #ifdef __cplusplus
 }
 #endif

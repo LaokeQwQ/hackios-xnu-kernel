@@ -10,6 +10,13 @@ ADSP = (ROOT / 'xnu/files/bsd/dev/annibale/annibale_adsp.c').read_text()
 REACH = (ROOT / 'xnu/files/bsd/dev/annibale/annibale_audio_reach.c').read_text()
 
 
+REST_H = '#include "%s"\n' % (ROOT / 'xnu/files/bsd/sys/annibale_rest.h')
+SPEAKER_BUSY = REST_H + r'''
+static bool speaker_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_SPEAKER); speaker_busy = busy; }
+'''
+
+
 def function(source, name):
     match = re.search(r'(?:static )?(?:bool|void|uint32_t)\s+' + name + r'\([^;]*?\)\s*\{', source)
     assert match, name
@@ -270,6 +277,14 @@ int main(void) {
     assert(!build_audioreach_graphs() && commands==1);
     bad_state=false;commands=0;bad_opcode=true;
     assert(!build_audioreach_graphs() && commands==3);
+    bad_opcode=false;commands=input_formats=output_formats=map_handle=0;
+    assert(build_audioreach_graphs() && speaker_busy);    /* (the build starts them) */
+    assert(run_graphs(false) && !speaker_busy);
+    assert(run_graphs(true) && speaker_busy);
+    assert(run_graphs(false) && !speaker_busy);
+    fail_at=commands+1;
+    assert(!run_graphs(true) && speaker_busy);      /* what did start is stopped by the caller */
+    run_graphs(false); assert(!speaker_busy);
     puts("PASS: graph formats and stop at all eleven failed command stages");
 }
 '''
@@ -281,9 +296,10 @@ def main():
     constants = '\n'.join(line for line in REACH.splitlines() if line.startswith('#define ') and
                           re.match(r'#define \w+\s+(?:0x[0-9a-fA-F]+|[0-9]+)u?\s*(?:/\*.*)?$', line))
     graph = GRAPH_HEADER.replace('static bool annibale_audio_reach_send_cmd', constants + '\nstatic bool annibale_audio_reach_send_cmd')
+    graph = graph.replace('#define say(...) ((void)0)\n', '#define say(...) ((void)0)\n' + SPEAKER_BUSY)
     graph += ''.join(function(REACH,n) for n in ('gpr_put8','gpr_put16','gpr_put32','gpr_set32',
         'gpr_pad_to','gpr_begin','gpr_finish','gpr_cmd_begin','gpr_cmd_end','gpr_param_begin',
-        'gpr_param_end','gpr_graph_open','gpr_send_command','gpr_graph_cmd','build_audioreach_graphs')) + GRAPH_MAIN
+        'gpr_param_end','gpr_graph_open','gpr_send_command','gpr_graph_cmd','run_graphs','build_audioreach_graphs')) + GRAPH_MAIN
     with tempfile.TemporaryDirectory(prefix='audio-transport-') as directory:
         cfile, binary = Path(directory)/'test.c', Path(directory)/'test'
         for source in (transport, pcm, graph):

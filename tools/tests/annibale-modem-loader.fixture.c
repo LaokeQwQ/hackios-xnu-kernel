@@ -78,10 +78,10 @@ static void test_pas_metadata(void) {
     };
     smc_count = 0;
     assert(modem_pas_stage("modem", 4, 0, phys, size, &initialized));
-    /* WAITQ_SLEEP is transient for tracked PAS AUTH: the second SMC completes the same request. */
-    assert(modem_pas_auth(initialized, &mpss_pas_fw_authed, &res1) == 0 && res1 == 0);
-    assert(scm_script.calls == 2 && smc_count == 4 && mpss_pas_fw_authed);
-    assert(annibale_modem_return_quiesce() && smc_count == 5);
+    /* No wake in this fixture: never acknowledge success or replay a sleeping request. */
+    assert(modem_pas_auth(initialized, &mpss_pas_fw_authed, &res1) == 2);
+    assert(scm_script.calls == 1 && smc_count == 3 && !mpss_pas_fw_authed);
+    assert(!annibale_modem_return_quiesce() && smc_count == 3);
     modem_pas_metadata = MODEM_PAS_IDLE;
     mpss_stopping = false;
 
@@ -216,7 +216,13 @@ int main(void) {
     test_pas_metadata();
 
     /* 1c. With lowdma enabled, three distinct < 4 GiB slots (pas=38 slot 0, pas=4 slot 1, assign slot 2) with VM_WIMG_DEFAULT. */
-    for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) { ipa_tz_hdr_va[s] = 0; ipa_tz_hdr_pa[s] = 0; }
+    /* Release only the heap-backed host slots before switching to static lowdma. */
+    assert(!lowdma_enabled);
+    for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) {
+        kmem_free(kernel_map, ipa_tz_hdr_va[s], IPA_TZ_HDR_SLOT_SZ);
+        ipa_tz_hdr_va[s] = 0;
+        ipa_tz_hdr_pa[s] = 0;
+    }
     lowdma_enabled = true; lowdma_map_calls = 0; smc_count = 0; last_init_count = 0; map_calls = 0; unmap_calls = 0;
     assert(annibale_load_mdt_image("modem", 38, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 38);
     assert(lowdma_map_calls == 1 && lowdma_map_fl == VM_WIMG_DEFAULT);

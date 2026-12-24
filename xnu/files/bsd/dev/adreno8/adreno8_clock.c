@@ -3,6 +3,7 @@
  * clk-alpha-pll.c and clk-rcg2.c. The host keeps CX/MX votes until cold reset. */
 #include "adreno8_clock_private.h"
 #include "adreno8_rpmh_private.h"
+#include <sys/annibale_rpmh.h>
 
 #define printf adreno8_say
 #define PLL_MODE 0x00u
@@ -212,6 +213,14 @@ clock_verify(uint32_t pll_hz)
 	    clock_matches(&adreno8_gcc, "GPU GPLL0 gate", GCC_GPU_PLL0_GATE, GCC_GPU_PLL0_ENABLE, GCC_GPU_PLL0_ENABLE);
 }
 
+/* The GMU's 650 MHz needs level 128 of both rails (qcom,gmu-freq-table; gpucc-sun.c's VDD_LOW). */
+static bool
+clock_votes(void)
+{
+	return annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "cx.lvl", 128) &&
+	    annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "mx.lvl", 128);
+}
+
 bool
 adreno8_clock_boot(void)
 {
@@ -222,7 +231,7 @@ adreno8_clock_boot(void)
 	if (clock_state == CLOCK_FAILED) return false;
 	if (clock_state != CLOCK_COLD)
 		return clock_verify(clock_state == CLOCK_BOOT ? 1300000000 : 1000000000) || clock_fail("repeat verification");
-	if (!adreno8_rpmh_clock_prepare()) return clock_fail("resource votes");
+	if (adreno8_gmu_from_pll == 1 ? !clock_votes() : !adreno8_rpmh_clock_prepare()) return clock_fail("resource votes");
 	adreno8_reset_required = true;
 	if (!pll_configure() || !hub_parent() || !pll_rate(0x43, 0xb555, 1300000000) ||
 	    !clock_write(&adreno8_gpucc, "PLL0 even divider", PLL_USER, 0x3c00, 0x400))

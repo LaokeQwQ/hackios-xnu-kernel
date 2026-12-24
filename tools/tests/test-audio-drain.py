@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get('AUDIO_REACH_SOURCE', ROOT / 'xnu/files/bsd/dev/annibale/annibale_audio_reach.c'))
 text = SOURCE.read_text()
 functions = []
-for name in ('reach_feeder_thread', 'reach_audio_sink', 'annibale_audio_reach_is_active'):
+for name in ('stop_feeder', 'reach_feeder_thread', 'reach_audio_sink', 'annibale_audio_reach_is_active'):
     match = re.search(r'(?:static )?(?:void|bool|uint32_t)\s+' + name + r'\([^;]*?\)\s*\{', text)
     assert match, name
     end, depth = match.end(), 1
@@ -19,6 +19,11 @@ for name in ('reach_feeder_thread', 'reach_audio_sink', 'annibale_audio_reach_is
         end += 1
     functions.append(text[match.start():end])
 function = '\n'.join(functions)
+REST_H = '#include "%s"\n' % (ROOT / 'xnu/files/bsd/sys/annibale_rest.h')
+SPEAKER_BUSY = REST_H + r'''
+static bool speaker_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_SPEAKER); speaker_busy = busy; }
+'''
 HARNESS = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -33,6 +38,8 @@ HARNESS = r'''
 #endif
 #define PERIOD_FRAMES 960
 #define QUIET_PERIODS 250
+#define IDLE_ROUNDS 40u
+#define AMP_RETRY_PERIODS 50u
 #define SLOTS 8
 #define IN_FLIGHT 4
 #define RING_FRAMES 32768u
@@ -56,8 +63,9 @@ static uint32_t ring_head=960, ring_tail, in_flight_mask, reach_sent_count=100, 
 static uint32_t reach_sync_mode;
 static bool reach_write_failed, reach_stream_active, locked;
 static unsigned reports, iterations, feeds, amp_on, amp_off;
-static bool loud, fail, second;
-static bool fail_start, fail_stop, fail_submission;
+static bool loud, fail, second, late;
+static bool fail_start, fail_stop, fail_submission, graphs=true, refuse;
+static unsigned graph_starts, graph_stops, refusals, sleeps;
 static int16_t ring_data[2*RING_FRAMES];
 static int16_t *ring_storage=ring_data;
 static jmp_buf finished;
@@ -74,12 +82,18 @@ static void say(const char *format,...) {
     reports++;
 }
 static bool annibale_adsp_gpr_ready(void) { return true; }
-static bool build_audioreach_graphs(void) { return true; }
+static bool build_audioreach_graphs(void) { assert(speaker_busy); return true; }
+static bool run_graphs(bool on) {
+    assert(!locked);
+    if(on) {assert(!graphs && ring_head!=ring_tail);if(refuse && refusals<3) {refusals++;return false;}graph_starts++;}
+    else if(graphs) {assert(reach_write_failed || (ring_head==ring_tail && !in_flight_mask && amp_on==amp_off));graph_stops++;}
+    graphs=on;return true;
+}
 static void delay_for_interval(int a,int b) { (void)a;(void)b; }
 static void *current_thread(void) { return NULL; }
 static void thread_terminate(void *p) {
     (void)p;assert((fail || fail_submission) && reports==0u);
-    assert(reach_write_failed && !reach_stream_active);longjmp(finished,1);
+    assert(reach_write_failed && !reach_stream_active && !graphs);longjmp(finished,1);
 }
 static bool annibale_audio_volume(uint32_t *a,bool *b,uint32_t *c) { (void)a;(void)b;(void)c;return false; }
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
@@ -90,22 +104,25 @@ static bool annibale_audio_amp_power(bool on) {
 }
 static bool fill_period_slot(uint32_t slot,bool muted) {
     (void)slot;(void)muted;
-    ring_tail=ring_head;feeds++;return loud && feeds==1;
+    assert(graphs);ring_tail=ring_head;feeds++;return loud && feeds==1;
 }
 static bool queue_audio_period_async(uint32_t slot) {
     if(fail_submission) return false;
     assert(!(in_flight_mask&(1u<<slot)));in_flight_mask|=1u<<slot;reach_sent_count++;return true;
 }
 static bool send_audio_period(uint32_t slot) { (void)slot;reach_sent_count++;reach_done_count++;return true; }
-static void clock_interval_to_deadline(uint32_t ms,int scale,uint64_t *out) { (void)ms;(void)scale;*out=0; }
-static void assert_wait_deadline(event_t e,int mode,uint64_t deadline) { (void)e;(void)mode;(void)deadline; }
+static void clock_interval_to_deadline(uint32_t ms,int scale,uint64_t *out) { (void)ms;(void)scale;*out=1; }
+static void assert_wait_deadline(event_t e,int mode,uint64_t deadline) {
+    (void)e;(void)mode;assert((deadline==0)==!graphs);if(!deadline) sleeps++;
+}
 static void clear_wait(void *thread,int reason) { (void)thread;(void)reason; }
 static void thread_wakeup(event_t e) { (void)e; }
 static void thread_block(int mode) {
     (void)mode;assert(++iterations<1000);
     if(fail) {reach_write_failed=true;return;}
     reach_done_count+=(unsigned)__builtin_popcount(in_flight_mask);in_flight_mask=0;
-    if(reports==1 && !second) {ring_head+=960;second=true;}
+    /* New PCM arrives while the graphs run, or only once they were stopped. */
+    if(reports==1 && !second && (!late || !graphs)) {ring_head+=960;second=true;}
     if(fail_start && iterations >= 10) longjmp(finished, 1);
     if(reports==2 && iterations>300) longjmp(finished,1);
 }
@@ -116,6 +133,7 @@ int main(int argc,char **argv) {
     fail_start=!strcmp(argv[1],"startup-failure");fail_stop=!strcmp(argv[1],"shutdown-failure");
     fail_submission=!strcmp(argv[1],"submission-failure");
     loud=!strcmp(argv[1],"loud") || fail_start || fail_stop;
+    refuse=!strcmp(argv[1],"graph-refused");late=!strcmp(argv[1],"late") || refuse;
     if(!setjmp(finished)) reach_feeder_thread(NULL,0);
     bool failed=fail || fail_submission;
     assert(reports==(failed ? 0u : 2u));
@@ -123,6 +141,7 @@ int main(int argc,char **argv) {
     else if(fail_start) assert(amp_on>=1 && !amp_off && !reach_write_failed);
     else if(fail_stop) assert(amp_on==1 && amp_off==1 && !reach_write_failed);
     else assert(amp_on==(loud ? 1u : 0u) && amp_off==amp_on);
+    if(late) assert(graph_starts==1 && graph_stops==2 && !graphs && refusals==(refuse ? 3u : 0u) && sleeps);
     if(failed) {
         uint32_t head=ring_head,pending=in_flight_mask;
         const int16_t frames[2]={100,-100};
@@ -140,9 +159,9 @@ with tempfile.TemporaryDirectory(prefix='audio-drain-') as temp:
     folder = Path(temp)
     src = folder / 'test.c'
     binary = folder / 'test'
-    src.write_text(HARNESS.replace('PRODUCTION_FUNCTION', function))
+    src.write_text(HARNESS.replace('#include <setjmp.h>\n', '#include <setjmp.h>\n' + SPEAKER_BUSY).replace('PRODUCTION_FUNCTION', function))
     subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(binary)], check=True)
-    for case in ['async', 'sync', 'loud', 'error', 'submission-failure', 'startup-failure', 'shutdown-failure']:
+    for case in ['async', 'sync', 'loud', 'error', 'submission-failure', 'startup-failure', 'shutdown-failure', 'late', 'graph-refused']:
         result = subprocess.run([binary, case], capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, (case, result.stdout, result.stderr)
         print(f'PASS {case}: {result.stdout.strip()}')

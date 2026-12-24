@@ -149,6 +149,13 @@ typedef uint64_t efi_status;
 #define EFI_ERROR(x) ((x) != 0)
 static struct { uint64_t base; uint32_t width, height, stride; } SCREEN;
 static struct { void *con_in; } st_inst, *ST = &st_inst;
+static unsigned stall_steps, stalled_us;
+static efi_status test_stall(uint64_t us) {
+    stall_steps++;
+    stalled_us += (unsigned)us;
+    return 0;
+}
+static struct { efi_status (*stall)(uint64_t); } bs_inst = {test_stall}, *BS = &bs_inst;
 static void *running_live = NULL;
 static int kernel_resources_held = 0, firmware_fault = 0, held_irq_masked = 0;
 static int usb_connected = 1, skip_ufs_arbitration = 0;
@@ -226,6 +233,28 @@ int main(void) {
     SCREEN.height = 2510;
     SCREEN.stride = 1156 * 4;
 
+    /* Both the normal menu and the host hand-off use the same bridge.
+     * This exercise has no slot writer or physical reset. */
+    UI.ready = 1;
+    firmware_fault = 1;
+    ui_android_transition();
+    firmware_fault = 0;
+    boot_menu_active = 1;
+    ui_android_transition();
+    boot_menu_active = 0;
+    kernel_resources_held = 1;
+    ui_android_transition();
+    kernel_resources_held = 0;
+    if (stall_steps || reboots) return 30;
+    ui_reboot_android();
+    if (stall_steps != 16 || stalled_us != 256000 || reboots != 1) return 31;
+    if (fb[(2510 / 2 + 21) * 1156 + 1156 / 2 + 286] != UI_WHITE) return 32;
+    reboots = 0;
+    BS = NULL;
+    ui_android_transition();
+    if (stall_steps != 16 || reboots) return 33;
+    BS = &bs_inst;
+    UI.ready = 0;
     menu_disk[0] = 11;
     menu_disk[8192] = 22;
     if (strcmp(menu_read_ios_title(), IOS_MENU_LABEL)) return 16;

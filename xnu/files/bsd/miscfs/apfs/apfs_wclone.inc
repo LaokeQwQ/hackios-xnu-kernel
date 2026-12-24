@@ -272,7 +272,7 @@ wcl_make(struct wcl *c, uint32_t k, uint64_t top_dir, const struct apfs_wattr *t
 		error = wcl_xattrs(w, it->src, it->made, buf);
 	}
 	if (error == 0) {
-		t.set = APFS_WA_FLAGS | APFS_WA_CRTIME | APFS_WA_MTIME | APFS_WA_ATIME;
+		t.set = APFS_WA_FLAGS | APFS_WA_CRTIME | APFS_WA_MTIME | APFS_WA_ATIME | APFS_WA_NOWGEN;
 		t.flags = k == 0 && (top->set & APFS_WA_FLAGS) ? top->flags : w_le32(si->f + WINO_BSDFLAGS);
 		t.crtime = w_le64(si->f + WINO_CRTIME);
 		t.mtime = w_le64(si->f + WINO_MTIME);

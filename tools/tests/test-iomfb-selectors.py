@@ -39,6 +39,10 @@ HARNESS = r"""
 #define kIOReturnIOError (-536870198)
 #define kFBNotifyTypes 8
 #define kFBNotifyVSync 5
+#define kFBNotifyFrameInfo 3
+#define SWAP_ID 0x50
+enum { kFBFrameInfoTags = 3 };
+static const char *const gFrameInfoNames[kFBFrameInfoTags] = { "a", "b", "c" };
 #define kFBColorID 1
 #define kFBTimingID 2
 #define kFBDotsPerInch 460
@@ -113,8 +117,8 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 static void thread_call_cancel(FakeCall *call) { call->pendingDeadline = 0; }
 static void thread_call_enter_delayed(FakeCall *call, uint64_t deadline) { call->pendingDeadline = deadline; }
 static bool flip_resume_probe(const char *) { resumeCalls++; return resumeOK; }
-static void annibale_touch_display_power(bool) {}
 static void annibale_display_request(int) {}
+static void annibale_panel_power(bool) {}
 static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "test"); }
 static int proc_selfpid(void) { return 1; }
 static int proc_pid(void *p) { (void)p; return 1; }
@@ -124,6 +128,7 @@ static uint64_t thread_tid(void *t) { (void)t; return 1; }
 static int32_t OSIncrementAtomic(volatile int32_t *v) { return (*v)++; }
 static uint64_t MiniIOSurfaceMakeSendRight(void *t, MiniIOSurface *s) { (void)t; (void)s; return 1; }
 static const uint8_t *miniFramebufferSwapPayload(const void *p, uint32_t n) { (void)p; (void)n; return NULL; }
+static uint32_t swapWord(const uint8_t *, unsigned) { return 0; }
 #define annibale_tl(...) ((void)0)
 #define IOLog(...) do { gNotImplLogs++; } while (0)
 
@@ -135,10 +140,17 @@ struct FakeOwner {
     bool fPowerOffRequested;
     FakeCall *fScreenOffCall;
     uint64_t fScreenOffDeadline;
+    unsigned fScreenOffTries = 7;
     uint32_t fWidth, fHeight;
     volatile int32_t fSwapID;
     MiniIOSurface *defaultSurface(void) { return NULL; }
+    bool fFrameInfoOffered;
     void present(const uint8_t *s) { (void)s; }
+    uint32_t waitedFor, waitedHow;
+    int waitAnswer;
+    int swapWait(uint32_t swap, uint32_t how) { waitedFor = swap; waitedHow = how; return waitAnswer; }
+    void frameInfoRequested(uint32_t, uint64_t) {}
+    int frameInfoClient(void *, bool) { return kIOReturnSuccess; }
 };
 
 struct IOMobileFramebufferUserClient {
@@ -149,6 +161,7 @@ struct IOMobileFramebufferUserClient {
     uint64_t fRefcons[kFBNotifyTypes];
     bool fVSyncRunning, fClosed;
     uint32_t fDisplayType;
+    uint32_t fFrameInfoMask;
     void armVSync(void) {}
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
@@ -181,7 +194,7 @@ main(void)
     assert(!owner.fPowerOffRequested && !call.pendingDeadline && !resumeCalls);
     gFBIdleProbe = 3;
     assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
-    assert(owner.fPowerOffRequested && call.pendingDeadline > mach_absolute_time() && !resumeCalls);
+    assert(owner.fPowerOffRequested && !owner.fScreenOffTries && call.pendingDeadline > mach_absolute_time() && !resumeCalls);
     power = 1;
     resumeOK = false;
     assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnIOError);
@@ -225,6 +238,15 @@ main(void)
     assert(gNotImplLogs == 0);
     a78.scalarInputCount = 1;
     assert(uc.externalMethod(kFBMethodSetBlock, &a78, NULL, NULL, NULL) == kIOReturnBadArgument);
+
+    /* Selector 6: SwapWait's swap and flags reach swapWait(), and its answer the caller. */
+    uint64_t in6[3] = { 41, 0x80000001u, 0 };
+    IOExternalMethodArguments a6 = {};
+    a6.scalarInput = in6;
+    a6.scalarInputCount = 3;
+    owner.waitAnswer = -536870187;                          /* kIOReturnBusy, the value QuartzCore compares with */
+    assert(uc.externalMethod(kFBMethodSwapWait, &a6, NULL, NULL, NULL) == -536870187);
+    assert(owner.waitedFor == 41 && owner.waitedHow == 0x80000001u);
 
     /* S6 l10r_to_bgra conversion check: B[9:0] G[19:10] R[29:20] A[31:30]. */
     assert(l10r_to_bgra(0x00000000u) == 0x00000000u);

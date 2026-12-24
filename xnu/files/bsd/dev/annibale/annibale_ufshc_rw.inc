@@ -923,6 +923,7 @@ ufshc_write_polled(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t le
 	if (offset % BLOCK != 0 || len % BLOCK != 0 || (offset + len) / BLOCK > 0xffffffffULL) {
 		return EINVAL;
 	}
+	ufshc_power_late();
 	while (len > 0) {
 		uint32_t limit = per < 16u ? per : 16u;
 		uint32_t blocks = (uint32_t)MIN(len / BLOCK, (uint64_t)limit);

@@ -356,6 +356,9 @@ struct kernel_live {
 	uint32_t scanout_height;
 	uint32_t scanout_stride;
 	uint32_t scanout_format;        /* 'BGRA' (0x42475241) or 'l10r' (0x6c313072), 0 = boot BGRA */
+	uint64_t magic7;                /* "XNULIVE7": the sleep of the whole chip follows */
+	volatile uint32_t system_sleeps; /* the kernel's cores sleep and its devices let the chip: this core may ask for that */
+	uint32_t usb_rests;             /* ours to write: nobody looks at the USB controller */
 };
 
 /*
@@ -428,8 +431,10 @@ static uint64_t sound_len;
 #define KERNEL_LIVE_MAGIC5      0x354556494c554e58ULL
 #define KERNEL_LIVE_MAGIC6      0x364556494c554e58ULL
 #define KERNEL_LIVE_MAGIC       0x214556494c554e58ULL
+#define KERNEL_LIVE_MAGIC7      0x374556494c554e58ULL
 #define START_SECONDS           5
 #define SILENCE_SECONDS         50
+#define HUNG_LOG_TAIL           262144  /* the kernel's buffer goes on behind the ring: loader_return.c, LOADER_LOG_SIZE */
 #define NOTE_SECONDS            24      /* how long the kernel's progress is written down as it happens */
 #define FAULT_SERVE_SECONDS     300     /* how long the USB fault state stays reachable before this CPU halts, masked: an implementation value, long enough for a host to enumerate, read the result and fetch the staged log */
 
@@ -481,9 +486,10 @@ log_of_hung_kernel(const struct kernel_live *live, uint64_t slide)
 		reverse(log + live->log_head, ring_at);
 		reverse(log + live->log_head + ring_at, live->log_ring - ring_at);
 		reverse(log + live->log_head, live->log_ring);
-		len = (uint32_t)(live->log_head + live->log_ring);
+		len = len > live->log_head + live->log_ring ? len : (uint32_t)(live->log_head + live->log_ring);
 	}
-	if (len <= live->log_head + live->log_ring) {
+	/* (a kernel that hangs on its way out has put the ring in order itself and written on behind it) */
+	if (len <= live->log_head + live->log_ring + HUNG_LOG_TAIL) {
 		loader_ctx[CTX_LOG_PA] = (uint64_t)(uintptr_t)log;
 		loader_ctx[CTX_LOG_LEN] = len;
 	}

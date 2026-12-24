@@ -1,6 +1,7 @@
 --- a/mac.c
 +++ b/mac.c
-@@ -5395,5 +5395,9 @@
+@@ -5394,8 +5394,12 @@
+ 	 */
  	if (!arvif || arvif->is_started)
  		goto work_complete;
  
@@ -10,3 +11,5 @@
 +
  	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac clean scan vdev (link id %u)",
  		   arvif->link_id);
+ 
+ 	ath12k_mac_remove_link_interface(ah->hw, arvif);

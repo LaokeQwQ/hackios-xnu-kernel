@@ -8,6 +8,7 @@ int	lx_pool_init(void);		/* lx_base.c: the memory the radio reads and writes; 0,
 bool	lx_tx_ready(const volatile bool *joined); /* only the station's bulk TX worker may wait */
 long	lx_stub(const char *name);	/* lx_base.c: what a function that is not there yet does */
 void	lx_tell(const char *format, ...) __printflike(1, 2);	/* lx_base.c: a line that is always said (printf: may be kept back) */
+void	lx_clock_read(void);		/* lx_base.c: brings jiffies up to date */
 void	lx_memory_say(void);		/* lx_base.c: what the layer holds of memory */
 void	lx_pause_ms(unsigned ms);	/* lx_base.c: sleep */
 void	lx_mark(const char *what);	/* lx_base.c: a point reached, said and waited at if the kernel was asked to */

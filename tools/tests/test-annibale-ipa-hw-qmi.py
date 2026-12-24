@@ -150,6 +150,7 @@ struct ipa_wan_rx { int dummy; };
 static struct ipa_wan_rx ipa_wan_rx;
 static int ipa_wan_rx_finish(struct ipa_wan_rx *rx) { (void)rx; return 0; }
 static unsigned tx_handler_clears, kmem_free_calls, ml_unmap_calls;
+static void ipa_irq_stop(void) { }
 static void annibale_ipa_set_tx_handler(int (*fn)(const uint8_t *, size_t), uint8_t mux)
 { assert(fn == NULL && mux == 0); tx_handler_clears++; }
 static void delay_for_interval(uint32_t n, uint32_t unit) { (void)n; (void)unit; }

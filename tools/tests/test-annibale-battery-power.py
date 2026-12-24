@@ -22,12 +22,14 @@ FIXTURE = r"""
 #endif
 #define LCK_MTX_DECLARE(a, b) unsigned a
 #define SYSCTL_PROC(...)
+#define SYSCTL_INT(a, b, name, c, pointer, d, e) extern int name##_unused; enum { name##_is_int = sizeof(*(pointer)) }
 #define os_atomic_load(p, o) (*(p))
 #define os_atomic_store(p, v, o) (*(p) = (v))
 #define Z_WAITOK 0
 #define kalloc_data(n, f) malloc(n)
 #define kfree_data(p, n) free(p)
 #define scnprintf snprintf
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define NSEC_PER_MSEC 1000000
 #define SYSCTL_OUT(r, p, n) (assert((n) <= sizeof((r)->text)), memcpy((r)->text, p, n), 0)
 
@@ -48,6 +50,7 @@ typedef unsigned clock_usec_t;
 static uint64_t now;
 static uint64_t mach_absolute_time(void) { return now; }
 static uint64_t mach_continuous_time(void) { return now; }
+uint64_t annibale_soc_slept_ms(void) { return 31000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *us) { *s = 123456; *us = 789000; }
 static void lck_mtx_lock(unsigned *lock) { assert((*lock)++ == 0); }
@@ -189,8 +192,17 @@ static void test_display(void)
     assert(!strcmp(r.text, "boot_hour known_ms requested_on_ms\n0 400 0\n"));
 }
 
+static void intervals(void)
+{
+    assert(battery_power_interval(5000) == 5000 && capture(1) == 0 && battery_power_interval(5000) == 5000);
+    assert(capture(500) == 0 && battery_power_interval(5000) == 500 && battery_power_interval(250) == 250);
+    assert(capture(19) == EINVAL && capture(5001) == EINVAL && capture(-1) == EINVAL && battery_power_interval(5000) == 500);
+    assert(capture(0) == 0 && battery_power_interval(1000) == 1000);
+}
+
 int main(void)
 {
+    intervals();
     struct annibale_battery_state s = {
         .voltage_uv = 4431000, .current_ua = -110000, .temperature_hundredths = 4215,
         .percent_hundredths = 10000, .external = 1, .status = 4,
@@ -211,9 +223,9 @@ int main(void)
     assert(capture(0) == 0);
     battery_power_sample(asked, 100, &s);
     assert(battery_power_report_sysctl(NULL, NULL, 0, &r) == 0);
-    assert(strstr(r.text, "active=0 rows=2 limit=96\n"));
-    assert(strstr(r.text, "\n6 123456789 0 0 4431000 -110000 4215 100 100 1 4\n"));
-    assert(strstr(r.text, "\n6 123456789 5000000 710000 4431000 -110000 4215 100 100 1 4\n"));
+    assert(strstr(r.text, "active=0 rows=2 limit=512\n"));
+    assert(strstr(r.text, "\n6 123456789 0 0 4431000 -110000 4215 100 100 1 4 31000\n"));
+    assert(strstr(r.text, "\n6 123456789 5000000 710000 4431000 -110000 4215 100 100 1 4 31000\n"));
     assert(capture(1) == 0 && battery_power.count == 0);
     for (unsigned i = 0; i < POWER_SAMPLE_COUNT + 1; i++)
         battery_power_sample(now, 100, &s);

@@ -44,7 +44,8 @@ static uint64_t kernel_return_intent;
 static int64_t psci_call(uint64_t f, uint64_t a, uint64_t b, uint64_t c)
 { (void)f; (void)a; (void)b; (void)c; return -1; }
 static uint64_t host_last_cmd, ticks = 1000, frequency = 100;
-static unsigned pets, resets, kernels, command_loops, poll_calls;
+static unsigned pets, resets, kernels, command_loops, poll_calls, android_frames;
+static void ui_android_transition(void) { assert(!resets); android_frames++; }
 static char last_result[64] = "idle", displayed[64];
 static struct { unsigned log_seen; int ready, pct, usb_chrome_drawn; uint64_t spin_at; } UI;
 static struct { int active; } UI_BOOT;
@@ -214,9 +215,9 @@ int main(int argc, char **argv)
         if (!setjmp(entry_return)) entry_after_menu(choice, have || usb_mode, usb_mode);
         entry_active = 0;
         if (!strcmp(name, "android")) {
-            assert(resets == 1 && !command_loops && !usb_menu_interrupted);
+            assert(android_frames == 1 && resets == 1 && !command_loops && !usb_menu_interrupted);
         } else if (fail_slot_switch) {
-            assert(!resets && !kernels && command_loops == 1 && usb_menu_interrupted);
+            assert(!android_frames && !resets && !kernels && command_loops == 1 && usb_menu_interrupted);
             assert(!strcmp(last_result, "android-slot-failed"));
         } else if (!strcmp(name, "standalone-alone")) {
             assert(kernels == 1 && resets == 1 && !command_loops && !boot_fallback_active);
@@ -241,7 +242,7 @@ def harness(sources):
     residency = function(usb, 'fastboot_idle_resident') if '\nfastboot_idle_resident(' in usb else (
         'static int fastboot_idle_resident(void) { return 0; }\n')
     body = '\n'.join(function(ui, n) for n in (
-        'menu_enter_fastboot', 'boot_fallback_enter', 'boot_fallback_check', 'ui_boot_menu'))
+        'menu_enter_fastboot', 'boot_fallback_enter', 'boot_fallback_check', 'ui_boot_menu', 'ui_reboot_android'))
     body += residency + function(wdt, 'wdt_pet') + function(ui, 'ui_on')
     body += function(base, 'lc_starts') + function(base, 'lc_blocked_cmd')
     body += function(usb, 'menu_host_command') if '\nmenu_host_command(' in usb else (

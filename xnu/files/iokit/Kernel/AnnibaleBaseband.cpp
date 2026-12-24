@@ -37,6 +37,7 @@ extern "C" {
 void annibale_bb_start(void);
 void annibale_bb_poll(void);
 int annibale_bb_pending(void);
+void annibale_modem_kick(void);         /* bsd/dev/annibale/annibale_modem.c: the worker calls the two above now */
 void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
@@ -385,6 +386,7 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service,
 		(int8_t)bbq_mux_client_index(&bb_qmux.client[r.slot]), bb_qmux.client[r.slot].generation, copy,
 	};
+	annibale_modem_kick();
 }
 
 #include "AnnibaleBasebandPolicy.inc"

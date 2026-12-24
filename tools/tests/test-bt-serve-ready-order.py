@@ -35,6 +35,7 @@ static void AnnibaleBTSetTransportSpeed(uint32_t speed) { assert(speed == 115200
 static uint32_t annibale_bt_uart_get_baud(void) { return 115200; }
 static void lck_mtx_lock(int lock) { (void)lock; assert(!locked); locked = 1; }
 static void lck_mtx_unlock(int lock) { (void)lock; assert(locked); locked = 0; }
+static void ibs_start(void) { assert(locked && !bt_serving && irq_enabled && created); }
 static void bt_ring_fill(void) { assert(locked && !bt_serving); fills++; }
 static void bt_pump_thread(void *arg, wait_result_t result) { (void)arg; (void)result; }
 static int kernel_thread_start(void (*start)(void *, wait_result_t), void *arg, thread_t *thread) {

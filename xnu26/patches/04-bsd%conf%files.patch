@@ -2,7 +2,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 60d8aa6..d1616b3 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,76 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,83 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -69,6 +69,13 @@ index 60d8aa6..d1616b3 100644
 +bsd/dev/annibale/annibale_dataplane_probe.c	standard
 +bsd/dev/annibale/annibale_camera.c	standard
 +bsd/dev/annibale/annibale_rpmh.c	standard
++bsd/dev/annibale/annibale_ddr.c	standard
++bsd/dev/annibale/annibale_llcc.c	standard
++bsd/dev/annibale/annibale_ipcc.c	standard
++bsd/dev/annibale/annibale_rest.c	standard
++bsd/dev/annibale/annibale_wake_pin.c	standard
++bsd/dev/annibale/annibale_mmio.c	standard
++bsd/dev/annibale/annibale_pcie_unit.c	standard
 +bsd/dev/annibale/annibale_iris.c		standard
 +bsd/dev/annibale/annibale_iris_hw.c	standard
 +bsd/dev/annibale/annibale_iris_hfi.c	standard
@@ -79,7 +86,7 @@ index 60d8aa6..d1616b3 100644
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +223,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +232,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -94,7 +101,7 @@ index 60d8aa6..d1616b3 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +456,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +465,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -102,7 +109,7 @@ index 60d8aa6..d1616b3 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +480,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +489,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard

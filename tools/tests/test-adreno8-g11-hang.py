@@ -23,6 +23,7 @@ SYS_STUBS = {
     "#define KERN_SUCCESS 0\n",
     "mach/vm_param.h": "#ifndef PAGE_SIZE\n#define PAGE_SIZE 16384u\n#endif\n#define PAGE_MASK (PAGE_SIZE - 1u)\n",
     "pexpert/pexpert.h": "",
+    "sys/annibale_rest.h": (ROOT / "xnu/files/bsd/sys/annibale_rest.h").read_text(),
     "sys/stat.h": "",
     "sys/systm.h": "",
     "sys/proc.h": "static inline int proc_selfpid(void) { return 77; }\n"
@@ -49,6 +50,8 @@ HARNESS = r'''
 #include <sys/proc.h>
 #define A8_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define printf adreno8_say
+enum { ANNIBALE_LLCC_GPU, ANNIBALE_LLCC_GPUHTW };
+static bool annibale_llcc_activate(uint32_t slice) { (void)slice; return true; }
 
 static char log_buf[32768];
 static size_t log_len;
@@ -71,6 +74,7 @@ int adreno8_say(const char *fmt, ...) {
 
 void loader_log_line(const char *line) { (void)line; }
 void adreno8_settle(void) {}
+bool adreno8_unit_wake(void) { return true; }
 void adreno8_sleep_us(uint32_t us) { (void)us; }
 void adreno8_to_memory(vm_offset_t a, vm_size_t s) { (void)a; (void)s; }
 static bool PE_parse_boot_argn(const char *k, void *v, unsigned s) { (void)k; (void)v; (void)s; return false; }

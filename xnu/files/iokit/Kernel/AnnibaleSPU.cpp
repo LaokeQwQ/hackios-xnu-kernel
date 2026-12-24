@@ -24,6 +24,7 @@ extern "C" uint64_t gAnnibaleSPUVirtualID;
 
 uint64_t gAnnibaleSPUVirtualID;
 static class AppleSPUHIDDevice *gAnnibaleSPU;
+static IOLock *gAnnibaleSPUProxyLock;
 static IOService *gAnnibaleSPUProxies[16];
 static IOService *gAnnibaleSPUProxyParents[16];
 static uint32_t gAnnibaleSPUProxyCount;
@@ -55,6 +56,7 @@ class AppleSPUHIDDeviceUserClient : public IOUserClient
 
 	IOBufferMemoryDescriptor *fQueue;
 	UInt32 fClientType;
+	uint64_t fLastEventSeq;
 
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
@@ -97,6 +99,7 @@ AppleSPUHIDDeviceUserClient::initWithTask(task_t owningTask, void *securityID, U
 		return false;
 	}
 	fClientType = type;
+	fLastEventSeq = 0;
 	if (isFastPathClientType(type)) {
 		setNumberProperty(this, "UsagePercent", 100);
 		setNumberProperty(this, "QueueSize", 0x4000);
@@ -191,6 +194,7 @@ class AnnibaleSPUHIDNode : public IOHIDDevice
 	IOLock *fEventLock;
 	uint8_t fEvent[256];
 	uint32_t fEventLength;
+	uint64_t fEventSeq;
 
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -198,7 +202,7 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 	void storeEvent(const void *data, uint32_t length);
-	uint32_t takeEvent(void *destination, uint32_t capacity);
+	uint32_t takeEvent(void *destination, uint32_t capacity, uint64_t *lastSeq);
 };
 
 OSDefineMetaClassAndStructors(AnnibaleSPUHIDNode, IOHIDDevice);
@@ -234,7 +238,7 @@ AppleSPUHIDDeviceUserClient::fastPathCall(uint32_t selector, IOExternalMethodArg
 		if (node == nullptr || bytes == nullptr) {
 			return kIOReturnNotReady;
 		}
-		uint32_t copied = node->takeEvent(bytes + 4, 0x4000 - 4);
+		uint32_t copied = node->takeEvent(bytes + 4, 0x4000 - 4, &fLastEventSeq);
 		*(uint32_t *)bytes = copied;
 		return kIOReturnSuccess;
 	}
@@ -271,8 +275,11 @@ class AppleSPUTimesync : public IOService
 {
 	OSDeclareDefaultStructors(AppleSPUTimesync);
 
+	static OSDictionary *copyTimesync(void);
+
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	OSPtr<OSObject> copyProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AppleSPUTimesync, IOService);
@@ -287,27 +294,76 @@ public:
 
 OSDefineMetaClassAndStructors(AppleSPU, IOService);
 
+/*
+ * One moment on the four clocks, in nanoseconds. SBWakeLogger passes each value to
+ * CFNumberGetValue without a check, so SpringBoard crashes at the next wake when a
+ * key is missing; AppleSPULib and liblog_aop read these keys too. The events posted
+ * here carry AP time, which makes the SPU clock the AP clock.
+ */
+OSDictionary *
+AppleSPUTimesync::copyTimesync(void)
+{
+	uint64_t ap, continuous;
+	clock_sec_t seconds;
+	clock_nsec_t nanoseconds;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ap);
+	absolutetime_to_nanoseconds(mach_continuous_time(), &continuous);
+	clock_get_calendar_nanotime(&seconds, &nanoseconds);
+
+	const struct {
+		const char *key;
+		uint64_t value;
+	} clocks[] = {
+		{ "ap", ap },
+		{ "ap-cont", continuous },
+		{ "spu", ap },
+		{ "calendar", (uint64_t)seconds * NSEC_PER_SEC + nanoseconds },
+	};
+	const unsigned int count = sizeof(clocks) / sizeof(clocks[0]);
+	OSDictionary *timesync = OSDictionary::withCapacity(count);
+	for (unsigned int i = 0; timesync != nullptr && i < count; i++) {
+		OSNumber *number = OSNumber::withNumber(clocks[i].value, 64);
+		if (number == nullptr || !timesync->setObject(clocks[i].key, number)) {
+			OSSafeReleaseNULL(timesync);
+		}
+		OSSafeReleaseNULL(number);
+	}
+	return timesync;
+}
+
+OSPtr<OSObject>
+AppleSPUTimesync::copyProperty(const OSSymbol *aKey) const
+{
+	if (aKey == nullptr) {
+		return nullptr;
+	}
+	if (aKey->isEqualTo("timesync")) {
+		OSDictionary *snapshot = copyTimesync();
+		if (snapshot != nullptr) {
+			return snapshot;
+		}
+		/* A complete last-known tuple is preferable to a missing clock at
+		 * wake. Never expose a partially constructed dictionary. */
+	}
+	return IOService::copyProperty(aKey);
+}
+
 bool
 AppleSPUTimesync::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	OSDictionary *timesync = OSDictionary::withCapacity(2);
-	OSNumber *spu = OSNumber::withNumber((uint64_t)0, 64);
-	OSNumber *ap = OSNumber::withNumber((uint64_t)0, 64);
-	if (timesync != nullptr) {
-		if (spu != nullptr) {
-			timesync->setObject("spu", spu);
-		}
-		if (ap != nullptr) {
-			timesync->setObject("ap", ap);
-		}
-		setProperty("timesync", timesync);
-		timesync->release();
+	OSDictionary *timesync = copyTimesync();
+	if (timesync == nullptr) {
+		return false;
 	}
-	if (spu != nullptr) spu->release();
-	if (ap != nullptr) ap->release();
+	bool published = setProperty("timesync", timesync);
+	timesync->release();
+	if (!published) {
+		return false;
+	}
 	registerService(kIOServiceSynchronous);
 	return true;
 }
@@ -386,25 +442,26 @@ AnnibaleSPUHIDNode::storeEvent(const void *data, uint32_t length)
 	IOLockLock(fEventLock);
 	memcpy(fEvent, data, length);
 	fEventLength = length;
+	fEventSeq++;
 	IOLockUnlock(fEventLock);
 }
 
 uint32_t
-AnnibaleSPUHIDNode::takeEvent(void *destination, uint32_t capacity)
+AnnibaleSPUHIDNode::takeEvent(void *destination, uint32_t capacity, uint64_t *lastSeq)
 {
 	uint32_t length = 0;
-	if (fEventLock == nullptr || destination == nullptr) {
+	if (fEventLock == nullptr || destination == nullptr || lastSeq == nullptr) {
 		return 0;
 	}
 	IOLockLock(fEventLock);
-	length = fEventLength;
-	if (length > capacity) {
-		length = capacity;
-	}
-	if (length > 0) {
+	if (fEventLength > 0 && fEventSeq != *lastSeq) {
+		length = fEventLength;
+		if (length > capacity) {
+			length = capacity;
+		}
 		memcpy(destination, fEvent, length);
+		*lastSeq = fEventSeq;
 	}
-	fEventLength = 0;
 	IOLockUnlock(fEventLock);
 	return length;
 }
@@ -430,9 +487,10 @@ AnnibaleSPUHIDNode::newUserClient(task_t owningTask, void *securityID, UInt32 ty
 	if (handler == nullptr || (type != 'ashd' && !isFastPathClientType(type))) {
 		return kIOReturnUnsupported;
 	}
-	gAnnibaleSPUOpenCount++;
-	if (gAnnibaleSPU != nullptr) {
-		setNumberProperty(gAnnibaleSPU, "AnnibaleOpenCount", gAnnibaleSPUOpenCount);
+	uint32_t open_count = __atomic_add_fetch(&gAnnibaleSPUOpenCount, 1u, __ATOMIC_RELAXED);
+	AppleSPUHIDDevice *spu = __atomic_load_n(&gAnnibaleSPU, __ATOMIC_ACQUIRE);
+	if (spu != nullptr) {
+		setNumberProperty(spu, "AnnibaleOpenCount", open_count);
 	}
 	AppleSPUHIDDeviceUserClient *client = OSTypeAlloc(AppleSPUHIDDeviceUserClient);
 	if (client == nullptr || !client->initWithTask(owningTask, securityID, type, properties) ||
@@ -445,18 +503,33 @@ AnnibaleSPUHIDNode::newUserClient(task_t owningTask, void *securityID, UInt32 ty
 }
 
 static bool
-createVirtualServiceChain(uint64_t value)
+findProxyLocked(uint64_t value)
 {
-	if (value == 0 || gAnnibaleSPU == nullptr) {
-		return false;
-	}
 	for (uint32_t i = 0; i < gAnnibaleSPUProxyCount; i++) {
 		if (gAnnibaleSPUProxies[i] != nullptr &&
 		    gAnnibaleSPUProxies[i]->getRegistryEntryID() == value) {
 			return true;
 		}
 	}
-	if (gAnnibaleSPUProxyCount >= sizeof(gAnnibaleSPUProxies) / sizeof(gAnnibaleSPUProxies[0])) {
+	return false;
+}
+
+static bool
+createVirtualServiceChain(uint64_t value)
+{
+	AppleSPUHIDDevice *spu = __atomic_load_n(&gAnnibaleSPU, __ATOMIC_ACQUIRE);
+	IOLock *lock = __atomic_load_n(&gAnnibaleSPUProxyLock, __ATOMIC_ACQUIRE);
+	if (value == 0 || spu == nullptr || lock == nullptr) {
+		return false;
+	}
+	IOLockLock(lock);
+	bool found = findProxyLocked(value);
+	bool full = gAnnibaleSPUProxyCount >= sizeof(gAnnibaleSPUProxies) / sizeof(gAnnibaleSPUProxies[0]);
+	IOLockUnlock(lock);
+	if (found) {
+		return true;
+	}
+	if (full) {
 		return false;
 	}
 
@@ -480,45 +553,68 @@ createVirtualServiceChain(uint64_t value)
 	driver->setProperty("Transport", "SPU");
 	setNumberProperty(driver, "PrimaryUsagePage", 0x20);
 	setNumberProperty(driver, "PrimaryUsage", 0x8a);
-	bool attached = service->attach(gAnnibaleSPU) &&
-	    service->start(gAnnibaleSPU) &&
+	bool attached = service->attach(spu) &&
+	    service->start(spu) &&
 	    driver->attach(service) && driver->start(service);
 	if (!attached) {
 		if (driver->getProvider() != nullptr) {
 			driver->detach(service);
 		}
 		if (service->getProvider() != nullptr) {
-			service->detach(gAnnibaleSPU);
+			service->detach(spu);
 		}
 		OSSafeReleaseNULL(service);
 		OSSafeReleaseNULL(driver);
 		return false;
 	}
 	driver->setRegistryEntryID(value);
+
+	/* Publish under gAnnibaleSPUProxyLock without holding it across IOKit attach/start/register. */
+	IOLockLock(lock);
+	found = findProxyLocked(value);
+	full = gAnnibaleSPUProxyCount >= sizeof(gAnnibaleSPUProxies) / sizeof(gAnnibaleSPUProxies[0]);
+	if (!found && !full) {
+		gAnnibaleSPUProxies[gAnnibaleSPUProxyCount] = driver;
+		gAnnibaleSPUProxyParents[gAnnibaleSPUProxyCount] = service;
+		gAnnibaleSPUProxyCount++;
+	}
+	IOLockUnlock(lock);
+
+	if (found || full) {
+		driver->detach(service);
+		service->detach(spu);
+		OSSafeReleaseNULL(driver);
+		OSSafeReleaseNULL(service);
+		return found;
+	}
 	driver->registerService(kIOServiceAsynchronous);
-	gAnnibaleSPUProxies[gAnnibaleSPUProxyCount] = driver;
-	gAnnibaleSPUProxyParents[gAnnibaleSPUProxyCount] = service;
-	gAnnibaleSPUProxyCount++;
 	return true;
 }
 
 extern "C" bool
 AnnibaleSPUStart(void)
 {
-	if (gAnnibaleSPU != nullptr) {
+	if (__atomic_load_n(&gAnnibaleSPU, __ATOMIC_ACQUIRE) != nullptr) {
 		return true;
+	}
+	IOLock *lock = IOLockAlloc();
+	if (lock == nullptr) {
+		return false;
 	}
 	IOPlatformExpert *platform = IOService::getPlatform();
 	if (platform == nullptr) {
+		IOLockFree(lock);
 		return false;
 	}
 	AppleSPUHIDDevice *service = OSTypeAlloc(AppleSPUHIDDevice);
 	if (service == nullptr || !service->init() || !service->attach(platform) ||
 	    !service->start(platform)) {
 		OSSafeReleaseNULL(service);
+		IOLockFree(lock);
 		return false;
 	}
-	gAnnibaleSPU = service;
+	__atomic_store_n(&gAnnibaleSPUProxyLock, lock, __ATOMIC_RELEASE);
+	__atomic_store_n(&gAnnibaleSPU, service, __ATOMIC_RELEASE);
 	AppleSPUTimesync *timesync = OSTypeAlloc(AppleSPUTimesync);
 	if (timesync != nullptr && (!timesync->init() || !timesync->attach(platform) ||
 	    !timesync->start(platform))) {
@@ -538,8 +634,8 @@ AnnibaleSPUStart(void)
 extern "C" int
 annibale_spu_set_virtual_id(uint64_t value)
 {
-	gAnnibaleSPUVirtualID = value;
-	if (gAnnibaleSPU == nullptr) {
+	__atomic_store_n(&gAnnibaleSPUVirtualID, value, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gAnnibaleSPU, __ATOMIC_ACQUIRE) == nullptr) {
 		return ENXIO;
 	}
 	return createVirtualServiceChain(value) ? 0 : ENOMEM;
@@ -551,12 +647,25 @@ annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length)
 	if (registry_id == 0 || data == nullptr || length == 0) {
 		return EINVAL;
 	}
+	IOLock *lock = __atomic_load_n(&gAnnibaleSPUProxyLock, __ATOMIC_ACQUIRE);
+	if (lock == nullptr) {
+		return ENOENT;
+	}
+	AnnibaleSPUHIDNode *target = nullptr;
+	IOLockLock(lock);
 	for (uint32_t i = 0; i < gAnnibaleSPUProxyCount; i++) {
 		IOService *node = gAnnibaleSPUProxies[i];
 		if (node != nullptr && node->getRegistryEntryID() == registry_id) {
-			((AnnibaleSPUHIDNode *)node)->storeEvent(data, length);
-			return 0;
+			target = (AnnibaleSPUHIDNode *)node;
+			target->retain();
+			break;
 		}
 	}
-	return ENOENT;
+	IOLockUnlock(lock);
+	if (target == nullptr) {
+		return ENOENT;
+	}
+	target->storeEvent(data, length);
+	target->release();
+	return 0;
 }

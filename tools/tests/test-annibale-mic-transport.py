@@ -6,8 +6,16 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-MIC = (ROOT / 'xnu/files/bsd/dev/annibale/annibale_mic.c').read_text()
+MIC = (ROOT / 'xnu/files/bsd/dev/annibale/annibale_mic.c').read_text().replace('#include "annibale_mic_hw.inc"\n',
+    (ROOT / 'xnu/files/bsd/dev/annibale/annibale_mic_hw.inc').read_text())
 REACH = (ROOT / 'xnu/files/bsd/dev/annibale/annibale_audio_reach.c').read_text()
+
+
+REST_H = '#include "%s"\n' % (ROOT / 'xnu/files/bsd/sys/annibale_rest.h')
+MIC_BUSY = REST_H + r'''
+static bool mic_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_MICROPHONE); mic_busy = busy; }
+'''
 
 
 def function(source, name):
@@ -78,6 +86,10 @@ typedef void *thread_t;
 #define THREAD_AWAKENED 0
 #define THREAD_CONTINUE_NULL NULL
 static unsigned idle_waits,wakeups;
+uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { return ms + off_ms; }
+static int assert_wait_deadline(event_t e, int interruptible, uint64_t deadline) {
+    (void)e; (void)interruptible; (void)deadline; idle_waits++; return 0;
+}
 static int assert_wait_timeout(event_t e,int interruptible,uint32_t interval,uint32_t scale) {
     (void)e;(void)interruptible;(void)interval;(void)scale;idle_waits++;return 0;
 }
@@ -98,10 +110,9 @@ static void lck_spin_unlock(void *p) { (void)p; }
 static uint32_t tlmm_memory[0x150000/4], lpi_memory[0x30000/4], va_memory[0x2000/4];
 static uint32_t tx_memory[0x20000 / 4], swr_memory[0x8000 / 4];
 static vm_offset_t tlmm_base;
-static bool hw_up=true, reach_active=true;
+static bool hw_up=true;static unsigned released;
 static unsigned map_calls,fail_map,commands,fail_command;
 static bool annibale_adsp_is_hw_up(void) { return hw_up; }
-static bool annibale_audio_reach_is_active(void) { return reach_active; }
 static vm_offset_t ml_io_map(uintptr_t at,uintptr_t size) {
     if (++map_calls == fail_map) {
         return 0;
@@ -178,6 +189,11 @@ static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
         if(words && count>=2) { words[0]=p[5];words[1]=0; }
         return true;
     }
+    if(p[5]==0x01001010) {
+        /* Clocks before cores, each by its id alone. */
+        assert(released<3 ? p[11]==0x0800102c && p[12]==8 && p[14]==1 : p[11]==0x08001032 && p[12]==4);
+        released++;if(op) *op=0x02001003;return true;
+    }
     if(op) *op=0x02001005;
     if(words && count>=2) { words[0]=0;words[1]=0; }
     return true;
@@ -185,9 +201,9 @@ static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
 '''
 MAIN = r'''
 static void reset(void) {
-    assert(locked==0);thread_test=false;tlmm_base=0;hw_up=true;reach_active=true;
+    assert(locked==0);thread_test=false;tlmm_base=0;hw_up=true;map_handle=0x4321;released=0;
     map_calls=fail_map=commands=fail_command=read_requests=0;
-    mic_hw_prepared=mic_graphs_started=false;mic_graphs_opened=0;mic_capture_error=0;mic_open_clients=0;
+    mic_hw_prepared=mic_graphs_started=mic_busy=false;mic_graphs_opened=0;mic_capture_error=0;mic_open_clients=0;
     memset(tlmm_memory,0,sizeof(tlmm_memory));memset(lpi_memory,0,sizeof(lpi_memory));memset(va_memory,0,sizeof(va_memory));
     mic_inflight_mask=0;mic_slot_map_handle=0;mic_slot_dsp_base=0;mic_slot_dma_va=NULL;
     mic_async_failed=false;mic_sent_count=mic_done_count=mic_last_bytes=mic_peak=0;last_blocking_read_ns=0;
@@ -228,25 +244,30 @@ int main(void) {
         assert(!mic_hw_prepare() && !mic_hw_prepared);
     }
     reset();hw_up=false;assert(!mic_hw_prepare() && !mic_hw_prepared && commands==0);
-    reset();reach_active=false;assert(!mic_hw_prepare() && !mic_hw_prepared && commands==0);
+    reset();map_handle=0;assert(!mic_hw_prepare() && !mic_hw_prepared && commands==0);
     for(unsigned failure=1;failure<=2;failure++) {
         reset();fail_command=failure;
         assert(!mic_hw_prepare() && !mic_hw_prepared);
     }
     reset();assert(mic_hw_prepare() && mic_hw_prepared);
     unsigned saved=commands;assert(mic_hw_prepare() && commands==saved);
+    stop_capture_graphs();assert(!mic_hw_prepared && released==5 && commands==saved+5);
+    stop_capture_graphs();assert(released==5);
+    assert(mic_hw_prepare() && mic_hw_prepared);
     /* Five PRM votes, five graph open/config commands, then four prepare/start commands. */
     for (unsigned failure = 1; failure <= 14; failure++) {
         reset();
         fail_command = failure;
         unsigned closes = (failure == 7 || failure == 8) ? 1u : (failure == 9 || failure == 10 ? 2u : 0u);
         unsigned retries = failure >= 11 ? 2u : 0u;
-        assert(!start_capture_graphs() && !mic_graphs_started);
-        assert(commands == failure + retries + closes);
+        assert(!start_capture_graphs() && !mic_graphs_started && !mic_busy);
+        /* what was asked of the DSP before is given back: both graphs' stop, and the five votes */
+        assert(commands == failure + retries + closes + (failure > 10 ? 2u : 0u) + (failure > 5 ? 5u : 0u));
+        assert(!mic_hw_prepared);
         assert(mic_graphs_opened == (failure <= 10 ? 0u : 3u));
         fail_command = commands = 0;
-        assert(start_capture_graphs() && mic_graphs_started);
-        assert(commands == (failure <= 5 ? 14u : (failure <= 10 ? 9u : 4u)));
+        assert(start_capture_graphs() && mic_graphs_started && mic_busy);
+        assert(commands == (failure <= 10 ? 14u : 9u));
     }
     reset();
     assert(start_capture_graphs() && mic_graphs_started && commands == 14);
@@ -268,7 +289,7 @@ int main(void) {
     reset();fail_command=1;once();assert(read_requests==0 && mic_ring_head==0);
     reset();mic_graphs_started=true;mic_hw_prepared=true;mic_open_clients=1;
     mic_async_failed=true;once();
-    assert(mic_capture_error==EIO && mic_ring_head==0 && !mic_graphs_started);
+    assert(mic_capture_error==EIO && mic_ring_head==0 && !mic_graphs_started && !mic_busy);
     struct uio u={.remaining=8};
     assert(annibale_mic_read(&u,IO_NDELAY)==EIO && moves==0);
     recording=false;assert(mic_cdev_close(0,0,0,NULL)==0 && mic_capture_error==0);
@@ -292,14 +313,14 @@ def main():
     constants = MIC[MIC.index('#define TLMM_PHYS'):MIC.index('static LCK_GRP_DECLARE')]
     builders = MIC[MIC.index('struct mic_pkt {'):MIC.index('/* ---- LPASS PRM')]
     config = MIC[MIC.index("static uint32_t mic_intf_index"):MIC.index("static uint64_t last_blocking_read_ns")]
-    source = HEADER + constants + config
+    source = HEADER.replace('#include <sys/types.h>\n', '#include <sys/types.h>\n' + MIC_BUSY) + constants + config
     source += function(REACH, 'gpr_set32') + function(REACH, 'gpr_finish')
     source += function(REACH, 'annibale_audio_reach_send_cmd') + builders
     source += ''.join(function(MIC, name) for name in (
         'mic_prm_vote_hw_core', 'mic_prm_set_clk', 'mic_configure_dmic_pins',
         'mic_swr_master_on', 'mic_program_dec', 'mic_setup_tx_macro', 'mic_configure_va_macro',
         'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
-        'mic_apply_combo', 'mic_dump_regs', 'start_capture_graphs', 'stop_capture_graphs',
+        'mic_apply_combo', 'mic_dump_regs', 'start_graphs', 'mic_hw_release', 'start_capture_graphs', 'stop_capture_graphs',
         'queue_capture_slot_async', 'harvest_capture_period', 'annibale_mic_gpr_event',
         'mic_capture_active', 'mic_capture_thread', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
     source += MAIN

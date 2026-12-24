@@ -123,155 +123,7 @@ static char             gSurfaceTraceOf[32];
 
 OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
 
-/*
- * The memory of the big surfaces is kept when they go, a few pieces of it, and given to the
- * next surface of the same size. CoreAnimation makes a surface of the whole display for every
- * frame and frees one: 14 MB got, cleared, entered into the kernel's map and taken out of it
- * again, sixty times a second -- 2.8 ms to make and 2 ms to free each, a quarter of the time
- * there is for a frame, on the thread that draws it. A piece that is kept is cleared again
- * before it is given out: a new surface is all zeroes, whoever makes it. The clearing is done
- * by the display's driver between two frames (MiniIOSurfaceClearKept(): while it copies a
- * frame to the panel the memory is busy enough, and the copy took half as long again when
- * this ran beside it), or a moment later by a thread of this file's if no frames are going
- * out, or by whoever asks for the memory if that comes first.
- */
-#define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
-#define SURFACE_KEPT            4
-#define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
-
-static struct {
-	IOBufferMemoryDescriptor *      memory;
-	bool                            clear;          /* cleared since it was last a surface's */
-	bool                            busy;           /* being cleared right now */
-	uint64_t                        since;          /* when it was kept */
-} gSurfaceKept[SURFACE_KEPT];
-static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody else had it too; it put out a piece kept longer */
-static IOLock *         gSurfaceKeptLock;
-static thread_call_t    gSurfaceClearing;
-static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
-/* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
-static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
-extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
-
-void
-MiniIOSurfaceClearKept(void)
-{
-	if (gSurfaceKeptLock == NULL || !gSurfaceClear) {
-		return;
-	}
-	IOLockLock(gSurfaceKeptLock);
-	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
-		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
-
-		if (memory == NULL || gSurfaceKept[i].clear || gSurfaceKept[i].busy) {
-			continue;
-		}
-		gSurfaceKept[i].busy = true;
-		IOLockUnlock(gSurfaceKeptLock);
-		bzero(memory->getBytesNoCopy(), memory->getCapacity());
-		FlushPoC_DcacheRegion((vm_offset_t) memory->getBytesNoCopy(), memory->getCapacity());
-		IOLockLock(gSurfaceKeptLock);
-		gSurfaceKept[i].busy = false;
-		gSurfaceKept[i].clear = true;
-	}
-	IOLockUnlock(gSurfaceKeptLock);
-}
-
-static void
-surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
-{
-	MiniIOSurfaceClearKept();
-}
-
-/* Memory for a surface: the state page and `bytes` after it, all zeroes. */
-static IOBufferMemoryDescriptor *
-surfaceMemory(vm_size_t bytes)
-{
-	IOBufferMemoryDescriptor * memory = NULL;
-	bool clear = false;
-
-	if (bytes >= SURFACE_KEEP_FROM && gSurfaceKeptLock != NULL) {
-		IOLockLock(gSurfaceKeptLock);
-		for (int pass = 0; pass < 2 && memory == NULL; pass++) {
-			/* one that is clear already, if there is one */
-			for (unsigned i = 0; i < SURFACE_KEPT && memory == NULL; i++) {
-				if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy && (pass == 1 || gSurfaceKept[i].clear) &&
-				    gSurfaceKept[i].memory->getCapacity() == bytes) {
-					memory = gSurfaceKept[i].memory;
-					clear = gSurfaceKept[i].clear;
-					gSurfaceKept[i].memory = NULL;
-				}
-			}
-		}
-		gSurfacesGivenAgain += memory != NULL;
-		IOLockUnlock(gSurfaceKeptLock);
-		if (memory != NULL && !clear) {
-			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
-			FlushPoC_DcacheRegion((vm_offset_t) memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
-		}
-	}
-	if (memory == NULL) {
-		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
-		    PAGE_SIZE);
-		if (memory != NULL) {
-			FlushPoC_DcacheRegion((vm_offset_t) memory->getBytesNoCopy(), bytes);
-		}
-	}
-	return memory;
-}
-
-/*
- * A surface is gone: its memory is kept for the next, if it is big and nobody else has it. When
- * all the places are taken, it takes the place of the piece kept longest: pieces of a size nobody
- * asks for again (a big picture made once) once stayed there for good, and then no frame's memory
- * was kept any more -- each made afresh and freed (2 to 4 ms, and 1 to 2) instead of 0.3 and 0.05.
- */
-static void
-surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
-{
-	IOBufferMemoryDescriptor * evicted = NULL;
-
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
-		OSIncrementAtomic(&gSurfacesNotKept[0]);
-	}
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 && gSurfaceKeptLock != NULL) {
-		int oldest = -1;
-
-		IOLockLock(gSurfaceKeptLock);
-		for (unsigned i = 0; i < SURFACE_KEPT && memory != NULL; i++) {
-			if (gSurfaceKept[i].memory == NULL) {
-				gSurfaceKept[i].memory = memory;
-				gSurfaceKept[i].clear = gSurfaceKept[i].busy = false;
-				gSurfaceKept[i].since = mach_absolute_time();
-				memory = NULL;
-			} else if (!gSurfaceKept[i].busy && (oldest < 0 || gSurfaceKept[i].since < gSurfaceKept[oldest].since)) {
-				oldest = (int) i;
-			}
-		}
-		if (memory != NULL && oldest >= 0) {
-			evicted = gSurfaceKept[oldest].memory;
-			gSurfaceKept[oldest].memory = memory;
-			gSurfaceKept[oldest].clear = gSurfaceKept[oldest].busy = false;
-			gSurfaceKept[oldest].since = mach_absolute_time();
-			memory = NULL;
-			gSurfacesNotKept[1]++;
-		}
-		IOLockUnlock(gSurfaceKeptLock);
-		if (evicted != NULL) {
-			evicted->release();
-		}
-		if (memory == NULL) {
-			if (gSurfaceClear) {
-				AbsoluteTime deadline;
-
-				clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
-				thread_call_enter_delayed(gSurfaceClearing, deadline);
-			}
-			return;
-		}
-	}
-	memory->release();
-}
+#include "MiniIOSurfaceMemory.inc"
 
 void
 MiniIOSurface::free(void)
@@ -315,16 +167,17 @@ MiniIOSurface::updateValuesState(void)
 	struct minisurf_shared * sh = shared();
 	uint32_t size = 0;
 
-	if (values != NULL && values->getCount() != 0) {
+	if (values != NULL) {
 		OSSerialize * s = OSSerialize::binaryWithCapacity(4096);
 		if (s != NULL) {
 			if (values->serialize(s)) {
-				size = s->getLength() + 8;
+				uint32_t hlen = sharedABI == MINISURF_ABI16 ? 8u : 12u;
+				size = s->getLength() + hlen;
 			}
 			s->release();
 		}
 	}
-	sh->valuesSeed = (sh->valuesSeed + 2) | 1;
+	sh->valuesSeed = sh->valuesSeed ? ((sh->valuesSeed + 2) | 1) : 1u;
 	sh->valuesSize = size;
 }
 
@@ -682,7 +535,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 
 	/* IOSurfaceGetAllocSize reports the buffer size; its owned backing remains page-aligned. */
 	s->memory = surfaceMemory(parent != NULL ? PAGE_SIZE :
-	    (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alignUp(alloc, (uint32_t) PAGE_SIZE)));
+	    (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alignUp(alloc, (uint32_t) PAGE_SIZE)),
+	    parent == NULL && wrapped == NULL && surfaceForDisplay(props) &&
+	    MiniIOMobileFramebufferWantsContinuous(width, height));
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
@@ -692,6 +547,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	}
 	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
+	if (s->values == NULL) {
+		s->release();
+		*error = kIOReturnNoMemory;
+		return NULL;
+	}
 	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
@@ -779,10 +639,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	struct minisurf_shared * sh = s->shared();
 	sh->registryID = 0x100000000ULL + sid;
 	sh->seed = 1;
-	sh->valuesSeed = 1;
 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
+	s->updateValuesState();
 	IOLockUnlock(gSurfaceLock);
 
 	*error = kIOReturnSuccess;

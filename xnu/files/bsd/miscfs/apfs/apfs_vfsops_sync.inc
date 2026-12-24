@@ -107,7 +107,7 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_FMT_2TB_FILESIZE |
 		    VOL_CAP_FMT_PATH_FROM_ID |
 		    (rw ? VOL_CAP_FMT_JOURNAL | VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_CLONE_MAPPING : 0) |
+		    VOL_CAP_FMT_CLONE_MAPPING | VOL_CAP_FMT_WRITE_GENERATION_COUNT : 0) |
 		    (nocase ? 0 : VOL_CAP_FMT_CASE_SENSITIVE);
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ADVLOCK |
@@ -130,7 +130,8 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_FMT_HIDDEN_FILES |
 		    VOL_CAP_FMT_PATH_FROM_ID |
 		    VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_CLONE_MAPPING;
+		    VOL_CAP_FMT_CLONE_MAPPING |
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ADVLOCK |
 		    VOL_CAP_INT_FLOCK |

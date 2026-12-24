@@ -45,10 +45,19 @@ static int bt_serving, bt_ended, bt_sel, bt_ring_lock, btsk_up = 1;
 static bool bt_endpoints_ready = true;
 static bool irq_attached;
 static int btsk_tx_retry;
+static uint64_t bt_stat_irq_events, bt_stat_pumps;
+static bool ibs_resting, busy = true;
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define ANNIBALE_BUSY_BLUETOOTH 2
+static void annibale_busy(int which, bool value) { assert(which == 2 && !value); busy = value; }
+static bool annibale_bt_uart_irq_ready(void) { return irq_attached; }
+static uint64_t ibs_in(unsigned ms) { return ms; }
+static uint64_t ibs_tend(void) { return ibs_resting ? 0 : ibs_in(500); }
+static bool btsk_tx_due_locked(uint64_t *d) { (void)d; return btsk_tx_retry != 0; }
 static unsigned tx_notifications;
 static bool power, locked, armed, reject_thread, reject_irq;
 static unsigned launches, attaches, nsignal, nmask, nunmask, drains, cleared, nnotify, ticks, exits;
-static bool during_unmask, during_wait, fail_parked;
+static bool during_unmask, during_wait, fail_parked, resume_at_wait;
 static jmp_buf idle;
 static void (*entry)(void *, wait_result_t);
 void annibale_bt_uart_isr(void *ctx, uint32_t id);
@@ -72,7 +81,7 @@ static void btsk_kick(void) { assert(!locked); nnotify++; }
 static void btsk_kick_tx(void) { assert(!locked && btsk_tx_retry); tx_notifications++; btsk_tx_retry = 0; }
 static void wakeup(void *p) { assert(locked && p == &bt_ring_in); }
 static void selwakeup(void *p) { assert(!locked && p == &bt_sel); }
-static void annibale_bt_uart_irq_clear(void) { assert(nmask != 0); }
+static void ibs_start(void) { assert(locked && !bt_serving && attaches); }
 void gic_v3_spi_mask(uint32_t id) { assert(id == BT_SE14_INTID); nmask++; }
 void gic_v3_spi_unmask(uint32_t id) {
     assert(id == BT_SE14_INTID && bt_serving && !locked);
@@ -105,11 +114,16 @@ static void assert_wait(event_t event, int policy) {
     assert(!armed && event == &bt_irq_event && policy == THREAD_UNINT);
     armed = true;
 }
-static void assert_wait_timeout(event_t event, int policy, unsigned n, unsigned scale) {
-    assert(!armed && event == &bt_irq_event && policy == THREAD_INTERRUPTIBLE);
-    assert(n == 20 && scale == NSEC_PER_MSEC);
-    armed = true;
-    if (during_wait && nunmask == 1) annibale_bt_uart_isr(NULL, BT_SE14_INTID);
+static void assert_wait_deadline(event_t event, int policy, uint64_t deadline) {
+    assert_wait(event, policy);
+    assert(deadline == (ibs_resting ? 0 : irq_attached ? 500 : 20));
+    if (resume_at_wait && ibs_resting) {
+        assert(!locked);
+        ibs_resting = false;
+        ++bt_irq_event;
+        thread_wakeup(&bt_irq_event);
+    }
+    if (during_wait && !nunmask) annibale_bt_uart_isr(NULL, BT_SE14_INTID);
 }
 static void clear_wait(thread_t t, int reason) {
     assert(t == 7 && reason == THREAD_AWAKENED && armed);
@@ -147,6 +161,8 @@ int main(int argc, char **argv) {
     }
     bt_endpoints_ready = strcmp(mode, "endpoints") != 0;
     reject_thread = !strcmp(mode, "thread");
+    resume_at_wait = !strcmp(mode, "resume-at-wait");
+    ibs_resting = resume_at_wait || !strcmp(mode, "asleep");
     reject_irq = !strcmp(mode, "attach");
     during_unmask = !strcmp(mode, "irq-before-wait");
     during_wait = !strcmp(mode, "irq-after-wait");
@@ -157,18 +173,19 @@ int main(int argc, char **argv) {
     assert(!locked && !drains && !nunmask);
     assert(launches == bt_endpoints_ready && attaches == (bt_endpoints_ready && !reject_thread));
     if (!bt_endpoints_ready || reject_thread) {
-        assert(!bt_serving && bt_ended && !power && nsignal && !nmask);
+        assert(!busy && !bt_serving && bt_ended && !power && nsignal && !nmask);
         assert(error == (!bt_endpoints_ready ? ENXIO : EAGAIN));
         if (entry) entry(NULL, 0);
         assert(exits == 0);
         return 0;
     }
-    assert(!error && entry && bt_serving && !bt_ended && power && nsignal == (irq_attached ? 2u : 1u));
+    assert(busy && !error && entry && bt_serving && !bt_ended && power && nsignal == (irq_attached ? 2u : 1u));
     if (!setjmp(idle)) entry(NULL, 0);
     assert(tx_notifications == (unsigned)retry_tx && !btsk_tx_retry);
-    unsigned extra = during_unmask || during_wait;
-    assert(drains == 1 + extra && nunmask == (irq_attached ? drains : 0) &&
-           nmask == (irq_attached ? 1 + extra : 0));
+    unsigned extra = during_unmask || during_wait || resume_at_wait;
+    assert(drains == 1 + extra && nunmask == (irq_attached && !ibs_resting ? drains - resume_at_wait : 0) &&
+           nmask == (irq_attached ? 1 + extra - resume_at_wait : 0));
+    assert(bt_stat_irq_events == nmask && bt_stat_pumps == drains);
     assert(cleared == extra && nnotify == extra && ticks == 1 && !exits && !armed);
     return 0;
 }
@@ -179,7 +196,9 @@ private = (DRIVERS / "annibale_bt_private.h").read_text(encoding="utf-8")
 uart_spi = next(line for line in private.splitlines() if line.startswith("#define ANNIBALE_BT_UART_SPI_ID "))
 uart_intid = next(line for line in private.splitlines() if line.startswith("#define ANNIBALE_BT_UART_INTID "))
 intid = "\n".join((uart_spi, uart_intid, "#define BT_SE14_INTID ANNIBALE_BT_UART_INTID"))
-pump = (DRIVERS / "annibale_bt_pump.inc").read_text(encoding="utf-8")
+assert '#include "annibale_bt_pump.inc"' in source
+sleep = (DRIVERS / "annibale_bt_sleep.inc").read_text(encoding="utf-8")
+pump = function(sleep, "ibs_wait") + "\n" + (DRIVERS / "annibale_bt_pump.inc").read_text(encoding="utf-8")
 with tempfile.TemporaryDirectory(prefix="bt-pump-") as temp:
     src = Path(temp) / "pump.c"
     exe = src.with_suffix(".exe" if os.name == "nt" else "")
@@ -191,6 +210,6 @@ with tempfile.TemporaryDirectory(prefix="bt-pump-") as temp:
                     *san, str(src), "-o", str(exe)],
                    check=True)
     for phase in ("endpoints", "thread", "attach", "park-fail", "park-ready", "idle",
-                  "irq-before-wait", "irq-after-wait", "retry-tx"):
+                  "irq-before-wait", "irq-after-wait", "retry-tx", "asleep", "resume-at-wait"):
         subprocess.run([str(exe), phase], check=True, timeout=5)
 print("PASS: BT endpoint, worker and IRQ failures, parked pump, arm/unmask races and idle")

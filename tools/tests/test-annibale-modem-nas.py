@@ -50,7 +50,7 @@ static int modem_uim_query_status(void);
     + rx
     + 'static void modem_wds_diag_cancel(const char *status) { (void)status; }\n'
     + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
-    + section(ssr, "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
+    + section(ssr, "static void\nmodem_ssr_forget_clients(", "/* qcom_pas_start()")
     + section(dev, "static int\nmodem_dev_ioctl(", "static const struct cdevsw")
 )
 

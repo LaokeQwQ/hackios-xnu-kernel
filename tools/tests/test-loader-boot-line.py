@@ -66,6 +66,50 @@ int main(void) {
         assert(strlen(line) == (size_t)capacity - 1);
         assert(strstr(line, " last=7 autounlock=1"));
         assert(ba.memSizeActual == 0x340000000ULL && !ba.bootFlags);
+        if (!ext) {
+            assert(ba.extendedCommandLine[0] == 0);
+        } else {
+            size_t legacy_len = strlen(ba.commandLine);
+            assert(legacy_len < sizeof(ba.commandLine));
+            assert(strncmp(ba.commandLine, ba.extendedCommandLine, legacy_len) == 0);
+            assert(ba.extendedCommandLine[legacy_len] == ' ' || ba.extendedCommandLine[legacy_len] == '\0');
+            assert(legacy_len == 0 || ba.commandLine[legacy_len - 1] != ' ');
+        }
+    }
+    /* Short extended payload fits completely into legacy commandLine. */
+    {
+        struct loader_args ba = {0};
+        char *line = compose(&ba, "root_apfs=ufs_darwin", 1);
+        assert(strcmp(ba.commandLine, line) == 0);
+        assert(strcmp(ba.commandLine, ba.extendedCommandLine) == 0);
+    }
+    /* Token straddling byte 1023 is dropped cleanly rather than truncated mid-token. */
+    {
+        struct loader_args ba = {0};
+        compose(&ba, "autounlock=1", 1);
+        size_t prefix_len = strlen(ba.extendedCommandLine) - strlen("autounlock=1");
+        char payload[2048];
+        size_t pad = 1020 - prefix_len;
+        memset(payload, 'a', pad);
+        strcpy(payload + pad, " split_tok=12345 autounlock=1");
+        compose(&ba, payload, 1);
+        assert(strlen(ba.commandLine) == 1020);
+        assert(strstr(ba.commandLine, "split_tok") == NULL);
+        assert(strstr(ba.extendedCommandLine, "split_tok=12345 autounlock=1") != NULL);
+    }
+    /* Token ending at byte 1022 with space at 1023 is kept intact in commandLine. */
+    {
+        struct loader_args ba = {0};
+        compose(&ba, "autounlock=1", 1);
+        size_t prefix_len = strlen(ba.extendedCommandLine) - strlen("autounlock=1");
+        char payload[2048];
+        size_t first_len = 1023 - prefix_len;
+        memset(payload, 'b', first_len);
+        strcpy(payload + first_len, " autounlock=1");
+        compose(&ba, payload, 1);
+        assert(strlen(ba.commandLine) == 1023);
+        assert(ba.commandLine[1022] == 'b');
+        assert(strstr(ba.commandLine, "autounlock") == NULL);
     }
 }
 '''

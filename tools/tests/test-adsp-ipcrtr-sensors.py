@@ -46,6 +46,21 @@ typedef int lck_mtx_t;
 static lck_mtx_t sensors_lck;
 static void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
 static void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
+typedef void *event_t;
+typedef int wait_result_t;
+#define THREAD_AWAKENED     0
+#define THREAD_INTERRUPTED  2
+#define THREAD_ABORTSAFE    2
+#define LCK_SLEEP_DEFAULT   0
+#define os_atomic_load(p, order)     (*(p))
+#define os_atomic_store(p, v, order) (*(p) = (v))
+static bool panel_off;
+static unsigned report_wakeups;
+static bool annibale_panel_is_off(void) { return panel_off; }
+static void thread_wakeup(event_t e) { (void)e; report_wakeups++; }
+static wait_result_t lck_mtx_sleep(lck_mtx_t *l, int action, event_t e, int how) {
+    (void)l; (void)action; (void)e; (void)how; return THREAD_INTERRUPTED;
+}
 static void say(const char *fmt, ...) { (void)fmt; }
 
 __SENSORS_H__
@@ -69,9 +84,9 @@ struct annibale_qrtr_ops {
 
 static struct annibale_qrtr_port g_mock_port = { 1 };
 static uint32_t g_qrtr_tx_count = 0;
-static uint8_t g_qrtr_tx_pkts[32][256];
-static size_t g_qrtr_tx_lens[32];
-static uint32_t g_qrtr_tx_nodes[32], g_qrtr_tx_ports[32];
+static uint8_t g_qrtr_tx_pkts[64][256];
+static size_t g_qrtr_tx_lens[64];
+static uint32_t g_qrtr_tx_nodes[64], g_qrtr_tx_ports[64];
 static uint32_t g_qrtr_lookup_svc = 0, g_qrtr_fresh_calls = 0;
 void annibale_qrtr_fresh(void) { g_qrtr_fresh_calls++; }
 
@@ -91,7 +106,7 @@ static int mock_send(struct annibale_qrtr_port *p, uint32_t node, uint32_t port,
         }
         return send_failure;
     }
-    assert(g_qrtr_tx_count < 32 && len <= 256);
+    assert(g_qrtr_tx_count < 64 && len <= 256);
     memcpy(g_qrtr_tx_pkts[g_qrtr_tx_count], data, len);
     g_qrtr_tx_lens[g_qrtr_tx_count] = len;
     g_qrtr_tx_nodes[g_qrtr_tx_count] = node;
@@ -737,6 +752,32 @@ int main(void) {
     sensors_ssc_tick();
     assert(g_qrtr_tx_count == delivered + 5);
 
+    /* The motion streams and the light sensor's end while the panel is off and begin again with it. Proximity goes on. */
+    ssc_accel.suid = ssc_gyro.suid = ssc_mag.suid = (struct ssc_suid){ .low = 1, .high = 2, .valid = true };
+    ssc_als_suid = ssc_prox_suid = ssc_accel.suid;
+    const uint32_t with_panel = SSC_RESTS, all = with_panel | 1u << SSC_PROX;
+    ssc_streaming = all;
+    delivered = g_qrtr_tx_count;
+    panel_off = true;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 4 && ssc_streaming == 1u << SSC_PROX && ssc_pending_stops == 0);
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 4);
+    /* iOS says that it does not want to know (DetectionMode 0), and in a call, still dark, that it does. */
+    uint32_t mode = 0;
+    assert(accel_ioctl(ANNIBALE_SENSORS_PROX_MODE, &mode) == 0);
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 5 && ssc_streaming == 0);
+    mode = 2;
+    assert(accel_ioctl(ANNIBALE_SENSORS_PROX_MODE, &mode) == 0);
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 6 && ssc_streaming == 1u << SSC_PROX);
+    panel_off = false;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 10 && ssc_streaming == all && ssc_pending_configs == 0);
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 10);
+    ssc_als_suid.valid = ssc_prox_suid.valid = false;
     /* A rejected local request does not keep the other lookups pending. */
     ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1, 0, 5, 21);
     delivered = g_qrtr_tx_count;

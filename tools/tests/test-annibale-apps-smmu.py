@@ -15,9 +15,11 @@ def section(source, start, end):
     return source[begin:source.index(end, begin)]
 
 
-audio_registers = section(audio, "#define APPS_SMMU_PHYS", "#define TLMM_PHYS")
+audio_smmu = (ROOT / "annibale/annibale_audio_smmu.inc").read_text()
+audio_registers = section(audio_smmu, "#define APPS_SMMU_PHYS", "\nstatic vm_offset_t smmu_vbase;") + section(
+    audio, "#define AUDIO_STREAM ", "#define TLMM_PHYS")
 pcie_constants = section(pcie, "#define SMR_VALID", "/* the card's registers")
-audio_routes = section(audio, "static bool\nsmmu_configure_bypass_route(", "/* ---- GPR packet")
+audio_routes = audio_smmu[audio_smmu.index("static bool\nsmmu_configure_bypass_route("):]
 pcie_routes = section(pcie, "static uint32_t smmu_streams,", "/* ---- the card")
 pcie_attach = section(pcie, "\tbool streams_ready = false;", '\tmhi_pcie_pause("step 7: the card')
 harness = """

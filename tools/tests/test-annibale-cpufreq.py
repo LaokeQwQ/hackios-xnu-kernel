@@ -8,7 +8,17 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 text = (ROOT / "xnu/files/bsd/dev/annibale/annibale_cpufreq.c").read_text()
-block = text[text.index("#define SCMI_SHMEM_PHYS"):]
+for part in ("annibale_cpufreq_frames.inc", "annibale_cpufreq_park.inc"):
+    text = text.replace(f'#include "{part}"\n', (ROOT / "xnu/files/bsd/dev/annibale" / part).read_text())
+block = """struct sysctl_req { int value; };
+#define SYSCTL_DECL(parent)
+#define SYSCTL_INT(...)
+#define SYSCTL_PROC(...)
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
+#define EINVAL 22
+static int sysctl_io_number(struct sysctl_req *r, int was, size_t n, int *out, int *changed)
+{ (void)n; *changed = r->value != was; *out = r->value; return 0; }
+""" + text[text.index("static uint32_t overrun_levels = 2;"):]
 # The only native assembly is an illustrative startup clock measurement.
 # Preserve it on arm64. A non-ARM host uses the same fake timer with a C loop.
 adds = next(line for line in block.splitlines() if "__asm__ volatile" in line and ".rept 1000" in line)
@@ -35,7 +45,7 @@ typedef int boolean_t, wait_result_t, kern_return_t;
 typedef void *thread_t, *event_t;
 typedef void (*thread_continue_t)(void *, wait_result_t);
 typedef struct { uint32_t phys_id; } ml_topology_cpu_t;
-typedef struct { unsigned int num_cpus; ml_topology_cpu_t cpus[2]; } ml_topology_info_t;
+typedef struct { unsigned int num_cpus; ml_topology_cpu_t cpus[8]; } ml_topology_info_t;
 #define FALSE 0
 #define KERN_SUCCESS 0
 #define THREAD_UNINT 0
@@ -84,10 +94,15 @@ static uint32_t get_words[2], level_gets[2];
 static int32_t get_status[2];
 static uint32_t sets, set_domain[256], set_key[256], deny_set, never_free;
 static uint32_t cfg_mode, cap_mhz, cap_given, threads, wakeups;
-static uint64_t now_ns, idle_ns[2];
+static uint64_t now_ns, idle_ns[8];
 static uint32_t busy_now;               /* thousandths busy of each of our cores from here on */
+static uint32_t busy_of[8];             /* ... or, with busy_each set, of each by itself */
+static bool busy_each;
+/* From this tick of a run() on: the cores of the mask this busy, the others 50. */
+typedef struct { unsigned tick; uint32_t cores, busy; } busy_step;
+static busy_step busy_script;
 static int32_t temp_now;                /* cluster 1, tenths; < -1000: invalid */
-static unsigned ticks, stop_after;
+static unsigned ticks, stop_after, run_length;
 static jmp_buf out_of_thread;
 static thread_continue_t thread_fn;
 static ml_topology_info_t topology = { 2, { { 0x10100 }, { 0x10000 } } };
@@ -120,8 +135,22 @@ static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
 static void thread_deallocate(thread_t t) { (void)t; }
 static kern_return_t kernel_thread_start(thread_continue_t f, void *arg, thread_t *t) { (void)arg; thread_fn = f; *t = 0; threads++; return 0; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
-static wait_result_t assert_wait_timeout(event_t e, int i, uint32_t interval, uint64_t scale) { (void)e; (void)i; assert(interval * scale == 50000000ULL); return 0; }
+static uint32_t off_tick;     /* what the governor last asked for with the panel off */
+static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { assert(ms == 50 && (off_ms == 50 || off_ms == 1000)); off_tick = off_ms; return now_ns + ms * 1000000ULL; }
+static wait_result_t assert_wait_deadline(event_t e, int i, uint64_t deadline) { (void)e; (void)i; assert(deadline > now_ns); return 0; }
 static bool ml_cpu_idle_time(int cpu, uint64_t *idle) { *idle = idle_ns[cpu]; return true; }
+/* (no frame of the tests lasts long enough for the call that raises its clock) */
+typedef void *thread_call_t, *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+#define THREAD_CALL_PRIORITY_KERNEL_HIGH 0
+static thread_call_t thread_call_allocate_with_priority(thread_call_func_t f, thread_call_param_t p, int priority) { (void)p; (void)priority; return (thread_call_t)f; }
+static bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline) { (void)call; (void)deadline; return false; }
+static bool thread_call_cancel(thread_call_t call) { (void)call; return false; }
+static void thread_set_thread_name(thread_t t, const char *name) { (void)t; (void)name; }
+static uint32_t ddr_asked_khz, recommended, recommends;
+static void annibale_ddr_request(uint32_t khz) { ddr_asked_khz = khz; }
+static void MiniIOMobileFramebufferTouched(void) {}
+static void sched_perfcontrol_update_recommended_cores(uint32_t cores) { recommended = cores; recommends++; }
 /* annibale_threads.c's freeze watchdog runs from this thread's tick; it has no part in the governor. */
 static int batt_temp_c = 25;
 static int annibale_battery_temperature(void) { return batt_temp_c; }
@@ -132,6 +161,7 @@ static bool PE_parse_boot_argn(const char *name, void *value, int size)
 {
     (void)size;
     if (!strcmp(name, "cpufreq") && cfg_mode) { *(uint32_t *)value = cfg_mode; return true; }
+    if (!strcmp(name, "cpufreq_boost")) { *(uint32_t *)value = 2500; return true; }
     if (!strcmp(name, "cpufreq_mhz") && cap_given) { *(uint32_t *)value = cap_mhz; return true; }
     return false;
 }
@@ -175,8 +205,10 @@ static void thread_block(void *continuation)
     if (++ticks > stop_after)
         longjmp(out_of_thread, 1);
     now_ns += 50000000ULL;
-    for (int i = 0; i < 2; i++)
-        idle_ns[i] += 50000000ULL * (1000 - busy_now) / 1000;
+    if (busy_script.tick != 0 && ticks == stop_after - run_length + busy_script.tick)
+        for (int i = 0; i < 8; i++) busy_of[i] = busy_script.cores >> i & 1 ? busy_script.busy : 50;
+    for (int i = 0; i < 8; i++)
+        idle_ns[i] += 50000000ULL * (1000 - (busy_each ? busy_of[i] : busy_now)) / 1000;
     for (unsigned i = 0; i < nscript; i++)
         if (script[i].tick == ticks) {
             temp_now = script[i].tenths;
@@ -266,6 +298,8 @@ static void reset(uint32_t m)
     cfg_mode = m;
     nscript = 0; reports = 0;
     memset(perf_domain, 0, sizeof(perf_domain));
+    memset(&park, 0, sizeof(park));
+    park_enabled = 1; recommended = recommends = 0; busy_each = false;
     memset(tsens_seen, 0, sizeof(tsens_seen));
     memset(blank, 0, sizeof(blank));
     batt_thermal_state = 0;
@@ -281,6 +315,7 @@ static void reset(uint32_t m)
 static void run(unsigned n)
 {
     stop_after = ticks + n;
+    run_length = n;
     if (!setjmp(out_of_thread))
         thread_fn(NULL, 0);
 }
@@ -297,7 +332,7 @@ static void audio_burst(unsigned count, unsigned expected)
         now_ns += 10000000ULL;
         uint64_t at = now_ns;
         annibale_perfctl_work_interval(8, WORK_INTERVAL_TYPE_COREAUDIO,
-            at - 9000000ULL, at, at + 1000000ULL);
+            at - 9000000ULL, at, at - 1000000ULL);
         assert(wi_overrun_until == at + wi_overrun_abs);
         assert(annibale_perfctl_gpu_interactive_active(at));
     }
@@ -380,6 +415,7 @@ int main(void)
     assert(perf_domain[1].boot == 0 && perf_domain[1].ceiling == 15 && perf_domain[1].boost == 6);
     run(40);
     assert(sets == 0 && now_mhz() == 1017);
+    assert(off_tick == 1000);                /* little to do: a panel that is off lets it look once a second */
 
     /* busy: a quarter more than it used each tick, up to the full SCMI ceiling (4320 MHz) */
     busy_now = 1000;
@@ -389,6 +425,7 @@ int main(void)
     run(1); assert(set_key[3] == 11);
     run(1); assert(set_key[4] == 15);
     run(5); assert(sets == 5 && now_mhz() == 4320);
+    assert(off_tick == 50);                  /* busy cores keep the tick */
 
     /* idle again: only after 200 ms of wanting less, then straight down */
     busy_now = 50;
@@ -572,6 +609,42 @@ int main(void)
     run(50);
     assert(sets == 0 && wakeups == 0);
 
+    /* late frames, cpufreq_overrun=0: the ceiling at once, for as long as they come */
+    reset(1);
+    annibale_cpufreq_init();
+    overrun_levels = 0; wi_overrun_until = now_ns + 60000000;
+    run(1); assert(now_mhz() == 4320);
+    run(4); assert(now_mhz() == 4320);
+    run(1); assert(now_mhz() == 1017);
+
+    /* cpufreq_overrun=2: two levels over the boost floor (index 6), two more for each further tick of them,
+       never past the ceiling; without them a level down every 100 ms, each once 200 ms have wanted less */
+    reset(1);
+    annibale_cpufreq_init();
+    overrun_levels = 2; wi_overrun_until = now_ns + 170000000;
+    run(1); assert(perf_domain[1].now == 8);
+    run(1); assert(perf_domain[1].now == 10);
+    run(1); assert(perf_domain[1].now == 12);
+    wi_overrun_until = now_ns + 70000000; perf_domain[1].pushed_at = now_ns + 20000000;     /* 30 ms after a step: none yet */
+    run(1); assert(perf_domain[1].now == 12 && perf_domain[1].push == 12);
+    run(5); assert(perf_domain[1].push == 10);
+    run(12); assert(perf_domain[1].push == 0 || perf_domain[1].push < 10);
+    run(20); assert(perf_domain[1].push == 0 && now_mhz() == 1017);
+    wi_overrun_until = now_ns + 2000000000;
+    run(8); assert(perf_domain[1].push == 15 && now_mhz() == 4320);
+    temp_now = 950; run(1); assert(now_mhz() == 1017);
+    temp_now = 400; wi_overrun_until = 0; overrun_levels = 0;
+
+    /* kern.annibale.cpufreq_boost: the floor under a touch, the fastest level no faster than it */
+    reset(1);
+    annibale_cpufreq_init();
+    struct sysctl_req to = { 2000 }, back = { 2500 }, bad = { 200 };
+    assert(cpufreq_boost_sysctl(NULL, NULL, 0, &bad) == EINVAL && perf_domain[1].boost == 6);
+    assert(cpufreq_boost_sysctl(NULL, NULL, 0, &to) == 0 && perf_domain[1].boost == 4);
+    annibale_cpufreq_touch();
+    run(1); assert(now_mhz() == 1958);
+    assert(cpufreq_boost_sysctl(NULL, NULL, 0, &back) == 0 && perf_domain[1].boost == 6);
+
     /* cpufreq=3: the ceiling at once, under the same thermal limit */
     reset(3);
     annibale_cpufreq_init();
@@ -589,6 +662,54 @@ int main(void)
     annibale_cpufreq_init();
     assert(perf_domain[1].ceiling == 15 && perf_domain[1].boost == 6);
     cap_given = 0;
+
+    /* the K90's four medium and two fast cores: the fast ones are parked, and no touch wakes them. (Every run()
+       starts with all of them, as a boot does.) */
+    const ml_topology_info_t two_fast = topology;
+    const uint32_t fast = 0x0a, medium = 0x35;
+    topology = (ml_topology_info_t){ 6, { { 0x500 }, { 0x10000 }, { 0x400 }, { 0x10100 }, { 0x300 }, { 0x200 } } };
+    reset(1);
+    annibale_cpufreq_init();
+    assert(perf_domain[0].ours && perf_domain[1].ours && recommends == 0);
+    busy_each = true;
+    for (unsigned i = 0; i < 6; i++) busy_of[i] = 50;
+    run(40);
+    assert(recommended == medium && park.outs == 0 && park_parked(1) && !park_parked(0));
+    annibale_cpufreq_touch();
+    run(2); assert(perf_domain[0].now == 6 && perf_domain[1].now == 0);
+    unsigned woken = wakeups;
+    wi_overrun_until = now_ns + 60000000;
+    run(1); assert(perf_domain[1].now == 0);
+    perfctl_maybe_wake(now_ns, false);
+    assert(wakeups == woken);
+    run(20);
+
+    /* two medium cores at their limit: the fast ones take over from those two, at a high clock from the start */
+    busy_of[0] = busy_of[4] = 1000;
+    unsigned before = sets, highest = 0;
+    run(12); assert(recommended == (fast | 0x24) && park.outs == 1);
+    for (unsigned i = before; i < sets; i++) highest = set_domain[i] == 1 && set_key[i] > highest ? set_key[i] : highest;
+    assert(device_khz[highest] >= 3000000);
+
+    /* the fast ones keep the work while it lasts, and a second of light work parks them again */
+    park_enabled = 0; run(1); park_enabled = 1;
+    busy_of[0] = busy_of[4] = 1000; busy_script = (busy_step){ 30, 0x0a, 1000 };
+    run(60); assert(recommended == (fast | 0x24) && park.outs == 2);
+    busy_of[0] = busy_of[4] = 1000; busy_of[1] = busy_of[3] = 50; busy_script = (busy_step){ 30, 0, 0 };
+    run(48); assert(recommended == (fast | 0x24) && park.outs == 3);
+    busy_of[0] = busy_of[4] = 1000; busy_script = (busy_step){ 30, 0, 0 };
+    run(80); assert(recommended == medium && park.outs == 4 && perf_domain[1].now == 0);
+    busy_script.tick = 0;
+
+    /* every medium core busy, none at its limit */
+    busy_of[0] = busy_of[2] = busy_of[4] = busy_of[5] = 750;
+    run(8); assert(park.outs == 5 && __builtin_popcount(recommended) == 4 && (recommended & fast) == fast);
+
+    /* the switch turned off and on */
+    for (unsigned i = 0; i < 6; i++) busy_of[i] = 50;
+    park_enabled = 0; run(2); assert(park.now == (fast | medium));
+    park_enabled = 1; run(2); assert(recommended == medium);
+    topology = two_fast;
 
     /* a refused request: not asked again */
     reset(1);

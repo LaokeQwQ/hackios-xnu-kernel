@@ -187,6 +187,8 @@ SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_time_ops, CTLFLAG_RD | CTLFLAG_LOCKED
 
 /* ---- Low-level ARM SMCCC SMC64 transport ---- */
 
+extern bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function);
+
 static int64_t
 qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t *r1_out, uint64_t *r2_out, uint64_t *r3_out)
@@ -213,16 +215,17 @@ qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t
 		if (rx0 == 1ULL) {
 			/* QCOM_SCM_INTERRUPTED: resume with session ID in x6. */
 			x0 = 1ULL;
-			x1 = arginfo;
-			x2 = a0;
-			x3 = a1;
-			x4 = a2;
-			x5 = a3;
 			x6 = rx6;
 			delay_for_interval(1, NSEC_PER_MSEC);
 			continue;
 		}
 		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
+		if (annibale_scm_waitq(sr0, rx1, &x0)) {
+			x1 = 1u;
+			x2 = rx2;
+			x3 = x4 = x5 = x6 = 0;
+			continue;
+		}
 		if ((sr0 == -12 || sr0 == -3145800) && busy_tries < 200u) {
 			busy_tries++;
 			x0 = smc_id;

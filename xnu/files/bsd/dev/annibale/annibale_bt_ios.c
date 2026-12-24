@@ -27,6 +27,8 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/ttycom.h>
+#include <sys/annibale_rest.h>
+#include <sys/annibale_wake_pin.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -55,7 +57,6 @@ static lck_mtx_t *bt_ring_lock;
 static struct selinfo bt_sel;
 static int bt_serving;
 static int bt_ended;                    /* the bring-up thread finished without serving: nothing will come */
-static bool bt_ibs_asleep;
 static volatile uint32_t bt_irq_event;
 /* Only the pump thread notifies Skywalk. Producers use this deferred wake. */
 static void bt_pump_signal(void);
@@ -192,6 +193,8 @@ bt_insert_reply(const uint8_t *reply, uint32_t length)
 	return 1;
 }
 
+#include "annibale_bt_sleep.inc"
+
 static void
 bt_ring_drop_session_locked(void)
 {
@@ -212,8 +215,10 @@ bt_ring_drop_session_locked(void)
 	/* A UART tail can still be buffered after the channel callback closes. It
 	 * belongs to the old session too; drain it before a successor connects so
 	 * the first command is never framed after stale H4 bytes. */
-	(void)annibale_bt_uart_poll();
-	(void)annibale_bt_uart_rx(&wire);
+	if (!ibs_resting) {
+		(void)annibale_bt_uart_poll();
+		(void)annibale_bt_uart_rx(&wire);
+	}
 	if (wire != 0) {
 		annibale_bt_uart_take(wire);
 		bt_say("bt: session reset: dropped %u pending UART bytes\n", wire);
@@ -233,14 +238,15 @@ bt_ring_drop_session_locked(void)
 static void
 bt_ring_fill(void)
 {
-	static uint32_t ibs_said;
+	static uint32_t noise_said;
 	uint32_t have = 0;
 	const uint8_t *rx;
-	bool send_wake_ack = false;
-	uint32_t polled;
+	bool asked = false;
 
-	polled = annibale_bt_uart_poll();
-	bt_stat_wire_rx_bytes += polled;
+	if (ibs_resting) {
+		return;
+	}
+	bt_stat_wire_rx_bytes += annibale_bt_uart_poll();
 	rx = annibale_bt_uart_rx(&have);
 	uint32_t consumed = 0;
 	while (consumed < have && (bt_h4_discard || bt_ring_staged - bt_ring_out < BT_RING)) {
@@ -285,23 +291,7 @@ bt_ring_fill(void)
 			}
 			continue;
 		}
-		if (b == IBS_WAKE_IND) {
-			bt_ibs_asleep = false;
-			send_wake_ack = true;
-			if (ibs_said++ < 8) {
-				bt_say("bt: chip sent IBS wake (0xfd); replying 0xfc\n");
-			}
-			continue;
-		}
-		if (b == IBS_SLEEP_IND) {
-			bt_ibs_asleep = true;
-			if (ibs_said++ < 8) {
-				bt_say("bt: chip sent IBS sleep (0xfe)\n");
-			}
-			continue;
-		}
-		if (b == IBS_WAKE_ACK) {
-			bt_ibs_asleep = false;
+		if (ibs_byte(b, &asked)) {
 			continue;
 		}
 		if (b == 0x04 || b == 0x02 || b == 0x03) {
@@ -312,29 +302,17 @@ bt_ring_fill(void)
 			bt_h4_hdr_pos = 0;
 			continue;
 		}
-		if (ibs_said++ < 8) {
+		if (noise_said++ < 8) {
 			bt_say("bt: dropped non-H4 byte %#04x at packet boundary\n", b);
 		}
 		bt_stat_bad_h4++;
 	}
 	if (consumed != 0) {
 		annibale_bt_uart_take(consumed);
+		ibs_called_until = 0;
 	}
-	if (send_wake_ack) {
-		uint8_t ack = IBS_WAKE_ACK;
-
-		(void)annibale_bt_uart_write(&ack, 1);
-	}
-}
-
-static void
-bt_wake_locked(void)
-{
-	if (bt_ibs_asleep) {
-		uint8_t wake = IBS_WAKE_IND;
-
-		bt_ibs_asleep = false;
-		(void)annibale_bt_uart_write(&wake, 1);
+	if (asked) {
+		ibs_answer();
 	}
 }
 
@@ -346,12 +324,13 @@ bt_uart_send_locked(const uint8_t *data, uint32_t len)
 		lck_mtx_unlock(bt_ring_lock);
 		return EBUSY;
 	}
+	/* Waking can itself publish H4 events before the write. */
+	uint32_t before = bt_ring_in;
 	bt_wake_locked();
 	bool ok = annibale_bt_uart_write(data, len);
 	if (ok) {
 		bt_stat_wire_tx_bytes += len;
 	}
-	uint32_t before = bt_ring_in;
 	bt_ring_fill();
 	bool published = before != bt_ring_in;
 	lck_mtx_unlock(bt_ring_lock);
@@ -377,16 +356,17 @@ static uint32_t btsk_said;
 static errno_t bt_ios_put(const uint8_t *p, uint32_t n);
 static uint32_t bt_ring_peek(uint8_t *p, uint32_t most);
 
+#include "annibale_bt_skywalk.inc"
 #include "annibale_bt_skywalk_state.inc"
 
 static int
 sysctl_btstat SYSCTL_HANDLER_ARGS
 {
-	char text[1024];
+	char text[1280];
 	uint64_t host_tx_bytes, wire_tx_bytes, wire_rx_bytes, host_tx_frames, rx_frames;
 	uint64_t local_replies, bad_h4, stale_bytes, session_drops, rx_attach_fail, tx_bad_packets;
 	uint64_t cmd_tx, acl_tx, sco_tx, event_rx, acl_rx, sco_rx, acl_completed;
-	uint32_t session = 0, last_opcode = 0, last_status = 0;
+	uint32_t session = 0, last_opcode = 0, last_status = 0, asleep = 0;
 	uint32_t spec[3] = { 0, 0, 0 };
 	uint64_t actual0, actual1, actual2;
 
@@ -412,6 +392,7 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	last_opcode = bt_stat_last_opcode;
 	last_status = bt_stat_last_status;
 	session = btsk_session;
+	asleep = (ibs_host == IBS_ASLEEP) << 1 | !annibale_bt_chip_sends;
 	memcpy(spec, bt_spec_requested, sizeof(spec));
 	actual0 = btsk_bufsz;
 	actual1 = btsk_tx_slots;
@@ -423,7 +404,8 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    "stale_bytes=%llu session_drops=%llu rx_attach_fail=%llu tx_bad_packets=%llu "
 	    "cmd_tx=%llu acl_tx=%llu sco_tx=%llu event_rx=%llu acl_rx=%llu sco_rx=%llu acl_completed=%llu "
 	    "irq_events=%llu pumps=%llu last_opcode=%#x last_status=%#x "
-	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu",
+	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu "
+	    "asleep=%u chip_wakes=%u/%u host_wakes=%u/%u calls=%u/%u unanswered=%u slowest_us=%u",
 	    __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE), __atomic_load_n(&bt_ended, __ATOMIC_ACQUIRE), session,
 	    annibale_bt_uart_get_baud(), (unsigned long long)host_tx_bytes, (unsigned long long)host_tx_frames,
 	    (unsigned long long)wire_tx_bytes, (unsigned long long)wire_rx_bytes, (unsigned long long)rx_frames,
@@ -434,7 +416,9 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    (unsigned long long)sco_rx, (unsigned long long)acl_completed,
 	    (unsigned long long)__atomic_load_n(&bt_stat_irq_events, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&bt_stat_pumps, __ATOMIC_RELAXED), last_opcode, last_status, spec[0],
-	    spec[1], spec[2], (unsigned long long)actual0, (unsigned long long)actual1, (unsigned long long)actual2);
+	    spec[1], spec[2], (unsigned long long)actual0, (unsigned long long)actual1, (unsigned long long)actual2,
+	    asleep, ibs_said.chip_wakes, ibs_said.chip_sleeps, ibs_said.host_wakes, ibs_said.host_sleeps, ibs_said.calls,
+	    ibs_said.false_calls, ibs_said.unanswered, ibs_said.slowest_us);
 	return sysctl_handle_string(oidp, text, sizeof(text), req);
 }
 
@@ -811,15 +795,13 @@ bt_change_baud(const uint8_t *packet, uint32_t n, uint32_t baud)
 		/* A timed-out write may have reached the chip. Retire its reply before admitting another request. */
 		bt_baud_owner = bt_baud_status < 0 ? BAUD_LATE : BAUD_IDLE;
 		lck_mtx_unlock(bt_ring_lock);
+		bt_pump_signal();
 		return !sent || !clock_ok ? -EIO : -ETIMEDOUT;
 	}
 	bt_baud_owner = BAUD_IDLE;
-	bool notify_channel = bt_ring_used() != 0 && (btsk_up || bt_kctl_up);
 	wakeup(&bt_ring_in);
 	lck_mtx_unlock(bt_ring_lock);
-	if (notify_channel) {
-		bt_pump_signal();
-	}
+	bt_pump_signal(); /* Check blocked TX even if RX already consumed the completion. */
 	selwakeup(&bt_sel);
 	return 1;
 }
@@ -941,75 +923,7 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 	return result;
 }
 
-/* Keep the local pump handoff: IRQs only wake this thread, and only this
- * thread drains RX and notifies Skywalk. This avoids re-entering channel
- * callbacks from the UART interrupt or a synchronous TX path. */
-static void
-bt_pump_signal(void)
-{
-	os_atomic_inc(&bt_irq_event, release);
-	thread_wakeup((event_t)&bt_irq_event);
-}
-
-void
-annibale_bt_uart_isr(void *ctx __unused, uint32_t intid)
-{
-	extern void gic_v3_spi_mask(uint32_t intid);
-	gic_v3_spi_mask(intid);
-	annibale_bt_uart_irq_clear();
-	__atomic_add_fetch(&bt_stat_irq_events, 1, __ATOMIC_RELAXED);
-	bt_pump_signal();
-}
-
-static void
-bt_pump_thread(void *arg __unused, wait_result_t w __unused)
-{
-	/* Do not drain or unmask SE14 until bring-up has handed ownership to iOS. */
-	while (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
-		assert_wait((event_t)&bt_irq_event, THREAD_UNINT);
-		if (__atomic_load_n(&bt_ended, __ATOMIC_ACQUIRE)) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
-			thread_terminate(current_thread());
-			return;
-		}
-		if (__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
-			break;
-		}
-		thread_block(THREAD_CONTINUE_NULL);
-	}
-
-	for (;;) {
-		uint32_t before = os_atomic_load(&bt_irq_event, acquire);
-		bool readable, notify;
-
-		__atomic_add_fetch(&bt_stat_pumps, 1, __ATOMIC_RELAXED);
-		lck_mtx_lock(bt_ring_lock);
-		bt_ring_fill();
-		readable = bt_ring_used() != 0;
-		notify = readable && btsk_up;
-		if (readable) {
-			wakeup(&bt_ring_in);
-		}
-		lck_mtx_unlock(bt_ring_lock);
-		if (notify) {
-			btsk_kick();
-		}
-		if (readable) {
-			selwakeup(&bt_sel);
-		}
-		annibale_bt_uart_unmask_irq();
-
-		/* A level IRQ between unmask and assert_wait must not be delayed by the
-		 * 20 ms fallback interval. */
-		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
-		if (os_atomic_load(&bt_irq_event, acquire) != before) {
-			clear_wait(current_thread(), THREAD_AWAKENED);
-			continue;
-		}
-		thread_block(THREAD_CONTINUE_NULL);
-	}
-}
+#include "annibale_bt_pump.inc"
 
 /* ---- Character devices (/dev/uart.bluetooth, /dev/cu.bluetooth, /dev/bt_h4) ---------------- */
 
@@ -1191,6 +1105,7 @@ annibale_bt_ios_ended(void)
 	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&bt_ended, 1, __ATOMIC_RELEASE);
 		bt_pump_signal();
+		annibale_busy(ANNIBALE_BUSY_BLUETOOTH, false);
 		bt_say("bt: bring-up ended without the chip; /dev/uart.bluetooth and the control socket answer ENXIO\n");
 	}
 }
@@ -1226,6 +1141,7 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 	 * until this release store and the explicit wake below. */
 	annibale_bt_uart_enable_irq();
 	lck_mtx_lock(bt_ring_lock);
+	ibs_start();
 	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
 	lck_mtx_unlock(bt_ring_lock);
 	bt_pump_signal();

@@ -54,6 +54,12 @@ int main(void) {
     assert(memcmp(packet, raw_off, 16) == 0);
     assert(goodix_command(0x91, 1, 1));
     assert(memcmp(packet, coord_on, 16) == 0);
+    const uint8_t sleep[16] = {0, 0, 4, 0x84, 0x88, 0};
+    const uint8_t one_tap[16] = {0, 0, 6, 0xa6, 0xff, 0xef, 0x9a, 2};
+    assert(goodix_command(0x84, 0, 0));
+    assert(memcmp(packet, sleep, 16) == 0);
+    assert(goodix_command(0xa6, 0xefff, 2));
+    assert(memcmp(packet, one_tap, 16) == 0);
     reads = 0; busy_reads = 3;
     assert(goodix_command(0x91, 1, 1) && reads == 4);
     ack = 0xff; busy_reads = 0; writes = 0;

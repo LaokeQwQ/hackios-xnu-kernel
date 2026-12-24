@@ -14,6 +14,7 @@ uim_inc = (ANNIBALE / "annibale_modem_uim.inc").read_text()
 voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
 proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
+worker_inc = (ANNIBALE / "annibale_modem_worker.inc").read_text()
 
 
 def between(text, start, end):
@@ -25,7 +26,7 @@ assert modem_src.count('#include "annibale_modem_ssr.inc"') == 1
 assert modem_src.index('#include "annibale_modem_svc.inc"') < modem_src.index('#include "annibale_modem_ssr.inc"')
 assert 'static bool mpss_dsm_assigned;' in modem_src
 assert modem_src.index('#include "annibale_modem_proxy.inc"') < modem_src.index('#include "annibale_modem_boot.inc"')
-loop = between(modem_src, "modem_worker_thread(__unused void *arg", "/* ---- /dev/annibale-modem character device")
+loop = worker_inc[worker_inc.index("modem_worker_thread(__unused void *arg"):]
 assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick(&smp2p_last_val);")
 worker_exit = loop[loop.rindex("\tmodem_wds_route_remove();"):]
 bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
@@ -59,6 +60,12 @@ tz_smc = (tz_smc[:_gs]
       '\t\thost_smc(&rx0, &rx1, &rx2, &rx3, &rx4, &rx5, &rx6, &rx7);'
     + tz_smc[_ge:])
 
+# The wait queues of the secure world are the kernel's own code; only the GET call is scripted.
+waitq = (ANNIBALE / "annibale_scm_waitq.inc").read_text()
+_gs = waitq.index('\t\tregister uint64_t x0 __asm__("x0")')
+_ge = waitq.index('"memory");') + len('"memory");')
+waitq = waitq[:_gs] + '\t\tuint64_t x0, x1, x2, x3;\n\t\thost_get(&x0, &x1, &x2, &x3);' + waitq[_ge:]
+
 tz_infra = r'''
 /* ---- W1 host coverage: the real annibale_tz_smc driven by a scriptable SMC ---- */
 #define SCM_64                  (1ULL << 30)
@@ -69,37 +76,39 @@ tz_infra = r'''
 #define NSEC_PER_MSEC           1000000ull
 static unsigned tz_delays;
 static void delay_for_interval(uint32_t interval, uint64_t scale) { (void)interval; (void)scale; tz_delays++; }
-static struct { uint64_t rx0, rx1; } tz_script[64];
+static struct { uint64_t rx0, rx1, rx2; } tz_script[64];
+static uint64_t tz_args[64][3];
+static struct { uint64_t x0, queue, flags, more; } get_script[8];
+static unsigned get_len, get_idx;
+static void host_get(uint64_t *x0, uint64_t *x1, uint64_t *x2, uint64_t *x3) {
+    bool said = get_idx < get_len;
+    *x0 = said ? get_script[get_idx].x0 : 0; *x1 = said ? get_script[get_idx].queue : 0;
+    *x2 = said ? get_script[get_idx].flags : 0; *x3 = said ? get_script[get_idx].more : 0;
+    get_idx += said;
+}
 static unsigned tz_script_len, tz_script_idx, tz_raw_calls;
 static void host_smc(uint64_t *x0, uint64_t *x1, uint64_t *x2, uint64_t *x3,
     uint64_t *x4, uint64_t *x5, uint64_t *x6, uint64_t *x7) {
-    (void)x2; (void)x3; (void)x4; (void)x5; (void)x6; (void)x7;
-    uint64_t r0 = 0, r1 = 0;
+    (void)x3; (void)x4; (void)x5; (void)x6; (void)x7;
+    uint64_t r0 = 0, r1 = 0, r2 = 0;
+    if (tz_raw_calls < 64) { tz_args[tz_raw_calls][0] = *x0; tz_args[tz_raw_calls][1] = *x1; tz_args[tz_raw_calls][2] = *x2; }
     if (tz_script_len != 0) {
         unsigned i = tz_script_idx < tz_script_len ? tz_script_idx : tz_script_len - 1;
         if (tz_script_idx < tz_script_len) tz_script_idx++;
-        r0 = tz_script[i].rx0; r1 = tz_script[i].rx1;
+        r0 = tz_script[i].rx0; r1 = tz_script[i].rx1; r2 = tz_script[i].rx2;
     }
-    *x0 = r0; *x1 = r1;
+    *x0 = r0; *x1 = r1; *x2 = r2;
     tz_raw_calls++;
 }
 '''
 
 tz_mock = r'''
+static uint64_t tz_queue;
 static int64_t tz_call(const uint64_t *r0s, unsigned n, bool tracked, bool *term_out) {
     tz_script_len = n; tz_script_idx = 0; tz_raw_calls = 0; tz_delays = 0;
-    for (unsigned i = 0; i < n; i++) { tz_script[i].rx0 = r0s[i]; tz_script[i].rx1 = 0; }
+    for (unsigned i = 0; i < n; i++) { tz_script[i].rx0 = r0s[i]; tz_script[i].rx1 = tz_queue; tz_script[i].rx2 = 7; }
     bool term = false; uint64_t res1 = 0;
     int64_t rc = annibale_tz_smc(SCM_PAS_SHUTDOWN, 1u, MPSS_FW_PAS_ID, 0, 0, 0, &res1, tracked ? &term : NULL);
-    if (term_out) *term_out = term;
-    return rc;
-}
-static int64_t tz_auth_call(const uint64_t *r0s, unsigned n, bool tracked, bool *term_out) {
-    tz_script_len = n; tz_script_idx = 0; tz_raw_calls = 0; tz_delays = 0;
-    for (unsigned i = 0; i < n; i++) { tz_script[i].rx0 = r0s[i]; tz_script[i].rx1 = 0; }
-    bool term = false; uint64_t res1 = 0;
-    int64_t rc = annibale_tz_smc(SCM_PAS_AUTH_AND_RESET, 1u, MPSS_DTB_PAS_ID, 0, 0, 0,
-        &res1, tracked ? &term : NULL);
     if (term_out) *term_out = term;
     return rc;
 }
@@ -171,16 +180,39 @@ tz_tests = r'''
     assert(tz_call(waitq_ok, 3, true, &term) == 0 && term && tz_raw_calls == 3);
     const uint64_t waitq_zext[] = { 0x00000000ffcfffb8ULL, 0 };
     assert(tz_call(waitq_zext, 2, true, &term) == 0 && term && tz_raw_calls == 2);
-    const uint64_t two[] = { 2 };
+    const uint64_t two[] = { 2 }, two_ok[] = { 2, 0 };
     assert(tz_call(two, 1, true, &term) == 2 && !term && tz_raw_calls == 1);
+    /* 12. A call put to sleep: woken, resumed with its own context, and only then ended. */
+    const uint64_t resume = SCM_WAITQ_RESUME | SCM_SIP | SCM_64, ack = SCM_WAITQ_ACK | SCM_SIP | SCM_64;
+    const uint64_t slept[] = { 2, 1, 2, 0 };
+    tz_queue = 0x80000000u; get_idx = 0; get_len = 4;
+    get_script[0].flags = 0;                                                       /* nobody yet */
+    get_script[1].queue = 5; get_script[1].flags = 1; get_script[1].more = 1;      /* another's queue first */
+    get_script[2].queue = 0x80000000u; get_script[2].flags = 1; get_script[2].more = 0;
+    get_script[3].queue = 0x80000000u; get_script[3].flags = 2; get_script[3].more = 0;
+    assert(tz_call(slept, 4, true, &term) == 0 && term && tz_raw_calls == 4 && get_idx == 4);
+    assert(tz_args[0][0] == (SCM_PAS_SHUTDOWN | SCM_SIP | SCM_64) && tz_args[0][2] == MPSS_FW_PAS_ID);
+    assert(tz_args[1][0] == resume && tz_args[1][1] == 1 && tz_args[1][2] == 7);
+    assert(tz_args[2][0] == 1 && tz_args[2][1] == 1 && tz_args[2][2] == 7);        /* the RESUME was interrupted */
+    assert(tz_args[3][0] == resume && tz_args[3][2] == 7);
+    /* The other queue's wake was kept for the call that sleeps on it. */
+    tz_queue = 5; get_idx = get_len = 0;
+    assert(tz_call(two_ok, 2, true, &term) == 0 && term && tz_raw_calls == 2 && tz_args[1][0] == resume);
+    /* WAKE: acknowledged, and the queue counts as woken. */
+    const uint64_t wake[] = { 3, 0 };
+    assert(tz_call(wake, 2, true, &term) == 0 && term && tz_args[1][0] == ack && tz_args[1][2] == 7);
+    assert(tz_call(two_ok, 2, true, &term) == 0 && tz_args[1][0] == resume);
+    /* Never woken, or a firmware that does not say: as before, the call is not over. */
+    assert(tz_call(two, 1, true, &term) == 2 && !term && tz_raw_calls == 1 && tz_delays == SCM_WAITQ_MS);
+    get_script[0].x0 = (uint64_t)-1; get_idx = 0; get_len = 1;
+    assert(tz_call(two, 1, true, &term) == 2 && !term && tz_raw_calls == 1 && tz_delays == 0);
+    tz_queue = 0; get_idx = get_len = 0;
+
     const uint64_t unk[] = { (uint64_t)(int64_t)-100 };
     assert(tz_call(unk, 1, true, &term) == -100 && !term && tz_raw_calls == 1);
     const uint64_t restart[] = { 1, 0 };
     assert(tz_call(restart, 2, true, &term) == 0 && term && tz_raw_calls == 2);
-    const uint64_t two_ok[] = { 2, 0 };
-    assert(tz_call(two_ok, 2, true, &term) == 2 && !term && tz_raw_calls == 1);
-    /* Only the tracked authentication path retries the SM8750 rc=2 wake. */
-    assert(tz_auth_call(two_ok, 2, true, &term) == 0 && term && tz_raw_calls == 2);
+    assert(tz_call(two_ok, 2, false, &term) == 0 && tz_raw_calls == 2);
     const uint64_t busy[] = { (uint64_t)(int64_t)-12, 0 };
     assert(tz_call(busy, 2, true, &term) == 0 && term && tz_raw_calls == 2);
     const uint64_t ok[] = { 0 };
@@ -282,6 +314,7 @@ static void mmio_wr(vm_offset_t a, uint32_t v) {{ *(volatile uint32_t *)a = v; e
 
 /* Locks and the driver state the handler resets. */
 static int modem_lock, mpss_glink_lock;
+static uint32_t modem_rings;
 static void lck_mtx_lock(int *l) {{ assert(*l == 0); *l = 1; }}
 static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; }}
 static struct {{
@@ -346,6 +379,9 @@ static bool annibale_rpmh_bcm_request(uint32_t client, const char *n, uint32_t x
 static uint32_t annibale_rpmh_bcm_kbps(const char *n, uint64_t kbps, uint32_t divisor) {{
     (void)n; assert(kbps == 1600000u && divisor == 0); return 42u;
 }}
+enum annibale_busy {{ ANNIBALE_BUSY_MODEM }};
+static bool modem_busy;
+static void annibale_busy(enum annibale_busy who, bool busy) {{ (void)who; modem_busy = busy; }}
 {proxy_inc}
 #define ALL_PROXIES ((1u << MPSS_PROXY_VOTES) - 1u)
 {flags_decl}
@@ -398,6 +434,7 @@ static void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, u
     ev("attach %u %s", node, send == NULL ? "none" : "send");
 }}
 {tz_infra}
+{waitq}
 {tz_smc}
 {tz_mock}
 static bool annibale_aoss_send_msg(const char *m) {{ ev("aoss %s", strstr(m, "val: off") ? "off" : "on"); return true; }}
@@ -497,7 +534,7 @@ int main(void) {{
     /* 3. Proxy votes in, as qcom_q6v5_prepare()/adsp_start(); out at handover once MPSS is up, not before. */
     n_events = 0;
     mpss_proxy_held = 0;
-    assert(mpss_take_proxy_votes() == ALL_PROXIES && n_events == 5);
+    assert(mpss_take_proxy_votes() == ALL_PROXIES && n_events == 5 && modem_busy);
     const char *taken[] = {{ "arc cx.lvl 384", "arc mss.lvl 320", "bcm CE0 42 42", "bcm SH0 42 42 keepalive", "bcm MC0 42 42 keepalive" }};
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], taken[i]) == 0);
     running_state();
@@ -513,7 +550,7 @@ int main(void) {{
     const char *dropped[] = {{ "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0", "bcm SH0 0 0 keepalive", "bcm MC0 0 0 keepalive" }};
     assert(n_events == 5);
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], dropped[i]) == 0);
-    assert(mpss_proxy_held == 0 && strstr(last_log, "handover, proxy votes dropped: cx.lvl=1 mss.lvl=1 CE0=1 SH0=1 MC0=1"));
+    assert(mpss_proxy_held == 0 && !modem_busy && strstr(last_log, "handover, proxy votes dropped: cx.lvl=1 mss.lvl=1 CE0=1 SH0=1 MC0=1"));
     modem_ssr_tick(&sv);
     assert(n_events == 5);
 

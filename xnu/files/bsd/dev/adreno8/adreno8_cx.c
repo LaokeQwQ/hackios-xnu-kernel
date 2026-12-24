@@ -692,6 +692,8 @@ int32_t
 adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t argument0,
     uint64_t argument1, uint64_t argument2, uint64_t argument3, uint64_t *answer)
 {
+	extern bool annibale_scm_waitq(int64_t status, uint64_t queue, uint64_t *resume);
+	const uint64_t asked[] = { function, arginfo, argument0, argument1, argument2, argument3 };
 	uint64_t session = 0;
 	bool continuing = false;
 
@@ -713,10 +715,22 @@ adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t argument0,
 			continuing = true;
 			continue;
 		}
+		session = 0;
+		continuing = false;
+		if (annibale_scm_waitq((int64_t)x0, x1, &function)) {
+			arginfo = 1;
+			argument0 = x2;
+			argument1 = argument2 = argument3 = 0;
+			continue;
+		}
+		function = asked[0];
+		arginfo = asked[1];
+		argument0 = asked[2];
+		argument1 = asked[3];
+		argument2 = asked[4];
+		argument3 = asked[5];
 		if (x0 == 2 || x0 == 6) {
 			/* TrustZone busy with another core's SMC (e.g. PAS): back off and retry full call. */
-			session = 0;
-			continuing = false;
 			delay(1000);
 			continue;
 		}

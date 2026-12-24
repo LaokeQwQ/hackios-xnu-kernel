@@ -4,7 +4,9 @@
  * bring-up runs lazily on ioctl under iris_lock.
  */
 #ifndef ANNIBALE_IRIS_HOST_TEST
+#include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
@@ -38,6 +40,59 @@ iris_caller_pid(struct proc *p)
 {
 	return p != NULL ? proc_pid(p) : 0;
 }
+
+#define IRIS_REST_MS    3000u           /* a player that seeks or goes on to the next video opens a new session at once */
+
+static void iris_rest_later(void);
+
+/* The node's close comes with its last user only: a session whose process ended before that is ended here. */
+static bool
+iris_session_orphaned(const struct iris_session *s)
+{
+	struct proc *owner = s->owner_pid != 0 ? proc_find(s->owner_pid) : NULL;
+
+	if (owner != NULL) {
+		proc_rele(owner);
+	}
+	return s->owner_pid != 0 && owner == NULL;
+}
+
+static void
+iris_rest(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	bool used = false;
+
+	iris_lock_acquire();
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		struct iris_session *s = &g_iris.sessions[i];
+
+		if (s->active && iris_session_orphaned(s) && iris_hfi_session_close(s) == 0) {
+			iris_say("slot %u: its process is gone\n", s->session_id);
+			memset(s, 0, sizeof(*s));
+		}
+		used = used || s->active;
+	}
+	if (used) {
+		iris_rest_later();
+	} else {
+		iris_hw_rest();
+	}
+	iris_lock_release();
+}
+
+/* A session has begun or ended; with the lock. */
+static void
+iris_rest_later(void)
+{
+	static thread_call_t call;
+	uint64_t deadline;
+
+	if (call == NULL) {
+		call = thread_call_allocate(iris_rest, NULL);
+	}
+	clock_interval_to_deadline(IRIS_REST_MS, NSEC_PER_MSEC, &deadline);
+	thread_call_enter_delayed(call, deadline);
+}
 #endif /* !ANNIBALE_IRIS_HOST_TEST */
 
 static int
@@ -47,15 +102,14 @@ iris_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 }
 
 static int
-iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
+iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
 {
-	int pid = iris_caller_pid(p);
 	int error = 0;
 
 	iris_lock_acquire();
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		struct iris_session *s = &g_iris.sessions[i];
-		if (s->active && (pid == 0 || s->owner_pid == pid)) {
+		if (s->active) {                /* (the last close: nobody has the node any more) */
 			int result = iris_hfi_session_close(s);
 			if (result == 0) memset(s, 0, sizeof(*s));
 			else {
@@ -64,6 +118,7 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 			}
 		}
 	}
+	iris_rest_later();
 	iris_lock_release();
 	return error;
 }
@@ -142,10 +197,13 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struc
 	int err = iris_hfi_session_open(slot);
 	if (err != 0) {
 		int cleanup = iris_hfi_session_close(slot);
+
+		iris_rest_later();
 		if (cleanup == 0) memset(slot, 0, sizeof(*slot));
 		else iris_say("open cleanup retained slot=%u open_error=%d close_error=%d\n", sid, err, cleanup);
 		return cleanup != 0 ? cleanup : err;
 	}
+	iris_rest_later();
 	params->session_id = sid;
 	return 0;
 }
@@ -218,6 +276,7 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 			err = EINVAL;
 		} else {
 			err = iris_hfi_session_close(s);
+			iris_rest_later();
 			if (err == 0) memset(s, 0, sizeof(*s));
 			else iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
 		}

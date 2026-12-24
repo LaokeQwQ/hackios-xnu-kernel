@@ -307,12 +307,9 @@ annibale_completion_ivar(void)
  * safe: over all 141 logs in logs/ the only statuses the test ever printed are 5 (128 times) and
  * 6 (990 times) -- never 4.
  *
- * One file more keys on the old numbers and is NOT part of this change: userland/src/
- * metal_drv_test.m compares [cmd status] with the literal 6 in five places (its lines 1200, 1526,
- * 2041, 2293, 2795) and prints the literal "status 6" in a sixth (2308). Until those move, a boot
- * with this driver has the test calling every completed buffer a failure: the sweep prints
- * "drvtest: drawall <name> status 4" with nothing after it and reads back no pixel, and the single
- * draw returns before its own readback. metalcheck.py names that shape when it sees it.
+ * The split userland/src/tests/metal_drv_test_* fixtures now compare against
+ * RW_CB_COMPLETED (4), not the historical literal 6. Keep the diagnostic
+ * value and the command-buffer enum in step when comparing captures.
  */
 enum {
 	RW_CB_NOT_ENQUEUED = 0,

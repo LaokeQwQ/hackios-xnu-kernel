@@ -85,6 +85,15 @@ static uint64_t btsk_bufsz = 2048, btsk_tx_slots = 128, btsk_rx_slots = 128;
 static uint32_t bt_spec_requested[3];
 static uint32_t hardware_baud = 3000000;
 static uint64_t bt_stat_tx_bad_packets;
+static uint32_t bt_ring_staged, bt_ring_out, signals;
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define BT_RING 65536u
+#define NSEC_PER_MSEC 1000000u
+enum { BAUD_IDLE, BAUD_WAITING };
+static int bt_baud_owner;
+static uint64_t mach_absolute_time(void) { return 0; }
+static void clock_interval_to_deadline(uint32_t t, uint32_t n, uint64_t *p) { *p = (uint64_t)t * n; }
+static void bt_pump_signal(void) { assert(!ring_lock.locked); signals++; }
 
 static void lck_mtx_lock(lck_mtx_t *lock) { assert(!lock->locked); lock->locked = 1; }
 static void lck_mtx_unlock(lck_mtx_t *lock) { assert(lock->locked); lock->locked = 0; }
@@ -131,7 +140,9 @@ static void kern_channel_advance_slot(kern_channel_ring_t ring, void *slot) {
 @FUNCTIONS@
 
 static void reset_io(void) {
-    slot_count = next_slot = advanced_slot = 0;
+    slot_count = next_slot = signals = 0;
+    advanced_slot = UINT32_MAX;
+    btsk_tx_reset_locked();
     put_calls = put_length = 0;
     put_error = 0;
     memset(put_data, 0, sizeof(put_data));
@@ -161,7 +172,7 @@ static void check_bad_packet(void) {
     slots[0].packet->buflet.limit = 2048;
 
     assert(bt_sk_sync_tx((kern_channel_ring_t)0x2000) == EPROTO);
-    assert(put_calls == 0 && advanced_slot == 0 && btsk_busy == 0);
+    assert(put_calls == 0 && advanced_slot == UINT32_MAX && btsk_busy == 0);
 }
 
 static void check_errors(void) {
@@ -171,8 +182,13 @@ static void check_errors(void) {
     slots[0].packet->buflet.length = 4;
     slots[0].packet->buflet.limit = 2048;
     put_error = EBUSY;
-    assert(bt_sk_sync_tx((kern_channel_ring_t)0x2000) == EBUSY);
-    assert(advanced_slot == 0 && btsk_busy == 0);
+    bt_baud_owner = BAUD_WAITING;
+    assert(bt_sk_sync_tx((kern_channel_ring_t)0x2000) == 0);
+    assert(advanced_slot == UINT32_MAX && !btsk_busy && signals == 1 && btsk_tx_retry == EBUSY);
+    uint64_t next = 0;
+    assert(!btsk_tx_due_locked(&next) && next == 0);
+    bt_baud_owner = BAUD_IDLE;
+    assert(btsk_tx_due_locked(&next));
 
     reset_io();
     slot_count = 1;
@@ -247,7 +263,7 @@ int main(void) {
 
 def main() -> int:
     source = SOURCE.read_text()
-    functions = "\n".join(
+    functions = SOURCE.with_name("annibale_bt_skywalk.inc").read_text() + "\n".join(
         cut_function(source, name)
         for name in (
             "bt_sk_enter",

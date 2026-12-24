@@ -27,6 +27,7 @@
 #include "loader_01_base_log_dt.inc"
 #include "loader_02_platform_cpu_ufs_survey.inc"
 #include "loader_03_ufs_block_watch.inc"
+#include "loader_03a_core_sleep.inc"
 #include "loader_04_fault_payload_nvram.inc"
 #include "loader_05_layout_run_kernel.inc"
 #include "loader_ramfb.inc"

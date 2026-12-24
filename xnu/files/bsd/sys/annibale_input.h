@@ -23,6 +23,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/ioccom.h>
 
 #define ANNIBALE_TOUCH_DEVICE    "/dev/annibale-touch"
 
@@ -42,6 +43,15 @@ extern uint32_t annibale_frames_shown;
 #define ANNIBALE_BUTTON_VOLUME_DOWN 3
 #define ANNIBALE_BUTTON_HOME     4
 
+/*
+ * What iOS asks of the touch controller: the low byte of its "TouchDetectionMode". Any other value than the last two
+ * is a display that is on. When the last one to have the device open closes it, that is assumed again.
+ */
+#define ANNIBALE_TOUCH_SET_MODE  _IOW('T', 1, uint32_t)
+#define ANNIBALE_TOUCH_MODE_ON   0x01
+#define ANNIBALE_TOUCH_MODE_TAP  0xfe    /* the display is off, and a tap shall wake it */
+#define ANNIBALE_TOUCH_MODE_NONE 0xff
+
 struct annibale_touch {
 	uint64_t time;                  /* mach_absolute_time() when the sample was posted */
 	uint32_t type;                  /* ANNIBALE_TOUCH_* or ANNIBALE_BUTTON_DOWN/UP */
@@ -58,10 +68,12 @@ bool annibale_platform_is_annibale(void);
 void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+void annibale_goodix_mode(uint32_t mode); /* ANNIBALE_TOUCH_MODE_* */
 void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
 int annibale_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
+int annibale_battery_external(void);     /* 1 while a charger or a computer is on the USB port */
 /*
  * Gauge readings and charger state from bsd/dev/annibale/annibale_battery.c:
  * handed to bsd/dev/annibale/annibale_battery_state.c, which keeps it for the sysctls kern.annibale.battery_* and
@@ -92,6 +104,7 @@ void annibale_net_init(void);            /* en0, if there is something to carry 
 void annibale_bt_probe_init(void);       /* boot-arg bt_probe=1: the control sockets BlueTool looks for, answered with a log only */
 void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor, 2 a report, 3 the ceiling (bsd/dev/annibale_cpufreq.c) */
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
+void annibale_touch_stacks(void);       /* a touch-down: kern.annibale.touch_stacks (annibale_threads.c) */
 void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]); /* current cluster clocks and sensor maxima; 0/-10000 unknown */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
 uint64_t annibale_cpufreq_touched(void);        /* mach_absolute_time() of the last touch, 0 for none */

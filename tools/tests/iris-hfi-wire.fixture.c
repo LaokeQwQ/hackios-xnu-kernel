@@ -189,6 +189,7 @@ static int copyout(const void *src, user_addr_t dst, size_t n)
 { copyout_calls++; if (copyout_fail) return EFAULT; memcpy((void *)dst, src, n); return 0; }
 
 __HFI_SOURCE__
+static void iris_rest_later(void) { assert(lock_depth == 1); }
 __SESSION_SOURCE__
 
 static struct iris_session *prepare(uint32_t codec)

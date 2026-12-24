@@ -22,11 +22,11 @@ defines += f"\n#define REPRODUCE_INHERITED {int(reproduce_inherited)}"
 defines += f"\n#define REPRODUCE_IRQ_CLEAR {int(reproduce_irq_clear)}"
 defines += f"\n#define TEST_VCD_WAIT {int(reproduce in ('--vcd-wait-before', '--vcd-wait'))}"
 defines += f"\n#define EXPECT_VCD_WAIT_ALL {int(reproduce == '--vcd-wait-before')}"
-defines += "\n" + "\n".join(line for line in header.splitlines() if line.startswith("#define ANNIBALE_RPMH_CLIENT"))
+defines += "\n" + "\n".join(line for line in header.splitlines() if line.startswith(("#define ANNIBALE_RPMH_CLIENT", "#define ANNIBALE_RPMPD_LEVEL")))
 ipa_api = header[header.index("enum annibale_rpmh_ipa_icc_result {"):header.index("#endif /* KERNEL */")]
 types = ipa_api + rpmh[rpmh.index("enum rpmh_tcs_result {"):rpmh.index("static inline uint32_t\nrpmh_rd")]
 sender = rpmh[rpmh.index("bool\nannibale_rpmh_tcs_send"):rpmh.index("bool\nannibale_rpmh_regulator")]
-aggregate = rpmh[rpmh.index("#define RPMH_REQUESTS"):]
+aggregate = rpmh[rpmh.index("#define RPMH_REQUESTS"):rpmh.index('#include "annibale_rpmh_sleep.inc"')]
 defines += f"\n#define TEST_IPA_ICC {int(reproduce == '--ipa-icc')}"
 defines += f"\n#define HAS_IPA_ICC {int('annibale_rpmh_ipa_icc_active' in rpmh)}"
 

@@ -22,6 +22,7 @@
 #include <sys/kernel.h>
 #include <sys/param.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_rest.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include "annibale_apps_smmu_private.h"
@@ -45,16 +46,7 @@ extern void annibale_audio_amp_status(const char *when);
 
 #define say(...) printf("daudio: " __VA_ARGS__)
 
-/* Apps SMMU definitions */
-#define APPS_SMMU_PHYS          0x15000000UL
-#define APPS_SMMU_SIZE          0x00100000UL
-#define SMMU_IDR0               0x020u
-#define SMMU_IDR1               0x024u
-#define SMMU_SMR(n)             (0x800u + 4u * (n))
-#define SMMU_S2CR(n)            (0xc00u + 4u * (n))
-#define SMMU_CBAR(n)            (0x1000u + 4u * (n))
-#define SMMU_CBA2R(n)           (0x1800u + 4u * (n))
-#define SMMU_SMR_VALID          (1u << 31)
+/* The stream ids of the LPASS audio DMA in the apps SMMU */
 #define AUDIO_STREAM            0x1001u
 #define AUDIO_STREAM_ALT1       0x1081u
 #define AUDIO_STREAM_ALT2       0x1061u
@@ -79,6 +71,7 @@ extern void annibale_audio_amp_status(const char *when);
 #define OP_GRAPH_OPEN           0x01001000u
 #define OP_GRAPH_PREPARE        0x01001001u
 #define OP_GRAPH_START          0x01001002u
+#define OP_GRAPH_STOP           0x01001003u
 #define OP_SET_CFG              0x01001006u
 #define OP_MEM_MAP              0x0100100cu
 #define OP_MEM_MAP_DONE         0x02001001u
@@ -118,8 +111,9 @@ void annibale_audio_reach_init(void);
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
 #define QUIET_PERIODS           (5u * RATE / PERIOD_FRAMES) /* 5 s silence threshold */
+#define AMP_RETRY_PERIODS       50u             /* 1 s between attempts to start the amplifiers */
+#define IDLE_ROUNDS             40u             /* 1 s of 25 ms feeder rounds without PCM */
 
-static vm_offset_t smmu_vbase;
 static uint64_t buffer_pa;
 static uint64_t dsp_address;
 static volatile uint8_t *reach_buffer;
@@ -140,85 +134,7 @@ static lck_grp_t *audio_lock_grp;
 static lck_spin_t *audio_spin_lock;
 static lck_mtx_t *cmd_oob_lock;
 
-static inline uint32_t
-smmu_rd(vm_offset_t off)
-{
-	return *(volatile uint32_t *)(smmu_vbase + off);
-}
-
-static inline void
-smmu_wr(vm_offset_t off, uint32_t val)
-{
-	*(volatile uint32_t *)(smmu_vbase + off) = val;
-	__builtin_arm_dsb(0xf);
-}
-
-/* SMMU stage-1 bypass configuration for LPASS audio stream IDs */
-static bool
-smmu_configure_bypass_route(uint16_t stream)
-{
-	uint32_t idr0 = smmu_rd(SMMU_IDR0);
-	uint32_t idr1 = smmu_rd(SMMU_IDR1);
-	uint32_t count = MIN(idr0 & 0xffu, 128u);
-	uint32_t banks = idr1 & 0xffu;
-	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-	uint32_t bank = banks > 0 ? banks - 1u : 0u;
-	uint32_t pg_size = (idr1 & (1u << 31)) ? 0x10000u : 0x1000u;
-	uint32_t cb = (pages + bank) * pg_size;
-	uint32_t slot = ~0u;
-	bool already_matched = false;
-
-	for (uint32_t i = 0; i < count; i++) {
-		uint32_t smr = smmu_rd(SMMU_SMR(i));
-		uint32_t s2cr = smmu_rd(SMMU_S2CR(i));
-		uint32_t mask = (smr >> 16) & 0x7fffu;
-
-		if (!(smr & SMMU_SMR_VALID)) {
-			if (slot == ~0u) {
-				slot = i;
-			}
-			continue;
-		}
-		if (((smr ^ stream) & 0xffffu & ~mask) == 0) {
-			if (((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) == bank) {
-				already_matched = true;
-				slot = i;
-				break;
-			}
-			return true;
-		}
-	}
-	if (slot == ~0u) {
-		say("no free SMMU stream match slot for stream %#x\n", stream);
-		return false;
-	}
-	smmu_wr(cb, 0);                 /* SCTLR = 0 */
-	smmu_wr(SMMU_CBA2R(bank), 1);   /* VA64 = 1 */
-	smmu_wr(SMMU_CBAR(bank), 0x10000u);
-
-	if (!already_matched) {
-		smmu_wr(SMMU_S2CR(slot), bank);
-		smmu_wr(SMMU_SMR(slot), SMMU_SMR_VALID | stream);
-	}
-	say("stream %#x configured for SMMU bypass: slot %u, context bank %u\n", stream, slot, bank);
-	return true;
-}
-
-static bool
-smmu_configure_bypass(uint16_t stream)
-{
-	if (smmu_vbase == 0) {
-		smmu_vbase = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
-		if (smmu_vbase == 0) {
-			say("failed to map apps SMMU\n");
-			return false;
-		}
-	}
-	annibale_apps_smmu_lock();
-	bool configured = smmu_configure_bypass_route(stream);
-	annibale_apps_smmu_unlock();
-	return configured;
-}
+#include "annibale_audio_smmu.inc"
 
 /* ---- GPR packet builder & command dispatcher ------------------------------------------------- */
 
@@ -555,6 +471,24 @@ wait_for_spf_ready(struct gpr_pkt *p)
 static bool send_audio_period(uint32_t slot);
 static bool queue_audio_period_async(uint32_t slot);
 
+/* The DSP cannot sleep while a graph runs, even one that is fed nothing: it keeps the bit clock and
+ * its 1 ms container timer going. The graphs therefore run only while there is PCM to play. */
+static bool
+run_graphs(bool on)
+{
+	if (!on) {
+		bool stopped = gpr_graph_cmd(OP_GRAPH_STOP, SG_PLAY, "STOP SG_PLAY");
+		stopped = gpr_graph_cmd(OP_GRAPH_STOP, SG_SPEAKER, "STOP SG_SPEAKER") && stopped;
+		annibale_busy(ANNIBALE_BUSY_SPEAKER, false);
+		return stopped;
+	}
+	annibale_busy(ANNIBALE_BUSY_SPEAKER, true);
+	return gpr_graph_cmd(OP_GRAPH_PREPARE, SG_SPEAKER, "PREPARE SG_SPEAKER") &&
+	    gpr_graph_cmd(OP_GRAPH_START, SG_SPEAKER, "START SG_SPEAKER") &&
+	    gpr_graph_cmd(OP_GRAPH_PREPARE, SG_PLAY, "PREPARE SG_PLAY") &&
+	    gpr_graph_cmd(OP_GRAPH_START, SG_PLAY, "START SG_PLAY");
+}
+
 static bool
 build_audioreach_graphs(void)
 {
@@ -653,10 +587,7 @@ build_audioreach_graphs(void)
 	if (!gpr_send_command(&p, "SET_CFG PCM_DEC & CNV")) return false;
 
 	/* 6. Start Subgraphs */
-	if (!gpr_graph_cmd(OP_GRAPH_PREPARE, SG_SPEAKER, "PREPARE SG_SPEAKER")) return false;
-	if (!gpr_graph_cmd(OP_GRAPH_START, SG_SPEAKER, "START SG_SPEAKER")) return false;
-	if (!gpr_graph_cmd(OP_GRAPH_PREPARE, SG_PLAY, "PREPARE SG_PLAY")) return false;
-	if (!gpr_graph_cmd(OP_GRAPH_START, SG_PLAY, "START SG_PLAY")) return false;
+	if (!run_graphs(true)) return false;
 
 	/* Prime smart amplifiers with cold calibration while BCLK is active, then hold in low-power standby */
 #if defined(KERNEL)
@@ -850,6 +781,18 @@ fill_period_slot(uint32_t slot, bool muted)
 	return has_audio;
 }
 
+/* A failed submission or completion ends playback for good; the caller returns right after. */
+static void
+stop_feeder(const char *why)
+{
+	__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+	(void)annibale_audio_amp_power(false);
+	(void)run_graphs(false);
+	say("%s; playback stopped\n", why);
+	thread_terminate(current_thread());
+}
+
 /* Feeder background thread with 4-slot async GPR pipelining paced by ADSP I2S1 clock */
 static void
 reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
@@ -863,15 +806,19 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool vol_muted = false;
 	bool graphs_built_on_hw = false;
 	bool report_drain = false;
+	bool graphs_running = true;
+	uint32_t idle_rounds = 0;
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
 	for (unsigned wait = 0; wait < 240 && !annibale_adsp_gpr_ready(); wait++) {
 		delay_for_interval(50, NSEC_PER_MSEC);
 	}
 	if (annibale_adsp_gpr_ready()) {
+		annibale_busy(ANNIBALE_BUSY_SPEAKER, true);     /* (they run once built) */
 		graphs_built_on_hw = build_audioreach_graphs();
 	}
 	if (!graphs_built_on_hw) {
+		annibale_busy(ANNIBALE_BUSY_SPEAKER, false);
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
 		say("AudioReach graph setup failed; playback stopped\n");
@@ -880,10 +827,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	}
 	for (;;) {
 		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
-			__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
-			(void)annibale_audio_amp_power(false);
-			say("PCM completion failed; playback stopped\n");
-			thread_terminate(current_thread());
+			stop_feeder("PCM completion failed");
 			return;
 		}
 
@@ -915,6 +859,28 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			say("PCM drained: sent %u done %u backlog %u inflight %u completion_error %u\n",
 			    sent, done, backlog, inflight, (unsigned)__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE));
 			report_drain = false;
+		}
+
+		if (active) {
+			idle_rounds = 0;
+			if (!graphs_running) {
+				if (!run_graphs(true)) {
+					(void)run_graphs(false);
+					delay_for_interval(20, NSEC_PER_MSEC);
+					continue;
+				}
+				graphs_running = true;
+			}
+		} else if (graphs_running && ++idle_rounds >= IDLE_ROUNDS) {
+			/* A graph that did not stop costs power only; the next start prepares it again. */
+			(void)run_graphs(false);
+			graphs_running = false;
+			lck_spin_lock(audio_spin_lock);
+			backlog = ring_head - ring_tail;
+			lck_spin_unlock(audio_spin_lock);
+			if (backlog > 0) {
+				continue;
+			}
 		}
 
 		while (inflight < IN_FLIGHT && !slot_busy) {
@@ -952,11 +918,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						bool warm_ok = reach_sync_mode != 0 ?
 						    send_audio_period(warm_slot) : queue_audio_period_async(warm_slot);
 						if (!warm_ok) {
-							__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
-							__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
-							(void)annibale_audio_amp_power(false);
-							say("PCM warmup submission failed; playback stopped\n");
-							thread_terminate(current_thread());
+							stop_feeder("PCM warmup submission failed");
 							return;
 						}
 						next++;
@@ -964,16 +926,10 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 					}
 					report_drain = true;
 
-					if (annibale_audio_amp_power(true)) {
-						amp_powered = true;
-						quiet_count = 0;
-						say("damp: smart amplifier powered on\n");
-					} else {
-						amp_retry_cooldown = 50;
-						static uint32_t amp_startup_errors = 0;
-						amp_startup_errors++;
-						say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
-					}
+					amp_powered = annibale_audio_amp_power(true);
+					quiet_count = amp_powered ? 0 : quiet_count;
+					amp_retry_cooldown = amp_powered ? 0 : AMP_RETRY_PERIODS;
+					say("damp: smart amplifier %s\n", amp_powered ? "powered on" : "did not start; continuing");
 					lck_spin_lock(audio_spin_lock);
 					backlog = ring_head - ring_tail;
 					lck_spin_unlock(audio_spin_lock);
@@ -990,27 +946,17 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				amp_retry_cooldown--;
 			}
 			if (loud && !amp_powered && amp_retry_cooldown == 0) {
-				if (annibale_audio_amp_power(true)) {
-					amp_powered = true;
-					quiet_count = 0;
-					say("damp: smart amplifier powered on\n");
-				} else {
-					amp_retry_cooldown = 50;
-					static uint32_t amp_startup_errors = 0;
-					amp_startup_errors++;
-					say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
-				}
+				amp_powered = annibale_audio_amp_power(true);
+				quiet_count = amp_powered ? 0 : quiet_count;
+				amp_retry_cooldown = amp_powered ? 0 : AMP_RETRY_PERIODS;
+				say("damp: smart amplifier %s\n", amp_powered ? "powered on" : "did not start; continuing");
 			}
 			__atomic_store_n(&reach_stream_active, true, __ATOMIC_RELAXED);
 
 			bool ok = reach_sync_mode != 0 ?
 			    send_audio_period(slot) : queue_audio_period_async(slot);
 			if (!ok) {
-				__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
-				__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
-				(void)annibale_audio_amp_power(false);
-				say("PCM submission failed; playback stopped\n");
-				thread_terminate(current_thread());
+				stop_feeder("PCM submission failed");
 				return;
 			}
 			report_drain = true;
@@ -1036,7 +982,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		uint32_t wait_ms = active ? 5u : 25u;
 		uint64_t deadline = 0;
 		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
-		assert_wait_deadline((event_t)__DEVOLATILE(void *, &in_flight_mask), THREAD_UNINT, deadline);
+		/* With the graphs stopped only new PCM matters, and the sink wakes this event for it. */
+		assert_wait_deadline((event_t)__DEVOLATILE(void *, &in_flight_mask), THREAD_UNINT,
+		    graphs_running ? deadline : 0);
 
 		lck_spin_lock(audio_spin_lock);
 		uint32_t cur_backlog = ring_head - ring_tail;
@@ -1080,35 +1028,7 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 	return taken;
 }
 
-/* TLMM secondary MI2S Pin Configuration (i2s1: GPIO121 SCK, GPIO122 DATA0, GPIO123 WS, GPIO124 DATA1) */
-static void
-configure_i2s_pins(void)
-{
-	vm_offset_t tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
-	if (tlmm == 0) {
-		return;
-	}
-	static const struct {
-		unsigned pin;
-		uint32_t cfg;
-	} i2s_pins[] = {
-		{ 121, (1u << 2) | (3u << 6) | 0u }, /* SCK: func 1, 8 mA, no-pull */
-		{ 122, (1u << 2) | (3u << 6) | 0u }, /* DATA0: func 1, 8 mA, no-pull */
-		{ 123, (1u << 2) | (2u << 6) | 0u }, /* WS: func 1, 6 mA, no-pull */
-		{ 124, (1u << 2) | (3u << 6) | 1u }, /* DATA1: func 1, 8 mA, pull-down */
-	};
-	for (unsigned i = 0; i < sizeof(i2s_pins) / sizeof(i2s_pins[0]); i++) {
-		vm_offset_t reg = tlmm + 0x1000UL * i2s_pins[i].pin;
-		uint32_t val = *(volatile uint32_t *)reg;
-		val = (val & ~(0x3ffu)) | i2s_pins[i].cfg;
-		if (val & (1u << 11)) {
-			val |= (1u << 12); /* Hand to AP */
-		}
-		*(volatile uint32_t *)reg = val;
-		__builtin_arm_dsb(0xf);
-	}
-	say("I2S1 TLMM pins GPIO121-124 configured for secondary MI2S (func 1)\n");
-}
+#include "annibale_audio_i2s_pins.inc"
 
 void
 annibale_audio_reach_init(void)

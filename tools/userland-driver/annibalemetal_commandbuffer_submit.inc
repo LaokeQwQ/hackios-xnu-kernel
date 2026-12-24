@@ -398,7 +398,7 @@ rw_yield_adopt(struct rwa_device *device)
 		pthread_mutex_unlock(&rw_commit_lock);
 		return;
 	}
-	__atomic_add_fetch(&hb_commit, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&hb_commit, 1, __ATOMIC_SEQ_CST);
 
 	if (commit_started != 0) {
 		/* Two commits at once means two threads in one driver with one ring. Said out loud
@@ -426,6 +426,7 @@ rw_yield_adopt(struct rwa_device *device)
 		rw_surface_commit_mark(mark->depth, this_commit);
 	}
 	pthread_once(&rw_watch_once, rw_start_watch);
+	rw_watch_wake();
 	commit_progress_us = rw_now_us();
 	commit_in_flight = commit_count;
 	__atomic_store_n(&_status, RW_CB_COMMITTED, __ATOMIC_RELEASE);

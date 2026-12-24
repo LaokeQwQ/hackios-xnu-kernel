@@ -36,6 +36,7 @@
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/proc.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/annibale_audio.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -430,11 +431,22 @@ annibale_audio_init(void)
 	extern void annibale_mic_init(void);
 	extern void annibale_camera_init(void);
 	extern void annibale_iris_init(void);
+	extern void annibale_pcie_unit_start(void);
+	extern void annibale_rest_start(void);
+	extern bool annibale_platform_is_annibale(void);
 	annibale_adsp_init();
 	annibale_audio_reach_init();
 	annibale_mic_init();
+	/* The firmware left the display its rail, and the first vote of another device replaces that: SVS for 337 MHz. */
+	(void)annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_DISPLAY, "mmcx.lvl", ANNIBALE_RPMPD_LEVEL_SVS);
+	/* (and nobody else may be left with a vote for this one, under everything on the chip: 0 would switch it off) */
+	(void)annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_DISPLAY, "cx.lvl", ANNIBALE_RPMPD_LEVEL_SVS);
 	annibale_camera_init();
 	annibale_iris_init();
+	if (annibale_platform_is_annibale()) {
+		annibale_pcie_unit_start();
+		annibale_rest_start();
+	}
 	mhi_pcie_init();
 	adreno8_init();                   /* boot-arg adreno8=N: the Adreno 830's stepper, on this phone (bsd/dev/adreno8.c) */
 	annibale_outbox_init();            /* boot-arg outbox_mb=N: memory in one piece for kern.annibale.outbox (annibale_threads.c) */

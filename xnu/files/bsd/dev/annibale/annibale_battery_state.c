@@ -20,6 +20,12 @@ annibale_battery_temperature(void)
 	return battery_temperature_c;
 }
 
+int
+annibale_battery_external(void)
+{
+	return battery_charger_present;
+}
+
 SYSCTL_NODE(_kern, OID_AUTO, annibale, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "annibale phone bits");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
@@ -41,7 +47,7 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLA
     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
 
 /* Optional gauge words retain their last measured values across a partial read. */
-static int battery_full_uah, battery_design_uah, battery_cycles = -1;
+static int battery_charge_uah, battery_full_uah, battery_design_uah, battery_cycles = -1;
 
 int
 annibale_battery_cycle_count(void)
@@ -49,6 +55,8 @@ annibale_battery_cycle_count(void)
 	return __atomic_load_n(&battery_cycles, __ATOMIC_RELAXED);
 }
 
+SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charge_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_charge_uah, 0, "what the battery holds by its fuel gauge, in uAh (0 if unknown)");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_design_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -74,6 +82,9 @@ annibale_battery_report(const struct annibale_battery_state *b)
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
 	battery_soc_estimated = 0;
 	battery_charger_action = b->status;
+	if (b->charge_uah > 0) {
+		battery_charge_uah = b->charge_uah;
+	}
 	if (b->full_uah > 0) {
 		battery_full_uah = b->full_uah;
 	}

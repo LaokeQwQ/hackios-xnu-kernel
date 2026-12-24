@@ -20,9 +20,11 @@ DEFAULT_MEMSIZE = "340000000"
 # xnu/files/pexpert/gen/annibale_boot_defaults.h): the loader reads cpus=, bootcpu=, battery=, pcie=,
 # ufs=, ufs_native=, cam= and torch=, init, launchd and the injected libraries read root_apfs=,
 # launchd_unsecure_cache=, dl_max= and wifi_awdl=, and debug= must follow the loader's own. The
-# modem set stays here as well: it is right only for modem=3.
+# modem set stays here as well: it is right only for modem=3. The kernel starts on a medium core and
+# takes four of those and the two fast ones (the mask counts from the core it starts on: 5, 6, 4, 7, 3, 2),
+# which it then parks until they are needed (cpufreq_park).
 DEFAULT_CMDLINE = (
-    "debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=4 bootcpu=7 "
+    "debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpumask=0x3f bootcpu=5 "
     "battery=1 dl_max=1 pcie=10 wifi_awdl=1 ufs=2 ufs_native=1 cam=5 torch=1 "
     "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2"
 )

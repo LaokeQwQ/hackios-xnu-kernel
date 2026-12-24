@@ -260,14 +260,23 @@ ui_progress(uint64_t done, uint64_t total)
 }
 
 static void
+ui_flush_splash_rows(uint32_t first, uint32_t count)
+{
+	if (skip_ufs_arbitration && SCREEN.base == 0xfc800000ULL &&
+	    first < SCREEN.height && count != 0 && count <= SCREEN.height - first) {
+		uint64_t offset = (uint64_t)first * SCREEN.stride;
+		uint64_t bytes = (uint64_t)count * SCREEN.stride;
+		uint64_t src = SCREEN.base + offset, dst = 0xfd400000ULL + offset;
+		clean_dcache(src, src + bytes);
+		memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes);
+		clean_dcache(dst, dst + bytes);
+	}
+}
+
+static void
 ui_flush_splash_fb(void)
 {
-	if (skip_ufs_arbitration && SCREEN.base == 0xfc800000ULL) {
-		uint64_t bytes = (uint64_t)SCREEN.height * SCREEN.stride;
-		clean_dcache(SCREEN.base, SCREEN.base + bytes);
-		memcpy((void *)(uintptr_t)0xfd400000ULL, (const void *)(uintptr_t)SCREEN.base, bytes);
-		clean_dcache(0xfd400000ULL, 0xfd400000ULL + bytes);
-	}
+	ui_flush_splash_rows(0, SCREEN.height);
 }
 
 static void
@@ -318,26 +327,32 @@ static void
 ui_android_transition(void)
 {
 	static const char title[] = "ANDROID  /  HYPEROS";
-	int w, x, y, i;
-
-	if (!UI.ready || SCREEN.base == 0 || firmware_fault || boot_menu_active) {
+	if (!UI.ready || SCREEN.base == 0 || SCREEN.width < 640 || SCREEN.height < 240 ||
+	    firmware_fault || boot_menu_active || kernel_resources_held) {
 		return;
 	}
-	w = (int)SCREEN.width;
-	x = w / 2 - 300;
-	y = (int)SCREEN.height / 2 - 80;
-	for (i = 0; i < 4; i++) {
-		ui_fill(0, 0, w, (int)SCREEN.height, UI_BG);
-		ui_draw_text_ex(w / 2 - 220, y, title, 3, 64, UI_WHITE, UI_BG, 0, 1);
-		ui_round_rect(x, y + 92, 600, 18, 9, 0, UI_TRACK_BG, UI_TRACK_BG, UI_BG);
-		ui_round_rect(x, y + 92, 150 * (i + 1), 18, 9, 0, UI_WHITE, UI_WHITE, UI_TRACK_BG);
-		ui_flush_splash_fb();
-		if (BS != NULL && BS->stall != NULL) {
-			BS->stall(70000);
-		}
-	}
+	int w = (int)SCREEN.width, x = w / 2 - 300, y = (int)SCREEN.height / 2 - 80;
+	int animated = BS != NULL && BS->stall != NULL;
 	ui_fill(0, 0, w, (int)SCREEN.height, UI_BG);
-	ui_flush_splash_fb();
+	ui_draw_text_ex(w / 2 - 220, y, title, 3, 64, UI_WHITE, UI_BG, 0, 1);
+	ui_round_rect(x, y + 92, 600, 18, 9, 0, UI_TRACK_BG, UI_TRACK_BG, UI_BG);
+	/* 16 steps of smoothstep, 256 ms of stall at most. Keep the last frame
+	 * visible until reset; after the first frame only mirror the track. */
+	int start = animated ? 1 : 16;
+	for (int i = start; i <= 16; i++) {
+		int progress = 18 + 582 * i * i * (48 - 2 * i) / 4096;
+		ui_round_rect(x, y + 92, progress, 18, 9, 0, UI_WHITE, UI_WHITE, UI_TRACK_BG);
+		if (i == start) ui_flush_splash_fb();
+		else ui_flush_splash_rows((uint32_t)(y + 92), 18);
+		if (animated) BS->stall(16000);
+	}
+}
+
+static void
+ui_reboot_android(void)
+{
+	ui_android_transition();
+	reboot();
 }
 
 /* ------------------------------------------------------------------------ */

@@ -30,6 +30,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 		fClosed = true;
 		IOLockUnlock(fLock);
 	}
+	fOwner->frameInfoClient(this, false);
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
@@ -238,28 +239,48 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			IOLog("MiniIOMobileFramebuffer: unsupported swap request of %u bytes\n", args->structureInputSize);
 			return kIOReturnBadArgument;
 		}
+		/* (the 23G90 request begins with its timestamps, the requested presentation first) */
+		uint64_t requested = 0;
+		if (swap != (const uint8_t *) args->structureInput) {
+			memcpy(&requested, args->structureInput, sizeof(requested));
+		}
+		fOwner->frameInfoRequested(swapWord(swap, SWAP_ID), requested);
 		fOwner->present(swap);
 		return kIOReturnSuccess;
 	}
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait: {                       /* in: which swap, what to wait for, how long */
+		IOReturn waited = args->scalarInputCount >= 2 ? fOwner->swapWait((uint32_t) in[0], (uint32_t) in[1]) :
+		    kIOReturnSuccess;
+
 		if (gTouchLat) {
-			annibale_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
-			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+			annibale_tl("tl: w %llu %#llx %s at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+			    args->scalarInputCount > 1 ? in[1] : 0, waited == kIOReturnSuccess ? "yes" : "no",
+			    micros(mach_absolute_time()));
 		}
-		return kIOReturnSuccess;
+		return waited;
+	}
+
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodChangeFrameInfo:                  /* in: notification type 3, the fields wanted from now on */
+		if (args->scalarInputCount >= 2 && in[0] == kFBNotifyFrameInfo) {
+			IOLockLock(fLock);
+			fFrameInfoMask = (uint32_t) in[1] & ((1u << kFBFrameInfoTags) - 1);
+			IOLockUnlock(fLock);
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodRequestPowerChange:
 		if (args->scalarInputCount == 1 && in[0] <= 1) {
 			const bool on = in[0] == 1;
-			/* Order touch polling and accounting even without the idle probe. */
+			/* Goodix uses the shared panel state. Serialize it with accounting
+			 * even when automatic refresh management is disabled. */
 			IOLockLock(fOwner->fLock);
-			annibale_touch_display_power(on);
+			annibale_panel_power(on);
 			if (gFBIdleProbe == 0) {
 				annibale_display_request(on);
 				IOLockUnlock(fOwner->fLock);
@@ -279,7 +300,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 					return kIOReturnIOError;
 				}
 			} else if (fOwner->fScreenOffCall != NULL) {
-				/* Let the final swap latch and the brightness fade settle. */
+				/* Let the final swap latch and the delayed DCS brightness readback finish. */
+				fOwner->fScreenOffTries = 0;
 				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
 				thread_call_enter_delayed(fOwner->fScreenOffCall, fOwner->fScreenOffDeadline);
 			}
@@ -301,18 +323,31 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			armVSync();
 		}
 		IOLockUnlock(fLock);
+		if (in[2] == kFBNotifyFrameInfo) {
+			return fOwner->frameInfoClient(this, in[0] != 0);
+		}
 		return kIOReturnSuccess;
 
-	case kFBMethodSupportedFrameInfo:               /* in: type; out: count and selected index (no modes) */
+	case kFBMethodSupportedFrameInfo: {             /* in: index; out: how many fields, the index; its name */
+		uint32_t fields = fOwner->fFrameInfoOffered ? kFBFrameInfoTags : 0;
+		uint32_t index = args->scalarInputCount >= 1 && in[0] < fields ? (uint32_t) in[0] : 0;
+
 		if (args->scalarOutputCount >= 1) {
 			/* iOS 26 reads both scalars; keep shorter caller buffers within their capacity. */
 			args->scalarOutputCount = args->scalarOutputCount >= 2 ? 2 : 1;
-			bzero(out, args->scalarOutputCount * sizeof(out[0]));
+			out[0] = fields;
+			if (args->scalarOutputCount >= 2) {
+				out[1] = index;
+			}
 		}
 		if (args->structureOutput != NULL) {
 			bzero(args->structureOutput, args->structureOutputSize);
+			if (index < fields && args->structureOutputSize != 0) {
+				strlcpy((char *) args->structureOutput, gFrameInfoNames[index], args->structureOutputSize);
+			}
 		}
 		return kIOReturnSuccess;
+	}
 
 	case kFBMethodGetBlock:                         /* in: which block; out: its bytes */
 		if (args->structureOutput == NULL) {
@@ -558,4 +593,29 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		fb->detach(provider);
 	}
 	fb->release();
+}
+
+/* The panel's refresh stops half a second after the display was asked to power off. */
+void
+IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
+{
+	auto *owner = static_cast<IOMobileFramebuffer *>(self);
+	IOLockLock(owner->fLock);
+	if (owner->fPowerOffRequested && owner->fScreenOffDeadline != 0 &&
+	    mach_absolute_time() >= owner->fScreenOffDeadline) {
+		owner->fScreenOffDeadline = 0;
+		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
+			IOLockLock(dcs.lock);
+			int error = flip_probe_autorefresh(0, true);
+			if (error == EBUSY && owner->fScreenOffTries++ < 50) {
+				/* (the last swap or brightness is still on its way) */
+				clock_interval_to_deadline(100, kMillisecondScale, &owner->fScreenOffDeadline);
+				thread_call_enter_delayed(owner->fScreenOffCall, owner->fScreenOffDeadline);
+			} else if (error != 0) {
+				annibale_tl("fb power: screen-off pause skipped error=%d\n", error);
+			}
+			IOLockUnlock(dcs.lock);
+		}
+	}
+	IOLockUnlock(owner->fLock);
 }

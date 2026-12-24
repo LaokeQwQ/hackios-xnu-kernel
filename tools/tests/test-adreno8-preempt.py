@@ -109,6 +109,10 @@ static uint32_t adreno8_rd(vm_offset_t addr) {
 }
 
 static void auto_retire_context(uint32_t doorbell);
+uint64_t adreno8_retired_total;
+/* The request unit (adreno8_gmu.c) wakes before every doorbell. */
+static bool unit_woken;
+static bool adreno8_unit_wake(void) { unit_woken = true; return true; }
 
 static void adreno8_wr(vm_offset_t addr, uint32_t val) {
     if (addr >= adreno8_smmu.base && addr < adreno8_smmu.base + sizeof(g_smmu_regs)) {
@@ -122,6 +126,8 @@ static void adreno8_wr(vm_offset_t addr, uint32_t val) {
         return;
     }
     if (addr == adreno8_gmu.base + GMU_HOST2GMU_SET) {
+        assert(unit_woken);
+        unit_woken = false;
         g_gmu_regs[0] = val;
         assert(g_doorbell_count < 128);
         g_doorbells[g_doorbell_count++] = val;

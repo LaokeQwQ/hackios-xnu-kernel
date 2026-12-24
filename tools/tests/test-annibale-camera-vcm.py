@@ -32,12 +32,16 @@ HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include "annibale_camera.h"
+#include <sys/annibale_rest.h>
 #include "vcm-defs.inc"
+static bool camera_busy;
+void annibale_busy(enum annibale_busy who, bool busy) { if (who != ANNIBALE_BUSY_CAMERA) abort(); camera_busy = busy; }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define NSEC_PER_USEC 1000u
 #define NSEC_PER_MSEC 1000000u
-#define ANNIBALE_RPMPD_LEVEL_NOM 1u
+#define CAM_MEM_KBPS 2100000u
+#define ANNIBALE_RPMH_CLIENT_CAMERA 7u
 #define ANNIBALE_RPMH_MODE_NONE 0u
 #define ANNIBALE_RPMH_MODE_AUTO 3u
 #define ANNIBALE_RPMH_MODE_HPM  4u
@@ -54,7 +58,6 @@ static void say(const char *fmt, ...)
 typedef uintptr_t vm_offset_t;
 
 static vm_offset_t mclkcc_base = 1, tlmm_base = 2, cci0_base = 3;
-static uint32_t boot_cam_bcm;
 static uint8_t wide_bus_mode = 1u;
 static bool cci_ready = true;
 static struct annibale_camera_profile *cam_profile;
@@ -162,7 +165,13 @@ static void cam_return_spin_us(uint32_t us)
     last_spin_us = us;
 }
 
-static bool annibale_rpmh_arc_vote(const char *n, uint32_t lvl) { (void)n; (void)lvl; return true; }
+static uint64_t memory_kbps;    /* taken for the session and given back with it */
+static bool annibale_rpmh_multimedia(uint32_t client, uint64_t kbps, bool hf)
+{
+    CHECK(client == ANNIBALE_RPMH_CLIENT_CAMERA && hf);
+    memory_kbps = kbps;
+    return true;
+}
 static bool annibale_rpmh_bcm_vote(const char *n, uint64_t bw, uint32_t f) { (void)n; (void)bw; (void)f; return true; }
 static bool annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode)
 {
@@ -275,11 +284,13 @@ int main(void)
     mock_up_seq = front_up;
     mock_down_seq = front_down;
     cam_vote_rpmh_supplies(true);
+    CHECK(camera_busy && memory_kbps == CAM_MEM_KBPS);
     CHECK(ldob8_on == 0u && ldob8_off == 0u && !cam_vaf_powered);
     CHECK(cam_native_sensor_power(false));
     CHECK(cam_native_sensor_power(true));
     CHECK(cam_native_sensor_power(false));
     cam_vote_rpmh_supplies(false);
+    CHECK(memory_kbps == 0u);
     CHECK(ldob8_on == 0u && ldob8_off == 0u && !cam_vaf_powered);
 
     /* 2. Rear camera session: ldob8 powers ON once and OFF once (no open->off->on glitch). */
@@ -437,6 +448,7 @@ def main():
         (d / "sys").mkdir()
         (d / "sys/ioccom.h").write_text("#define _IOR(g, n, t) 0\n")
         shutil.copyfile(KERNEL_ROOT / "xnu/files/bsd/sys/annibale_camera.h", d / "annibale_camera.h")
+        shutil.copyfile(KERNEL_ROOT / "xnu/files/bsd/sys/annibale_rest.h", d / "sys/annibale_rest.h")
         shutil.copyfile(DRIVER / "annibale_camera_exposure.inc", d / "annibale_camera_exposure.inc")
         (d / "vcm-defs.inc").write_text(defs)
         (d / "vcm-prod.inc").write_text(prod)
