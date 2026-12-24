@@ -168,8 +168,11 @@ static void resources(void) {
             "repeated binding slots release texture and IOSurface once");
     CFRelease(surface); pending_release();
 }
+static unsigned active_readers;
 static void *observe(void *raw) {
     AnnibaleMetalCommandBuffer *buffer = raw;
+    require(phase(buffer) == RW_CB_PHASE_RECORDING, "reader sees initial phase");
+    __atomic_add_fetch(&active_readers, 1, __ATOMIC_RELEASE);
     while (phase(buffer) < RW_CB_PHASE_FINISHED) {
         NSUInteger status = [buffer status]; require(status <= RW_CB_ERROR, "concurrent public status stays in range");
     }
@@ -178,6 +181,7 @@ static void *observe(void *raw) {
 static void phase_reads(void) {
     AnnibaleMetalCommandBuffer *buffer = make_buffer(NO); pthread_t readers[4];
     for (unsigned i = 0; i < 4; i++) require(pthread_create(&readers[i], NULL, observe, buffer) == 0, "create status reader");
+    require(wait_count(&active_readers, 4), "all four readers started before commit");
     commit_thread = pthread_self(); [buffer commit]; require(wait_count(&wait_entries, 1), "phase test awaits GPU");
     resolve_fence(1, YES); [buffer waitUntilCompleted];
     for (unsigned i = 0; i < 4; i++) pthread_join(readers[i], NULL);

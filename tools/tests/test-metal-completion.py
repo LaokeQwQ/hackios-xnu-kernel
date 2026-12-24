@@ -173,6 +173,33 @@ def mutation(base, name, changes, scenario, diagnostic):
     return {'name': name, 'scenario': scenario, 'compile': compilation, 'run': run}
 
 
+def prepare_phase_control(folder, nonatomic):
+    """Make a separate, non-atomic negative control from the exact extracts."""
+    nonatomic.mkdir()
+    for path in folder.iterdir():
+        if path.suffix in ['.m', '.inc', '.h']:
+            shutil.copyfile(path, nonatomic / path.name)
+    # Some Darwin TSan runtimes omit mixed atomic/non-atomic conflicts.
+    # Mutate BOTH sides of this one protocol in the private negative copy.
+    # Keep the production reader/store checks above fully instrumented.
+    changed = {}
+    for filename in ['fixture.m', 'completion-extract.inc', 'submit-extract.inc']:
+        path = nonatomic / filename
+        text = path.read_text()
+        text, stores = re.subn(r'__atomic_store_n\(&(_phase), ([^\n;]+), __ATOMIC_RELEASE\);',
+                               r'\1 = \2;', text)
+        if filename == 'fixture.m':
+            observer = '- (unsigned)fixturePhase { return __atomic_load_n(&_phase, __ATOMIC_ACQUIRE); }'
+            if text.count(observer) != 1:
+                raise RuntimeError('the concurrent phase reader was not extracted exactly once')
+            text = text.replace(observer, '- (unsigned)fixturePhase { return _phase; }')
+        changed[filename] = stores
+        path.write_text(text)
+    if not all(changed.values()):
+        raise RuntimeError('missing phase mutation: ' + str(changed))
+    return changed
+
+
 def main():
     folder = OUT / 'candidate'
     prepare(folder)
@@ -223,15 +250,8 @@ def main():
     summary['thread_sanitizer'] = {'compile': compilation,
                                     'run': execute(folder, 'phase-tsan', [str(tsan), 'phase'])}
     nonatomic = OUT / 'phase-nonatomic'
-    nonatomic.mkdir(exist_ok=True)
-    for path in folder.iterdir():
-        if path.suffix in ['.m', '.inc', '.h']:
-            subprocess.run(['cp', '-c', str(path), str(nonatomic / path.name)], check=True)
-    for filename in ['fixture.m', 'completion-extract.inc', 'submit-extract.inc']:
-        path = nonatomic / filename
-        text = path.read_text()
-        text = re.sub(r'__atomic_store_n\(&(_phase), ([^\n;]+), __ATOMIC_RELEASE\);', r'\1 = \2;', text)
-        path.write_text(text)
+    changed = prepare_phase_control(folder, nonatomic)
+    summary['phase_store_mutations'] = changed
     tsan, compilation = build(nonatomic, 'thread')
     summary['thread_sanitizer_mutation'] = {'compile': compilation,
                                             'run': execute(nonatomic, 'phase-tsan', [str(tsan), 'phase'],

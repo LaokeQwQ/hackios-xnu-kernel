@@ -12,7 +12,9 @@
 #define ETH_ALEN 6
 #define ELEMENTS_MOST ANNIBALE_STA_ELEMENTS_MOST
 #define HEARD_MOST 4
+#ifndef bzero
 #define bzero(p, n) memset((p), 0, (n))
+#endif
 #define lx_tell(...) ((void)0)
 #include "structures.inc"
 #include "lx_open.h"
@@ -153,7 +155,9 @@ static void selection(void)
 }
 
 /* Exercise the actual Apple80211 adapter for both request layouts. */
+#ifndef EAUTH
 #define EAUTH 900
+#endif
 #define Z_WAITOK 0
 #define Z_ZERO 1
 #define kalloc_data(n, options) calloc(1, (n))

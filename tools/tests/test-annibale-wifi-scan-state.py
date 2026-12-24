@@ -32,7 +32,9 @@ fixture = r"""
 #define ELEMENTS_MOST ANNIBALE_STA_ELEMENTS_MOST
 #define kzalloc(size, flag) calloc(1, size)
 #define kfree(p) free(p)
+#ifndef bzero
 #define bzero(p, n) memset(p, 0, n)
+#endif
 #define min(x, y) ((x) < (y) ? (x) : (y))
 #define printf(...) ((void)0)
 enum { IEEE80211_CHAN_DISABLED = 1, NUM_NL80211_BANDS = 4 };

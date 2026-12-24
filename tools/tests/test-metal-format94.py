@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run production texture/pipeline/import entrypoints and report format 94 gaps.
 
-Default mode checks the named current failures as a diagnostic baseline.
+Default mode requires correct behavior from the current implementation.
 --require-correct exits nonzero while any required contract fails.
 --preserve94 evaluates a temporary canonicalizer-only candidate in the harness.
 """
@@ -277,7 +277,19 @@ def build(preserve, revision):
              "static void rw_g32_probe_buf_tex(const struct rwa_texture_shape *shape, const void *buf_bytes,\n"
              "    size_t buf_len, size_t offset, size_t row_bytes, int ok) {\n"
              "    (void)shape; (void)buf_bytes; (void)buf_len; (void)offset; (void)row_bytes; (void)ok;\n}\n")
-    code = PREFIX + types + probe + HARNESS
+    # TestFunction supplies synthetic non-GLVM bytes. Do not ask a system
+    # OpenGL translator to decode them or replace the descriptor readers.
+    helpers = "\nstatic BOOL\n" + body(device, "rw_descriptor_bool(")
+    helpers += "\nstatic NSUInteger\n" + body(device, "rw_descriptor_integer(")
+    helpers += "\nstatic const char *\n" + body(texture, "rw_shape_text(")
+    helpers += """
+static NSData *rw_glvm_air(NSData *data, char *why, size_t size) {
+    (void)why; (void)size;
+    if (data && ![data isEqualToData:[NSData dataWithBytes:"test" length:4]]) abort();
+    return data;
+}
+"""
+    code = PREFIX + types + probe + HARNESS + helpers
     code += "\n@implementation AnnibaleMetalDevice\n"
     code += "- (struct rwa_device *)mesaDevice { return _mesa; }\n"
     code += '- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)s iosurface:(void *)f { (void)s; (void)f; abort(); }\n'
@@ -286,6 +298,7 @@ def build(preserve, revision):
     code += body(device, "- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor")
     code += body(texture, "- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:")
     code += "\n@end\n@implementation AnnibaleMetalBuffer\n"
+    code += "- (void *)contents { abort(); }\n- (NSUInteger)length { abort(); }\n"
     code += body(texture, "- (id)newTextureWithDescriptor:(id)descriptor offset:")
     code += "\n@end\n@implementation AnnibaleMetalTexture\n"
     code += "- (id)initWithAnnibaleDevice:(id)d texture:(struct rwa_texture *)t shape:(const struct rwa_texture_shape *)s iosurface:(CFTypeRef)surface plane:(NSUInteger)plane { (void)d;(void)t;(void)surface;(void)plane; self=[super init]; if(self) _shape=*s; return self; }\n"
