@@ -85,6 +85,22 @@ static void test_frame_window_and_pauses(void) {
     fb_overlay_work_record(&ring, 2500, 1500, 8333, true, t);
     fb_overlay_work_summary(&ring, t, 120, &fps, &p95, &ca, &fb);
     assert(fps == 12000);
+
+    /* 125 ms chart bucket aggregates frames since last sample and resets on take */
+    memset(&ring, 0, sizeof(ring));
+    uint32_t bucket_fps = 0;
+    assert(!fb_overlay_work_take_bucket_fps_x100(&ring, 120, &bucket_fps));
+    t = 12000000ull;
+    for (unsigned i = 0; i < 9; i++) {
+        t += 8333;
+        fb_overlay_work_record(&ring, 2000, 1000, 8333, true, t);
+    }
+    t += 25000;
+    fb_overlay_work_record(&ring, 19000, 6000, 8333, true, t);
+    assert(fb_overlay_work_take_bucket_fps_x100(&ring, 120, &bucket_fps));
+    assert(bucket_fps >= 9950 && bucket_fps <= 10050);
+    /* Second take without new frames reports false so idle screens never push empty bars */
+    assert(!fb_overlay_work_take_bucket_fps_x100(&ring, 120, &bucket_fps));
 }
 
 static void test_opaque_blend(void) {
