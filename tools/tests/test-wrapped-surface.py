@@ -36,11 +36,16 @@ struct pipe_transfer { int unused; };
 #define PIPE_MAP_READ 1
 struct rwa_buffer_texture;
 struct rwa_device { struct pipe_context *pipe; struct rwa_buffer_texture *buffer_textures; unsigned written_buffer_textures, buffer_textures_count; };
-struct pipe_resource { unsigned height0,width0; };
+struct pipe_resource { unsigned height0,width0,format; };
+static int64_t rw_textures_alive;
+static inline unsigned util_format_get_nblocksy(unsigned format, unsigned height) {
+    assert(format == 65); /* This fixture wraps uncompressed RG16Float only. */
+    return height;
+}
 struct rwa_buffer { unsigned references; struct rwa_device *device; struct pipe_resource *res; void *map,*mirror; size_t size; uint64_t mirror_hash; bool mirror_hashed; };
 static inline void *pipe_buffer_map_range(struct pipe_context *p, struct pipe_resource *r, size_t off, size_t len, unsigned usage, struct pipe_transfer **t) { (void)p;(void)r;(void)off;(void)len;(void)usage;(void)t; return NULL; }
 static inline void pipe_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t) { (void)p;(void)t; }
-struct rwa_texture { unsigned references; struct rwa_device *device; struct pipe_resource *res; struct rwa_buffer_texture *backing; char *pixels; const char *format_name; };
+struct rwa_texture { unsigned references; struct rwa_device *device; struct pipe_resource *res; struct rwa_buffer_texture *backing; char *pixels; const char *format_name; bool copy_retry,alias_pending; };
 struct rwa_buffer_texture { struct rwa_texture *texture; struct rwa_buffer *source; size_t offset; unsigned row_bytes; uint64_t hash; bool hashed,written,unlinked; unsigned refs; struct rwa_buffer_texture *next; };
 static inline void buffer_texture_clear_written(struct rwa_device *device, struct rwa_buffer_texture *backing) {
  if (backing && backing->written) { backing->written = false; __atomic_fetch_sub(&device->written_buffer_textures, 1u, __ATOMIC_RELEASE); }
@@ -137,6 +142,7 @@ static void rw_g32_probe_tex_create(const struct rwa_texture_shape *shape, int s
  struct rwa_texture *t=calloc(1,sizeof(*t)); t->res=calloc(1,sizeof(*t->res));
  t->references=1;
  t->res->height0=[d height];t->res->width0=[d width];t->format_name="RG16Float";
+ t->res->format=(unsigned)[d pixelFormat];
  t->pixels=calloc(t->res->width0*t->res->height0,4);
  struct rwa_buffer_texture *b=calloc(1,sizeof(*b));
  *b=(struct rwa_buffer_texture){.refs=1,.texture=t,.source=&storage,.offset=o,.row_bytes=r,.next=storage.device->buffer_textures};
@@ -199,7 +205,10 @@ int main(void) { @autoreleasepool {
  check("wider usage creates a supported wrapper",c!=nil && ([c usage]&MTLTextureUsageShaderWrite));
  struct rwa_texture *other=((AnnibaleMetalTexture *)c)->_texture;
  memset(other->pixels,0x39,340);other->backing->written=true;gpu.written_buffer_textures++;
- rwa_buffer_textures_writeback(&gpu);rwa_buffer_textures_refresh(&gpu);
+ rwa_buffer_textures_writeback(&gpu);
+ check("pending update targets stale wrapper",t->_texture->alias_pending && t->_texture->copy_retry);
+ rwa_buffer_textures_refresh(&gpu);
+ check("successful refresh retires retry",!t->_texture->alias_pending && !t->_texture->copy_retry);
  check("snapshot references released", back->refs == 1 && back->source->references == 1 &&
        back->texture->references == 1 && other->backing->refs == 1 &&
        other->backing->source->references == 1 && other->references == 1);
@@ -242,6 +251,11 @@ def source(driver, air):
     metal = (driver / 'annibalemetal.m').read_text()
     mir = (air / 'air_metal_texture.inc').read_text()
     code = PREFIX + body(metal, 'struct rwa_texture_shape {') + ';\n'
+    code += '\nstatic const char *\n' + body(texture, 'rw_shape_text(') + '\n'
+    # Use definitions, not the forward declarations above the mirror code.
+    for kind, name in [('size_t', 'buffer_texture_span'), ('bool', 'buffer_textures_alias'),
+                       ('void', 'buffer_texture_invalidate_peers')]:
+        code += '\n' + body(mir, 'static ' + kind + '\n' + name + '(') + '\n'
     if 'struct rwa_btex_pin {' in mir:
         code += 'static bool\n' + body(mir, 'rwa_try_retain_u(') + '\n'
         code += body(mir, 'struct rwa_btex_pin {') + ';\n'

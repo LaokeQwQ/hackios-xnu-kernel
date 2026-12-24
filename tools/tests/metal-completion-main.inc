@@ -168,7 +168,26 @@ static void resources(void) {
             "repeated binding slots release texture and IOSurface once");
     CFRelease(surface); pending_release();
 }
-static unsigned active_readers;
+static unsigned active_readers, phase_sampled;
+
+/* One additional observer reads just the phase. Repeated calls to status
+ * acquire a separate publication on the usual path. Keep this observer out
+ * of that protocol until it has seen commit. The readiness counter is only
+ * for scheduling: it must not publish the reads back to the writer. */
+static void *observe_commit(void *raw) {
+    AnnibaleMetalCommandBuffer *buffer = raw;
+    unsigned first = phase(buffer);
+    __atomic_store_n(&phase_sampled, 1, __ATOMIC_RELAXED);
+    unsigned current;
+    do {
+        current = phase(buffer);
+    } while (current == RW_CB_PHASE_RECORDING);
+    require(first == RW_CB_PHASE_RECORDING, "isolated reader sees recording");
+    require(current >= RW_CB_PHASE_COMMITTED && current <= RW_CB_PHASE_FINISHED,
+            "isolated reader observes commit before retirement");
+    return NULL;
+}
+
 static void *observe(void *raw) {
     AnnibaleMetalCommandBuffer *buffer = raw;
     require(phase(buffer) == RW_CB_PHASE_RECORDING, "reader sees initial phase");
@@ -182,9 +201,15 @@ static void phase_reads(void) {
     AnnibaleMetalCommandBuffer *buffer = make_buffer(NO); pthread_t readers[4];
     for (unsigned i = 0; i < 4; i++) require(pthread_create(&readers[i], NULL, observe, buffer) == 0, "create status reader");
     require(wait_count(&active_readers, 4), "all four readers started before commit");
+    pthread_t isolated;
+    require(pthread_create(&isolated, NULL, observe_commit, buffer) == 0, "create isolated phase reader");
+    for (unsigned i = 0; i < 5000 && !__atomic_load_n(&phase_sampled, __ATOMIC_RELAXED); ++i)
+        pause_ms(1);
+    require(__atomic_load_n(&phase_sampled, __ATOMIC_RELAXED), "isolated phase reader is ready");
     commit_thread = pthread_self(); [buffer commit]; require(wait_count(&wait_entries, 1), "phase test awaits GPU");
     resolve_fence(1, YES); [buffer waitUntilCompleted];
     for (unsigned i = 0; i < 4; i++) pthread_join(readers[i], NULL);
+    require(pthread_join(isolated, NULL) == 0, "join isolated reader");
     [buffer release]; pending_release();
 }
 static void enqueue_status(void) {

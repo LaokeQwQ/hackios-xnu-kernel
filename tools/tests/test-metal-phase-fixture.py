@@ -8,6 +8,17 @@ from unittest.mock import patch
 
 
 class PhaseFixture(unittest.TestCase):
+    def test_isolated_observer(self):
+        harness = Path(__file__).with_name("metal-completion-main.inc").read_text()
+        observer = harness.split("static void *observe_commit(void *raw)", 1)[1].split("\n}", 1)[0]
+        self.assertIn("first = phase(buffer)", observer)
+        self.assertIn("current = phase(buffer)", observer)
+        self.assertIn("phase_sampled, 1, __ATOMIC_RELAXED", observer)
+        self.assertNotIn("[buffer status]", observer)
+        scenario = harness.split("static void phase_reads(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(scenario.index("observe_commit, buffer"), scenario.index("[buffer commit]"))
+        self.assertLess(scenario.index("pthread_join(isolated"), scenario.index("[buffer release]"))
+
     def test_negative_copy_only(self):
         driver = Path(__file__).with_name("test-metal-completion.py")
         with patch.object(sys, "argv", [str(driver)]):

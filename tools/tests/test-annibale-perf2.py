@@ -383,7 +383,7 @@ AIR_WB_HARNESS = rf'''
 #include <stdlib.h>
 #include <string.h>
 
-static pthread_mutex_t rwa_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+static pthread_mutex_t rwa_lock;
 static void rwa_unlock_scope(int *unused) {{ (void)unused; pthread_mutex_unlock(&rwa_lock); }}
 #define RWA_LOCKED int rwa_locked_ __attribute__((cleanup(rwa_unlock_scope))) = (pthread_mutex_lock(&rwa_lock), 0); (void)rwa_locked_
 static pthread_mutex_t rwa_buffer_textures_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -418,6 +418,7 @@ struct rwa_texture {{
 	struct rwa_texture *chroma;
 	unsigned references;
 	bool yuv_full_range, yuv_bt709, yuv_bt2020;
+	bool copy_retry, alias_pending;
 	uint64_t write_seq;
 	struct rwa_device *device;
 	struct rwa_texture_shape shape;
@@ -488,6 +489,8 @@ static void test_writeback_fastpath(void)
 		texs[i].device = &dev;
 		texs[i].references = 1;
 		bks[i] = calloc(1, sizeof(*bks[i]));
+		assert(bks[i] != NULL);
+		bks[i]->refs = 1;
 		bks[i]->texture = &texs[i];
 		bks[i]->source = &bufs[i];
 		bks[i]->next = dev.buffer_textures;
@@ -534,6 +537,10 @@ static void test_writeback_fastpath(void)
 	rwa_buffer_textures_writeback(&dev);
 	assert(atomic_load(&downloads) == 1);
 	assert(bufs[0].payload == 0xCAFEBABEu);
+	for (int i = 0; i < 4; i++) {{
+		assert(bks[i]->refs == 1);
+		assert(texs[i].references == 1 && bufs[i].references == 1);
+	}}
 	assert(__atomic_load_n(&dev.written_buffer_textures, __ATOMIC_RELAXED) == 0);
 
 	/* buffer_textures_forget on a written texture restores written_buffer_textures to 0. */
@@ -598,32 +605,43 @@ static void test_lock_scope_goto_balance(void)
 
 int main(void)
 {{
+	pthread_mutexattr_t attributes;
+	assert(pthread_mutexattr_init(&attributes) == 0);
+	assert(pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE) == 0);
+	assert(pthread_mutex_init(&rwa_lock, &attributes) == 0);
+	assert(pthread_mutexattr_destroy(&attributes) == 0);
 	test_writeback_fastpath();
 	test_lock_scope_goto_balance();
+	assert(pthread_mutex_destroy(&rwa_lock) == 0);
 	puts("ok  test-annibale-perf2 mesa writeback fast-path and forget accounting");
 	return 0;
 }}
 '''
 
-with tempfile.TemporaryDirectory(prefix="perf2-test-") as tmp:
-    src = Path(tmp) / "test_perf2.m"
-    src.write_text(OBJC_HARNESS)
-    wb_src = Path(tmp) / "test_air_wb.c"
-    wb_src.write_text(AIR_WB_HARNESS)
-    for tag, san in (("asan+ubsan", "address,undefined"), ("tsan", "thread")):
-        exe = Path(tmp) / f"test_perf2_{tag}"
-        subprocess.run([
-            "xcrun", "clang", "-fno-objc-arc", "-fblocks", "-O1", "-g",
-            "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
-            f"-fsanitize={san}", "-fno-sanitize-recover=all",
-            "-framework", "Foundation", "-framework", "Metal",
-            str(src), "-o", str(exe),
-        ], check=True)
-        subprocess.run([str(exe)], check=True)
-        wb_exe = Path(tmp) / f"test_air_wb_{tag}"
-        subprocess.run([
-            "xcrun", "clang", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-            f"-fsanitize={san}", "-fno-sanitize-recover=all",
-            str(wb_src), "-o", str(wb_exe),
-        ], check=True)
-        subprocess.run([str(wb_exe)], check=True)
+def main():
+    with tempfile.TemporaryDirectory(prefix="perf2-test-") as tmp:
+        src = Path(tmp) / "test_perf2.m"
+        src.write_text(OBJC_HARNESS)
+        wb_src = Path(tmp) / "test_air_wb.c"
+        wb_src.write_text(AIR_WB_HARNESS)
+        for tag, san in (("asan+ubsan", "address,undefined"), ("tsan", "thread")):
+            exe = Path(tmp) / f"test_perf2_{tag}"
+            subprocess.run([
+                "xcrun", "clang", "-fno-objc-arc", "-fblocks", "-O1", "-g",
+                "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
+                f"-fsanitize={san}", "-fno-sanitize-recover=all",
+                "-framework", "Foundation", "-framework", "Metal",
+                str(src), "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
+            wb_exe = Path(tmp) / f"test_air_wb_{tag}"
+            subprocess.run([
+                "xcrun", "clang", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                f"-fsanitize={san}", "-fno-sanitize-recover=all",
+                str(wb_src), "-o", str(wb_exe),
+            ], check=True)
+            subprocess.run([str(wb_exe)], check=True)
+
+
+if __name__ == "__main__":
+    main()
