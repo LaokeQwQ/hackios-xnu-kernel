@@ -217,21 +217,30 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		args->scalarOutputCount = 1;
 		return out[0] != 0 ? kIOReturnSuccess : kIOReturnNoMemory;
 
-	case kFBMethodSwapBegin:                        /* out: the number of the new swap */
+	case kFBMethodSwapBegin: {                      /* out: the number of the new swap */
 		if (args->scalarOutputCount < 1) {
 			return kIOReturnBadArgument;
 		}
-		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
+		uint32_t sid = (uint32_t) (OSIncrementAtomic(&fOwner->fSwapID) + 1);
+		out[0] = sid;
 		args->scalarOutputCount = 1;
-		if (gTouchLat) {
-			char who[24] = "?";
+		bool overlay_on = __atomic_load_n(&fOwner->fOverlay.enabled, __ATOMIC_RELAXED);
+		if (overlay_on || gTouchLat) {
+			uint64_t begin_at = mach_absolute_time();
+			if (overlay_on) {
+				fOwner->overlayNoteSwapBegin(sid, begin_at);
+			}
+			if (gTouchLat) {
+				char who[24] = "?";
 
-			proc_selfname(who, sizeof(who));
-			annibale_tl("tl: b %u %d %llu %s at %llu\n", (unsigned) out[0],
-			    proc_pid(current_proc()), (unsigned long long) thread_tid(current_thread()), who,
-			    micros(mach_absolute_time()));
+				proc_selfname(who, sizeof(who));
+				annibale_tl("tl: b %u %d %llu %s at %llu\n", (unsigned) sid,
+				    proc_pid(current_proc()), (unsigned long long) thread_tid(current_thread()), who,
+				    micros(begin_at));
+			}
 		}
 		return kIOReturnSuccess;
+	}
 
 	case kFBMethodSwapEnd: {
 		const uint8_t * swap = miniFramebufferSwapPayload(args->structureInput, args->structureInputSize);

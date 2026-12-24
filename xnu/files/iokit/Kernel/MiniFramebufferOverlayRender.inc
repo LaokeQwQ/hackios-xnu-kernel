@@ -13,6 +13,11 @@
 
 struct fb_overlay_render_input {
 	uint32_t fps_x100;
+	uint32_t refresh_hz;
+	uint32_t p95_us;
+	uint32_t ca_us;
+	uint32_t fb_us;
+	uint32_t budget_us;
 	uint32_t cpu_pct;
 	uint32_t gpu_pct;
 	uint32_t mem_pct;
@@ -258,7 +263,7 @@ fb_overlay_load_rgb(uint32_t percent)
 }
 
 static uint32_t
-fb_overlay_chart_rgb(uint32_t fps_x100)
+fb_overlay_fps_rgb(uint32_t fps_x100)
 {
 	if (fps_x100 < 4500) {
 		return 0xff6b5f;
@@ -267,6 +272,40 @@ fb_overlay_chart_rgb(uint32_t fps_x100)
 		return 0xffc95c;
 	}
 	return 0x76e39b;
+}
+
+static uint32_t
+fb_overlay_time_rgb(uint32_t microseconds, uint32_t budget_us)
+{
+	if (budget_us == 0) {
+		budget_us = FB_OVERLAY_DEFAULT_BUDGET_US;
+	}
+	if (microseconds > budget_us * 2) {
+		return 0xff6b5f;
+	}
+	if (microseconds > budget_us) {
+		return 0xffc95c;
+	}
+	return 0x76e39b;
+}
+
+static void
+fb_overlay_format_ms(char *text, size_t size, uint32_t microseconds)
+{
+	if (microseconds == 0) {
+		snprintf(text, size, "--");
+		return;
+	}
+	uint32_t tenths = (microseconds + 50u) / 100u;
+	if (tenths < 1000u) {
+		snprintf(text, size, "%u.%u", tenths / 10u, tenths % 10u);
+	} else {
+		uint32_t ms = (microseconds + 500u) / 1000u;
+		if (ms > 999u) {
+			ms = 999u;
+		}
+		snprintf(text, size, "%u", ms);
+	}
 }
 
 static void
@@ -314,14 +353,18 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
     const struct fb_overlay_render_input *input, int32_t x, int32_t y, int32_t w, int32_t h)
 {
 	uint32_t count = input->chart_count;
+	uint32_t max_fps = (input->refresh_hz != 0 ? input->refresh_hz : FB_OVERLAY_DEFAULT_HZ) * 100u;
 	uint32_t index;
 
 	fb_overlay_fill_round(out, width, height, x, y, w, h, 6,
 	    fb_overlay_premultiply(0x26313f, 125));
-	/* Reference lines at 30, 60 and 90 fps across the 0..120 fps range. */
+	/* Reference lines at 30, 60 and 90 fps across the 0..refresh_hz range. */
 	for (index = 0; index < 3; index++) {
 		uint32_t ref_fps = (index + 1u) * 3000u;
-		int32_t gy = y + h - 3 - (int32_t)((ref_fps * (uint32_t)(h - 5)) / 12000u);
+		if (ref_fps >= max_fps) {
+			continue;
+		}
+		int32_t gy = y + h - 3 - (int32_t)((ref_fps * (uint32_t)(h - 5)) / max_fps);
 		int32_t dot;
 
 		for (dot = x + 5; dot < x + w - 5; dot += 5) {
@@ -342,15 +385,15 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
 		int32_t bx = x + 6 + (int32_t)(slot * inner_w / FB_OVERLAY_RENDER_FRAMES);
 		int32_t step = (int32_t)(inner_w / FB_OVERLAY_RENDER_FRAMES);
 		int32_t bar_w = step > 4 ? step - 3 : step - 1;
-		uint32_t clamped = fps > 12000u ? 12000u : fps;
-		int32_t bar_h = fps == 0 ? 1 : 2 + (int32_t)((clamped * (uint32_t)(h - 5)) / 12000u);
+		uint32_t clamped = fps > max_fps ? max_fps : fps;
+		int32_t bar_h = fps == 0 ? 1 : 2 + (int32_t)((clamped * (uint32_t)(h - 5)) / max_fps);
 
 		if (bar_w < 1) {
 			bar_w = 1;
 		}
 		fb_overlay_fill_rect(out, width, height,
 		    bx, y + h - 2 - bar_h, bar_w, bar_h,
-		    fb_overlay_premultiply(fps == 0 ? 0x526070 : fb_overlay_chart_rgb(fps), fps == 0 ? 140 : 245));
+		    fb_overlay_premultiply(fps == 0 ? 0x526070 : fb_overlay_fps_rgb(fps), fps == 0 ? 140 : 245));
 	}
 }
 
@@ -394,19 +437,41 @@ static void
 fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
     const struct fb_overlay_render_input *input)
 {
-	char fps_text[12], temp_text[32], line[16], detail[16];
+	char fps_text[12], hz_text[12], p95_num[12], p95_text[20];
+	char ca_num[12], fb_num[12], split_text[24], temp_text[32], line[16], detail[16];
 	char cpu_temp[8], gpu_temp[8], battery_temp[8];
 	static const int32_t columns[3] = { 18, 160, 302 };
+	uint32_t budget_us = input->budget_us != 0 ? input->budget_us : FB_OVERLAY_DEFAULT_BUDGET_US;
+	uint32_t hz = input->refresh_hz != 0 ? input->refresh_hz : FB_OVERLAY_DEFAULT_HZ;
 
 	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_HEIGHT) {
 		return;
 	}
 	fb_overlay_render_card_bg(out, width, height);
 
-	snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50) / 100);
+	if (input->fps_x100 == 0) {
+		snprintf(fps_text, sizeof(fps_text), "--");
+	} else {
+		snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50u) / 100u);
+	}
+	fb_overlay_format_ms(p95_num, sizeof(p95_num), input->p95_us);
+	snprintf(p95_text, sizeof(p95_text), "P95 %sMS", p95_num);
 	fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);
-	fb_overlay_text(out, width, height, 18, 27, 6, fps_text, 0xf4f8fc, 255);
-	fb_overlay_text(out, width, height, 130, 49, 3, "/120", 0x687c91, 225);
+	fb_overlay_text(out, width, height, 72, 9, 2, p95_text,
+	    input->p95_us > budget_us ? fb_overlay_time_rgb(input->p95_us, budget_us) : 0xaebdcd, 230);
+
+	fb_overlay_text(out, width, height, 18, 27, 5, fps_text, 0xf4f8fc, 255);
+	snprintf(hz_text, sizeof(hz_text), "/%u", hz);
+	int32_t hz_x = 18 + (int32_t)(strlen(fps_text) * 30u) + 6;
+	if (hz_x > 118) {
+		hz_x = 118;
+	}
+	fb_overlay_text(out, width, height, hz_x, 41, 3, hz_text, 0x8da0b5, 225);
+
+	fb_overlay_format_ms(ca_num, sizeof(ca_num), input->ca_us);
+	fb_overlay_format_ms(fb_num, sizeof(fb_num), input->fb_us);
+	snprintf(split_text, sizeof(split_text), "CA%s FB%s", ca_num, fb_num);
+	fb_overlay_text(out, width, height, 18, 66, 2, split_text, 0xaebdcd, 225);
 
 	fb_overlay_render_chart(out, width, height, input, 238, 14, 184, 44);
 	fb_overlay_format_temp(cpu_temp, sizeof(cpu_temp), input->cpu_c);

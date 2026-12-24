@@ -66,7 +66,9 @@ IOMobileFramebuffer::overlayStart(void)
 		return;
 	}
 	fOverlay.motion_orientation = FB_OVERLAY_ORIENTATION_PORTRAIT;
-	fOverlay.enabled = gFBOverlay != 0;
+	fOverlay.metrics.refresh_hz = refreshHz();
+	fOverlay.metrics.budget_us = 1000000u / fOverlay.metrics.refresh_hz;
+	__atomic_store_n(&fOverlay.enabled, gFBOverlay != 0, __ATOMIC_RELEASE);
 	if (fOverlay.enabled) {
 		fb_overlay_allocate(this);
 	}
@@ -179,9 +181,40 @@ IOMobileFramebuffer::overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, 
 }
 
 void
-IOMobileFramebuffer::overlayNoteFrame(uint32_t microseconds, uint64_t frame_at)
+IOMobileFramebuffer::overlayNoteSwapBegin(uint32_t swap_id, uint64_t began)
 {
-	fb_overlay_frame_record(&fOverlay.frames, microseconds, micros(frame_at));
+	struct fb_overlay_swap_slot *slot = &fOverlay.swap_begins[swap_id & (FB_OVERLAY_SWAP_SLOTS - 1)];
+
+	__atomic_store_n(&slot->began, began, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot->swap_id, swap_id, __ATOMIC_RELEASE);
+}
+
+static void
+fb_overlay_note_work(struct fb_overlay_state *overlay, uint32_t swap_id,
+    uint64_t began, uint64_t ready, uint64_t copy_began, uint64_t now,
+    uint32_t budget_us, bool large_area)
+{
+	struct fb_overlay_swap_slot *slot = &overlay->swap_begins[swap_id & (FB_OVERLAY_SWAP_SLOTS - 1)];
+	uint64_t start = began;
+	uint64_t ca_ns = 0, fb_ns = 0;
+
+	if (__atomic_load_n(&slot->swap_id, __ATOMIC_ACQUIRE) == swap_id) {
+		uint64_t sb = __atomic_load_n(&slot->began, __ATOMIC_RELAXED);
+
+		if (sb != 0 && sb <= ready) {
+			start = sb;
+		}
+	}
+	if (ready > start) {
+		absolutetime_to_nanoseconds(ready - start, &ca_ns);
+	}
+	if (now > copy_began) {
+		absolutetime_to_nanoseconds(now - copy_began, &fb_ns);
+	}
+	fb_overlay_work_record(&overlay->work,
+	    (uint32_t)(ca_ns / NSEC_PER_USEC),
+	    (uint32_t)(fb_ns / NSEC_PER_USEC),
+	    budget_us, large_area, micros(now));
 }
 
 static void
@@ -289,12 +322,10 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 	metrics->mem_used_mb = (uint32_t)(memory_used >> 20);
 	metrics->mem_pct = memory_total != 0 ? (uint32_t)(memory_used * 100 / memory_total) : 0;
 
-	metrics->fps_x100 = fb_overlay_fps_window_x100(&fOverlay.frames, micros(now));
-	fOverlay.fps_history[fOverlay.fps_history_next] = metrics->fps_x100;
-	fOverlay.fps_history_next = (fOverlay.fps_history_next + 1) % FB_OVERLAY_FRAMES;
-	if (fOverlay.fps_history_count < FB_OVERLAY_FRAMES) {
-		fOverlay.fps_history_count++;
-	}
+	metrics->refresh_hz = refreshHz();
+	metrics->budget_us = 1000000u / metrics->refresh_hz;
+	fb_overlay_work_summary(&fOverlay.work, micros(now), metrics->refresh_hz,
+	    &metrics->fps_x100, &metrics->p95_us, &metrics->ca_us, &metrics->fb_us);
 	fOverlay.sample_at = now;
 	fOverlay.generation++;
 }
@@ -303,10 +334,17 @@ static void
 fb_overlay_make_input(IOMobileFramebuffer * fb, struct fb_overlay_render_input * input)
 {
 	struct fb_overlay_state * overlay = &fb->fOverlay;
-	uint32_t start = overlay->fps_history_count == FB_OVERLAY_FRAMES ? overlay->fps_history_next : 0;
+	uint32_t count = overlay->work.count <= FB_OVERLAY_FRAMES ? overlay->work.count : FB_OVERLAY_FRAMES;
+	uint32_t start = count == FB_OVERLAY_FRAMES ? overlay->work.next : 0;
+	uint32_t hz = overlay->metrics.refresh_hz != 0 ? overlay->metrics.refresh_hz : FB_OVERLAY_DEFAULT_HZ;
 
 	bzero(input, sizeof(*input));
 	input->fps_x100 = overlay->metrics.fps_x100;
+	input->refresh_hz = hz;
+	input->p95_us = overlay->metrics.p95_us;
+	input->ca_us = overlay->metrics.ca_us;
+	input->fb_us = overlay->metrics.fb_us;
+	input->budget_us = overlay->metrics.budget_us != 0 ? overlay->metrics.budget_us : FB_OVERLAY_DEFAULT_BUDGET_US;
 	input->cpu_pct = overlay->metrics.cpu_pct;
 	input->gpu_pct = overlay->metrics.gpu_pct;
 	input->mem_pct = overlay->metrics.mem_pct;
@@ -317,19 +355,21 @@ fb_overlay_make_input(IOMobileFramebuffer * fb, struct fb_overlay_render_input *
 	input->cpu_c = overlay->metrics.cpu_c;
 	input->gpu_c = overlay->metrics.gpu_c;
 	input->battery_c = overlay->metrics.battery_c;
-	input->chart_count = overlay->fps_history_count;
-	for (uint32_t index = 0; index < overlay->fps_history_count; index++) {
-		input->chart_fps_x100[index] = overlay->fps_history[(start + index) % FB_OVERLAY_FRAMES];
+	input->chart_count = count;
+	for (uint32_t index = 0; index < count; index++) {
+		uint32_t eff = overlay->work.eff_us[(start + index) % FB_OVERLAY_FRAMES];
+		input->chart_fps_x100[index] = fb_overlay_eff_to_fps_x100(eff, hz);
 	}
 }
 
 void
-IOMobileFramebuffer::overlayAfterLayers(void)
+IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began)
 {
 	struct fb_overlay_render_input input;
 	const struct fb_overlay_layout *layout;
 	uint32_t rowbuf[FB_OVERLAY_WIDTH];
 	unsigned target;
+	uint64_t now;
 
 	if (!fOverlay.prepared || !fOverlay.enabled || dpuScale.active) {
 		return;
@@ -339,7 +379,12 @@ IOMobileFramebuffer::overlayAfterLayers(void)
 		return;
 	}
 	target = fb_overlay_target();
-	overlaySample(mach_absolute_time());
+	now = mach_absolute_time();
+	bool large_area = fLastAllDirty || fLastBy1 <= fLastBy0 ||
+	    (uint32_t)(fLastBy1 - fLastBy0) * 3u >= fPanelHeight;
+	fb_overlay_note_work(&fOverlay, swap_id, began, ready, copy_began, now,
+	    1000000u / refreshHz(), large_area);
+	overlaySample(now);
 	layout = &fOverlay.layout;
 	if (!fOverlay.valid[target]) {
 		for (uint32_t row = 0; row < layout->height; row++) {
@@ -388,13 +433,13 @@ void
 IOMobileFramebuffer::overlaySetEnabled(bool enabled)
 {
 	if (enabled && !fb_overlay_allocate(this)) {
-		fOverlay.enabled = false;
+		__atomic_store_n(&fOverlay.enabled, false, __ATOMIC_RELEASE);
 		return;
 	}
 	if (fOverlay.enabled == enabled) {
 		return;
 	}
-	fOverlay.enabled = enabled;
+	__atomic_store_n(&fOverlay.enabled, enabled, __ATOMIC_RELEASE);
 	if (enabled) {
 		fOverlay.restore[0] = fOverlay.restore[1] = false;
 		fOverlay.valid[0] = fOverlay.valid[1] = false;
