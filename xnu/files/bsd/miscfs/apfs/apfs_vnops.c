@@ -399,12 +399,12 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
 	struct vnode_attr *vap = ap->a_vap;
 	struct apfs_mount *am = APFS_VP_MOUNT(vp);
 	struct apfs_node *an = APFS_VP(vp);
-	struct apfs_inode ino;
+	struct apfs_inode ino = an->an_ino;
 	uint64_t size = an->an_size;
-	ino = an->an_ino;
 
 	VATTR_RETURN(vap, va_rdev, (dev_t)ino.rdev);
 	VATTR_RETURN(vap, va_nlink, vnode_isdir(vp) ? 2 : (an->an_orphan ? 0u : (uint32_t)(ino.nchildren > 0 ? ino.nchildren : 1)));
+	if (vnode_isdir(vp)) VATTR_RETURN(vap, va_nchildren, apfs_dir_nchildren(am, an));
 	VATTR_RETURN(vap, va_data_size, size);
 	VATTR_RETURN(vap, va_total_size, size);
 	VATTR_RETURN(vap, va_total_alloc, ino.alloced_size);

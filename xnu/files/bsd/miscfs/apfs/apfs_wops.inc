@@ -130,6 +130,9 @@ wdir_adjust(struct apfs_wtx *w, uint64_t dir, int delta)
 	if (error == 0) {
 		wi_set_nlink(d, wi_nlink(d) + delta);
 		wi_touch(d, true);
+		if (delta != 0) {
+			wi_bump_wgen(d);
+		}
 		error = wi_store(w, d);
 	}
 	apfs_free(d, sizeof(*d));
@@ -209,6 +212,7 @@ apfs_w_create(struct apfs_wtx *w, uint64_t dir, const char *name, size_t len,
 	w_put_le64(i->f + WINO_IFLAGS, APFS_INODE_NO_RSRC_FORK);
 	wi_set_nlink(i, type == APFS_S_IFDIR ? 0 : 1);
 	w_put_le32(i->f + WINO_PCLASS, a->pclass);
+	w_put_le32(i->f + WINO_WGEN, 1);
 	w_put_le32(i->f + WINO_UID, a->uid);
 	w_put_le32(i->f + WINO_GID, a->gid);
 	w_put_le16(i->f + WINO_MODE, a->mode);
@@ -888,6 +892,9 @@ apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wattr *a)
 		}
 		if (a->set & APFS_WA_FLAGS) {
 			w_put_le32(i->f + WINO_BSDFLAGS, a->flags);
+			if ((a->flags & APFS_BSD_TRACKED) && !(a->set & APFS_WA_NODOCID)) {
+				error = wi_ensure_docid(w, i, NULL);
+			}
 		}
 		if (a->set & APFS_WA_PCLASS) {
 			w_put_le32(i->f + WINO_PCLASS, a->pclass);
@@ -905,8 +912,14 @@ apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wattr *a)
 		if (a->set & APFS_WA_IFLAGS) {
 			w_put_le64(i->f + WINO_IFLAGS, (w_le64(i->f + WINO_IFLAGS) | a->iflags_on) & ~a->iflags_off);
 		}
-		w_put_le64(i->f + WINO_CTIME, (a->set & APFS_WA_CTIME) ? a->ctime : apfs_now_ns());
-		error = wop_end(w, wi_store(w, i));
+		if (error == 0) {
+			if ((a->set & ~(APFS_WA_ATIME | APFS_WA_NOWGEN)) != 0 && !(a->set & APFS_WA_NOWGEN)) {
+				wi_bump_wgen(i);
+			}
+			w_put_le64(i->f + WINO_CTIME, (a->set & APFS_WA_CTIME) ? a->ctime : apfs_now_ns());
+			error = wi_store(w, i);
+		}
+		error = wop_end(w, error);
 	}
 	if (i != NULL) {
 		apfs_free(i, sizeof(*i));
@@ -1004,9 +1017,15 @@ apfs_w_truncate(struct apfs_wtx *w, uint64_t id, uint64_t size)
 		error = EFBIG;
 	}
 	if (error == 0) {
+		uint64_t old_size = 0, old_alloc = 0;
+
+		wi_dstream(i, &old_size, &old_alloc);
 		error = wi_resize(w, i, size);
 		if (error == 0) {
 			wi_touch(i, true);
+			if (size != old_size) {
+				wi_bump_wgen(i);
+			}
 			error = wi_store(w, i);
 		}
 		error = wop_end(w, error);
@@ -1150,6 +1169,9 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
 		error = wi_load(w, id, i);
 		if (error == 0) {
 			wi_touch(i, true);
+			if (len > 0) {
+				wi_bump_wgen(i);
+			}
 			error = wi_store(w, i);
 		}
 		error = wop_end(w, error);

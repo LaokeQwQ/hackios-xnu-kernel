@@ -167,16 +167,17 @@ MiniIOSurface::updateValuesState(void)
 	struct minisurf_shared * sh = shared();
 	uint32_t size = 0;
 
-	if (values != NULL && values->getCount() != 0) {
+	if (values != NULL) {
 		OSSerialize * s = OSSerialize::binaryWithCapacity(4096);
 		if (s != NULL) {
 			if (values->serialize(s)) {
-				size = s->getLength() + 8;
+				uint32_t hlen = sharedABI == MINISURF_ABI16 ? 8u : 12u;
+				size = s->getLength() + hlen;
 			}
 			s->release();
 		}
 	}
-	sh->valuesSeed = (sh->valuesSeed + 2) | 1;
+	sh->valuesSeed = sh->valuesSeed ? ((sh->valuesSeed + 2) | 1) : 1u;
 	sh->valuesSize = size;
 }
 
@@ -546,6 +547,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	}
 	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
+	if (s->values == NULL) {
+		s->release();
+		*error = kIOReturnNoMemory;
+		return NULL;
+	}
 	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
@@ -633,10 +639,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	struct minisurf_shared * sh = s->shared();
 	sh->registryID = 0x100000000ULL + sid;
 	sh->seed = 1;
-	sh->valuesSeed = 1;
 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
+	s->updateValuesState();
 	IOLockUnlock(gSurfaceLock);
 
 	*error = kIOReturnSuccess;

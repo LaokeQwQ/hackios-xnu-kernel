@@ -98,6 +98,9 @@ int apfs_w_rename(struct apfs_wtx *w, uint64_t fdir, const char *fname, size_t f
 #define APFS_WA_CRTIME 0x080
 #define APFS_WA_PCLASS 0x100
 #define APFS_WA_IFLAGS 0x200                    /* internal flags: iflags_on set, iflags_off cleared */
+#define APFS_WA_NOWGEN 0x400                    /* initial attribute copy on create/clone; preserve write_gen */
+#define APFS_WA_NODOCID 0x800                   /* preserve existing doc_id during raw ANNFS migration */
+#define APFS_BSD_TRACKED 0x00000040u            /* matches UF_TRACKED in bsd/sys/stat.h */
 struct apfs_wattr {
 	uint32_t set;                       /* APFS_WA_* */
 	uint16_t mode;                      /* permission bits only; the type stays */

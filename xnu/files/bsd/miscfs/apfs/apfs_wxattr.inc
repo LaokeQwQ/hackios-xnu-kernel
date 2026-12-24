@@ -136,6 +136,7 @@ apfs_w_setxattr(struct apfs_wtx *w, uint64_t id, const char *name, const void *d
 	if (error == 0) {
 		wx_set_flag(i, name, true);
 		wi_touch(i, false);
+		wi_bump_wgen(i);
 		error = wi_store(w, i);
 	}
 	error = wop_end(w, error);
@@ -187,6 +188,7 @@ apfs_w_rmxattr(struct apfs_wtx *w, uint64_t id, const char *name)
 		if (error == 0) {
 			wx_set_flag(i, name, false);
 			wi_touch(i, false);
+			wi_bump_wgen(i);
 			error = wi_store(w, i);
 		}
 		error = wop_end(w, error);
@@ -210,22 +212,11 @@ apfs_w_docid(struct apfs_wtx *w, uint64_t id, uint32_t *docid)
 	if (error == 0 && (x = wi_xf(i, APFS_INO_EXT_TYPE_DOCUMENT_ID)) != NULL && x->len == 4) {
 		*docid = w_le32(x->data);
 	} else if (error == 0) {
-		uint32_t next = w_le32(w->vsb + VSB_NEXT_DOC_ID);
-		uint8_t d[4];
-
-		if (next < WDOC_ID_MIN) {
-			next = WDOC_ID_MIN;
-		}
 		error = wop_begin(w, 0);
 		if (error == 0) {
-			w_put_le32(d, next);
-			error = wi_xf_set(i, APFS_INO_EXT_TYPE_DOCUMENT_ID, 0, d, 4);
+			error = wi_ensure_docid(w, i, docid);
 			if (error == 0) {
 				error = wi_store(w, i);
-			}
-			if (error == 0) {
-				w_put_le32(w->vsb + VSB_NEXT_DOC_ID, next + 1);
-				*docid = next;
 			}
 			error = wop_end(w, error);
 		}

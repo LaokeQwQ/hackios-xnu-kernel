@@ -415,6 +415,44 @@ wi_touch(struct winode *i, bool mtime)
 	}
 }
 
+/* Increment the 32-bit write generation counter, skipping 0 (invalid in Darwin). */
+static void
+wi_bump_wgen(struct winode *i)
+{
+	uint32_t gen = w_le32(i->f + WINO_WGEN) + 1u;
+
+	w_put_le32(i->f + WINO_WGEN, gen == 0 ? 1u : gen);
+}
+
+static int
+wi_ensure_docid(struct apfs_wtx *w, struct winode *i, uint32_t *docid)
+{
+	struct wxf *x = wi_xf(i, APFS_INO_EXT_TYPE_DOCUMENT_ID);
+
+	if (x != NULL && x->len == 4) {
+		if (docid != NULL) {
+			*docid = w_le32(x->data);
+		}
+		return 0;
+	}
+	uint32_t next = w_le32(w->vsb + VSB_NEXT_DOC_ID);
+	uint8_t d[4];
+	int error;
+
+	if (next < WDOC_ID_MIN) {
+		next = WDOC_ID_MIN;
+	}
+	w_put_le32(d, next);
+	error = wi_xf_set(i, APFS_INO_EXT_TYPE_DOCUMENT_ID, 0, d, 4);
+	if (error == 0) {
+		w_put_le32(w->vsb + VSB_NEXT_DOC_ID, next + 1);
+		if (docid != NULL) {
+			*docid = next;
+		}
+	}
+	return error;
+}
+
 static void
 wvsb_add(struct apfs_wtx *w, uint32_t off, int64_t delta)
 {

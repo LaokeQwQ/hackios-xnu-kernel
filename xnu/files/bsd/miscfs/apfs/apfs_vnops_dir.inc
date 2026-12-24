@@ -105,6 +105,7 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	apfs_lock_exclusive(am);
 	error = apfs_w_create(w, dn->an_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen, &a, &id);
 	if (error == 0 && t.set != 0) {
+		t.set |= APFS_WA_NOWGEN;
 		error = apfs_w_setattr(w, id, &t);
 	}
 	if (error == 0) {

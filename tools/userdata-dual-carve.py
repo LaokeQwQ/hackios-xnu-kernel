@@ -305,7 +305,16 @@ def main():
                         valid[int(m[1]) + k] = int(e.split('|')[1])
             in_tail = [s for s in range(new_segs, segs_main) if valid.get(s, 0)]
             if in_tail:
-                sys.exit(f'userdata-dual-carve: {len(in_tail)} segments past new boundary contain valid blocks')
+                sys.exit(
+                    f'userdata-dual-carve: {len(in_tail)} segments past new boundary '
+                    f'({new_segs}..{segs_main - 1}; first used {in_tail[0]}, last {in_tail[-1]}) still contain valid f2fs blocks.\n'
+                    f'Shrinking /data by {total_carve_gib} GiB (--root-gib {args.root_gib} --var-gib {args.var_gib}) '
+                    'cannot proceed safely while Android user data sits in the tail region.\n'
+                    'Options:\n'
+                    '  1. Free space on /data, run fstrim /data (and wait for f2fs GC), re-dump segment_info-before.txt, and retry.\n'
+                    '  2. Carve less space with a smaller --var-gib (for example --var-gib 48 or 32) so new_segs stays past the used tail.\n'
+                    '  3. Back up Android data and format userdata, then re-run from a clean /data layout.'
+                )
             print('f2fs segment verification: all tail segments are empty and safe to shrink')
     else:
         cut_blocks = total_carve_gib * 2**30 // BS

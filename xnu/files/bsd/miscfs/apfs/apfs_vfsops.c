@@ -1014,6 +1014,23 @@ apfs_pool_start(void)
 	    apfs_pool_threads);
 }
 
+uint64_t
+apfs_dir_nchildren(struct apfs_mount *am, const struct apfs_node *an)
+{
+	uint64_t count = an->an_ino.nchildren > 0 ? (uint64_t)an->an_ino.nchildren : 0;
+
+	if (am->am_nsynth > 0) {
+		apfs_lock_shared(am);
+		for (uint32_t i = 0; i < am->am_nsynth; i++) {
+			if (am->am_synth[i].parent == an->an_id) {
+				count++;
+			}
+		}
+		apfs_unlock_shared(am);
+	}
+	return count;
+}
+
 /* ------------------------------------------------------------------ mount & vfsops */
 
 #include "apfs_vfsops_write.inc"

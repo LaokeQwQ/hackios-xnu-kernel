@@ -314,16 +314,16 @@ bb_pds_put_tlv(uint8_t *p, uint8_t tag, uint16_t len)
 
 static uint32_t
 bb_pds_build_measurement_tlvs(uint8_t system, uint32_t signal_type, uint32_t clock_ms,
-    const struct bb_pds_measurement *measurements, uint32_t count, uint8_t *p)
+    const struct bb_pds_measurement *measurements, uint32_t count, uint8_t seq, uint8_t total, uint8_t *p)
 {
 	uint8_t *start = p, *v;
 	uint64_t full_clock = clock_ms;
 
 	v = bb_pds_put_tlv(p, 0x01u, 1);
-	v[0] = 1;
+	v[0] = seq;
 	p = v + 1;
 	v = bb_pds_put_tlv(p, 0x02u, 1);
-	v[0] = 1;
+	v[0] = total;
 	p = v + 1;
 	v = bb_pds_put_tlv(p, 0x03u, 1);
 	v[0] = system;
@@ -353,25 +353,23 @@ bb_pds_build_measurement_tlvs(uint8_t system, uint32_t signal_type, uint32_t clo
 
 extern "C" void
 annibale_bb_pds_publish_measurements(uint8_t system, uint32_t signal_type, uint32_t clock_ms,
-    const struct bb_pds_measurement *measurements, uint32_t count)
+    const struct bb_pds_measurement *measurements, uint32_t count, uint8_t seq, uint8_t total)
 {
 	uint8_t tlvs[1712];
 	static uint32_t published, dropped;
 
-	if (measurements == NULL || count == 0) {
+	if (measurements == NULL || count == 0 || count > 16u || seq == 0 || total == 0 || seq > total) {
 		return;
 	}
-	if (count > 16u) {
-		count = 16u;
-	}
-	uint32_t length = bb_pds_build_measurement_tlvs(system, signal_type, clock_ms, measurements, count, tlvs);
+	uint32_t length = bb_pds_build_measurement_tlvs(system, signal_type, clock_ms, measurements, count, seq, total, tlvs);
 	uint32_t queued = 0;
 
 	IOLockLock(bb_lock);
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
 		const struct bbq_client *c = &bb_qmux.client[i];
 		uint32_t n;
-		if (!bb_pds_active(c) || !bbq_client_current(&bb_qmux, c)) {
+		if (!bb_pds_active(c) || (c->pds_events & (1u << (0x24u - 0x10u))) == 0 ||
+		    !bbq_client_current(&bb_qmux, c)) {
 			continue;
 		}
 		n = bbq_service_message(BBQ_INDICATION, 0, 0x0091u, BBQ_SERVICE_PDS, c->cid, 0, tlvs, length,

@@ -728,6 +728,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 		}
 	}
+	line[n] = '\0';
+	if (pi.extended_cmdline) {
+		uint32_t legacy = n;
+
+		if (legacy >= sizeof(ba->commandLine)) {
+			legacy = sizeof(ba->commandLine) - 1;
+			if (line[legacy] != '\0' && line[legacy] != ' ' && line[legacy] != '\t') {
+				while (legacy > 0 && line[legacy - 1] != ' ' && line[legacy - 1] != '\t') {
+					legacy--;
+				}
+			}
+			while (legacy > 0 && (line[legacy - 1] == ' ' || line[legacy - 1] == '\t')) {
+				legacy--;
+			}
+		}
+		for (uint32_t i = 0; i < legacy; i++) {
+			ba->commandLine[i] = line[i];
+		}
+		ba->commandLine[legacy] = '\0';
+	}
 
 	/* --- device tree ---------------------------------------------------- */
 	const struct platform *plat = PLAT;

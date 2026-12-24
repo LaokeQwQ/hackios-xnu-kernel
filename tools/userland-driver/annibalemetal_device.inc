@@ -214,12 +214,19 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 	static NSUInteger profile = (NSUInteger)-1;
 
 	if (profile == (NSUInteger)-1) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
+		char args[4096] = "";
+		size_t size = sizeof(args);
 		const char *at;
 
 		profile = 4;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (sysctlbyname("kern.annibale.bootargs", args, &size, NULL, 0) != 0) {
+			size = sizeof(args);
+			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+				args[0] = '\0';
+			}
+		}
+		args[sizeof(args) - 1] = '\0';
+		if (args[0] != '\0' &&
 		    (at = strstr(args, "metal_profile=")) != NULL && (at == args || at[-1] == ' ')) {
 			profile = (NSUInteger)strtoul(at + strlen("metal_profile="), NULL, 10);
 		}
