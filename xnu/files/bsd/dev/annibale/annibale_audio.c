@@ -72,6 +72,60 @@ static annibale_audio_sink_t audio_sink;
 
 #include "annibale_usb_route.inc"
 
+/* A USB epoch means the DAC is connected, not that it may play every
+ * CoreAudio path. The receiver is a separate, explicitly local device. */
+enum audio_pcm_path {
+	PCM_PATH_MEDIA,
+	PCM_PATH_RECEIVER,
+	PCM_PATH_SWITCHING,
+	PCM_PATH_BLOCKED,
+};
+static enum audio_pcm_path pcm_path;
+
+static const char *
+pcm_sink_name(void)
+{
+	if (pcm_path == PCM_PATH_SWITCHING || pcm_path == PCM_PATH_BLOCKED) {
+		return "blocked";
+	}
+	if (pcm_path == PCM_PATH_RECEIVER) {
+		return audio_sink ? "receiver" : "none";
+	}
+	return usb_pcm.epoch ? "usb" : audio_sink ? "local" : "none";
+}
+
+/* Do not hold audio_lock across the amplifier power sequence. Reject
+ * concurrent switches and suppress PCM until the outcome is known. A
+ * changed path gets a fresh HAL volume; never reuse the receiver gain. */
+static int
+pcm_set_route(uint32_t route)
+{
+	if (route != ANNIBALE_AUDIO_ROUTE_SPEAKER && route != ANNIBALE_AUDIO_ROUTE_RECEIVER) {
+		return EINVAL;
+	}
+	enum audio_pcm_path next = route == ANNIBALE_AUDIO_ROUTE_RECEIVER ?
+	    PCM_PATH_RECEIVER : PCM_PATH_MEDIA;
+	lck_mtx_lock(&audio_lock);
+	enum audio_pcm_path previous = pcm_path;
+	if (previous == PCM_PATH_SWITCHING) {
+		lck_mtx_unlock(&audio_lock);
+		return EBUSY;
+	}
+	pcm_path = PCM_PATH_SWITCHING;
+	if (previous != next) {
+		usb_pcm_volume(0, true);
+	}
+	lck_mtx_unlock(&audio_lock);
+	bool ok = annibale_audio_amp_set_route(route);
+	lck_mtx_lock(&audio_lock);
+	if (!ok && previous == next) {
+		usb_pcm_volume(0, true);
+	}
+	pcm_path = ok ? next : PCM_PATH_BLOCKED;
+	lck_mtx_unlock(&audio_lock);
+	return ok ? 0 : EIO;
+}
+
 static uint8_t *rec_base;
 static bool rec_fed;                    /* boot-arg rec_sound_fed=1: what the guard let through is recorded, not what was written */
 static bool rec_mic;                    /* boot-arg rec_sound_mic=1: what the microphone hears */
@@ -91,7 +145,7 @@ annibale_sound_route(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	int len = snprintf(text, sizeof(text),
 	    "sink=%s epoch=%llu slot=%llu buffered=%u accepted=%llu dropped=%llu "
 	    "discarded=%llu retries=%llu submitted=%llu\n",
-	    usb_pcm.epoch ? "usb" : audio_sink ? "local" : "none",
+	    pcm_sink_name(),
 	    (unsigned long long)usb_pcm.epoch, (unsigned long long)usb_pcm.slot,
 	    usb_pcm.head - usb_pcm.tail, (unsigned long long)usb_pcm.accepted,
 	    (unsigned long long)usb_pcm.dropped, (unsigned long long)usb_pcm.discarded,
@@ -249,10 +303,12 @@ audio_play(const int16_t *frames, uint32_t count)
 	if (!rec_fed && !rec_mic) {
 		audio_record(frames, count);
 	}
-	if (usb_pcm.epoch || audio_sink != NULL) {
-		taken = usb_pcm.epoch ? usb_pcm_write(frames, count) : audio_sink(frames, count);
-		stretch_lost += count - taken;
+	if (pcm_path == PCM_PATH_MEDIA && usb_pcm.epoch) {
+		taken = usb_pcm_write(frames, count);
+	} else if ((pcm_path == PCM_PATH_MEDIA || pcm_path == PCM_PATH_RECEIVER) && audio_sink != NULL) {
+		taken = audio_sink(frames, count);
 	}
+	stretch_lost += count - taken;
 	stretch_last = mach_absolute_time();
 	if (stretch_frames == 0) {
 		stretch_first = stretch_last;
@@ -328,23 +384,22 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	if (command == ANNIBALE_AUDIO_SET_ROUTE) {
 		const struct annibale_audio_route *route = (const struct annibale_audio_route *)(const void *)data;
 
-		if (route->route != ANNIBALE_AUDIO_ROUTE_SPEAKER && route->route != ANNIBALE_AUDIO_ROUTE_RECEIVER) {
-			return EINVAL;
-		}
-		if (!annibale_audio_amp_set_route(route->route)) {
-			printf("annibale-audio: the route %u could not be set\n", route->route);
-			return EIO;
-		}
-		printf("annibale-audio: the route: %s\n", route->route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "receiver" : "speaker");
-		return 0;
+		return pcm_set_route(route->route);
 	}
 	if (command != ANNIBALE_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
 	lck_mtx_lock(&audio_lock);
+	if (pcm_path == PCM_PATH_SWITCHING || pcm_path == PCM_PATH_BLOCKED) {
+		int error = pcm_path == PCM_PATH_SWITCHING ? EBUSY : EIO;
+		lck_mtx_unlock(&audio_lock);
+		return error;
+	}
 	volume_below = volume->below;
 	volume_muted = volume->muted != 0;
-	usb_pcm_volume(volume_below, volume_muted);
+	if (pcm_path == PCM_PATH_MEDIA) {
+		usb_pcm_volume(volume_below, volume_muted);
+	}
 	volume_generation++;
 	lck_mtx_unlock(&audio_lock);
 	printf("annibale-audio: the volume: %s%u.%03u dB under the loudest\n", volume->muted ? "muted; " : "", volume->below / 8,

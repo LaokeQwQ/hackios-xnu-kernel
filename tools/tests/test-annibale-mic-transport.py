@@ -73,7 +73,8 @@ static unsigned moves;
 static int uiomove(char *src, int len, struct uio *u) {
     memcpy((char *)u->data+u->offset,src,len); u->offset+=len;u->remaining-=len;moves++;return 0;
 }
-static uint64_t mach_absolute_time(void) { return 1000000000; }
+static uint64_t clock_ns = 1000000000;
+static uint64_t mach_absolute_time(void) { return clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t a,uint64_t *n) { *n=a; }
 static bool thread_test;
 static jmp_buf thread_exit;
@@ -103,7 +104,15 @@ static void thread_wakeup(event_t e) { (void)e;wakeups++; }
 static int amic_lock, cmd_lock, spin;
 static int *amic_ring_lock=&spin, *cmd_oob_lock=&cmd_lock;
 static int locked;
-static void lck_mtx_lock(void *p) { (void)p;locked++; }
+static void (*before_lock)(void);
+static void lck_mtx_lock(void *p) {
+    if (p == &amic_lock && before_lock) {
+        void (*call)(void) = before_lock;
+        before_lock = NULL;
+        call();
+    }
+    locked++;
+}
 static void lck_mtx_unlock(void *p) { (void)p;assert(locked>0);locked--; }
 static void lck_spin_lock(void *p) { (void)p; }
 static void lck_spin_unlock(void *p) { (void)p; }
@@ -212,6 +221,7 @@ static void reset(void) {
     fault=0;reply_bytes=1920;recording=dma_available=true;
     memset(storage,0x55,sizeof(storage));memset(dma_buffer,0,sizeof(dma_buffer));
 }
+static void last_close(void) { assert(!mic_cdev_close(0,0,0,NULL)); }
 static void once(void) {
     thread_test=true;if(setjmp(thread_exit)==0)mic_capture_thread(NULL,0);thread_test=false;
     assert(locked==0);
@@ -302,6 +312,19 @@ int main(void) {
     storage[0]=111;storage[1]=-222;mic_ring_head=2;
     assert(annibale_mic_read(&u,IO_NDELAY)==0 && u.offset==4 && u.remaining==4);
     assert(u.data[0]==111 && u.data[1]==-222);
+    recording=false;
+    assert(!mic_cdev_close(0,0,0,NULL));
+    clock_ns+=1000;
+    /* The old path treated a dedicated read like a recent shared-fd poll
+     * and could turn the hardware back on immediately after the last close. */
+    assert(!mic_capture_active() && !mic_graphs_started && !mic_busy);
+    once();
+    assert(!mic_graphs_started && !mic_busy);
+    reset();recording=false;
+    assert(!mic_cdev_open(0,0,0,NULL));
+    before_lock = last_close;
+    once();
+    assert(!before_lock && !mic_open_clients && !mic_graphs_started && !mic_busy && !read_requests);
     reset();mic_ring=NULL;u=(struct uio){.remaining=8};assert(annibale_mic_read(&u,0)==ENXIO);
     assert(locked==0);
     puts("PASS: production power/graph failures, async READ_BUF_DONE replies, exact PCM extent and open/read/close recovery");
@@ -325,6 +348,7 @@ def main():
         'mic_capture_active', 'mic_capture_thread', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
     source += MAIN
     mutations = (
+        ('keep expired input lease', '__atomic_store_n(&mic_last_read_ns, 0, __ATOMIC_RELEASE);', '(void)0;'),
         ('validate frame count in place of word 13', 'words[13] != 0', 'words[9] != 0'),
         ('truncate reply copy', 'memcpy(words, payload, sizeof(words));', 'memset(words, 0, sizeof(words)); memcpy(words, payload, 32);'),
         ('accept odd byte count', '(words[4] % sizeof(int16_t)) != 0', 'false'),

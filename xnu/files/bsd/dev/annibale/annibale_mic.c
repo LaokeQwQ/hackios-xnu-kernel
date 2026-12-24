@@ -651,9 +651,10 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 
 	say("capture feeder thread running\n");
 	for (;;) {
-		bool active = mic_capture_active();
-		if (active) {
-			lck_mtx_lock(&amic_lock);
+		/* Serialize the lifetime decision with the last close. A snapshot
+		 * taken before this lock can otherwise outlive the input session. */
+		lck_mtx_lock(&amic_lock);
+		if (mic_capture_active()) {
 			if (mic_capture_error != 0 || (!mic_graphs_started && !start_capture_graphs())) {
 				/* A combo the DSP refuses to start gets three attempts
 				 * before the sweep moves on. */
@@ -800,7 +801,6 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 				thread_block(THREAD_CONTINUE_NULL);
 			}
 		} else {
-			lck_mtx_lock(&amic_lock);
 			if (mic_graphs_started) {
 				stop_capture_graphs();
 			}
@@ -966,6 +966,8 @@ mic_cdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __u
 	}
 	lck_mtx_lock(&amic_lock);
 	mic_open_clients = 0;           /* (every open counts, and only the last close comes here) */
+	/* A closed input must not remain active on account of its last read. */
+	__atomic_store_n(&mic_last_read_ns, 0, __ATOMIC_RELEASE);
 	if (close_logged < 12) {
 		close_logged++;
 		say("mic close: pid %d (%s) clients %u rec %d\n",

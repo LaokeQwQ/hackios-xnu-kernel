@@ -29,7 +29,11 @@ def production():
     audio = (DEV / "annibale_audio.c").read_text(encoding="utf-8")
     branch = audio.index("if (command == ANNIBALE_AUDIO_SET_ROUTE)")
     after = audio.index("if (command != ANNIBALE_AUDIO_SET_VOLUME)", branch)
-    return (PREAMBLE + header + "\n" + MOCK + amp[start:end] +
+    routes = audio
+    state = routes[routes.index("enum audio_pcm_path {"):routes.index("static const char *\npcm_sink_name")]
+    select = routes.index("static int\npcm_set_route(")
+    return (PREAMBLE + header + "\n" + MOCK + amp[start:end] + state +
+            routes[select:routes.index("\n}\n", select) + 3] +
             "\nstatic int issue(unsigned command, void *data) {\n" +
             audio[branch:after] + "return ENOTTY;\n}\n" + CASES)
 
@@ -41,6 +45,9 @@ PREAMBLE = r"""
 #include <errno.h>
 #include <stdio.h>
 /* Only the route number is needed for the switch; compare real _IOW text above. */
+#ifdef _IOW
+#undef _IOW
+#endif
 #define _IOW(group, number, type) (number)
 #define say(...) ((void)0)
 """
@@ -52,10 +59,15 @@ static unsigned power_state = AMP_POWER_OFF;
 static uint32_t amp_route = ANNIBALE_AUDIO_ROUTE_SPEAKER;
 static bool amp_route_repower;
 static int held, initialized;
-static int amp_state_lock;
+static int amp, audio_lock;
+static int *amp_state_lock = &amp;
+static void usb_pcm_volume(unsigned gain, bool mute) { assert(held && !gain && mute); }
 static void gpio_init_once(void) { initialized = 1; }
-static void lck_mtx_lock(int lock) { assert(lock == 0 && !held && initialized); held = 1; }
-static void lck_mtx_unlock(int lock) { assert(lock == 0 && held); held = 0; }
+static void lck_mtx_lock(int *lock) {
+    assert((lock == &audio_lock || (lock == &amp && initialized)) && !held && !*lock);
+    held = *lock = 1;
+}
+static void lck_mtx_unlock(int *lock) { assert(*lock && held); held = *lock = 0; }
 static int calls, fail;
 static bool annibale_audio_amp_power_locked(bool on) {
     assert(held && calls < 2 && on == (calls == 1));

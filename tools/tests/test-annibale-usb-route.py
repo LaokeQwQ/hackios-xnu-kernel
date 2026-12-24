@@ -45,6 +45,14 @@ typedef char *caddr_t;
 #define ANNIBALE_AUDIO_FRAME 4
 #define ANNIBALE_AUDIO_CHANNELS 2
 #define ANNIBALE_AUDIO_SET_VOLUME 1
+#ifdef _IOW
+#undef _IOW
+#endif
+#define _IOW(group, number, type) (number)
+/* ABI_INSERT */
+static bool amp_success = true, intercept_switch;
+static uint32_t amp_target;
+static bool annibale_audio_amp_set_route(uint32_t);
 #define SILENCE 8
 #define QUIET_MS 500
 #define NSEC_PER_MSEC 1000000
@@ -125,6 +133,23 @@ static void configure(unsigned hz, unsigned lock_ms, bool async) {
 static void volume(unsigned below, unsigned muted) {
     struct annibale_audio_volume v = { below, muted };
     assert(!audio_ioctl(0, ANNIBALE_AUDIO_SET_VOLUME, (caddr_t)&v, 0, NULL));
+}
+static int select_path(uint32_t route) {
+    struct annibale_audio_route r = { route };
+    return audio_ioctl(0, ANNIBALE_AUDIO_SET_ROUTE, (caddr_t)&r, 0, NULL);
+}
+static bool annibale_audio_amp_set_route(uint32_t route) {
+    assert(!audio_lock); /* amp transitions may themselves fetch the current gain */
+    amp_target = route;
+    if (intercept_switch) {
+        intercept_switch = false;
+        const int16_t pcm[] = { 8, 19 };
+        unsigned before = local_b;
+        assert(select_path(ANNIBALE_AUDIO_ROUTE_SPEAKER) == EBUSY);
+        audio_play(pcm, 1);
+        assert(local_b == before && usb_pcm.head == usb_pcm.tail);
+    }
+    return amp_success;
 }
 static uint32_t output_a(const int16_t *s, uint32_t n) {
     assert(audio_lock && s); local_a += n; return n;
@@ -297,6 +322,52 @@ static void check_switch(void) {
     audio_play(f, 2);
     assert(local_b == 2);
     puts("route: open failure, registered fallback, mute, volume, retry and interleaved write OK");
+}
+static void check_receiver(void) {
+    const int16_t pcm[] = { 5332, -2134, 321, -456 };
+    const uint32_t receiver = ANNIBALE_AUDIO_ROUTE_RECEIVER;
+    const uint32_t media = ANNIBALE_AUDIO_ROUTE_SPEAKER;
+    unsigned before = local_b;
+    configure(48000, 0, false);
+    assert(annibale_usb_route_attach());
+    volume(0, 0);
+    audio_play(pcm, 2);
+    expect_route("sink=usb", 2);
+    assert(select_path(999) == EINVAL);
+    expect_route("sink=usb", 2);
+    assert(select_path(media) == 0);
+    expect_route("sink=usb", 2); /* duplicate route preserves pending media */
+    assert(select_path(receiver) == 0 && amp_target == receiver);
+    expect_route("sink=receiver", 0);
+    volume(3, 0);
+    audio_play(pcm, 2);
+    one(); silent();
+    assert(local_b == before + 2);
+    /* A DAC attached mid-call must not take over a receiver stream. */
+    annibale_usb_route_detach();
+    assert(annibale_usb_host_stop_audio() && !live);
+    assert(annibale_usb_route_attach());
+    expect_route("sink=receiver", 0);
+    audio_play(pcm, 2);
+    one(); silent();
+    assert(local_b == before + 4);
+    amp_success = false;
+    intercept_switch = true;
+    assert(select_path(media) == EIO);
+    expect_route("sink=blocked", 0);
+    audio_play(pcm, 2);
+    one(); silent();
+    assert(local_b == before + 4);
+    amp_success = true;
+    assert(select_path(media) == 0 && amp_target == media);
+    audio_play(pcm, 2);
+    one(); silent(); /* do not inherit the receiver's gain */
+    volume(0, 0);
+    audio_play(pcm, 2);
+    one();
+    assert(sample(0) == 5332 && sample(1) == -2134);
+    close_stream();
+    puts("route: receiver, mid-call hotplug, switch failure and independent gain OK");
 }
 static void check_fifo(void) {
     configure(48000, 2, false);
@@ -531,6 +602,7 @@ int main(void) {
         check_drift(rate_hz, -9000);
         check_tone(rate_hz);
     }
+    check_receiver();
     assert(annibale_usb_host_shutdown());
     return 0;
 }
@@ -539,13 +611,18 @@ int main(void) {
 
 def main():
     assert '#include "annibale_usb_route.inc"' in SOURCE
-    production = "\n".join(function(name) for name in (
+    route = SOURCE[SOURCE.index("enum audio_pcm_path {"):SOURCE.index("static uint8_t *rec_base;")]
+    production = route + "\n".join(function(name) for name in (
         "annibale_sound_route", "audio_play", "annibale_audio_set_sink", "audio_ioctl",
     ))
     with tempfile.TemporaryDirectory(prefix="usb-route-") as temp:
         source = Path(temp) / "test.c"
         binary = Path(temp) / ("test.exe" if os.name == "nt" else "test")
-        source.write_text(HARNESS.replace("/* PRODUCTION */", production), encoding="utf-8")
+        abi = (DEV.parents[1] / "sys/annibale_audio.h").read_text(encoding="utf-8")
+        start = abi.index("#define ANNIBALE_AUDIO_ROUTE_SPEAKER")
+        end = abi.index("\n", abi.index("#define ANNIBALE_AUDIO_SET_ROUTE", start))
+        harness = HARNESS.replace("/* ABI_INSERT */", abi[start:end])
+        source.write_text(harness.replace("/* PRODUCTION */", production), encoding="utf-8")
         cc = os.environ.get("CC", "gcc")
         compiler = [cc] if os.name == "nt" and Path(cc).is_file() else shlex.split(cc)
         subprocess.run([*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
