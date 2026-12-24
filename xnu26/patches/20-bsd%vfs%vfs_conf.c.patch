@@ -1,8 +1,8 @@
 diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
-index 0e23dd7c5e45..6b82814c7800 100644
+index 0e23dd7..839b861 100644
 --- a/bsd/vfs/vfs_conf.c
 +++ b/bsd/vfs/vfs_conf.c
-@@ -103,13 +103,24 @@ extern  struct vfsops mockfs_vfsops;
+@@ -103,16 +103,27 @@ extern  struct vfsops mockfs_vfsops;
  extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
  #endif /* MOCKFS */
  
@@ -21,13 +21,16 @@ index 0e23dd7c5e45..6b82814c7800 100644
  	FT_ROUTEFS = 21,
  	FT_NULLFS = 22,
  	FT_BINDFS = 23,
--	FT_MOCKFS  = 0x6D6F636B
-+	FT_MOCKFS  = 0x6D6F636B,
-+	FT_RAMFS   = 0x72616D66,
-+	FT_APFS    = 0x61706673
++	FT_RAMFS = 24,
++	FT_APFS = 25,
+ 	FT_MOCKFS  = 0x6D6F636B
  };
  
- int fstypenumstart = FT_BINDFS + 1;
+-int fstypenumstart = FT_BINDFS + 1;
++int fstypenumstart = FT_APFS + 1;
+ /*
+  * Set up the filesystem operations for vnodes.
+  */
 @@ -193,6 +204,55 @@ static struct vfstable vfstbllist[] = {
  	},
  #endif /* BINDFS */

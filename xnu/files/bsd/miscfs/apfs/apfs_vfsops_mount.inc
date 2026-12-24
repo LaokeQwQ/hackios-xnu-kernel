@@ -9,6 +9,9 @@ apfs_free_mount(struct apfs_mount *am)
 	if (am->am_synth != NULL) {
 		kfree_data(am->am_synth, APFS_SYNTH_MAX * sizeof(*am->am_synth));
 	}
+	if (am->am_dirstats != NULL) {
+		kfree_data(am->am_dirstats, APFS_DIRSTAT_MAX * sizeof(*am->am_dirstats));
+	}
 	while (am->am_iobuf_kept > 0) {
 		kfree_data(am->am_iobuf[--am->am_iobuf_kept], am->am_iobuf_size);
 	}
