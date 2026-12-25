@@ -69,8 +69,18 @@ int main()
         return 1;
     }
     assert(query(8, 1) == 0xb8 && query(8, UINT32_MAX) == 0xb8);
-    // Do not expose a synthetic key, count or writable endpoint.
+    // '#KEY' exposes exactly the empty key count, while other names stay absent.
     memcpy(in, "YEK#", 4); // little-endian '#KEY'
+    assert(query(9, 0) == 0x00);
+    uint32_t size = 0, type = 0;
+    memcpy(&size, out + 0x1c, sizeof(size));
+    memcpy(&type, out + 0x20, sizeof(type));
+    assert(size == 4 && type == 0x75693332 && out[0x24] == 0x80);
+    assert(query(5, 0) == 0x00);
+    uint32_t count = UINT32_MAX;
+    memcpy(&count, out + 0x30, sizeof(count));
+    assert(count == 0);
+    memset(in, 0, sizeof(in));
     assert(query(5, 8) == 0x84 && query(6, 8) == 0x84);
     assert(query(7, 8) == 0x84 && query(9, 8) == 0x84);
     assert(call(1) == kIOReturnSuccess);
