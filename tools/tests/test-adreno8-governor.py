@@ -252,8 +252,31 @@ static void test_edge_guards_and_note_frame(void) {
     adreno8_governor_note_frame(&g, &frame_done, NS_MS(10), 443000u, 1100000u,
         NS_MS(12), NS_MS(17), NS_MS(23), REFRESH_120_NS);
     assert(frame_done == NS_MS(17));
-    /* 2 ms * 443000 / 8 ms * 1.1 = ~121825 kHz (far below 5 ms -> ~304562 kHz). */
+    /* 2 ms * 443000 / 7.833 ms * 1.1 = ~124400 kHz (clamped single-refresh budget, far below 5 ms -> ~304562 kHz). */
     assert(g.frame > 100000u && g.frame < 150000u);
+}
+
+static void test_pipelined_lead_due_clamped(void) {
+    /* Simulates K90 120 Hz scroll with 5 ms frame-info lead + triple-buffer pipeline:
+     * gGPUBusySince stays at burst start (t=100 ms) while frame 6 finishes at t=146 ms after frame 5 (t=140 ms).
+     * wanted is 14..20 ms ahead of frame 6 start (t=154..160 ms), which previously under-voted 3.2M-cycle scroll to 240 MHz. */
+    struct adreno8_governor_state g;
+    uint64_t frame_done = NS_MS(140);
+    adreno8_governor_reset(&g);
+
+    /* 3.15M cycles (6.0 ms at 525 MHz) with burst since=100 ms (clamped to 140 ms) and pipelined due=160 ms (+20 ms). */
+    adreno8_governor_note_frame(&g, &frame_done, NS_MS(100), 525000u, 1100000u,
+        NS_MS(100), NS_MS(146), NS_MS(160), REFRESH_120_NS);
+    assert(frame_done == NS_MS(146));
+    /* Single-refresh throughput budget (7.833 ms): 3.15M / 7.833 ms * 1.1 = ~442.3 MHz -> speed 5/6 (>= 443 MHz), above 173 MHz. */
+    assert(g.frame >= 440000u && g.frame <= 460000u && g.late == 0u);
+
+    /* Frame taking 9.5 ms at 342 MHz (3.25M cycles) with inflated due=+16 ms is still detected as missing 120 Hz. */
+    adreno8_governor_reset(&g);
+    frame_done = NS_MS(200);
+    adreno8_governor_note_frame(&g, &frame_done, NS_MS(100), 342000u, 1100000u,
+        NS_MS(100), NS_MS(209) + 500000ull, NS_MS(216), REFRESH_120_NS);
+    assert(g.late == 1u && adreno8_governor_speed_for_khz(k90_hz, 1, 14, g.frame) == 6u);
 }
 
 int main(void) {
@@ -264,6 +287,7 @@ int main(void) {
     test_sparse_video_full_refresh_budget();
     test_window_rolling_max_and_idle_resume();
     test_edge_guards_and_note_frame();
+    test_pipelined_lead_due_clamped();
     puts("adreno8_governor.h unit tests: PASS");
     return 0;
 }
@@ -305,7 +329,8 @@ static int batt_temp_c = 25;
 static bool perfctl_interactive_mock, gpu_focal_mock;
 static bool drain_ok = true, vote_ok = true;
 static unsigned drain_calls, vote_calls, unit_sleeps;
-static uint32_t last_voted_speed, last_voted_bus;
+static uint32_t last_voted_speed, last_voted_bus, last_drain_us;
+static const char *last_drain_what;
 
 static bool annibale_gpu_temperature(int32_t *t) { *t = gpu_temp_tenths; return gpu_temp_ok; }
 static int annibale_battery_temperature(void) { return batt_temp_c; }
@@ -314,7 +339,7 @@ bool annibale_perfctl_gpu_interactive_active(uint64_t now) { (void)now; return p
 bool annibale_gpu_focal_active(uint64_t now) { (void)now; return gpu_focal_mock; }
 static bool adreno8_unit_sleep(void) { unit_sleeps++; return true; }
 static bool adreno8_context_drained(const char *what, uint32_t us) {
-    (void)what; (void)us; drain_calls++; return drain_ok;
+    last_drain_what = what; last_drain_us = us; drain_calls++; return drain_ok;
 }
 static bool adreno8_hfi_send(uint32_t id, const uint32_t *msg, uint32_t words, const char *what) {
     (void)what;
@@ -359,6 +384,8 @@ static void init_env(void) {
     drain_ok = true;
     vote_ok = true;
     drain_calls = vote_calls = unit_sleeps = 0;
+    last_drain_us = 0;
+    last_drain_what = NULL;
 }
 
 static void add_busy_ns(uint64_t busy_ns) {
@@ -565,12 +592,80 @@ static void test_hfi_vote_fault_and_idle_batt_cap(void) {
     assert(adreno8_speed_now == 1u && adreno8_speed_cap == 1u);
 }
 
+static void test_hfi_voluntary_down_drain_and_backoff(void) {
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_tick(); /* prime baseline */
+
+    /* 1. Rapid interactive wake submissions when drain times out: 50 ms drain backoff prevents 4x20 ms P_ms pileups. */
+    drain_ok = false;
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 1u && drain_calls == 1u && last_drain_us == SPEED_DRAIN_US);
+    for (unsigned i = 0; i < 4; i++) {
+        clock_ticks += NS_TO_TICKS(5000000ull); /* +20 ms total (< 50 ms backoff) */
+        touched_ticks = clock_ticks;
+        adreno8_speed_tick();
+    }
+    assert(drain_calls == 1u && adreno8_speed_now == 1u); /* zero repeated 20 ms stalls */
+    /* After 50 ms cooldown expires, wake retries and succeeds cleanly. */
+    drain_ok = true;
+    clock_ticks += NS_TO_TICKS(35000000ull); /* 55 ms since failed drain */
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(drain_calls == 2u && adreno8_speed_now == 6u && last_drain_us == SPEED_DRAIN_US);
+
+    /* 2. Active-submit voluntary downclock under gov_on uses short SPEED_DOWN_DRAIN_US (500 us) so scroll never stalls 20 ms. */
+    touched_ticks = 0;
+    for (uint32_t w = 0; w < ADRENO8_GOV_WINDOWS; w++) {
+        clock_ticks += NS_TO_TICKS(100000000ull);
+        add_busy_ns(2000000ull);
+        adreno8_speed_tick();
+    }
+    assert(adreno8_speed_now == 1u && last_drain_us == SPEED_DOWN_DRAIN_US &&
+           !strcmp(last_drain_what, "GPU speed down"));
+
+    /* 3. Failed 500 us voluntary downclock must not arm drain backoff or delay a later upscale. */
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 6u);
+    touched_ticks = 0;
+    drain_ok = false;
+    for (uint32_t w = 0; w < ADRENO8_GOV_WINDOWS; w++) {
+        clock_ticks += NS_TO_TICKS(100000000ull);
+        add_busy_ns(2000000ull);
+        adreno8_speed_tick();
+    }
+    assert(adreno8_speed_now == 6u && last_drain_us == SPEED_DOWN_DRAIN_US && adreno8_speed_drain_retry_at == 0);
+
+    /* 4. Protective thermal cuts bypass an active 20 ms drain backoff immediately with full SPEED_DRAIN_US. */
+    adreno8_speed_drain_retry_at = clock_ticks * 1000000000ull / 24000000ull + SPEED_DRAIN_BACKOFF_NS;
+    drain_ok = true;
+    gpu_temp_tenths = 900; /* 90 C step-down (adreno8_speed_now > cap with cap > 1) */
+    adreno8_speed_limit = 6u;
+    adreno8_speed_ticked = clock_ticks - NS_TO_TICKS(100000000ull);
+    clock_ticks += NS_TO_TICKS(5000000ull);
+    touched_ticks = clock_ticks; /* keep demand at speed 6 so 90 C cap drives 6 -> 5 */
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 5u && last_drain_us == SPEED_DRAIN_US && !strcmp(last_drain_what, "GPU speed"));
+
+    adreno8_speed_drain_retry_at = clock_ticks * 1000000000ull / 24000000ull + SPEED_DRAIN_BACKOFF_NS;
+    gpu_temp_tenths = 950; /* 95 C emergency cut */
+    adreno8_speed_ticked = clock_ticks - NS_TO_TICKS(100000000ull);
+    clock_ticks += NS_TO_TICKS(5000000ull);
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 1u && last_drain_us == SPEED_DRAIN_US && !strcmp(last_drain_what, "GPU speed"));
+}
+
 int main(void) {
     test_hurry_ignored_when_governor_on();
     test_hfi_frame_120hz_9ms_and_drop();
     test_hfi_idle_pause_and_resume();
     test_hfi_guardrails_under_governor();
     test_hfi_vote_fault_and_idle_batt_cap();
+    test_hfi_voluntary_down_drain_and_backoff();
     puts("adreno8_hfi.c governor integration tests: PASS");
     return 0;
 }

@@ -33,6 +33,7 @@
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/annibale_spmi_adc5.h>
 
 #include "MiniDrivers.h"
 
@@ -261,6 +262,7 @@ static struct {
 	uint64_t                def_raw;
 	uint32_t                unlogged;       /* requests since then, not printed yet */
 	int                     thermal_last_temp_c; /* last sampled temperature (-273 when unknown) */
+	int                     thermal_last_disp_c; /* last pm8550_display_therm reading (-273 when unavailable) */
 	uint8_t                 thermal_tier;   /* active K90 thermal tier (0: uncapped, 1..5: 36..45 C) */
 	uint8_t                 thermal_pending_tier;
 	bool                    thermal_pending;
@@ -1010,6 +1012,7 @@ MiniAppleARMBacklightStart(IOService * provider)
 	bl.last_millinits = saved_mn;
 	bl.user_target_mn = saved_mn;
 	bl.thermal_last_temp_c = kBLThermalUnknownC;
+	bl.thermal_last_disp_c = kBLThermalUnknownC;
 	bl.nvram_seeded = restored;
 	boot_level = (uint32_t) (bl.last_millinits * kBLLevelFull / kBLMilliNitsMax);
 	boot_mixed = MiniIOMobileFramebufferDCS((uint32_t) bl.last_v) ? kBLLevelFull : boot_level;

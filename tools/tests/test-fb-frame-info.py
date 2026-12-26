@@ -283,20 +283,21 @@ int main() {
     gFrameInfoHold = 0; delayed_until = 0; swap++;
     fb.frameInfoRequested(swap, now_ticks + 4 * PERIOD + ASLEEP); fb.frameInfoHold(swap); fb.frameInfoDone(swap, 0);
     assert(delayed_until == 0); gFrameInfoHold = 1;
-    /* B4 governor frame hook: called outside fFrameInfoLock with requested due or taken fallback. */
+    /* B4 governor frame hook: called outside fFrameInfoLock with requested due or taken fallback minus margin. */
     sf_lock_check = fb.fFrameInfoLock; speed_frames = 0;
     gFrameInfoLeadUs = 2500; now_ticks = next_start(now_ticks, 0) + 10000; swap++;
+    uint64_t due_margin = (uint64_t)FRAME_INFO_DUE_MARGIN_US * 1000ull * 12 / 625;
     uint64_t req_due = now_ticks + PERIOD - 48000 + ASLEEP;
     fb.frameInfoRequested(swap, req_due);
     fb.frameInfoFlushed(swap, now_ticks, 0); /* since == 0 -> skipped */
     assert(speed_frames == 0);
     fb.frameInfoFlushed(swap, now_ticks, now_ticks - 50000);
     assert(speed_frames == 1 && sf_since == now_ticks - 50000 && sf_done == now_ticks &&
-           sf_due == now_ticks + PERIOD && sf_period == fbPanel.period);
+           sf_due == now_ticks + PERIOD - due_margin && sf_period == fbPanel.period);
     swap++; fb.frameInfoRequested(swap, 0);
     fb.frameInfoFlushed(swap, now_ticks, now_ticks - 40000);
     assert(speed_frames == 2 && sf_since == now_ticks - 40000 && sf_done == now_ticks &&
-           sf_due == flip.due && sf_period == fbPanel.period);
+           sf_due == flip.due - due_margin && sf_period == fbPanel.period);
     fb.frameInfoDone(swap, 0); sf_lock_check = nullptr; gFrameInfoLeadUs = 0;
     /* A flush reported at once, its refresh still to come: the one before is on the panel. */
     gFrameInfoLeadUs = 0; start_line = 2510; now_ticks = next_start(now_ticks, 0) + 1000; swap++;

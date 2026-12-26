@@ -90,9 +90,25 @@ static uint32_t gBLThermalCap = 1;
 static int gBLThermalTestC = -273;
 static int host_batt_temp_c = 25;
 extern "C" int annibale_battery_temperature(void) { return host_batt_temp_c; }
+static int lock_depth;
+enum annibale_adc5_chan_id { ANN_ADC5_DISPLAY_THERM = 5 };
+enum annibale_adc5_err { ANN_ADC5_OK = 0, ANN_ADC5_ERR_DISABLED = -1 };
+struct annibale_adc5_reading { int32_t temp_mc; bool valid; };
+static enum annibale_adc5_err host_adc5_err = ANN_ADC5_ERR_DISABLED;
+static int32_t host_disp_temp_mc = 0;
+static bool host_disp_valid = false;
+static int host_adc5_calls = 0;
+extern "C" enum annibale_adc5_err annibale_adc5_read(enum annibale_adc5_chan_id id, struct annibale_adc5_reading *out)
+{
+    if (lock_depth != 0) throw std::runtime_error("annibale_adc5_read called while bl.lock held");
+    if (id != ANN_ADC5_DISPLAY_THERM || out == nullptr) return ANN_ADC5_ERR_DISABLED;
+    ++host_adc5_calls;
+    out->temp_mc = host_disp_temp_mc;
+    out->valid = host_disp_valid;
+    return host_adc5_err;
+}
 static constexpr uint64_t NSEC_PER_USEC = 1000;
 static void thread_call_cancel(thread_call_t) {}
-static int lock_depth;
 static void IOLockLock(IOLock *) { ++lock_depth; }
 static void IOLockUnlock(IOLock *) { --lock_depth; }
 static uint64_t host_now, host_touch;
@@ -184,6 +200,10 @@ static void reset()
     gBLThermalCap = 1;
     gBLThermalTestC = -273;
     host_batt_temp_c = 25;
+    host_adc5_err = ANN_ADC5_ERR_DISABLED;
+    host_disp_temp_mc = 0;
+    host_disp_valid = false;
+    host_adc5_calls = 0;
     service.properties.clear();
     arena.clear();
     bl = {};
@@ -194,6 +214,9 @@ static void reset()
 #ifdef BL_HAS_CAPS_AND_THERMAL
     bl.user_target_mn = kBLMilliNitsMax;
     bl.thermal_last_temp_c = -273;
+#endif
+#ifdef BL_HAS_DISPLAY_THERM
+    bl.thermal_last_disp_c = -273;
 #endif
     bl.initialized = true;
     bl.nvram_seeded = true;
@@ -697,6 +720,20 @@ static std::vector<Case> cases()
             applied(700000, panel_value(700000));
             /* Unknown temp (-273) stays uncapped */
             host_batt_temp_c = -273;
+#ifdef BL_HAS_DISPLAY_THERM
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 0 && bl.thermal_cap_mn == 0, "unknown temp capped backlight");
+            /* 36 C trips tier 1 (600 nits) only after 1000 ms debounce */
+            host_batt_temp_c = 36;
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 0 && bl.thermal_pending, "debounce skipped");
+            host_now += 999 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 0, "debounce fired early");
+            host_now += 1 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 1 && bl.thermal_cap_mn == 600000, "tier 1 did not engage");
+#else
             bl_thermal_sample_locked(host_now, false);
             check(bl.thermal_tier == 0 && bl.thermal_cap_mn == 0, "unknown temp capped backlight");
             /* 36 C trips tier 1 (600 nits) only after 1000 ms debounce */
@@ -707,6 +744,7 @@ static std::vector<Case> cases()
             check(bl.thermal_tier == 0, "debounce fired early");
             bl_thermal_sample_locked(host_now + 1000 * NSEC_PER_MSEC, false);
             check(bl.thermal_tier == 1 && bl.thermal_cap_mn == 600000, "tier 1 did not engage");
+#endif
             applied(600000, panel_value(600000));
             /* Step to 45 C (tier 5 = 160 nits) via diagnostic test override */
             check(annibale_backlight_thermal_test_set(45) == 0 && annibale_backlight_thermal_test_get() == 45, "test_set failed");
@@ -762,6 +800,46 @@ static std::vector<Case> cases()
             framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(600000)));
             check(!bl.panel_off, "positive brightness did not clear panel_off");
             applied(300000, panel_value(300000));
+#ifdef BL_HAS_DISPLAY_THERM
+            /* pm8550_display_therm (0x149) overrides cooler battery (max(disp, batt)) with lock_depth==0 */
+            reset();
+            backlight(fixed("brightness-nits", fixed_nits(700000)));
+            applied(700000, panel_value(700000));
+            host_batt_temp_c = 31;
+            host_adc5_err = ANN_ADC5_OK;
+            host_disp_temp_mc = 42500;
+            host_disp_valid = true;
+            bl_thermal_tick(nullptr, nullptr);
+            host_now += 1000 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 4 && bl.thermal_cap_mn == 250000 && bl.thermal_last_disp_c == 42,
+                  "display_therm 42 C did not engage tier 4");
+            applied(250000, panel_value(250000));
+            char dbuf[220];
+            int dlen = annibale_backlight_format_cap(dbuf, sizeof(dbuf));
+            check(dlen > 0 && strstr(dbuf, "temp_c=42 tier=4 thermal_cap_mn=250000") != nullptr &&
+                  strstr(dbuf, "disp_c=42") != nullptr, "disp_c format mismatch");
+            /* Unknown battery (-273) + valid display_therm (40 C -> tier 3, 400 nits) */
+            host_batt_temp_c = -273;
+            host_disp_temp_mc = 40200;
+            bl_thermal_tick(nullptr, nullptr);
+            host_now += 1000 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 3 && bl.thermal_cap_mn == 400000, "display_therm alone did not drive tier 3");
+            /* Out-of-range display_therm (200 C) ignored -> falls back to battery 38 C (tier 2, 500 nits) */
+            host_batt_temp_c = 38;
+            host_disp_temp_mc = 200000;
+            bl_thermal_tick(nullptr, nullptr);
+            host_now += 1000 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            check(bl.thermal_tier == 2 && bl.thermal_cap_mn == 500000 && bl.thermal_last_disp_c == -273,
+                  "out-of-range display_therm was not rejected");
+            /* Dark screen skips ADC5 conversion completely */
+            backlight(fixed("brightness-nits", 0));
+            int calls_before = host_adc5_calls;
+            bl_thermal_tick(nullptr, nullptr);
+            check(host_adc5_calls == calls_before, "dark screen called annibale_adc5_read");
+#endif
         }},
 #endif
     };

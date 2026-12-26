@@ -865,6 +865,7 @@ adreno8_hfi_reset_for_recovery(void)
 	adreno8_speed_cool_ticks = 0;
 	adreno8_speed_vote_fails = 0;
 	adreno8_speed_vote_retry_at = 0;
+	adreno8_speed_drain_retry_at = 0;
 	__atomic_store_n(&adreno8_speed_cap, 0u, __ATOMIC_RELEASE);
 	adreno8_speed_ticked = 0;
 	adreno8_speed_busy_seen = adreno8_retired_total;

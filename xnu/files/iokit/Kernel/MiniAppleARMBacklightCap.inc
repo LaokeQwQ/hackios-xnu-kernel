@@ -149,11 +149,44 @@ bl_reapply_locked(const char * why)
 	bl_log();
 }
 
-static void
-bl_thermal_sample_locked(uint64_t now, bool immediate)
+/*
+ * Sample effective display/board temperature outside bl.lock so sleepable SPMI ADC5
+ * conversions never nest with bl.lock. Prefers max(pm8550_display_therm, battery) when
+ * pmic_adc5=2 is active and falls back to battery temperature when ADC5 is disabled/unavailable.
+ */
+static int
+bl_thermal_read_temp_unlocked(int * disp_c_out)
 {
+	int disp_c = kBLThermalUnknownC;
 	int test_c = __atomic_load_n(&gBLThermalTestC, __ATOMIC_RELAXED);
-	int temp_c = test_c != kBLThermalUnknownC ? test_c : annibale_battery_temperature();
+
+	if (test_c != kBLThermalUnknownC) {
+		if (disp_c_out != NULL) {
+			*disp_c_out = kBLThermalUnknownC;
+		}
+		return test_c;
+	}
+	int batt_c = annibale_battery_temperature();
+	struct annibale_adc5_reading r;
+
+	if (annibale_adc5_read(ANN_ADC5_DISPLAY_THERM, &r) == ANN_ADC5_OK && r.valid) {
+		int c = r.temp_mc / 1000;
+		if (c >= -40 && c <= 125) {
+			disp_c = c;
+		}
+	}
+	if (disp_c_out != NULL) {
+		*disp_c_out = disp_c;
+	}
+	if (disp_c != kBLThermalUnknownC && (batt_c <= -200 || disp_c > batt_c)) {
+		return disp_c;
+	}
+	return batt_c;
+}
+
+static void
+bl_thermal_apply_temp_locked(uint64_t now, int temp_c, bool immediate)
+{
 	uint8_t desired = gBLThermalCap != 0 ? bl_thermal_next_tier(bl.thermal_tier, temp_c) : 0;
 
 	bl.thermal_last_temp_c = temp_c;
@@ -186,10 +219,20 @@ bl_thermal_tick(thread_call_param_t, thread_call_param_t)
 {
 	IOLockLock(bl.lock);
 	bl.thermal_armed = false;
+	bool active = !bl.service_off && !bl.panel_off;
+	IOLockUnlock(bl.lock);
+	if (!active) {
+		return;
+	}
+	int disp_c = kBLThermalUnknownC;
+	int temp_c = bl_thermal_read_temp_unlocked(&disp_c);
+
+	IOLockLock(bl.lock);
 	if (!bl.service_off && !bl.panel_off) {
 		uint64_t now = mach_absolute_time();
 
-		bl_thermal_sample_locked(now, false);
+		bl.thermal_last_disp_c = disp_c;
+		bl_thermal_apply_temp_locked(now, temp_c, false);
 		bl_thermal_arm_locked(now);
 	}
 	IOLockUnlock(bl.lock);
@@ -204,13 +247,14 @@ int annibale_backlight_thermal_test_set(int temp_c);
 extern "C" int
 annibale_backlight_format_cap(char * buf, size_t size)
 {
-	int temp_c = kBLThermalUnknownC;
+	int temp_c = kBLThermalUnknownC, disp_c = kBLThermalUnknownC;
 	uint8_t tier = 0;
 	uint64_t tcap = 0, ucap = 0, target = 0, eff = 0;
 
 	if (bl.lock != NULL) {
 		IOLockLock(bl.lock);
 		temp_c = bl.thermal_last_temp_c;
+		disp_c = bl.thermal_last_disp_c;
 		tier = bl.thermal_tier;
 		tcap = bl.thermal_cap_mn;
 		ucap = bl.user_cap_mn;
@@ -218,9 +262,10 @@ annibale_backlight_format_cap(char * buf, size_t size)
 		eff = bl.last_millinits;
 		IOLockUnlock(bl.lock);
 	}
-	return snprintf(buf, size, "temp_c=%d tier=%u thermal_cap_mn=%llu user_cap_mn=%llu user_target_mn=%llu effective_mn=%llu",
+	return snprintf(buf, size,
+	    "temp_c=%d tier=%u thermal_cap_mn=%llu user_cap_mn=%llu user_target_mn=%llu effective_mn=%llu disp_c=%d",
 	    temp_c, tier, (unsigned long long) tcap, (unsigned long long) ucap,
-	    (unsigned long long) target, (unsigned long long) eff);
+	    (unsigned long long) target, (unsigned long long) eff, disp_c);
 }
 
 extern "C" int
@@ -234,8 +279,12 @@ annibale_backlight_thermal_test_set(int temp_c)
 {
 	__atomic_store_n(&gBLThermalTestC, temp_c, __ATOMIC_RELAXED);
 	if (bl.lock != NULL) {
+		int disp_c = kBLThermalUnknownC;
+		int eff_temp_c = bl_thermal_read_temp_unlocked(&disp_c);
+
 		IOLockLock(bl.lock);
-		bl_thermal_sample_locked(mach_absolute_time(), true);
+		bl.thermal_last_disp_c = disp_c;
+		bl_thermal_apply_temp_locked(mach_absolute_time(), eff_temp_c, true);
 		IOLockUnlock(bl.lock);
 	}
 	return 0;

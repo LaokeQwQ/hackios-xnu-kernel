@@ -23,6 +23,7 @@
 #define FRAME_INFO_HELD_MAX     3               /* refreshes a swap is held back for at most */
 #define FRAME_INFO_NEAR_US      2000            /* about what 832 MHz saves of a frame drawn at 525 */
 #define FRAME_INFO_NEAR_MOST    3               /* ... and so many near misses of the last 32 frames are too many */
+#define FRAME_INFO_DUE_MARGIN_US 500            /* DPU flush/latch margin before TEAR_START_POS for B4 governor */
 
 /* The names the framework hands on as dictionary keys; a field's index is its bit in selector 73's mask. */
 static const char * const gFrameInfoNames[kFBFrameInfoTags] = {
@@ -275,7 +276,10 @@ IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t si
 		nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
 		uint64_t wanted = info->requested != 0 ? continuoustime_to_absolutetime(info->requested) + lead : 0;
 		frame_near_miss(ready, info->taken, wanted);
-		frame_due = wanted != 0 ? wanted : info->taken;
+		uint64_t raw_due = wanted != 0 ? wanted : info->taken;
+		uint64_t margin;
+		nanoseconds_to_absolutetime((uint64_t) FRAME_INFO_DUE_MARGIN_US * NSEC_PER_USEC, &margin);
+		frame_due = raw_due > margin ? raw_due - margin : raw_due;
 		frame_period = fbPanel.period;
 	}
 	IOLockUnlock(fFrameInfoLock);

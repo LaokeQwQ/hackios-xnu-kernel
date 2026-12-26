@@ -45,6 +45,7 @@
 #define ADRENO8_GOV_BUSY_SLOW           450u
 #define ADRENO8_GOV_BUSY_FULL           900u
 #define ADRENO8_GOV_FRAME_MARGIN        1100u
+#define ADRENO8_GOV_FRAME_DUE_MARGIN_NS 500000ull
 #define ADRENO8_GOV_WINDOWS             3u
 #define ADRENO8_GOV_LATE_FRAMES         16u
 #define ADRENO8_GOV_SLOW_FRAMES         8u
@@ -144,10 +145,18 @@ adreno8_governor_frame(struct adreno8_governor_state *g, uint32_t khz, uint32_t 
 		slow = ADRENO8_GOV_SLOW_FRAMES;
 	}
 	__atomic_store_n(&g->slow, slow, __ATOMIC_RELEASE);
-	if (slow >= ADRENO8_GOV_SLOW_FRAMES &&
-	    __atomic_load_n(&g->unhurried, __ATOMIC_ACQUIRE) &&
+	bool is_unhurried = slow >= ADRENO8_GOV_SLOW_FRAMES &&
+	    __atomic_load_n(&g->unhurried, __ATOMIC_ACQUIRE);
+	uint64_t budget_cap = is_unhurried ? period_ns :
+	    (period_ns > ADRENO8_GOV_FRAME_DUE_MARGIN_NS ?
+	    period_ns - ADRENO8_GOV_FRAME_DUE_MARGIN_NS : period_ns);
+	if (is_unhurried && since_ns <= UINT64_MAX - period_ns &&
 	    due_ns < since_ns + period_ns) {
 		due_ns = since_ns + period_ns;
+	} else if (since_ns <= UINT64_MAX - budget_cap &&
+	    due_ns > since_ns + budget_cap) {
+		/* Pipelined frames (5 ms frame-info lead or triple-buffered hold) still get at most one refresh of GPU throughput. */
+		due_ns = since_ns + budget_cap;
 	}
 	cycles = (uint64_t)khz * dur;
 	soonest = since_ns + cycles / top_khz + 1u;

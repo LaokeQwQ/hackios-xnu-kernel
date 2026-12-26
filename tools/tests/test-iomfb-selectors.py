@@ -36,6 +36,7 @@ HARNESS = r"""
 #define kFBNotifyTypes 8
 #define kFBNotifyVSync 5
 #define kFBNotifyFrameInfo 3
+#define kFBNotifyRelbufInfo 7
 #define SWAP_ID 0x50
 enum { kFBFrameInfoTags = 3 };
 static const char *const gFrameInfoNames[kFBFrameInfoTags] = { "a", "b", "c" };
@@ -149,6 +150,9 @@ struct FakeOwner {
     int swapWait(uint32_t swap, uint32_t how) { waitedFor = swap; waitedHow = how; return waitAnswer; }
     void frameInfoRequested(uint32_t, uint64_t) {}
     int frameInfoClient(void *, bool) { return kIOReturnSuccess; }
+    unsigned relbufCalls = 0;
+    bool relbufEnabled = false;
+    int relbufInfoClient(void *, bool on) { relbufCalls++; relbufEnabled = on; return kIOReturnSuccess; }
 };
 
 struct IOMobileFramebufferUserClient {
@@ -236,6 +240,15 @@ main(void)
     owner.waitAnswer = -536870187;                          /* kIOReturnBusy, the value QuartzCore compares with */
     assert(uc.externalMethod(kFBMethodSwapWait, &a6, NULL, NULL, NULL) == -536870187);
     assert(owner.waitedFor == 41 && owner.waitedHow == 0x80000001u);
+
+    /* Selector 72: Notifications dispatches kFBNotifyRelbufInfo enable/disable to relbufInfoClient(). */
+    uint64_t in72[4] = { 0x1234, 0x5678, kFBNotifyRelbufInfo, 0 };
+    IOExternalMethodArguments a72 = { .scalarInput = in72, .scalarInputCount = 4 };
+    assert(uc.externalMethod(kFBMethodNotifications, &a72, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(owner.relbufCalls == 1 && owner.relbufEnabled);
+    in72[0] = 0;
+    assert(uc.externalMethod(kFBMethodNotifications, &a72, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(owner.relbufCalls == 2 && !owner.relbufEnabled);
 
     /* S6 l10r_to_bgra conversion check: B[9:0] G[19:10] R[29:20] A[31:30]. */
     assert(l10r_to_bgra(0x00000000u) == 0x00000000u);

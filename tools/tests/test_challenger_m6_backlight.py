@@ -71,13 +71,23 @@ def extract(source, cap_source=""):
         tier_start = cap_source.index("static const struct {\n\tint             trip_c;")
         definitions += cap_source[tier_start:cap_source.index("\n};", tier_start) + 3] + "\n"
         definitions += "\n".join(re.findall(r"(?m)^#define kBLThermalTierCount[^\n]+", cap_source)) + "\n"
-        cap_names = (
-            "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
-            "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked", "bl_thermal_disarm_locked",
-            "bl_reapply_locked", "bl_thermal_sample_locked", "bl_thermal_tick",
-            "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
-            "annibale_backlight_thermal_test_set",
-        )
+        if "bl_thermal_read_temp_unlocked" in cap_source:
+            definitions += "#define BL_HAS_DISPLAY_THERM 1\n"
+            cap_names = (
+                "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
+                "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked", "bl_thermal_disarm_locked",
+                "bl_reapply_locked", "bl_thermal_read_temp_unlocked", "bl_thermal_apply_temp_locked",
+                "bl_thermal_tick", "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
+                "annibale_backlight_thermal_test_set",
+            )
+        else:
+            cap_names = (
+                "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
+                "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked", "bl_thermal_disarm_locked",
+                "bl_reapply_locked", "bl_thermal_sample_locked", "bl_thermal_tick",
+                "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
+                "annibale_backlight_thermal_test_set",
+            )
     policy = ()
     if "bl_may_write(bool" in source:
         policy = ("bl_micros", "bl_may_write", *cap_names, "bl_commit", "bl_def_drop", "bl_def_fire")
@@ -205,7 +215,12 @@ def main():
             ["git", "-C", str(root), "cat-file", "blob", f"{args.baseline_ref}:{SOURCE.as_posix()}"],
             text=True, capture_output=True, check=True, timeout=10,
         ).stdout
-        results["baseline"] = run("baseline", baseline, output, compiler)
+        base_cap_proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", f"{args.baseline_ref}:{CAP_SOURCE.as_posix()}"],
+            text=True, capture_output=True, timeout=10,
+        )
+        base_cap = base_cap_proc.stdout if base_cap_proc.returncode == 0 else ""
+        results["baseline"] = run("baseline", baseline, output, compiler, base_cap)
     if args.mutations and results["source"]["exit_code"] == 0:
         for name, variant in mutations(source).items():
             results[name] = run(name, variant, output, compiler, cap_source)
