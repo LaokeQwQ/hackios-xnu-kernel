@@ -13,6 +13,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
+#include <libkern/crypto/sha2.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <miscfs/devfs/devfs.h>
@@ -1147,4 +1148,19 @@ void
 annibale_fp_quiesce(void)
 {
 	fp_hw_quiesce_raw();
+}
+
+bool
+annibale_fp_current_bio_hash(uint8_t out_hash[32])
+{
+	if (out_hash == NULL || !fp_initialized) {
+		return false;
+	}
+	lck_mtx_lock(&fp_lock);
+	bool valid = fp_bio_hash_valid;
+	if (valid) {
+		memcpy(out_hash, fp_bio_hash, sizeof(fp_bio_hash));
+	}
+	lck_mtx_unlock(&fp_lock);
+	return valid;
 }

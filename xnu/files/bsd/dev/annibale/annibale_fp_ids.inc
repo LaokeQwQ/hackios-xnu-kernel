@@ -2,6 +2,42 @@
  * the firmware can validate a mapping, but cannot reconstruct a lost UUID. */
 static bool fp_ids_loaded;
 static struct fp_id_store fp_ids;
+static bool fp_bio_hash_valid;
+static uint8_t fp_bio_hash[32];
+
+/* Matches bkdm1_catacomb.inc performGetCatacombHashCommand: SHA-256 over packed
+ * (uint32_t uid, uint8_t uuid[16]) records for uid in fp_ids order. */
+static void
+fp_ids_compute_bio_hash(const struct fp_id_store *ids, uint32_t uid, uint8_t out_hash[32])
+{
+	SHA256_CTX ctx;
+	SHA256_Init(&ctx);
+	for (uint32_t i = 0; i < ids->count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
+		if (ids->items[i].uid != uid) {
+			continue;
+		}
+		uint8_t rec[20];
+		fp_put_le32(rec, ids->items[i].uid);
+		memcpy(rec + 4u, ids->items[i].uuid, 16u);
+		SHA256_Update(&ctx, rec, sizeof(rec));
+	}
+	SHA256_Final(out_hash, &ctx);
+}
+
+static void
+fp_ids_publish_bio_hash(const struct fp_id_store *ids)
+{
+	uint8_t digest[32];
+	fp_ids_compute_bio_hash(ids, FP_IOS_GK_UID, digest);
+#ifndef ANNIBALE_FP_HOST_TEST
+	lck_mtx_lock(&fp_lock);
+#endif
+	memcpy(fp_bio_hash, digest, sizeof(fp_bio_hash));
+	fp_bio_hash_valid = true;
+#ifndef ANNIBALE_FP_HOST_TEST
+	lck_mtx_unlock(&fp_lock);
+#endif
+}
 
 static int
 fp_ids_mask(const struct fp_id_store *ids, uint32_t *mask)
@@ -47,6 +83,7 @@ fp_ids_load_once(void)
 	}
 	fp_ids = disk;
 	fp_ids_loaded = true;
+	fp_ids_publish_bio_hash(&fp_ids);
 	return 0;
 }
 
@@ -118,6 +155,7 @@ fp_commit_ids(struct fp_id_store *next)
 	fp_klog("catalog commit before=%u expected=%u err=%d\n", fp_ids.count, next->count, err);
 	if (err == 0) {
 		fp_ids = *next;
+		fp_ids_publish_bio_hash(&fp_ids);
 	}
 	return err;
 }

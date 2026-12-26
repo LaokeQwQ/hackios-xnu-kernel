@@ -746,13 +746,18 @@ static int call_read(uint8_t *buf, size_t cap, size_t *got, int ioflag) {
     return e;
 }
 
-static bool responder_inject_a4, responder_inject_dl;
+static bool responder_inject_a4, responder_inject_dl, responder_inject_bad_mt0, responder_inject_hci_data;
 static void sn220u_ce_responder(const uint8_t *pkt, size_t len) {
     if (len == 4 && pkt[0] == 0x20 && pkt[1] == 0x00) {
         assert(pkt[3] == 0x00); /* NEVER reset config (0x01)! */
         if (responder_inject_dl) {
             static const uint8_t dl[] = { 0x00, 0x04, 0x02, 0x00, 0x00 };
             sn_queue_rx(dl, sizeof(dl));
+            return;
+        }
+        if (responder_inject_bad_mt0) {
+            static const uint8_t bad[] = { 0x01, 0x05, 0x00 };
+            sn_queue_rx(bad, sizeof(bad));
             return;
         }
         static const uint8_t rsp[] = { 0x40, 0x00, 0x01, 0x00 };
@@ -786,6 +791,10 @@ static void sn220u_ce_responder(const uint8_t *pkt, size_t len) {
         static const uint8_t t4t[] = { 0x62, 0x00, 0x05, 0x10, 0x00, 0x01, 0x05, 0x00 }; /* skip 0x10 */
         static const uint8_t ese[] = { 0x62, 0x00, 0x05, 0xc0, 0x01, 0x01, 0x00, 0x00 }; /* pick 0xC0 */
         sn_queue_rx(rsp, sizeof(rsp));
+        if (responder_inject_hci_data) {
+            static const uint8_t hci_data[] = { 0x01, 0x00, 0x02, 0x81, 0x02 };
+            sn_queue_rx(hci_data, sizeof(hci_data));
+        }
         sn_queue_rx(hci, sizeof(hci));
         sn_queue_rx(t4t, sizeof(t4t));
         sn_queue_rx(ese, sizeof(ese));
@@ -799,6 +808,12 @@ static void sn220u_ce_responder(const uint8_t *pkt, size_t len) {
             0x00, 0x03, 0xc0, 0x82, 0x03 };
         static const uint8_t ntf[] = { 0x62, 0x01, 0x01, 0x00 };
         sn_queue_rx(rsp, sizeof(rsp));
+        if (responder_inject_hci_data) {
+            static const uint8_t hci_pbf[] = { 0x11, 0x00, 0x01, 0x00 };
+            static const uint8_t zero_data[] = { 0x00, 0x00, 0x00 };
+            sn_queue_rx(hci_pbf, sizeof(hci_pbf));
+            sn_queue_rx(zero_data, sizeof(zero_data));
+        }
         sn_queue_rx(req, sizeof(req));
         sn_queue_rx(ntf, sizeof(ntf));
         return;
@@ -993,6 +1008,12 @@ int main(void)
     assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.state == ANNIBALE_NFC_STATE_FAULT);
     responder_inject_dl = false;
 
+    /* Malformed MT=0 (non-zero RFU byte 1) still faults as protocol error. */
+    responder_inject_bad_mt0 = true; sn_clear_queues();
+    assert(call_ioctl(ANNIBALE_NFC_IOC_CE_START, &ce_cfg) == EPROTO);
+    assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.state == ANNIBALE_NFC_STATE_FAULT);
+    responder_inject_bad_mt0 = false;
+
     /* Full silent-CE start */
     sn_clear_queues();
     memset(&ce_cfg, 0, sizeof(ce_cfg));
@@ -1061,8 +1082,14 @@ int main(void)
     assert(call_read(rx, 258, &got, 0) == EIO);
     nfc_stopping = false; nfc_in_stop_preserve = false;
 
+    /* Re-enable CE with unsolicited valid NCI data frames (HCI ConnID=1 / chained / 00 00 00) interleaved. */
+    responder_inject_hci_data = true;
     memset(&ce_cfg, 0, sizeof(ce_cfg)); sn_clear_queues();
-    assert(call_ioctl(ANNIBALE_NFC_IOC_CE_START, &ce_cfg) == 0 && nfc_close(0, 0, 0, NULL) == 0);
+    assert(call_ioctl(ANNIBALE_NFC_IOC_CE_START, &ce_cfg) == 0 && ce_cfg.ese_id == 0xc0u);
+    assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 &&
+           info.state == ANNIBALE_NFC_STATE_CE_ACTIVE && info.ce_routing_entries == 5);
+    responder_inject_hci_data = false;
+    assert(nfc_close(0, 0, 0, NULL) == 0);
 
     /* 11. Graceful annibale_nfc_stop() bumps generation, preserves Switched-Off CE, clears busy, restores pins */
     sn_clear_queues();

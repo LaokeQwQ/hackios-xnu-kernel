@@ -100,9 +100,21 @@ nfc_pkt_is_ctrl(const uint8_t *pkt, size_t len, uint8_t mt, uint8_t gid, uint8_t
 	    nfc_nci_oid(pkt) == oid;
 }
 
+static bool
+nfc_pkt_is_dnld_mode(const uint8_t *pkt, size_t len)
+{
+	/*
+	 * NXP SNxxx ROM download-mode (DNLD) frames start with [0x00|0x04, dnld_len != 0, ...].
+	 * Valid NCI 2.x Data packets (MT == 0) always have byte 1 == 0x00 (RFU).
+	 */
+	return len >= ANNIBALE_NFC_NCI_HDR_LEN &&
+	    (pkt[0] == 0x00u || pkt[0] == 0x04u) &&
+	    pkt[1] != 0x00u;
+}
+
 /*
  * Check a received control-plane frame for NXP download mode or fatal CORE_RESET_NTF (0xA4).
- * Returns 0 if safe to process, EPROTO on download mode, EIO on 0xA4 clock loss.
+ * Returns 0 if safe to process/skip, EPROTO on download mode or malformed MT=0, EIO on 0xA4 clock loss.
  */
 static int
 nfc_check_fatal_frame_locked(const uint8_t *pkt, size_t len, bool allow_reset_ntf)
@@ -113,11 +125,16 @@ nfc_check_fatal_frame_locked(const uint8_t *pkt, size_t len, bool allow_reset_nt
 	}
 	uint8_t mt = nfc_nci_mt(pkt);
 	if (mt == NFC_NCI_MT_DATA) {
-		/* Download-mode frames start with 0x00 (MT == 0) when expecting NCI control traffic. */
-		printf("annibale-nfc: unexpected MT=0/download-mode frame (%02x %02x %02x)\n",
+		if (nfc_pkt_is_dnld_mode(pkt, len) || pkt[1] != 0x00u) {
+			printf("annibale-nfc: unexpected MT=0/download-mode frame (%02x %02x %02x)\n",
+			    pkt[0], pkt[1], pkt[2]);
+			nfc_info.state = ANNIBALE_NFC_STATE_FAULT;
+			return EPROTO;
+		}
+		/* Valid NCI data frame (e.g. unsolicited HCI static conn 0x01 after NFCEE enable): skip cleanly. */
+		printf("annibale-nfc: skipping unsolicited NCI data frame (%02x %02x %02x)\n",
 		    pkt[0], pkt[1], pkt[2]);
-		nfc_info.state = ANNIBALE_NFC_STATE_FAULT;
-		return EPROTO;
+		return 0;
 	}
 	if (nfc_pkt_is_ctrl(pkt, len, NFC_NCI_MT_NTF, NFC_NCI_GID_CORE, NFC_NCI_OID_CORE_RESET)) {
 		uint8_t reason = len >= 4u ? pkt[3] : 0u;

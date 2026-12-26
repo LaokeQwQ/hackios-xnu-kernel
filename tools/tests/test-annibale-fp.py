@@ -11,8 +11,14 @@ DRIVERS = BSD / "dev/annibale"
 
 HARNESS = r"""
 #define ANNIBALE_FP_HOST_TEST 1
+#include <CommonCrypto/CommonDigest.h>
 #include <assert.h>
 #include <errno.h>
+
+typedef CC_SHA256_CTX SHA256_CTX;
+#define SHA256_Init(c) CC_SHA256_Init(c)
+#define SHA256_Update(c, d, l) CC_SHA256_Update((c), (d), (CC_LONG)(l))
+#define SHA256_Final(o, c) CC_SHA256_Final((o), (c))
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -180,6 +186,24 @@ test_preserve_existing_identity(void)
 	fp_ids_loaded = false;
 	read_error = 0;
 	assert(fp_ids_load_once() == 0 && !memcmp(&fp_ids, &first, sizeof(first)));
+
+	/* Verify kernel bio DB hash matches bkdm1_catacomb.inc SHA-256(packed {uid, uuid[16]}). */
+	assert(fp_bio_hash_valid);
+	uint8_t expect_raw[20] = { 0 };
+	uint32_t uid501 = 501u;
+	memcpy(expect_raw, &uid501, 4u);
+	memcpy(expect_raw + 4u, first.items[0].uuid, 16u);
+	uint8_t expect_hash[32] = { 0 };
+	CC_SHA256(expect_raw, sizeof(expect_raw), expect_hash);
+	assert(memcmp(fp_bio_hash, expect_hash, 32u) == 0);
+	uint8_t two_hash[32] = { 0 };
+	fp_ids_compute_bio_hash(&next, 501u, two_hash);
+	assert(memcmp(two_hash, expect_hash, 32u) != 0);
+	struct fp_id_store zero_ids = { 0 };
+	uint8_t empty_hash[32] = { 0 }, expect_empty[32] = { 0 };
+	fp_ids_compute_bio_hash(&zero_ids, 501u, empty_hash);
+	CC_SHA256(NULL, 0, expect_empty);
+	assert(memcmp(empty_hash, expect_empty, 32u) == 0);
 }
 
 /* Mock split-firmware segments for qtee_split_mbn_populate test. */

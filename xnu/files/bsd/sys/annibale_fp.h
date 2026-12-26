@@ -173,11 +173,18 @@ struct annibale_fp_delete_req {
 #define ANNIBALE_FP_IOC_WAIT_FINGER     _IOWR('F', 12, uint32_t)
 
 #ifdef KERNEL
+#ifdef __cplusplus
+extern "C" {
+#endif
 void annibale_fp_init(void);
 void annibale_fp_panel(bool on);
 void annibale_fp_notify_touch(uint32_t type, uint32_t finger, uint32_t x_norm, uint32_t y_norm);
+bool annibale_fp_current_bio_hash(uint8_t out_hash[32]);
 void annibale_fp_stop(void);
 void annibale_fp_quiesce(void);
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 #endif /* _SYS_ANNIBALE_FP_H_ */
