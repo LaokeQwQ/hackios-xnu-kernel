@@ -110,6 +110,7 @@ static uint8_t bb_out[BB_FRAME_MAX];                           /* answers built 
 static uint32_t bb_bsp_answers, bb_bsp_last, bb_private_unsupported;
 static uint32_t bb_mux_kept;                                    /* NAS Register Indications rewritten, for the log */
 static uint32_t bb_private_seen[64], bb_private_count, bb_trace_lines, bb_images, bb_registers_seen;
+static uint32_t bb_ctl_fail_logged, bb_ctl_fail_suppressed;
 
 /* appender-state-begin */
 /*
@@ -136,6 +137,7 @@ static struct bb_appender_state bb_appender;
 /* appender-state-end */
 
 #define BB_TRACE_BUDGET         4000u
+#define BB_CTL_FAIL_LOG_BUDGET  16u
 
 /* ------------------------------------------------------------------ logging (bb_lock held) */
 
@@ -456,9 +458,19 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			bb_qmux.client[r.slot].owner = (uint64_t)(uintptr_t)owner;
 			bb_qmux.client[r.slot].pds_service = 1;
 		}
-		if (data[4] == 0 && bb_trace_lines < BB_TRACE_BUDGET) {
-			bb_trace_lines++;
-			IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
+		if (data[4] == 0) {
+			if (r.slot < 0) {
+				if (bb_ctl_fail_logged < BB_CTL_FAIL_LOG_BUDGET && bb_trace_lines < BB_TRACE_BUDGET) {
+					bb_ctl_fail_logged++;
+					bb_trace_lines++;
+					IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
+				} else {
+					bb_ctl_fail_suppressed++;
+				}
+			} else if (bb_trace_lines < BB_TRACE_BUDGET) {
+				bb_trace_lines++;
+				IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
+			}
 		}
 		if (data[4] != 0 && bb_refused++ < 64u) {
 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
@@ -870,6 +882,7 @@ annibale_bb_modem_reset(void)
 		bb_usage[sub].close = true;
 	}
 	bb_mpss_stops++;
+	bb_ctl_fail_logged = 0;
 	bb_recent_dump();
 	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));
 	if (n != 0) {
@@ -897,6 +910,9 @@ annibale_bb_report(void)
 	    "selectors 0x%llx), images %u\n", clients, bb_qmux.dropped, bb_tx_dropped, bb_qmux.ctl_accepted, bb_qmux.last_ctl,
 	    bb_qmux.private_requests, bb_board.calls, bb_board.unsupported, bb_board.last_unsupported,
 	    (unsigned long long)bb_board.unsupported_seen, bb_images);
+	if (bb_ctl_fail_suppressed != 0) {
+		IOLog("annibale-bb: ctl fail log suppressed %u\n", bb_ctl_fail_suppressed);
+	}
 	for (unsigned c = 0; c < BBB_CHANNEL_COUNT; c++) {
 		const bb_channel *ch = &bb_ch[c];
 		if (ch->opens != 0) {

@@ -308,12 +308,17 @@ ipa_data_exec_imm_cmd(uint32_t *slot_io, uint16_t opcode, const uint8_t *pyld, s
  * APPS_CMD_PROD (endpoint 14), and allocate GSI Channel 12 without starting it or ringing any
  * transfer-ring doorbell.
  */
+static bool ipa_core_inited;
+
 static int
 ipa_data_prep_hw_and_cmd_pipe(void)
 {
-	int rc = ipa_hw_init_core_and_sram(&ipa_device_ep_ops, &ipa_sram_cfg);
-	if (rc != 0) {
-		return rc;
+	if (!ipa_core_inited) {
+		int rc = ipa_hw_init_core_and_sram(&ipa_device_ep_ops, &ipa_sram_cfg);
+		if (rc != 0) {
+			return rc;
+		}
+		ipa_core_inited = true;
 	}
 	ipa_device_ep_ops.wr(IPA_EP_RSRC_GRP(IPA_EP_LAN_RX), 0u);
 	struct ipa_ep_cfg cmd_ep = {
@@ -478,6 +483,7 @@ ipa_data_gsi_prep(void)
 		.buf_stride = IPA_RX_BUF_STRIDE, .buf_cap = IPA_RX_BUF_CAP,
 		.buf_count = IPA_RX_BUF_COUNT,
 		.slot_buf = ipa_rx_slot_buf, .buf_busy = ipa_rx_buf_busy,
+		.on_rx_error = ipa_data_rx_err,
 	};
 	if (ipa_rx_ring_reset(&ipa_rx_ring) != 0) {
 		goto fail;

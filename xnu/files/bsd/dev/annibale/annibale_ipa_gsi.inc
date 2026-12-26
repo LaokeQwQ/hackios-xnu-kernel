@@ -15,6 +15,7 @@
 #define GSI_REG_STATUS                  0x25000u
 #define GSI_REG_CH_CMD                  0x25008u
 #define GSI_REG_EV_CH_CMD               0x25010u
+#define GSI_REG_EE_GENERIC_CMD          0x25018u
 #define GSI_REG_HW_PARAM_2              0x25040u
 #define GSI_REG_SW_VERSION              0x25044u
 #define GSI_REG_HW_PARAM_4              0x25050u
@@ -23,6 +24,9 @@
 #define GSI_REG_SRC_GSI_CH_IRQ_CLR      0x25098u
 #define GSI_REG_SRC_EV_CH_IRQ           0x2509cu
 #define GSI_REG_SRC_EV_CH_IRQ_CLR       0x250a4u
+#define GSI_REG_CNTXT_GLOB_IRQ_STTS     0x25200u
+#define GSI_REG_CNTXT_GLOB_IRQ_EN       0x25204u
+#define GSI_REG_CNTXT_GLOB_IRQ_CLR      0x25208u
 #define GSI_REG_CNTXT_INTSET            0x25220u
 #define GSI_REG_CNTXT_MSI_BASE_LSB      0x25230u
 #define GSI_REG_CNTXT_MSI_BASE_MSB      0x25234u
@@ -50,6 +54,7 @@
 
 #define GSI_STATUS_ENABLED              (1u << 0)
 #define GSI_INTR_IRQ                    (1u << 0)
+#define GSI_GLOB_IRQ_GP_INT1            (1u << 1)
 /* CH_CMD / EV_CH_CMD: opcode in bits 31:24, channel id in bits 7:0. */
 #define GSI_CMD_ALLOCATE                0x00u
 #define GSI_CMD_START                   0x01u

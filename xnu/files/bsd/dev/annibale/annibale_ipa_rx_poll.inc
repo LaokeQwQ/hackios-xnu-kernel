@@ -48,6 +48,9 @@ struct ipa_rx_ring {
 	uint16_t *slot_buf;             /* [xfer_len / 16] TRE slot -> pool buffer index */
 	bool *buf_busy;                 /* [buf_count] buffer currently owned by hardware */
 	unsigned posted;
+	void (*on_rx_error)(void *ctx, uint8_t code, uint16_t len);
+	void *on_rx_error_ctx;
+	uint64_t err_reclaimed;         /* RX error/overflow/bad-length TREs reclaimed & reposted */
 };
 
 /* Read barrier / cache invalidate for non-coherent DMA; no-ops on the host fixture. */
@@ -102,6 +105,7 @@ ipa_rx_ring_reset(struct ipa_rx_ring *r)
 	r->evt_wp = r->evt_pa + r->evt_len - IPA_RX_ELEM;
 	r->xfer_wp = r->xfer_pa;
 	r->posted = 0;
+	r->err_reclaimed = 0;
 	ipa_rx_clean((uintptr_t)r->evt_va, r->evt_len);
 	for (uint32_t i = 0; i < r->xfer_len / IPA_RX_ELEM; i++) {
 		r->slot_buf[i] = UINT16_MAX;
@@ -230,11 +234,8 @@ ipa_gsi_evt_poll_mode(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t
 		if (chid != r->ch_id) {
 			continue;
 		}
-		if (code != IPA_GSI_EVT_SUCCESS && code != IPA_GSI_EVT_EOT && code != IPA_GSI_EVT_EOB) {
-			continue;
-		}
 		if (xfer_ptr < r->xfer_pa || xfer_ptr >= r->xfer_pa + r->xfer_len ||
-		    (xfer_ptr & 15u) != 0 || len == 0 || len > r->buf_cap) {
+		    (xfer_ptr & 15u) != 0) {
 			continue;
 		}
 		uint32_t slot = (uint32_t)((xfer_ptr - r->xfer_pa) / IPA_RX_ELEM);
@@ -242,15 +243,33 @@ ipa_gsi_evt_poll_mode(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t
 		if (buf_idx >= r->buf_count || !r->buf_busy[buf_idx]) {
 			continue;
 		}
+		bool valid = (code == IPA_GSI_EVT_SUCCESS || code == IPA_GSI_EVT_EOT ||
+		    code == IPA_GSI_EVT_EOB) && len != 0 && len <= r->buf_cap;
+		/* GSI hardware has retired this TRE even on OVERFLOW/error/bad-length completions
+		 * (gsim.ko gsi_process_evt_re); always release and replenish so the RX buffer pool
+		 * cannot permanently starve. */
 		r->slot_buf[slot] = UINT16_MAX;
-		if (replenish_rx && feed != NULL) {
-			uint8_t *buf = r->pool_va + (size_t)buf_idx * r->buf_stride;
-			ipa_rx_invalidate((uintptr_t)buf, len);
-			(void)feed(buf, len);
+		if (replenish_rx) {
+			if (valid) {
+				if (feed != NULL) {
+					uint8_t *buf = r->pool_va + (size_t)buf_idx * r->buf_stride;
+					ipa_rx_invalidate((uintptr_t)buf, len);
+					(void)feed(buf, len);
+				}
+			} else {
+				r->err_reclaimed++;
+				if (r->on_rx_error != NULL) {
+					r->on_rx_error(r->on_rx_error_ctx, code, len);
+				}
+			}
+		} else if (!valid) {
+			r->err_reclaimed++;
 		}
 		r->buf_busy[buf_idx] = false;
 		r->posted--;
-		consumed++;
+		if (valid || !replenish_rx) {
+			consumed++;
+		}
 		if (replenish_rx && ipa_rx_post(r, buf_idx) == 0) {
 			reposted = true;
 		}

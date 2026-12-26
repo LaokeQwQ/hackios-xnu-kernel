@@ -75,6 +75,10 @@ extern void annibale_ipa_modem_step(void);
 extern bool annibale_ipa_modem_polls(void);
 extern void annibale_ipa_modem_stop(void);
 extern bool annibale_ipa_return_safe(void);
+extern bool annibale_ipa_q6_halt_enabled(void);
+extern bool annibale_ipa_ssr_ap_stopped(void);
+extern void annibale_ipa_q6_pre_shutdown(void);
+extern int annibale_ipa_q6_halt_all(void);
 extern bool annibale_fw_exists(const char *name);
 extern bool annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id,
     uint64_t mem_phys, uint64_t region_size, uint32_t *initialized_pas_out);
@@ -123,6 +127,7 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define SMP2P_MPSS_FATAL                (1u << 0)
 #define SMP2P_MPSS_READY                (1u << 1)
 #define SMP2P_MPSS_HANDOVER             (1u << 2)
+#define SMP2P_MPSS_STOP_ACK             (1u << 3)
 
 #define IPCC_REG_SEND                   0x0c
 #define IPCC_CLIENT_MPSS                2u

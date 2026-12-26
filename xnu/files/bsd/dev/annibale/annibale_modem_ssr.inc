@@ -15,6 +15,11 @@
 #define MPSS_SSR_MAX_RESTARTS           3u      /* per boot */
 #define MPSS_PAS_SHUTDOWN_TRIES         50u     /* qcom_pas_shutdown_poll_decrypt() */
 #define MPSS_PAS_SHUTDOWN_RETRY_MS      100u    /* QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS */
+#define MPSS_STOP_ACK_MS                5000u   /* qcom_q6v5_request_stop() */
+#define MPSS_STOP_ACK_STEP_MS           25u
+#define MPSS_SSR_FORCE_NONE             0u
+#define MPSS_SSR_FORCE_STOP_HALT        1u      /* stop + STOP_ACK + PAS_SHUTDOWN + Q6 halt only (no restart) */
+#define MPSS_SSR_FORCE_RESTART          2u      /* full controlled SSR including modem_start() */
 #define MPSS_SMEM_HWLOCK_OWNER          (SMEM_HOST_MPSS + 1u)   /* smem.c SMEM_HOST_ID_TO_HWSPINLOCK_ID() */
 #define MPSS_QRTR_VERSION               1u
 #define MPSS_QRTR_TYPE_BYE              3u
@@ -23,6 +28,47 @@
 #define MPSS_QRTR_CONTROL_SIZE          20u     /* struct qrtr_ctrl_pkt: command and four words */
 
 static uint32_t mpss_crash_count, mpss_restart_count;
+static uint32_t mpss_ssr_force_mode;
+
+/* Opt-in diagnostic trigger (requires ipa_q6_halt=1): 1 = stop+Q6 halt only, 2 = full SSR restart. */
+static int
+modem_ssr_request_force(uint32_t mode)
+{
+	if (!annibale_ipa_q6_halt_enabled()) {
+		return EOPNOTSUPP;
+	}
+	if (mode != MPSS_SSR_FORCE_STOP_HALT && mode != MPSS_SSR_FORCE_RESTART) {
+		return EINVAL;
+	}
+	if (!mpss_running || mpss_stopping) {
+		return EAGAIN;
+	}
+	os_atomic_store(&mpss_ssr_force_mode, mode, seq_cst);
+	os_atomic_store(&mpss_crashed, true, seq_cst);
+	annibale_modem_kick();
+	return 0;
+}
+
+#ifdef KERNEL
+static int
+annibale_modem_ssr_force_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int val = 0, changed = 0;
+	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err != 0 || !changed) {
+		return err;
+	}
+	if (val != (int)MPSS_SSR_FORCE_STOP_HALT && val != (int)MPSS_SSR_FORCE_RESTART) {
+		return EINVAL;
+	}
+	return modem_ssr_request_force((uint32_t)val);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, modem_ssr_force, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, annibale_modem_ssr_force_sysctl, "I",
+    "Controlled MPSS SSR when ipa_q6_halt=1 (1=stop+Q6 halt only, 2=full restart)");
+#endif
 
 /* The worker stops RX before withdrawal. QMUX Sync can wake clients as soon as it is queued. */
 static void
@@ -113,9 +159,12 @@ modem_ssr_handle_crash(void)
 	unsigned fw_tries = 0;
 	uint32_t lock_owner = 0, glink_rx, glink_tx;
 	bool was_running = mpss_running, restart, load_state_off = false, votes_dropped = false;
+	uint32_t force_mode = os_atomic_xchg(&mpss_ssr_force_mode, MPSS_SSR_FORCE_NONE, seq_cst);
+	bool q6_halt = annibale_ipa_q6_halt_enabled();
+	int q6_rc = 0;
 	const char *outcome;
 
-	mpss_crashed = false;
+	os_atomic_store(&mpss_crashed, false, seq_cst);
 	mpss_running = false;
 	mpss_crash_count++;
 
@@ -125,9 +174,36 @@ modem_ssr_handle_crash(void)
 	mpss_glink.ipcrtr_open = false;
 	mpss_glink.ready = false;
 	lck_mtx_unlock(&mpss_glink_lock);
+	if (force_mode != MPSS_SSR_FORCE_NONE) {
+		printf("annibale-modem: forced SSR mode=%u step 1: qrtr/ipa stop\n", force_mode);
+	}
 	mpss_qrtr_stop();
 	modem_ssr_forget_clients();
 	modem_wds_route_remove();
+	if (q6_halt) {
+		if (force_mode != MPSS_SSR_FORCE_NONE) {
+			printf("annibale-modem: forced SSR mode=%u step 2: Q6 pre-shutdown HOLB\n", force_mode);
+		}
+		annibale_ipa_q6_pre_shutdown();
+	}
+	if (force_mode != MPSS_SSR_FORCE_NONE && was_running) {
+		uint32_t sv_before = 0, sv_now = 0, waited_ms = 0;
+		bool stop_ack = false;
+
+		(void)smp2p_mpss_read_slave(&sv_before, NULL);
+		smp2p_mpss_set_stop();
+		for (unsigned ms = 0; ms < MPSS_STOP_ACK_MS; ms += MPSS_STOP_ACK_STEP_MS) {
+			if (smp2p_mpss_read_slave(&sv_now, NULL) &&
+			    ((sv_now & ~sv_before) & (SMP2P_MPSS_STOP_ACK | SMP2P_MPSS_FATAL)) != 0) {
+				stop_ack = true;
+				break;
+			}
+			modem_sleep_ms(MPSS_STOP_ACK_STEP_MS);
+			waited_ms += MPSS_STOP_ACK_STEP_MS;
+		}
+		printf("annibale-modem: forced SSR mode=%u step 3: SMP2P stop_ack=%d waited=%u ms (val=%#x->%#x)\n",
+		    force_mode, stop_ack ? 1 : 0, waited_ms, sv_before, sv_now);
+	}
 
 	/* qcom_pas_stop(): a crashed MPSS gets no stop request (qcom_q6v5_request_stop() returns when it is not running);
 	 * PAS_SHUTDOWN of the image is retried while TrustZone may still be decrypting it. */
@@ -173,6 +249,24 @@ modem_ssr_handle_crash(void)
 		outcome = "left off: PAS_SHUTDOWN failed";
 	} else if (mpss_stopping) {
 		outcome = "left off: stop requested";
+	} else if (q6_halt) {
+		if (force_mode != MPSS_SSR_FORCE_NONE) {
+			printf("annibale-modem: forced SSR mode=%u step 4: Q6 EE1 halt\n", force_mode);
+		}
+		q6_rc = annibale_ipa_q6_halt_all();
+		if (q6_rc != 0) {
+			outcome = "left off: IPA Q6 halt failed";
+		} else if (!annibale_ipa_ssr_ap_stopped()) {
+			outcome = "left off: IPA AP DMA active";
+		} else if (force_mode == MPSS_SSR_FORCE_STOP_HALT) {
+			outcome = "left off: stop-only diagnostic";
+		} else if (mpss_restart_count >= MPSS_SSR_MAX_RESTARTS) {
+			outcome = "left off: restart limit reached";
+		} else {
+			restart = true;
+			mpss_restart_count++;
+			outcome = "restarting";
+		}
 	} else if (!annibale_ipa_return_safe()) {
 		/* Restarting MPSS while IPA 5.5 hardware is active requires halting Q6 EE GSI channels
 		 * (stock ipam.ko ipa3_q6_post_shutdown_cleanup / ipa3_halt_q6_gsi_channels); otherwise a

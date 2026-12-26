@@ -199,30 +199,99 @@ static void test_poll_multi_and_wrap(void)
     assert(ring.evt_rp == EVT_PA && ring.evt_wp == EVT_PA);
 }
 
+static unsigned rx_err_calls; static uint8_t last_err_code; static uint16_t last_err_len;
+static void rx_err_cb(void *ctx, uint8_t code, uint16_t len)
+{
+    assert(ctx == (void *)&ring);
+    rx_err_calls++;
+    last_err_code = code;
+    last_err_len = len;
+}
+
 static void test_poll_rejects(void)
 {
     reset_ring();
+    rx_err_calls = 0; last_err_code = 0; last_err_len = 0;
+    ring.on_rx_error = rx_err_cb;
+    ring.on_rx_error_ctx = &ring;
     ipa_rx_post_initial(&ring);
     buf_busy[1] = false;                  /* slot 1 no longer owns a buffer */
-    struct { uint64_t ptr; uint16_t len; uint8_t code, type, chid; } cases[] = {
+    uint64_t wp_before = ring.xfer_wp;
+    struct { uint64_t ptr; uint16_t len; uint8_t code, type, chid; } non_rx_cases[] = {
         { XFER_PA, 64, IPA_GSI_EVT_EOT, IPA_GSI_COMPL_TYPE_GCI, IPA_GSI_WAN_RX_CH }, /* GCI */
         { XFER_PA, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_TX_CH },                    /* other ch */
-        { XFER_PA, 64, 0x3, 0x2, IPA_GSI_WAN_RX_CH },                                /* overflow */
         { XFER_PA + XFER_LEN, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH },         /* ptr OOB */
         { XFER_PA + 3, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH },                /* misaligned */
-        { XFER_PA, 0, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH },                     /* zero len */
-        { XFER_PA, BUF_CAP + 1, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH },           /* over cap */
         { XFER_PA + IPA_RX_ELEM, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH },      /* stale slot */
     };
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
-        put_evt(i * IPA_RX_ELEM, cases[i].ptr, cases[i].len, cases[i].code,
-            cases[i].type, cases[i].chid);
-    set_boundary(EVT_PA + (sizeof(cases) / sizeof(cases[0])) * IPA_RX_ELEM);
+    for (unsigned i = 0; i < sizeof(non_rx_cases) / sizeof(non_rx_cases[0]); i++)
+        put_evt(i * IPA_RX_ELEM, non_rx_cases[i].ptr, non_rx_cases[i].len, non_rx_cases[i].code,
+            non_rx_cases[i].type, non_rx_cases[i].chid);
+    set_boundary(EVT_PA + (sizeof(non_rx_cases) / sizeof(non_rx_cases[0])) * IPA_RX_ELEM);
+    wr_n = 0;
     assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
-    assert(fed == 0);
-    /* Every element is still recycled even though none carried a usable WAN buffer. */
-    assert(ring.evt_rp == EVT_PA + (sizeof(cases) / sizeof(cases[0])) * IPA_RX_ELEM);
+    assert(fed == 0 && rx_err_calls == 0 && ring.err_reclaimed == 0);
+    assert(ring.xfer_wp == wp_before);
     assert(find_wr(GSI_REG_EV_DOORBELL_0(0)) >= 0);
+    assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) == -1);
+
+    /* Valid busy RX TREs that complete with OVERFLOW, zero-len, or over-cap must be reclaimed & reposted. */
+    struct { uint64_t ptr; uint16_t len; uint8_t code; } err_cases[] = {
+        { XFER_PA + 0 * IPA_RX_ELEM, 64, 0x3 },                    /* overflow on slot 0 (buf 0) */
+        { XFER_PA + 0 * IPA_RX_ELEM, 64, 0x3 },                    /* duplicate stale slot 0 -> ignored */
+        { XFER_PA + 2 * IPA_RX_ELEM, 0, IPA_GSI_EVT_EOT },         /* zero len on slot 2 (buf 2) */
+        { XFER_PA + 3 * IPA_RX_ELEM, BUF_CAP + 1, IPA_GSI_EVT_EOT }, /* over cap on slot 3 (buf 3) */
+    };
+    uint32_t base_off = (uint32_t)(ring.evt_rp - EVT_PA);
+    for (unsigned i = 0; i < sizeof(err_cases) / sizeof(err_cases[0]); i++)
+        put_evt(base_off + i * IPA_RX_ELEM, err_cases[i].ptr, err_cases[i].len, err_cases[i].code,
+            0x2, IPA_GSI_WAN_RX_CH);
+    set_boundary(ring.evt_rp + (sizeof(err_cases) / sizeof(err_cases[0])) * IPA_RX_ELEM);
+    wr_n = 0;
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
+    assert(fed == 0 && rx_err_calls == 3 && ring.err_reclaimed == 3);
+    assert(last_err_code == IPA_GSI_EVT_EOT && last_err_len == BUF_CAP + 1);
+    assert(ring.posted == BUF_COUNT);
+    assert(slot_buf[0] == UINT16_MAX && slot_buf[2] == UINT16_MAX && slot_buf[3] == UINT16_MAX);
+    assert(slot_buf[BUF_COUNT] == 0 && slot_buf[BUF_COUNT + 1] == 2 && slot_buf[BUF_COUNT + 2] == 3);
+    assert(ring.xfer_wp == wp_before + 3 * IPA_RX_ELEM);
+    assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) >= 0);
+    assert(find_wr(GSI_REG_EV_DOORBELL_0(0)) >= 0);
+}
+
+static void test_poll_error_sustained_no_starve(void)
+{
+    reset_ring();
+    rx_err_calls = 0;
+    ring.on_rx_error = rx_err_cb;
+    ring.on_rx_error_ctx = &ring;
+    ipa_rx_post_initial(&ring);
+    /* Inject 2*BUF_COUNT consecutive error completions (overflow/zero-len/over-cap) across all slots. */
+    for (unsigned i = 0; i < 2u * BUF_COUNT; i++) {
+        uint64_t slot_pa = XFER_PA + (uint64_t)i * IPA_RX_ELEM;
+        uint8_t code = (i % 3u == 0u) ? 0x3u : IPA_GSI_EVT_EOT;
+        uint16_t len = (i % 3u == 0u) ? 2080u : ((i % 3u == 1u) ? 0u : (uint16_t)(BUF_CAP + 8u));
+        put_evt(i * IPA_RX_ELEM, slot_pa, len, code, 0x2, IPA_GSI_WAN_RX_CH);
+        set_boundary(EVT_PA + (uint64_t)(i + 1u) * IPA_RX_ELEM);
+        wr_n = 0;
+        assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
+        assert(ring.posted == BUF_COUNT);
+        assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) >= 0);
+    }
+    assert(fed == 0 && rx_err_calls == 2u * BUF_COUNT && ring.err_reclaimed == 2u * BUF_COUNT);
+    /* A normal packet arriving on the recycled buffer immediately after 16 errors delivers cleanly. */
+    unsigned next_slot = 2u * BUF_COUNT;
+    unsigned expected_buf = slot_buf[next_slot];
+    assert(expected_buf < BUF_COUNT && buf_busy[expected_buf]);
+    for (unsigned b = 0; b < 48; b++)
+        pool_mem[(size_t)expected_buf * BUF_STRIDE + b] = (uint8_t)(0x40 + b);
+    put_evt(next_slot * IPA_RX_ELEM, XFER_PA + (uint64_t)next_slot * IPA_RX_ELEM,
+        48, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
+    set_boundary(EVT_PA + (uint64_t)(next_slot + 1u) * IPA_RX_ELEM);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 1);
+    assert(fed == 1 && fed_len == 48 &&
+        !memcmp(fed_buf, pool_mem + (size_t)expected_buf * BUF_STRIDE, 48));
+    assert(ring.posted == BUF_COUNT);
 }
 
 static unsigned tx_drained; static uint64_t last_tx_ptr;
@@ -232,21 +301,24 @@ static void drain_tx_cb(void *ctx, uint64_t ptr)
 static void test_drain_no_rx_replenish(void)
 {
     reset_ring();
+    rx_err_calls = 0;
+    ring.on_rx_error = rx_err_cb;
+    ring.on_rx_error_ctx = &ring;
     assert(ipa_rx_post_initial(&ring) == BUF_COUNT);
     uint64_t wp_before = ring.xfer_wp;
     tx_drained = 0; last_tx_ptr = 0;
 
-    /* 1 TX completion on WAN_TX_CH + 2 RX completions on WAN_RX_CH arrive during stop drain. */
+    /* 1 TX completion on WAN_TX_CH + 1 normal RX + 1 OVERFLOW RX arrive during stop drain. */
     put_evt(0, 0x90000000ULL, 64, IPA_GSI_EVT_EOB, 0x2, IPA_GSI_WAN_TX_CH);
     put_evt(16, XFER_PA, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
-    put_evt(32, XFER_PA + IPA_RX_ELEM, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
+    put_evt(32, XFER_PA + IPA_RX_ELEM, 64, 0x3, 0x2, IPA_GSI_WAN_RX_CH);
     set_boundary(EVT_PA + 3 * IPA_RX_ELEM);
     wr_n = 0;
 
     const struct ipa_evt_dispatch disp = { IPA_GSI_WAN_TX_CH, drain_tx_cb, NULL };
     assert(ipa_gsi_evt_drain(&ring, &disp) == 3);
     assert(tx_drained == 1 && last_tx_ptr == 0x90000000ULL);
-    assert(fed == 0);                     /* RX frames discarded during stop, never fed upstream */
+    assert(fed == 0 && rx_err_calls == 0 && ring.err_reclaimed == 1); /* stop drain does not invoke callbacks */
     assert(ring.posted == BUF_COUNT - 2); /* completed RX buffers retired, never reposted */
     assert(!buf_busy[0] && !buf_busy[1]);
     assert(slot_buf[0] == UINT16_MAX && slot_buf[1] == UINT16_MAX);
@@ -254,6 +326,14 @@ static void test_drain_no_rx_replenish(void)
     assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) == -1);
     assert(find_wr(GSI_REG_CH_DOORBELL_1(IPA_GSI_WAN_RX_CH)) == -1);
     assert(find_wr(GSI_REG_EV_DOORBELL_0(0)) >= 0); /* event ring elements recycled */
+
+    /* Confirm NULL on_rx_error during normal poll reclaims safely without crashing. */
+    reset_ring();
+    ipa_rx_post_initial(&ring);
+    put_evt(0, XFER_PA, 64, 0x3, 0x2, IPA_GSI_WAN_RX_CH);
+    set_boundary(EVT_PA + IPA_RX_ELEM);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
+    assert(fed == 0 && ring.err_reclaimed == 1 && ring.posted == BUF_COUNT);
 }
 
 static void test_dma_helpers(void)
@@ -272,9 +352,10 @@ int main(void)
     test_poll_one();
     test_poll_multi_and_wrap();
     test_poll_rejects();
+    test_poll_error_sustained_no_starve();
     test_drain_no_rx_replenish();
     test_dma_helpers();
-    printf("PASS: GSI WAN receive buffer posting, event-ring poll, teardown drain without RX replenish and parser hand-off\n");
+    printf("PASS: GSI WAN receive buffer posting, event-ring poll, error reclaim/replenish, teardown drain and parser hand-off\n");
     return 0;
 }
 '''

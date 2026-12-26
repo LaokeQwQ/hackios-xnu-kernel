@@ -21,8 +21,8 @@
 #define IPA_GSI_RX_POOL_OFF     0x9000u
 #define IPA_GSI_TX_POOL_OFF     0x10000u
 #define IPA_RX_BUF_COUNT        8u
-#define IPA_RX_BUF_CAP          (IPA_FRAME_MAX + IPA_WAN_STATUS_55_LEN)
-#define IPA_RX_BUF_STRIDE       0x840u          /* 2112: 64-byte aligned, >= IPA_RX_BUF_CAP */
+#define IPA_RX_BUF_STRIDE       0x840u          /* 2112: 64-byte aligned, fits 2048B WDA aggr + 64B status headroom */
+#define IPA_RX_BUF_CAP          IPA_RX_BUF_STRIDE
 #define IPA_TX_BUF_COUNT        16u
 #define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
 #define IPA_TX_BUF_STRIDE       0x840u
@@ -44,6 +44,7 @@
 #define IPA_SMEM_HWLOCK_APPS    1u
 
 _Static_assert(IPA_GSI_EVT_RING_OFF + IPA_GSI_EVT_RING_LEN <= IPA_GSI_RX_POOL_OFF, "event ring overlaps RX");
+_Static_assert(IPA_RX_BUF_CAP >= IPA_FRAME_MAX + IPA_WAN_STATUS_55_LEN, "RX cap below frame+status");
 _Static_assert(IPA_GSI_RX_POOL_OFF + IPA_RX_BUF_COUNT * IPA_RX_BUF_STRIDE <= IPA_GSI_CMD_RING_OFF, "RX overlaps CMD");
 _Static_assert(IPA_GSI_CMD_IMG_OFF + IPA_GSI_CMD_IMG_CAP <= IPA_GSI_TX_POOL_OFF, "CMD scratch overlaps TX");
 _Static_assert(IPA_GSI_TX_POOL_OFF + IPA_TX_BUF_COUNT * IPA_TX_BUF_STRIDE <= IPA_GSI_RING_MEM_SIZE, "TX exceeds allocation");
@@ -434,6 +435,14 @@ ipa_data_rx_feed(const uint8_t *data, size_t len)
 		ipa_rx_err_cnt++;
 	}
 	return rc;
+}
+
+static void
+ipa_data_rx_err(void *ctx, uint8_t code, uint16_t len)
+{
+	(void)ctx; (void)code; (void)len;
+	(void)ipa_wan_rx_finish(&ipa_wan_rx);
+	ipa_rx_err_cnt++;
 }
 
 /* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
@@ -1059,6 +1068,8 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, ipa_stage, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_PROC(_kern_annibale, OID_AUTO, ipa_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_ipa_status_sysctl, "A", "IPA bring-up status snapshot");
 
+#include "annibale_ipa_q6.inc"
+
 void
 annibale_ipa_init(void)
 {
@@ -1140,6 +1151,7 @@ annibale_ipa_init(void)
 
 	ipa_data_requested = PE_parse_boot_argn("ipa_data", &ipa_data_arg, sizeof(ipa_data_arg)) && ipa_data_arg == 1;
 	ipa_hold_active = PE_parse_boot_argn("ipa_hold", &ipa_hold_arg, sizeof(ipa_hold_arg)) && ipa_hold_arg == 1;
+	(void)PE_parse_boot_argn("ipa_q6_halt", &ipa_q6_halt_arg, sizeof(ipa_q6_halt_arg));
 	if (PE_parse_boot_argn("ipa_stage", &ipa_stage_arg, sizeof(ipa_stage_arg)) &&
 	    ipa_stage_arg <= 255u && ipa_stage_cap_rank((uint8_t)ipa_stage_arg) != 0u) {
 		ipa_bringup_state.max_stage = (uint8_t)ipa_stage_arg;
