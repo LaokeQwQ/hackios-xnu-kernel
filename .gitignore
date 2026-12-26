@@ -41,6 +41,7 @@ __pycache__/
 
 /xnuloader/*
 !/xnuloader/build.sh
+!/xnuloader/device_identity.h
 !/xnuloader/efi.h
 !/xnuloader/identity.h
 !/xnuloader/identity_v57.h

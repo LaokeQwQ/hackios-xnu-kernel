@@ -31,6 +31,7 @@
 #include "loader_04_fault_payload_nvram.inc"
 #include "loader_04a_usb_handoff.inc"
 #include "loader_04b_nvram_bootargs.inc"
+#include "device_identity.h"
 #include "loader_05_layout_run_kernel.inc"
 #include "loader_ramfb.inc"
 #include "loader_06_usb_entry.inc"
