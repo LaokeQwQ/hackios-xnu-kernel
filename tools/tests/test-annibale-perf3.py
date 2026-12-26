@@ -313,7 +313,12 @@ int main(void) {{
     mock_now = call_at;
     perfctl_rush((thread_call_param_t)0, NULL); perfctl_rush((thread_call_param_t)1, NULL);
     assert(wi_rush_until == mock_now + wi_max_boost_abs && rushes == 1);
-    assert(perf_want(0, 0, mock_now, 0, true, 500, false, false, true) == 2 && perf_domain[0].rushed);
+    assert(perf_want(0, 0, mock_now, 0, true, 500, false, false, true) == 2 && perf_domain[0].rushed &&
+           perf_domain[0].rushed_at == mock_now);
+    // When non-rush demand (overrun/load) already meets or exceeds rush_mhz, rush must not poison pd->rushed.
+    perf_domain[0].now = 3;
+    assert(perf_want(0, 0, mock_now + 1000000ULL, 0, true, 500, false, true, true) == 3 && !perf_domain[0].rushed);
+    perf_domain[0].now = 0;
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 1000000000ULL, mock_now, 1008000000ULL);
     assert(wi_rush_until == 0 && call_at == 0);
 

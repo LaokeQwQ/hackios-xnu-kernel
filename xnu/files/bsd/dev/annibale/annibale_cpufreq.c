@@ -107,6 +107,7 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | 
 #define BOOST_MHZ               1500            /* cpufreq_boost=N; a frame that needs more than this gets the rush clock */
 #define MEASURE_MS              40              /* the shortest stretch the load is taken over */
 #define RUSH_TICK_MS            4               /* the governor's tick while a frame rushes */
+#define RUSH_HOLD_MS            20              /* brief hold after a rushing frame so back-to-back heavy frames do not sawtooth */
 #define PUSH_GAP_MS             40
 #define PUSH_HOLD_MS            100
 #define CEILING_MHZ             0               /* 0: full SCMI level table (3532 / 4320 MHz); override with cpufreq_mhz=N */
@@ -187,7 +188,8 @@ static struct {
 	uint64_t rate_limit_abs, last_set_at, retry_after, rb_at, next_get_at;
 	uint64_t eval_at, cool_abs;                             /* monotonic timebase for thermal limit recovery */
 	uint64_t low_since;                                     /* since when a slower level would do; 0: not */
-	bool rushed;                                            /* raised for a rushing frame: comes down without DOWN_MS */
+	uint64_t rushed_at;                                     /* last tick where rush raised the level */
+	bool rushed;                                            /* raised by a rushing frame: drops after RUSH_HOLD_MS without full DOWN_MS */
 	uint32_t push;                                          /* the level late frames ask for (perf_push()); 0: none */
 	uint64_t pushed_at;                                     /* ... and when that last moved */
 	uint64_t acct_since, work, work_before;                 /* clock (kHz) times time, all told and at last load sample */
@@ -398,10 +400,13 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 	}
 	if (want > before_rush) {
 		src_mask |= REQ_SRC_RUSH;
+		pd->rushed = true;
+		pd->rushed_at = now;
+	} else if (before_rush >= pd->now && before_rush > 0) {
+		pd->rushed = false;
 	}
 	pd->request = want;
 	pd->req_src_mask = src_mask;
-	pd->rushed |= rush;
 	return MIN(want, cap);
 }
 
@@ -413,13 +418,14 @@ static void
 governor_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_before[MAX_CORES] = { 0 }, then = mach_absolute_time(), boost_abs, down_abs;
+	uint64_t idle_before[MAX_CORES] = { 0 }, then = mach_absolute_time(), boost_abs, down_abs, rush_hold_abs;
 	uint64_t report_ns = 0, measured = then, measure_abs, ddr_until = 0, get_abs = 0;
 	uint32_t busy[PERF_DOMAINS] = { 0 };
 
 	nanoseconds_to_absolutetime(MEASURE_MS * NSEC_PER_MSEC, &measure_abs);
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
 	nanoseconds_to_absolutetime(DOWN_MS * NSEC_PER_MSEC, &down_abs);
+	nanoseconds_to_absolutetime(RUSH_HOLD_MS * NSEC_PER_MSEC, &rush_hold_abs);
 	if (rise_abs == 0) {
 		nanoseconds_to_absolutetime((uint64_t)RISE_MS * NSEC_PER_MSEC, &rise_abs);
 	}
@@ -450,7 +456,28 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		bool protective[PERF_DOMAINS] = { false, false };
 		bool urgent_set_ran = false;
 
-		uint32_t tick_ms = mach_absolute_time() < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS;
+		uint64_t sleep_now = mach_absolute_time();
+		uint32_t tick_ms = sleep_now < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS;
+		if (tick_ms > RUSH_TICK_MS) {
+			uint64_t ovr_until = os_atomic_load(&wi_overrun_until, relaxed);
+			for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+				const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+				if (pd->ours && pd->known && pd->rushed && pd->low_since != 0) {
+					uint64_t hold_until = pd->rushed_at + rush_hold_abs;
+					if (ovr_until > hold_until) {
+						hold_until = ovr_until;
+					}
+					if (hold_until > sleep_now) {
+						uint64_t rem_ns = 0;
+						absolutetime_to_nanoseconds(hold_until - sleep_now, &rem_ns);
+						uint32_t rem_ms = (uint32_t)((rem_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+						tick_ms = MIN(tick_ms, MAX(rem_ms, RUSH_TICK_MS));
+					} else {
+						tick_ms = MIN(tick_ms, RUSH_TICK_MS);
+					}
+				}
+			}
+		}
 
 		/* With the panel off and little to do, the lowest clock and the temperature can wait for a common beat. */
 		assert_wait_deadline((event_t)&touch_at, THREAD_UNINT,
@@ -576,6 +603,7 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				pd->low_since = 0;
 				if (perf_go(d, pd->target, now, boosts, true)) {
 					urgent_set_ran = true;
+					pd->rushed = false;
 				}
 			}
 			/* Pass 2: normal frequency transitions and upscaling. */
@@ -590,12 +618,16 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 					pd->low_since = 0;
 					(void)perf_go(d, want, now, boosts, false);
 				} else if (want < pd->now) {
+					bool rush_expired = pd->rushed && !overrun_boost &&
+					    now >= pd->rushed_at && now - pd->rushed_at >= rush_hold_abs;
 					pd->low_since = pd->low_since ? pd->low_since : now;
-					if (pd->rushed || park_parked(d) || now - pd->low_since >= down_abs) {
+					if (park_parked(d) || rush_expired || now - pd->low_since >= down_abs) {
 						(void)perf_go(d, want, now, boosts, false);
 					}
-					pd->low_since = pd->now == want ? 0 : pd->low_since;
-					pd->rushed &= rush;
+					if (pd->now == want) {
+						pd->low_since = 0;
+						pd->rushed &= rush;
+					}
 				} else {
 					pd->low_since = 0;
 				}

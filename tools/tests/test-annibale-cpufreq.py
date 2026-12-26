@@ -185,9 +185,10 @@ static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
 static void thread_deallocate(thread_t t) { if (t != NULL && mock_lb_refs > 0) mock_lb_refs--; }
 static kern_return_t kernel_thread_start(thread_continue_t f, void *arg, thread_t *t) { (void)arg; thread_fn = f; *t = 0; threads++; return 0; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
-static uint32_t off_tick;
+static uint32_t off_tick, last_tick_ms;
 static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) {
-    assert((ms == 50 || ms == 4) && (off_ms == 50 || off_ms == 4 || off_ms == 1000));
+    assert(ms >= 4 && ms <= 50 && (off_ms == ms || off_ms == 1000));
+    last_tick_ms = ms;
     off_tick = off_ms;
     return now_ns + ms * 1000000ULL;
 }
@@ -1154,6 +1155,30 @@ int main(void)
     assert(mock_lb_placed_cpu == -1 && mock_lb_unplaced == 1 && mock_lb_refs == 0);
     assert(perf_domain[1].cap == 0);
     topology = (ml_topology_info_t){ 2, { { 0x10100 }, { 0x10000 } } };
+
+    /* P-PERF rush hold: no 4 ms sawtooth, no drop during active overrun, non-rush >= rush not poisoned, 95 C immediate. */
+    reset(1);
+    annibale_cpufreq_init();
+    run(6);
+    assert(now_mhz() == 1017);
+    tick_step_ns = 4000000ULL;
+    wi_rush_until = now_ns + 5000000ULL;
+    run(1); assert(now_mhz() == 2438 && perf_domain[1].rushed);
+    wi_rush_until = 0;
+    run(4); assert(now_mhz() == 2438 && last_tick_ms <= 20);      /* held across 16 ms (< RUSH_HOLD_MS = 20 ms) */
+    run(1); assert(now_mhz() == 1017 && !perf_domain[1].rushed); /* drops cleanly at 20 ms (<< 200 ms DOWN_MS) */
+    run(1); assert(last_tick_ms == 50);                          /* returns to TICK_MS = 50 ms once rush drops */
+    wi_rush_until = now_ns + 5000000ULL;
+    run(1); assert(now_mhz() == 2438 && perf_domain[1].rushed);
+    wi_rush_until = 0; wi_overrun_until = now_ns + 40000000ULL; perf_domain[1].boost = 4; overrun_levels = 1;
+    run(6); assert(now_mhz() == 2438 && perf_domain[1].rushed);  /* !overrun_boost blocks rush drop to push=5 (2246) */
+    wi_overrun_until = 0;
+    run(1); assert(now_mhz() == 2246 && !perf_domain[1].rushed); /* drops once overrun clears (elapsed >= 20 ms) */
+    wi_rush_until = now_ns + 20000000ULL; wi_overrun_until = now_ns + 40000000ULL; overrun_levels = 0;
+    run(1); assert(now_mhz() > 2438 && !perf_domain[1].rushed);  /* overrun >= rush never poisons pd->rushed */
+    temp_now = 950;
+    run(1); assert(now_mhz() == 1017 && !perf_domain[1].rushed); /* 95 C thermal cut overrides immediately */
+    temp_now = 400; wi_overrun_until = 0; overrun_levels = 0; tick_step_ns = 50000000ULL;
 
     puts("annibale cpufreq: ok");
     return 0;
