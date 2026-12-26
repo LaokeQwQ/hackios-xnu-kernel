@@ -120,7 +120,7 @@ int main(void) {
     n = sdu(m, BBQ_REQUEST, 7, 0x0021, read_iccid, sizeof(read_iccid));
     assert(bba_uim_read_file(m, n) == 0 && bba_uim_read_slot(m, n) == -1);
 
-    /* UIM STATUS_CHANGE_IND (0x0032): legacy TLV 0x10 and extended TLV 0x11 absent-slot detection */
+    /* UIM STATUS_CHANGE_IND (0x0032): legacy TLV 0x10 and extended TLV 0x12 (never 0x11 card_status_validity) */
     {
         uint8_t st10[] = {
             0x10, 21, 0,
@@ -140,16 +140,75 @@ int main(void) {
         /* truncated TLV rejected */
         assert(bba_uim_absent_slots(m, n - 1) == 0u);
 
-        uint8_t st11[] = {
+        /* TLV 0x11 on 0x0032 is card_status_validity, NOT extended_card_status: must be ignored */
+        uint8_t st11_validity[] = {
+            0x11, 3, 0,
+            2, 1, 1,
+        };
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, st11_validity, sizeof(st11_validity));
+        assert(bba_uim_absent_slots(m, n) == 0u);
+
+        /* Even if TLV 0x11 has extended_card_status-shaped bytes, 0x0032 must only read TLV 0x12 */
+        uint8_t st11_spoof[] = {
             0x11, 23, 0,
+            2, 0,0, 0,1,
+            2, 0xff,0xff, 0xff,0xff,
+            2,
+            0, 0, 0, 0, 0, 0,
+            1, 0, 0, 0, 0, 0,
+        };
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, st11_spoof, sizeof(st11_spoof));
+        assert(bba_uim_absent_slots(m, n) == 0u);
+
+        /* True extended_card_status on 0x0032 is TLV 0x12 (coexisting with TLV 0x11 validity) */
+        uint8_t st12[] = {
+            0x11, 3, 0, 2, 1, 1,            /* card_status_validity */
+            0x12, 23, 0,
             2, 0,0, 0,1,                    /* 2 gw */
             2, 0xff,0xff, 0xff,0xff,        /* 2 1x */
             2,                              /* 2 cards */
             0, 0, 0, 0, 0, 0,               /* slot 0: ABSENT */
             1, 0, 0, 0, 0, 0,               /* slot 1: PRESENT */
         };
-        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, st11, sizeof(st11));
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, st12, sizeof(st12));
         assert(bba_uim_absent_slots(m, n) == 0x1u);
+    }
+
+    /* UIM GET_CARD_STATUS response (0x002f): TLV 0x02 == 0, legacy TLV 0x10 or extended TLV 0x13 */
+    {
+        uint8_t rsp10[] = {
+            0x02, 4, 0, 0, 0, 0, 0,         /* result == SUCCESS */
+            0x10, 21, 0,
+            0,0, 0xff,0xff, 0,1, 0xff,0xff,
+            2,
+            1, 0, 0, 0, 0, 0,               /* slot 0: PRESENT */
+            0, 0, 0, 0, 0, 0,               /* slot 1: ABSENT */
+        };
+        n = sdu(m, BBQ_RESPONSE, 9, BBA_UIM_GET_CARD_STATUS, rsp10, sizeof(rsp10));
+        assert(bba_uim_absent_slots(m, n) == 0x2u);
+
+        /* Non-zero QMI result TLV 0x02 rejects card status */
+        rsp10[3] = 1;
+        n = sdu(m, BBQ_RESPONSE, 9, BBA_UIM_GET_CARD_STATUS, rsp10, sizeof(rsp10));
+        assert(bba_uim_absent_slots(m, n) == 0u);
+
+        /* Extended card status on 0x002f is TLV 0x13 (TLV 0x12 is card_status_validity) */
+        uint8_t rsp13[] = {
+            0x02, 4, 0, 0, 0, 0, 0,
+            0x12, 3, 0, 2, 1, 1,            /* card_status_validity */
+            0x13, 23, 0,
+            2, 0,0, 0,1,
+            2, 0xff,0xff, 0xff,0xff,
+            2,
+            0, 0, 0, 0, 0, 0,               /* slot 0: ABSENT */
+            0, 0, 0, 0, 0, 0,               /* slot 1: ABSENT */
+        };
+        n = sdu(m, BBQ_RESPONSE, 10, BBA_UIM_GET_CARD_STATUS, rsp13, sizeof(rsp13));
+        assert(bba_uim_absent_slots(m, n) == 0x3u);
+
+        /* Missing result TLV 0x02 on 0x002f response is rejected */
+        n = sdu(m, BBQ_RESPONSE, 10, BBA_UIM_GET_CARD_STATUS, rsp13 + 7, sizeof(rsp13) - 7);
+        assert(bba_uim_absent_slots(m, n) == 0u);
     }
 
     /* the answer's content, only from a successful read */

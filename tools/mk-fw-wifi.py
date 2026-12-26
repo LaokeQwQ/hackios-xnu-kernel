@@ -64,6 +64,8 @@ class Fat16:
     """Just enough of FAT16 to walk image/kiwi: fixed-size root directory, files by cluster chain."""
 
     def __init__(self, image):
+        if len(image) < 512:
+            raise SystemExit('mk-fw-wifi.py: image too short for FAT16 boot sector (%d bytes)' % len(image))
         self.image = image
         bytes_per_sector, = struct.unpack_from('<H', image, 11)
         sectors_per_cluster = image[13]
@@ -71,24 +73,46 @@ class Fat16:
         fats = image[16]
         root_entries, = struct.unpack_from('<H', image, 17)
         fat_size, = struct.unpack_from('<H', image, 22)
+        if bytes_per_sector not in (512, 4096) or sectors_per_cluster == 0 or fats == 0:
+            raise SystemExit('mk-fw-wifi.py: invalid FAT16 boot sector (bps=%d spc=%d fats=%d)' %
+                             (bytes_per_sector, sectors_per_cluster, fats))
+        if root_entries == 0 or fat_size == 0:
+            raise SystemExit('mk-fw-wifi.py: image is not FAT16 (root_entries=%d fat_size=%d; FAT32 unsupported)' %
+                             (root_entries, fat_size))
         self.cluster_bytes = bytes_per_sector * sectors_per_cluster
         self.fat_start = reserved * bytes_per_sector
         self.fat_bytes = fat_size * bytes_per_sector
         self.root_start = self.fat_start + fats * self.fat_bytes
         self.root_bytes = root_entries * 32
-        self.data_start = self.root_start + self.root_bytes
+        self.data_start = self.root_start + ((self.root_bytes + bytes_per_sector - 1) & ~(bytes_per_sector - 1))
+        if self.data_start > len(image):
+            raise SystemExit('mk-fw-wifi.py: FAT16 image truncated before data area (%d < %d)' %
+                             (len(image), self.data_start))
 
     def next_cluster(self, cluster):
-        value, = struct.unpack_from('<H', self.image, self.fat_start + 2 * cluster)
+        fat_off = self.fat_start + 2 * cluster
+        if cluster < 2 or fat_off + 2 > self.fat_start + self.fat_bytes or fat_off + 2 > len(self.image):
+            raise SystemExit('mk-fw-wifi.py: FAT16 cluster %d out of FAT bounds' % cluster)
+        value, = struct.unpack_from('<H', self.image, fat_off)
         return None if value >= 0xfff8 or value == 0 else value
 
     def read_chain(self, first, size=None):
         """The bytes of a cluster chain; a directory is read whole, a file up to its size."""
+        if size == 0:
+            return b''
         data = bytearray()
         cluster = first
+        seen = set()
         while cluster is not None:
+            if cluster in seen or cluster < 2 or cluster >= 0xfff8:
+                raise SystemExit('mk-fw-wifi.py: corrupt or cyclic FAT16 cluster chain at %d' % cluster)
+            seen.add(cluster)
             offset = self.data_start + (cluster - 2) * self.cluster_bytes
+            if offset + self.cluster_bytes > len(self.image):
+                raise SystemExit('mk-fw-wifi.py: FAT16 cluster %d extends past end of image' % cluster)
             data += self.image[offset:offset + self.cluster_bytes]
+            if size is not None and len(data) >= size:
+                break
             cluster = self.next_cluster(cluster)
         return bytes(data if size is None else data[:size])
 

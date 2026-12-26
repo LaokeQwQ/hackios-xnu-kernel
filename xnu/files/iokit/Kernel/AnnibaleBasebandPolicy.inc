@@ -101,7 +101,8 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 	if (r.service != BBA_SVC_UIM || n < BBQ_SDU_HDR) {
 		return;
 	}
-	if (sdu[0] == BBQ_INDICATION) {
+	if (sdu[0] == BBQ_INDICATION ||
+	    (sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == BBA_UIM_GET_CARD_STATUS)) {
 		uint32_t absent = bb_act.extended ? bba_uim_absent_slots(sdu, n) : 0u;
 		if (!absent) {
 			return;
@@ -126,7 +127,7 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 		}
 		return;
 	}
-	if (sdu[0] != BBQ_RESPONSE) {
+	if (sdu[0] != BBQ_RESPONSE || bbq_rd16(sdu + 3) != BBA_UIM_READ_TRANSPARENT) {
 		return;
 	}
 	for (auto &q : bb_sim_reads) {
@@ -149,6 +150,16 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 		uint32_t size = iccid ? BBA_ICCID_BYTES : BBA_IMSI_BYTES;
 		if (*known && memcmp(value, have, size) == 0) {
 			return;
+		}
+		if (iccid && *known) {
+			/* SIM hot-swap without an intervening ABSENT: drop the old card's IMSI and any in-flight IMSI read. */
+			bb_act.slot[q.sim_slot].imsi_known = false;
+			memset(bb_act.slot[q.sim_slot].imsi, 0, sizeof(bb_act.slot[q.sim_slot].imsi));
+			for (auto &pending : bb_sim_reads) {
+				if (pending.used && pending.sim_slot == q.sim_slot && pending.file == BBA_EF_IMSI) {
+					pending.used = 0;
+				}
+			}
 		}
 		memcpy(have, value, size);
 		*known = true;
@@ -435,14 +446,20 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 		return false;
 	}
 	struct bbq_client *c = &bb_qmux.client[r.slot];
+	uint32_t err = 0;
 	if (message == 0x45u && (v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen)) != NULL && vlen >= 1u) {
 		c->nas_sub = v[0];
 		if (v[0] < BBQ_NAS_SUBS) {
 			return false;
 		}
+	} else if (c->nas_sub >= BBQ_NAS_SUBS) {
+		/* Keep unsupported subscriptions (>= BBQ_NAS_SUBS) off SIM 1's shared port. */
+		if (message != 0x33u && message != 0x03u) {
+			err = BBQ_ERR_NOT_SUPPORTED;
+		}
 	} else if (message != 0x33u) {
 		return false;
-	} else if (c->nas_sub < BBQ_NAS_SUBS) {
+	} else {
 		unsigned sub = c->nas_sub;
 		if ((v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0xa5, &vlen)) != NULL && vlen >= 1u &&
 		    (v[0] == 0) != bb_rat[sub].off) {
@@ -476,7 +493,7 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 			return false;
 		}
 	}
-	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service, r.cid, 0, NULL, 0, bb_out, sizeof(bb_out));
+	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service, r.cid, err, NULL, 0, bb_out, sizeof(bb_out));
 	if (n != 0) {
 		bb_push(channel, bb_out, n);
 	}

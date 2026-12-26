@@ -35,6 +35,7 @@
 #define BBA_CHIP_INFO                   0xb001u
 #define BBA_ACTIVATION_REGISTER         0xb00cu
 #define BBA_UIM_READ_TRANSPARENT        0x0020u
+#define BBA_UIM_GET_CARD_STATUS         0x002fu
 #define BBA_UIM_STATUS_CHANGE_IND       0x0032u
 #define BBA_EF_ICCID                    0x2fe2u
 #define BBA_EF_IMSI                     0x6f07u
@@ -167,21 +168,39 @@ bba_uim_read_slot(const uint8_t *sdu, uint32_t n)
 	}
 }
 
-/* Bitmask of logical slots (bit 0 = slot 1, bit 1 = slot 2) reported ABSENT (card_state == 0) in UIM STATUS_CHANGE_IND (0x0032). */
+/*
+ * Bitmask of logical slots (bit 0 = slot 1, bit 1 = slot 2) reported ABSENT (card_state == 0) in
+ * UIM STATUS_CHANGE_IND (0x0032: legacy TLV 0x10 or extended TLV 0x12; 0x11 is card_status_validity)
+ * or UIM GET_CARD_STATUS response (0x002f: TLV 0x02 == 0, legacy TLV 0x10 or extended TLV 0x13).
+ */
 static inline uint32_t
 bba_uim_absent_slots(const uint8_t *sdu, uint32_t n)
 {
-	uint32_t len = 0, off = 0, absent = 0;
-	const uint8_t *v;
+	uint32_t len = 0, off = 0, absent = 0, tlv_len, msg;
+	const uint8_t *tlvs, *v;
+	uint8_t ext_tlv;
 	int extended = 0;
 
-	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_INDICATION ||
-	    bbq_rd16(sdu + 3) != BBA_UIM_STATUS_CHANGE_IND) {
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n) {
 		return 0u;
 	}
-	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x10, &len);
+	tlvs = sdu + BBQ_SDU_HDR;
+	tlv_len = bbq_rd16(sdu + 5);
+	msg = bbq_rd16(sdu + 3);
+	if (sdu[0] == BBQ_INDICATION && msg == BBA_UIM_STATUS_CHANGE_IND) {
+		ext_tlv = 0x12u;
+	} else if (sdu[0] == BBQ_RESPONSE && msg == BBA_UIM_GET_CARD_STATUS) {
+		v = bbq_tlv(tlvs, tlv_len, 0x02u, &len);
+		if (v == BBQ_NULL || len != 4u || bbq_rd16(v) != 0u) {
+			return 0u;
+		}
+		ext_tlv = 0x13u;
+	} else {
+		return 0u;
+	}
+	v = bbq_tlv(tlvs, tlv_len, 0x10u, &len);
 	if (v == BBQ_NULL) {
-		v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x11, &len);
+		v = bbq_tlv(tlvs, tlv_len, ext_tlv, &len);
 		extended = 1;
 	}
 	if (v == BBQ_NULL) {

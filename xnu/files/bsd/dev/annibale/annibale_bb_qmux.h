@@ -946,8 +946,8 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 	} else {
 		for (i = first; i < BBQ_MAX_CLIENTS && c == BBQ_NULL; i++) {
 			const struct bbq_client *k = &b->client[i];
-			if (k->state == BBQ_OPEN && bbq_mux_client_index(k) == (int)m && k->node == node && k->port == port &&
-			    bbq_client_current(b, k)) {
+			if (k->state == BBQ_OPEN && k->nas_sub < BBQ_NAS_SUBS && bbq_mux_client_index(k) == (int)m &&
+			    k->node == node && k->port == port && bbq_client_current(b, k)) {
 				c = k;
 			}
 		}
@@ -984,7 +984,8 @@ bbq_mux_idle(const struct bbq_bridge *b, unsigned m)
 		return 0;
 	}
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-		if (b->client[i].state == BBQ_OPEN && bbq_mux_client_index(&b->client[i]) == (int)m) {
+		if (b->client[i].state == BBQ_OPEN && b->client[i].nas_sub < BBQ_NAS_SUBS &&
+		    bbq_mux_client_index(&b->client[i]) == (int)m) {
 			return 0;
 		}
 	}
