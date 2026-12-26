@@ -337,7 +337,7 @@ apfs_vnop_renamex(struct vnop_renamex_args *ap)
 	return apfs_wrename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, flags);
 }
 
-/* clonefile(2): a copy with blocks of its own, made from what is on the device (apfs_wclone.inc). */
+/* clonefile(2): share blocks after draining outstanding source writes (apfs_wclone.inc). */
 static int
 apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 {
@@ -369,9 +369,13 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 		if (vnode_isdir(fvp)) {
 			vnode_iterate(am->am_mp, 0, apfs_wpush_vnode, &pctx);
 		} else {
+			lck_rw_lock_shared(&fn->an_rwlock);
 			(void)apfs_wpush_vnode(fvp, &pctx);
 		}
 		if (pctx.error != 0) {
+			if (!vnode_isdir(fvp)) {
+				lck_rw_unlock_shared(&fn->an_rwlock);
+			}
 			return pctx.error;
 		}
 	}
@@ -391,8 +395,23 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 		top.set |= APFS_WA_FLAGS;
 		top.flags = vap->va_flags;
 	}
-	error = APFS_WCALL(am, dn, NULL, apfs_w_clone(w, fn->an_id, dn->an_id, cnp->cn_nameptr,
-	    (size_t)cnp->cn_namelen, &top, flags, &id));
+	/* A pageout mapped before sharing can still write the old physical block.
+	 * Drain it and publish the new counts before another writer can map it. */
+	apfs_lock_exclusive(am);
+	(void)apfs_wio_drain(am, &error);
+	if (!error) {
+		error = apfs_w_clone(w, fn->an_id, dn->an_id, cnp->cn_nameptr,
+		    (size_t)cnp->cn_namelen, &top, flags, &id);
+	}
+	if (!error) {
+		apfs_node_refresh(am, fn);
+		apfs_node_refresh(am, dn);
+		apfs_wdirty(am, true);
+	}
+	apfs_unlock_exclusive(am);
+	if (!vnode_isdir(fvp)) {
+		lck_rw_unlock_shared(&fn->an_rwlock);
+	}
 	if (error) {
 		return error;
 	}

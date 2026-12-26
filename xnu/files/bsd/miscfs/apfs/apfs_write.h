@@ -51,6 +51,7 @@ void apfs_wtx_detach(struct apfs_wtx *w);
 int  apfs_wtx_commit(struct apfs_wtx *w);
 bool apfs_wtx_dirty(const struct apfs_wtx *w);          /* changes not yet committed */
 bool apfs_wtx_broken(const struct apfs_wtx *w);
+void apfs_wtx_poison(struct apfs_wtx *w, int error); /* discard a failed transaction and stop writes */
 uint64_t apfs_wtx_ops(const struct apfs_wtx *w);        /* mutating ops begun on this handle */
 bool apfs_wtx_discard_solo(struct apfs_wtx *w, uint64_t expected_ops);
 uint32_t apfs_wtx_dirty_blocks(const struct apfs_wtx *w);
@@ -115,8 +116,8 @@ int apfs_w_truncate(struct apfs_wtx *w, uint64_t id, uint64_t size);
 
 /*
  * Where bytes [off, off + len) of a regular file are: *phys the block off lands in (0 for a
- * hole when !alloc), *run how many bytes from off on are contiguous there.  alloc gives
- * blocks to what is a hole within the file's length.
+ * hole when !alloc), *run how many bytes from off on are contiguous there.  alloc gives a write private
+ * blocks within the file, including holes and shared extents. Finish the write before commit.
  */
 int apfs_w_map(struct apfs_wtx *w, uint64_t id, uint64_t off, uint64_t len, bool alloc,
     uint64_t *phys, uint64_t *run);
@@ -132,7 +133,7 @@ int apfs_w_rmxattr(struct apfs_wtx *w, uint64_t id, const char *name);
 
 /*
  * clonefile(2): a copy of the object src (a file, a link or a directory tree) named `name` in
- * dir, with blocks of its own (apfs_wclone.inc).  top's MODE, UID, GID and FLAGS are what the
+ * dir, sharing data blocks until a write (apfs_wclone.inc).  top's MODE, UID, GID and FLAGS are what the
  * copy at the top gets instead of its source's; with APFS_WCLONE_OWNER every object under it
  * takes top's owner as well.
  */

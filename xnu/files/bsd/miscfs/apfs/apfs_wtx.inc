@@ -208,12 +208,12 @@ wtx_release(struct apfs_wtx *w, uint64_t addr, bool vol_owned)
 	if (wtx_lookup(w, addr) != NULL) {
 		wtx_unlink(w, addr);
 		if (wsp_free_now(w, addr, 1) != 0) {
-			wtx_poison(w, EIO);
+			apfs_wtx_poison(w, EIO);
 		}
 		return;
 	}
 	if (wsp_free_later(w, addr, 1, vol_owned) != 0) {
-		wtx_poison(w, EIO);
+		apfs_wtx_poison(w, EIO);
 	}
 }
 
@@ -238,7 +238,7 @@ wsp_ip_put(struct apfs_wtx *w, uint64_t addr, const uint8_t *data, bool raw)
  * goes back to what the last checkpoint says, and nothing more is written on this mount.
  */
 void
-wtx_poison(struct apfs_wtx *w, int error)
+apfs_wtx_poison(struct apfs_wtx *w, int error)
 {
 	if (w->broken) {
 		return;
@@ -273,7 +273,7 @@ apfs_wtx_discard_solo(struct apfs_wtx *w, uint64_t expected_ops)
 	for (uint32_t i = 0; i < WTX_HASH; i++) {
 		for (struct wblk *b = w->hash[i]; b != NULL; b = b->next) {
 			if (wsp_free_now(w, b->addr, 1) != 0) {
-				wtx_poison(w, EIO);
+				apfs_wtx_poison(w, EIO);
 				return false;
 			}
 		}
@@ -675,7 +675,7 @@ fail:
 	if (ck.cpm != NULL) {
 		apfs_free(ck.cpm, w->bs);
 	}
-	wtx_poison(w, error);
+	apfs_wtx_poison(w, error);
 	return error;
 }
 

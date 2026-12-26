@@ -4,7 +4,7 @@
  * vnode.  Names are in apfs_vnops_dir.inc, commits in apfs_vfsops_write.inc.
  *
  * A file's contents go through the page cache and the cluster layer.  vnop_blockmap gives the
- * pages their blocks as they go out (a hole gets new blocks, the rest is written where it is)
+ * pages their blocks as they go out (holes and shared blocks get private storage)
  * and vnop_strategy counts every data write for the commit that has to wait for it.  Locks:
  * the node's an_rwlock round a change of its size, then the mount's exclusive lock round each
  * call into apfs_write.c.  The cluster layer is never entered with the mount's lock held,
@@ -340,18 +340,17 @@ apfs_vnop_blockmap(struct vnop_blockmap_args *ap)
 		return ENOTSUP;
 	}
 	if (ap->a_flags & VNODE_WRITE) {
-		bool grew = false;
-
 		apfs_lock_exclusive(am);
-		error = apfs_w_map(w, an->an_id, off, ap->a_size, false, &phys, &run);
-		if (error == 0 && phys == 0) {
+		uint64_t before = apfs_wtx_ops(w);
+
+		error = apfs_wmap_wait(am);
+		if (!error) {
 			error = apfs_w_map(w, an->an_id, off, ap->a_size, true, &phys, &run);
-			grew = error == 0;
 		}
 		if (error == 0 && phys != 0) {
 			apfs_wmap_add(am, phys, (MIN(run, (uint64_t)ap->a_size) + off % bs + bs - 1) / bs, an->an_id, off);
 		}
-		if (grew) {             /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
+		if (!error && apfs_wtx_ops(w) != before) { /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
 			apfs_node_refresh(am, an);
 			apfs_wdirty(am, false);
 		}

@@ -355,6 +355,17 @@ def extract():
     wfs_tail = wfs[wfs.index("static void\nwvsb_add("):wfs.index("/* ------------------------------------------------------------------ directory entries */")]
     wd_blk = wfs[wfs.index("/* ------------------------------------------------------------------ directory entries */"):]
 
+    wd_blk = wd_blk.replace('#include "apfs_wref.inc"', r"""
+static int wpe_change(struct apfs_wtx *w, uint64_t p, uint64_t n, bool retain) {
+    (void)w; (void)p; (void)n; (void)retain; return 0;
+}
+static bool wpe_extendable(struct apfs_wtx *w, const struct wext *e, uint64_t stream) {
+    (void)w; (void)e; (void)stream; return false;
+}
+static int wpe_put(struct apfs_wtx *w, uint64_t p, uint64_t n, uint64_t owner, uint32_t refs) {
+    (void)w; (void)p; (void)n; (void)owner; (void)refs; return 0;
+}
+""")
     wcount_blk = wops[wops.index("static uint16_t\nwmode_dtype("):wops.index("/* ------------------------------------------------------------------ hard links */")]
     # Skip apfs_w_map which relies on block writes; include apfs_w_setattr, wi_stream, wi_resize, apfs_w_truncate
     setattr_start = wops.index("int\napfs_w_setattr(")
@@ -362,7 +373,7 @@ def extract():
     setattr_trunc = wops[setattr_start:truncate_end]
 
     wx_blk = wxattr[wxattr.index("static uint64_t\nwx_flag("):]
-    wcl_blk = wclone[wclone.index("#define WCL_MAX_ITEMS"):wclone.index("static int\nwcl_xattr_count(")]
+    wcl_blk = wclone[wclone.index("#define WCL_MAX_ITEMS"):wclone.index("static int\nwcl_count_stream(")]
     wcl_make = wclone[wclone.index("/* One object of the tree,"):wclone.index("int\napfs_w_clone(")]
     write_fn = wops[wops.index("/* The host tool's file data"):wops.index("#endif /* !KERNEL */")]
 
@@ -375,7 +386,7 @@ def extract():
         setattr_trunc,
         "int apfs_w_map(struct apfs_wtx *w, uint64_t id, uint64_t off, uint64_t len, bool alloc, uint64_t *phys, uint64_t *run) { (void)w; (void)id; (void)off; (void)len; (void)alloc; *phys = 1; *run = 4096; return 0; }",
         write_fn, wx_blk, wcl_blk,
-        "static int wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst, uint8_t *buf) { (void)w; (void)si; (void)dst; (void)buf; return 0; }",
+        "static int wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst) { (void)w; (void)si; (void)dst; return 0; }",
         "static int wcl_xattrs(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint8_t *buf) { (void)w; (void)src; (void)dst; (void)buf; return 0; }",
         wcl_make, nchildren_fn, vfs_getattr, vnop_getattr,
     ])

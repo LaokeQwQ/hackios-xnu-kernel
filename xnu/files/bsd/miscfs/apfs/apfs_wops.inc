@@ -3,7 +3,7 @@
  *
  * Each one looks everything up and checks it first, and makes sure of the space it may need,
  * before its first change; after that only a device error or an exhausted kernel heap can
- * stop it, and those poison the transaction (wtx_poison) instead of leaving half an operation
+ * stop it, and those poison the transaction (apfs_wtx_poison) instead of leaving half an operation
  * in it.
  */
 #pragma once
@@ -33,7 +33,7 @@ static int
 wop_end(struct apfs_wtx *w, int error)
 {
 	if (error != 0) {
-		wtx_poison(w, error);
+		apfs_wtx_poison(w, error);
 		return EIO;
 	}
 	return 0;
@@ -967,12 +967,15 @@ wi_resize(struct apfs_wtx *w, struct winode *i, uint64_t size)
 		error = we_find(w, stream, cur, &e);
 		if (error == 0 && e.phys != 0) {
 			uint8_t *blk = apfs_alloc(w->bs);
-			uint64_t at = (e.phys + (cur - e.logical) / w->bs) * w->bs;
+			uint64_t phys, run;
 
-			error = blk == NULL ? ENOMEM : w->nx->dev.read(w->nx->dev.ctx, at, blk, w->bs);
+			error = blk == NULL ? ENOMEM : apfs_w_map(w, i->id, cur, w->bs - cur % w->bs, true, &phys, &run);
+			if (error == 0) {
+				error = w->nx->dev.read(w->nx->dev.ctx, phys * w->bs, blk, w->bs);
+			}
 			if (error == 0) {
 				memset(blk + cur % w->bs, 0, w->bs - cur % w->bs);
-				error = w->nx->dev.write(w->nx->dev.ctx, at, blk, w->bs);
+				error = w->nx->dev.write(w->nx->dev.ctx, phys * w->bs, blk, w->bs);
 			}
 			if (blk != NULL) {
 				apfs_free(blk, w->bs);
@@ -1052,32 +1055,33 @@ apfs_w_map(struct apfs_wtx *w, uint64_t id, uint64_t off, uint64_t len, bool all
 	}
 	wi_dstream(i, &size, &alloced);
 	holes = wi_sparse(i);
-	if (off >= alloced || !alloc) {
-		/* past the stream, or only asked where: no change */
-		if (off >= alloced) {
-			*phys = 0;
-			*run = len;
-			goto out;
-		}
-		error = we_map(w, w_le64(i->f + WINO_PRIVATE), off, want, false, &alloced, &holes, &nb, &got);
-	} else {
-		error = wop_begin(w, want);
-		if (error == 0) {
-			error = we_map(w, w_le64(i->f + WINO_PRIVATE), off, want, true, &alloced, &holes, &nb, &got);
-			if (error == 0) {
-				error = wi_set_sparse(i, holes);
-			}
-			if (error == 0) {
-				uint64_t s, a;
+	uint64_t stream = w_le64(i->f + WINO_PRIVATE);
+	if (alloc && w->broken) {
+		error = EIO;
+		goto out;
+	}
+	if (off >= alloced) {
+		*phys = 0;
+		*run = len;
+		goto out;
+	}
+	error = we_map(w, stream, off, want, false, &alloced, &holes, &nb, &got);
+	if (!error && alloc && nb != 0) {
+		bool shared;
 
-				wi_dstream(i, &s, &a);
-				error = wi_set_dstream(i, s, alloced);
-			}
-			if (error == 0) {
-				error = wi_store(w, i);
-			}
-			error = wop_end(w, error);
+		error = wpe_write_run(w, stream, nb, &got, &shared);
+		if (!error && shared && (error = wop_begin(w, got)) == 0) {
+			error = wop_end(w, we_detach(w, stream, off, len, &nb, &got));
 		}
+	} else if (!error && alloc && (error = wop_begin(w, got)) == 0) {
+		error = we_map(w, stream, off, got, true, &alloced, &holes, &nb, &got);
+		if (!error) {
+			error = wi_set_sparse(i, holes);
+		}
+		if (!error) {
+			error = wi_store(w, i);
+		}
+		error = wop_end(w, error);
 	}
 	if (error == 0) {
 		uint64_t first = off % w->bs;
@@ -1137,7 +1141,7 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
 
 		error = apfs_w_map(w, id, off, want, false, &phys, &run);
 		fresh = error == 0 && phys == 0;
-		if (error == 0 && fresh) {
+		if (error == 0) {
 			error = apfs_w_map(w, id, off, want, true, &phys, &run);
 		}
 		if (error) {

@@ -28,6 +28,12 @@ struct buffer {
 static struct apfs_mount *buf_vnode(buf_t bp) { return bp->mount; }
 static uint64_t buf_blkno(buf_t bp) { return bp->blkno; }
 static uint64_t buf_count(buf_t bp) { return bp->count; }
+static int failed_write;
+static int buf_error(buf_t bp) { (void)bp; return failed_write; }
+static int buf_resid(buf_t bp) { (void)bp; return 0; }
+static void apfs_wtx_poison(struct apfs_wtx *w, int error) {
+    assert(error == EIO); w->broken = true; w->open = false;
+}
 static void *buf_fsprivate(buf_t bp) { return bp->private; }
 static void buf_setfsprivate(buf_t bp, void *v) { bp->private = v; }
 static void buf_setfilter(buf_t bp, filter_fn filter, void *arg, filter_fn *old, void **old_arg) {
@@ -137,6 +143,14 @@ int main(void) {
     assert(!wm.wm_data_dirty && !wtx.open && mock_tx_commit_calls == 1 && wm.wm_commits == 1);
     assert(wakes == 3 && ro_calls == 0);
     assert(apfs_wcommit_locked(&am, APFS_WHY_OTHER) == 0 && mock_tx_commit_calls == 1);
+    wtx.open = true;
+    failed_write = EIO;
+    wm.wm_data_dirty = true;
+    first = (struct buffer){&am, 12, 4096, device_completion, &first, NULL};
+    apfs_wio_start(&am, &first);
+    first.filter(&first, first.arg);
+    assert(apfs_wcommit_locked(&am, APFS_WHY_OTHER) == EIO);
+    assert(wtx.broken && !wtx.open && ro_calls == 1 && mock_tx_commit_calls == 1);
     puts("APFS drain: timeout preserved partial map and in-flight write; late completion drained both before a single commit");
 }
 """

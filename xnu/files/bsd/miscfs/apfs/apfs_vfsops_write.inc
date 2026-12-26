@@ -49,6 +49,7 @@ struct apfs_wmount {
 		uint64_t   id, off;             /* for the slow-drain report: the file and the byte in it */
 	}                  wm_map[APFS_WMAP_MAX];
 	uint32_t           wm_nmap;
+	int                wm_write_error;       /* a failed data write cannot reach the checkpoint */
 	uint32_t           wm_io;               /* data writes sent and not yet done */
 	uint32_t           wm_waiting;          /* threads in apfs_wio_drain */
 	uint64_t           wm_push[APFS_WPUSH_MAX];     /* object ids; under am_lock */
@@ -158,9 +159,9 @@ apfs_wdevblock(struct apfs_mount *am, uint64_t addr, uint64_t in)
 	return (daddr64_t)((addr * wm->wm_bs + in + wm->wm_base) / wm->wm_devblock);
 }
 
-/* A mapping vnop_blockmap gave for writing; with the exclusive lock held. */
-void
-apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id, uint64_t off)
+/* Check before allocating. Only a holder of the exclusive lock can add a mapping. */
+int
+apfs_wmap_wait(struct apfs_mount *am)
 {
 	struct apfs_wmount *wm = am->am_w;
 	uint64_t deadline;
@@ -170,10 +171,22 @@ apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id
 	while (wm->wm_nmap == APFS_WMAP_MAX) {
 		if (lck_spin_sleep_deadline(&wm->wm_spin, LCK_SLEEP_DEFAULT, (event_t)&wm->wm_nmap,
 		    THREAD_UNINT, deadline) == THREAD_TIMED_OUT && wm->wm_nmap == APFS_WMAP_MAX) {
-			wm->wm_map[0] = wm->wm_map[--wm->wm_nmap];      /* never sent: forgotten */
 			wm->wm_slow_drains++;
+			lck_spin_unlock(&wm->wm_spin);
+			return ETIMEDOUT;
 		}
 	}
+	int error = wm->wm_write_error;
+	lck_spin_unlock(&wm->wm_spin);
+	return error;
+}
+
+void
+apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id, uint64_t off)
+{
+	struct apfs_wmount *wm = am->am_w;
+
+	lck_spin_lock(&wm->wm_spin);
 	wm->wm_map[wm->wm_nmap].addr = addr;
 	wm->wm_map[wm->wm_nmap].end = addr + blocks;
 	wm->wm_map[wm->wm_nmap].left = blocks;
@@ -207,8 +220,15 @@ apfs_wio_done(buf_t bp, void *arg)
 	void *next_arg = buf_fsprivate(bp);
 	struct apfs_wmount *wm = APFS_VP_MOUNT(buf_vnode(bp))->am_w;
 
+	int error = buf_error(bp);
+	if (!error && buf_resid(bp) != 0) {
+		error = EIO;
+	}
 	buf_setfsprivate(bp, NULL);
 	lck_spin_lock(&wm->wm_spin);
+	if (error && !wm->wm_write_error) {
+		wm->wm_write_error = error;
+	}
 	if (--wm->wm_io == 0 && wm->wm_waiting) {
 		wakeup((caddr_t)&wm->wm_io);
 	}
@@ -262,7 +282,7 @@ apfs_wio_start(struct apfs_mount *am, buf_t bp)
  * lock is let go while it is waited for; sent writes finish without the lock.  Back with the
  * lock held, which it may have let go; returns how long it was let go (mach ticks).
  */
-static uint64_t
+uint64_t
 apfs_wio_drain(struct apfs_mount *am, int *err_out)
 {
 	struct apfs_wmount *wm = am->am_w;
@@ -317,7 +337,16 @@ apfs_wio_drain(struct apfs_mount *am, int *err_out)
 		lck_spin_lock(&wm->wm_spin);
 	}
 	wm->wm_waiting--;
+	int error = wm->wm_write_error;
 	lck_spin_unlock(&wm->wm_spin);
+	if (error) {
+		/* A newly detached block can still contain unrelated bytes. */
+		apfs_wtx_poison(wm->wm_wtx, error);
+		vfs_setflags(am->am_mp, MNT_RDONLY);
+		if (err_out != NULL) {
+			*err_out = error;
+		}
+	}
 	return free;
 }
 

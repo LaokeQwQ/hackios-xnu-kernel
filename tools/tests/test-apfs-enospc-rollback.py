@@ -24,7 +24,7 @@ STUBS = r"""
 #define WCL_CHUNK (64 * 1024)
 #define WCL_MAX_ITEMS 1024
 #define WCL_NONE UINT32_MAX
-#define WCL_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define WINO_PRIVATE 8
 #define APFS_XATTR_MAX_EMBEDDED_SIZE 3804u
 #define APFS_XATTR_DATA_STREAM 0x1u
 #define APFS_S_IFMT 0170000
@@ -170,7 +170,7 @@ struct vnop_write_args {
 };
 
 struct apfs_wattr { uint32_t set; uint64_t mtime; };
-struct winode { uint64_t id; uint64_t size; };
+struct winode { uint64_t id; uint8_t f[16]; };
 
 #define APFS_VP(vp) (&(vp)->node)
 #define APFS_WCALL(am, an, other, call) ((void)(am), (void)(an), (void)(other), (call))
@@ -233,7 +233,7 @@ static int wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count) {
     return 0;
 }
 
-static void wtx_poison(struct apfs_wtx *w, int error) { (void)error; w->broken = true; }
+static void apfs_wtx_poison(struct apfs_wtx *w, int error) { (void)error; w->broken = true; }
 
 static int mock_cluster_err = 0;
 static user_ssize_t mock_cluster_consume = 0;
@@ -311,7 +311,15 @@ static bool wi_isdir(const struct winode *i) { (void)i; return false; }
 static uint16_t wi_mode(const struct winode *i) { (void)i; return APFS_S_IFREG; }
 static const void *wi_xf(const struct winode *i, int t) { (void)i; (void)t; return &mock_file_alloced; }
 static void wi_dstream(const struct winode *i, uint64_t *s, uint64_t *a) { (void)i; *s = mock_file_alloced; *a = mock_file_alloced; }
-static uint64_t wi_sparse(const struct winode *i) { (void)i; return 0; }
+static uint64_t w_le64(const uint8_t *p) { (void)p; return 16384; }
+struct wpe { uint64_t end; uint32_t refs; };
+static int wpe_find(struct apfs_wtx *w, struct wtree *tree, uint64_t p, struct wpe *r) {
+    (void)w; (void)tree; *r = (struct wpe){ .end = p + 50000, .refs = 1 }; return 0;
+}
+struct wext { uint64_t logical, len, phys; };
+static int we_find(struct apfs_wtx *w, uint64_t stream, uint64_t off, struct wext *e) {
+    (void)w; *e = (struct wext){ off, stream == 56 ? 16384 : mock_file_alloced, 33 }; return 0;
+}
 static int apfs_readdir(struct apfs_vol *v, uint64_t id, void *cb, void *ctx) { (void)v; (void)id; (void)cb; (void)ctx; return 0; }
 static int apfs_xattr_list(struct apfs_vol *v, uint64_t id, apfs_xattr_cb cb, void *ctx) {
     (void)v; (void)id;
@@ -342,7 +350,7 @@ def extract():
               wops[wops.index("uint64_t\napfs_wtx_free_blocks("):wops.index("\nvoid\napfs_wtx_stats(")]
     discard_fn = wtx[wtx.index("bool\napfs_wtx_discard_solo("):wtx.index("\n/* ------------------------------------------------------------------ commit */")]
 
-    wcl_collect = wclone[wclone.index("static int\nwcl_xattr_count("):wclone.index("\n/* The source's extents")]
+    wcl_collect = wclone[wclone.index("static int\nwcl_count_stream("):wclone.index("\nstatic int\nwcl_stream(")]
     vnop_write = "#define APFS_WSPARE_BLOCKS 16384\n" + \
                  vnops_w[vnops_w.index("static int\napfs_vnop_write("):vnops_w.index("\nstatic int\napfs_vnop_pageout(")]
 
@@ -413,19 +421,21 @@ int main(void) {
     w.open = false;
     wtx_drop_all(&w);
 
-    /* 5. wcl_collect includes APFS_XATTR_DATA_STREAM blocks, and wop_begin catches ENOSPC without wtx_poison. */
+    /* 5. Clone reserves metadata per extent and attribute, independent of the number of data blocks. */
     struct wcl_item items[1] = { { .src = 55 } };
     struct wcl clone_ctx = { .w = &w, .items = items, .n = 1 };
-    mock_file_alloced = 4096; /* 1 data block */
+    mock_file_alloced = 100000ULL * 4096; /* one large extent */
     mock_nxattrs = 1;
-    mock_xattrs[0] = (struct apfs_xattr){ .flags = APFS_XATTR_DATA_STREAM, .stream_size = 12289 }; /* +4 blocks */
+    uint8_t attr_stream[48] = {0};
+    mock_xattrs[0] = (struct apfs_xattr){ .flags = APFS_XATTR_DATA_STREAM, .stream_size = 12289,
+        .stream_id = 56, .data = attr_stream, .data_len = sizeof(attr_stream) };
     assert(wcl_collect(&clone_ctx) == 0);
-    assert(clone_ctx.blocks == 5);
+    assert(clone_ctx.blocks == 4); /* two physical runs, an xattr and its stream */
     w.sp.free_count = WOP_RESERVE + clone_ctx.blocks + 3; /* 1 block short of c.blocks + c.n * 4 */
     assert(wop_begin(&w, clone_ctx.blocks + (uint64_t)clone_ctx.n * 4) == ENOSPC);
     assert(!w.broken);
 
-    /* 6. wsp_ip_alloc internal pool precheck: low ip_bm rejects cleanly with ENOSPC before wtx_poison. */
+    /* 6. wsp_ip_alloc internal pool precheck: low ip_bm rejects cleanly with ENOSPC before apfs_wtx_poison. */
     w.sp.free_count = 40000;
     /* ip_blocks = 8, mark 6 bits used => 2 free IP blocks; 1 dirty chunk + 1 dirty cib + 2 new chunks + 0 new cib = 4 > 2 */
     for (uint32_t i = 0; i < 6; i++) bit_set(ip_bm, i, true);

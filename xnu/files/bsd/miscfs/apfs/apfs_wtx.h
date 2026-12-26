@@ -157,7 +157,6 @@ struct apfs_wtx {
 /* apfs_wtx.inc */
 static const uint8_t *wtx_find(struct apfs_wtx *w, uint64_t addr);
 static int  wtx_begin(struct apfs_wtx *w);
-static void wtx_poison(struct apfs_wtx *w, int error);
 static int  wtx_new_block(struct apfs_wtx *w, bool vol_owned, uint64_t *addr, uint8_t **data);
 static int  wtx_writable(struct apfs_wtx *w, uint64_t addr, bool vol_owned, uint64_t *new_addr, uint8_t **data);
 static void wtx_release(struct apfs_wtx *w, uint64_t addr, bool vol_owned);

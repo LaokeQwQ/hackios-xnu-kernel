@@ -294,8 +294,10 @@ void apfs_unlock_exclusive(struct apfs_mount *am);
  */
 struct apfs_wtx *apfs_wtx_of(struct apfs_mount *am);
 daddr64_t apfs_wdevblock(struct apfs_mount *am, uint64_t addr, uint64_t in);
+int  apfs_wmap_wait(struct apfs_mount *am);
 void apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id, uint64_t off);
 void apfs_wio_start(struct apfs_mount *am, buf_t bp);
+uint64_t apfs_wio_drain(struct apfs_mount *am, int *err_out); /* exclusive mount lock, may drop and reacquire */
 void apfs_wdirty(struct apfs_mount *am, bool here);
 void apfs_wnote(struct apfs_mount *am, uint64_t id);
 /* What asked for a commit, counted in kern.apfs_wstats. */
