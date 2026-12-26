@@ -220,8 +220,8 @@ protection(const struct lx_target *target, int security, unsigned *group_cipher)
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
 	}
-	if (*group_cipher != 4) {
-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
+	if (*group_cipher != 4 && *group_cipher != 2) {
+		return ("it ciphers frames to everybody with an unsupported group cipher");
 	}
 	if (!ccmp) {
 		return ("it does not offer CCMP");
@@ -235,27 +235,56 @@ protection(const struct lx_target *target, int security, unsigned *group_cipher)
 	return (NULL);
 }
 
-/* A key for the driver to give the firmware: CCMP, for frames between us and the access point or for the group's. */
+/*
+ * A key for the driver to give the firmware: CCMP for pairwise (or CCMP group), or TKIP (32 B) for
+ * a WPA/WPA2-Mixed group cipher. IEEE 802.11 EAPOL-Key delivers TKIP GTK as [enc:16][AP-TX/STA-RX
+ * MIC:8][STA-TX/AP-RX MIC:8], whereas mac80211/ath12k expects TX MIC at +16 and RX MIC at +24.
+ */
 static struct ieee80211_key_conf *
 key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwise, int *error)
 {
-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
+	unsigned suite = pairwise ? 4u : radio->group_cipher;
+	unsigned keylen = suite == 2u ? WLAN_KEY_LEN_TKIP : 16u;
+	struct ieee80211_key_conf *conf;
 
+	if (suite != 4u && (suite != 2u || pairwise)) {
+		*error = -EOPNOTSUPP;
+		return (NULL);
+	}
+	if (!pairwise && radio->wpa.group_length != keylen) {
+		*error = -EINVAL;
+		return (NULL);
+	}
+	conf = kzalloc(sizeof(*conf) + keylen, GFP_KERNEL);
 	if (conf == NULL) {
 		*error = -ENOMEM;
 		return (NULL);
 	}
-	conf->cipher = WLAN_CIPHER_SUITE_CCMP;
 	conf->keyidx = (uint8_t)index;
-	conf->keylen = 16;
-	conf->iv_len = 8;
-	conf->icv_len = 8;
+	conf->keylen = (uint8_t)keylen;
 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	conf->link_id = -1;
-	memcpy(conf->key, key, 16);
+	if (suite == 2u) {
+		conf->cipher = WLAN_CIPHER_SUITE_TKIP;
+		conf->iv_len = IEEE80211_TKIP_IV_LEN;
+		conf->icv_len = IEEE80211_TKIP_ICV_LEN;
+		memcpy(conf->key, key, 16);
+		memcpy(conf->key + NL80211_TKIP_DATA_OFFSET_TX_MIC_KEY, key + 24, 8);
+		memcpy(conf->key + NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY, key + 16, 8);
+	} else {
+		conf->cipher = WLAN_CIPHER_SUITE_CCMP;
+		conf->iv_len = 8;
+		conf->icv_len = 8;
+		memcpy(conf->key, key, 16);
+	}
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
+	if (*error != 0) {
+		explicit_bzero(conf->key, conf->keylen);
+		kfree(conf);
+		return (NULL);
+	}
 	return (conf);
 }
 
@@ -266,7 +295,7 @@ key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise
 		mutex_lock(&radio->wiphy->mtx);
 		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
 		mutex_unlock(&radio->wiphy->mtx);
-		explicit_bzero((*conf)->key, 16);
+		explicit_bzero((*conf)->key, (*conf)->keylen);
 		kfree(*conf);
 		*conf = NULL;
 	}
@@ -277,13 +306,17 @@ static void
 group_rekey(struct work_struct *work)
 {
 	struct lx_radio *radio = __containerof(work, struct lx_radio, group_work);
-	struct ieee80211_key_conf *old = radio->group_key;
+	struct ieee80211_key_conf *old = radio->group_key, *fresh;
 	int error = 0;
 
 	radio->rekeys++;
-	radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
-	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
-	key_drop(radio, &old, false);
+	fresh = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
+	lx_tell("lx: the group's new key (number %u, %u bytes) is given to the driver: %d\n", radio->wpa.group_index,
+	    radio->wpa.group_length, error);
+	if (error == 0 && fresh != NULL) {
+		radio->group_key = fresh;
+		key_drop(radio, &old, false);
+	}
 }
 
 /* One step of the station's state as the driver is told of it (mac80211: drv_sta_state()). */
@@ -350,6 +383,7 @@ station_leave(struct lx_radio *radio)
 	lx_os_lock();
 	radio->joined = false;
 	radio->security = ANNIBALE_STA_OPEN;
+	radio->group_cipher = 0;
 	lx_os_wakeup((const void *)&radio->joined);
 	radio->beacon_missed = false;
 	radio->loss_pending = false;
@@ -586,11 +620,12 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	    channel->center_freq : 0, target->signal, target->capability, target->interval, lx_element(target->elements,
 	    target->elements_length, 45) ? "yes" : "no", lx_element(target->elements, target->elements_length, 191) ? "yes" : "no",
 	    lx_vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? (open ? "open "
-	    "network: it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined") : "IT CANNOT BE JOINED: ",
-	    obstacle == NULL ? "" : obstacle);
+	    "network: it can be joined" : group_cipher == 2 ? "WPA2 with a passphrase, CCMP pairwise and TKIP group: it can be joined" :
+	    "WPA2 with a passphrase and CCMP: it can be joined") : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
 		return (ENOTSUP);
 	}
+	radio->group_cipher = (uint8_t)(open ? 0 : group_cipher);
 
 	bzero(&radio->wpa, sizeof(radio->wpa));
 	radio->handshake = LX_WPA_NOTHING;
@@ -1055,7 +1090,7 @@ boundary_channels(struct annibale_sta_channel *channels, unsigned most)
 	unsigned count = 0;
 
 	for (unsigned band = 0; radio != NULL && band < NUM_NL80211_BANDS; band++) {
-		const struct ieee80211_supported_band *has = radio->wiphy->bands[band];
+		const struct ieee80211_supported_band *has = lx_band_supported(band) ? radio->wiphy->bands[band] : NULL;
 
 		for (int i = 0; has != NULL && i < has->n_channels && count < most; i++) {
 			if (!(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {
@@ -1066,6 +1101,21 @@ boundary_channels(struct annibale_sta_channel *channels, unsigned most)
 		}
 	}
 	return (count);
+}
+
+bool
+lx_country_applied(const char alpha2[2])
+{
+	struct lx_radio *radio = the_radio;
+	bool ok;
+
+	if (radio == NULL) {
+		return (false);
+	}
+	lx_os_lock();
+	ok = radio->regd != NULL && radio->applying == 0 && memcmp(radio->regd->alpha2, alpha2, 2) == 0;
+	lx_os_unlock();
+	return (ok);
 }
 
 static int

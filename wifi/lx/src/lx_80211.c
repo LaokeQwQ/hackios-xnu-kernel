@@ -984,7 +984,11 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 
 	radio->frames++;
 	if (status->flag & RX_FLAG_8023) {
-		ethernet_received(radio, skb);
+		if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR))) {
+			ethernet_received(radio, skb);
+		} else {
+			radio->others++;
+		}
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		if (skb->data[0] == 0x80 && status->freq && !(status->flag & RX_FLAG_FAILED_FCS_CRC)) {
 			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
@@ -997,7 +1001,8 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
 		}
 		management_received(radio, skb->data, skb->len, status);
-	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
+	} else if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR)) &&
+	    to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb);
 	} else {
 		radio->others++;
@@ -1094,7 +1099,7 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	int channels = 0, ret;
 
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		channels += hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
+		channels += lx_band_supported(band) && hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
 	}
 	request = kzalloc(sizeof(*request) + channels * sizeof(request->req.channels[0]), GFP_KERNEL);
 	if (request == NULL) {
@@ -1102,7 +1107,7 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	}
 	request->req.wiphy = hw->wiphy;
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		struct ieee80211_supported_band *has = hw->wiphy->bands[band];
+		struct ieee80211_supported_band *has = lx_band_supported(band) ? hw->wiphy->bands[band] : NULL;
 
 		for (int i = 0; has != NULL && i < has->n_channels; i++) {
 			bool wanted = what == NULL || what->frequency_count == 0;

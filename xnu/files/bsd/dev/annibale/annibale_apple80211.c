@@ -281,6 +281,12 @@ static bool event_filter_set;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
+static bool
+channel_supported_freq(unsigned frequency)
+{
+	return frequency >= 2412 && frequency < 5925;
+}
+
 static unsigned
 channel_number(unsigned frequency)
 {
@@ -412,12 +418,12 @@ get(struct apple80211req *request)
 		/*
 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 21 bytes are the
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
+		 * header's version word). TKIP (for WPA/WPA2-Mixed group cipher; _buildRSNIE still prefers
+		 * CCMP pairwise), AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
+		 * short guard interval at 20 MHz.
 		 */
 		uint8_t bits[21] = { 0 };         /* 23G90 accepts indices 0..167, including AWDL at 32 */
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
@@ -479,39 +485,44 @@ get(struct apple80211req *request)
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
 		struct annibale_sta_channel channels[96];
-		unsigned count = annibale_sta_channels(channels, 96);
+		unsigned count = annibale_sta_channels(channels, 96), out = 0;
 
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
 		answer->version = 1;
-		answer->count = count;
 		for (unsigned i = 0; i < count; i++) {
-			channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
+			if (channel_supported_freq(channels[i].frequency)) {
+				channel_fill(&answer->channels[out++], channels[i].frequency, channels[i].flags);
+			}
 		}
-		error = give(request, answer, sizeof(*answer));
+		answer->count = out;
+		error = out == 0 ? ENXIO : give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
 	case 207: {                             /* ... and more of each */
 		struct apple80211_channels_info *answer;
 		struct annibale_sta_channel channels[96];
-		unsigned count = annibale_sta_channels(channels, 96);
+		unsigned count = annibale_sta_channels(channels, 96), out = 0;
 
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
-		answer->count = (uint16_t)count;
 		for (unsigned i = 0; i < count; i++) {
 			struct apple80211_channel channel;
 
+			if (!channel_supported_freq(channels[i].frequency)) {
+				continue;
+			}
 			channel_fill(&channel, channels[i].frequency, channels[i].flags);
-			answer->number[i] = (uint8_t)channel.channel;
-			answer->dfs[i] = (channels[i].flags & ANNIBALE_STA_CHANNEL_RADAR) != 0;
-			answer->passive[i] = (channels[i].flags & ANNIBALE_STA_CHANNEL_PASSIVE) != 0;
-			answer->flags[i] = channel.flags;
+			answer->number[out] = (uint8_t)channel.channel;
+			answer->dfs[out] = (channels[i].flags & ANNIBALE_STA_CHANNEL_RADAR) != 0;
+			answer->passive[out] = (channels[i].flags & ANNIBALE_STA_CHANNEL_PASSIVE) != 0;
+			answer->flags[out++] = channel.flags;
 		}
-		error = give(request, answer, sizeof(*answer));
+		answer->count = (uint16_t)out;
+		error = out == 0 ? ENXIO : give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}

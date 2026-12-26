@@ -955,7 +955,12 @@ lx_start(void)
 	}
 	/* The firmware's search for the country (802.11d) stays off: src/lx_country.c. Only mac.c asks for this service. */
 	clear_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map);
-	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready, and the country's channels) */
+	/* Wait for the initial ANNIBALE_STA_COUNTRY domain instead of a blind 1 s sleep (bounded at 1500 ms). */
+	began = lx_os_nanoseconds();
+	while (!lx_country_applied(ANNIBALE_STA_COUNTRY) && bus.looks &&
+	    lx_os_nanoseconds() - began < 1500000000ull) {
+		lx_pause_ms(10);
+	}
 	say_radio(ab);
 	if (bus.lpi == LPI_DRIVE) {
 		lx_os_radio_may_sleep(1);	/* (pci.c: ath12k_pci_start(), with vectors of its own only) */

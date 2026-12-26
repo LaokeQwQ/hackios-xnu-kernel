@@ -190,6 +190,7 @@ struct lx_radio {
     unsigned pending_eapol_len; uint8_t pending_eapol[256];
     struct work_struct group_work, ba_work; volatile uint8_t ba_asked; struct { int dummy; } ba[8];
     int security;
+    uint8_t group_cipher;
     struct ieee80211_key_conf *pairwise_key, *group_key;
     volatile bool joined, joining; bool beacon_missed, loss_pending;
     int reached, last_error;
