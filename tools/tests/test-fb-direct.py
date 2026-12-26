@@ -904,6 +904,81 @@ static void test_island(void)
     assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30000u);
     assert(flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) == 0x30000u);
     printf("  [PASS] the island overlay's bitmap, pipes, mixer stages and taking it back\n");
+
+    /* runtime reconfigure: disable -> left-only (vig2) -> right-only (vig3) -> factory dual-pipe */
+    assert(fbd_island_stage());
+    assert(fbd.island);
+    gFBIslandCfg.enabled = false;
+    assert(fbd_island_reconfigure() && !fbd.island && !fbd_island_masked());
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30000u);
+
+    /* left-only strictly left of seam (panel x < 578) */
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("80,44,200,80,20", &gFBIslandCfg));
+    assert(fbd_island_reconfigure() && fbd.island);
+    assert(fbd.islandX0 + fbd.islandW <= (int32_t)seam);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0xc0u << 8) | 0x42u));
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0x70000u); /* vig0,1,2 only */
+    assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) != 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) == 0);
+
+    /* right-only strictly right of seam (panel x >= 578) */
+    assert(fb_island_parse_rect("800,44,200,80,20", &gFBIslandCfg));
+    assert(fbd_island_reconfigure() && fbd.island);
+    assert(fbd.islandX0 >= (int32_t)seam);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0xc0u));
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xb0000u); /* vig0,1,3 only */
+    assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) == 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) != 0);
+
+    /* restore factory default dual-pipe */
+    assert(fb_island_parse_rect("default", &gFBIslandCfg));
+    assert(fbd_island_reconfigure() && fbd.island);
+    assert(fbd.islandX0 == 397 && fbd.islandY0 == 42 && fbd.islandW == 362 && fbd.islandH == 103);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0x42u));
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xf0000u);
+
+    /* starting direct mode with island disabled succeeds cleanly without failing direct scanout */
+    reset_all();
+    gFBIslandCfg.enabled = false;
+    gFBIslandCfg.gen++;
+    MiniIOSurface *d = make_surface(0, 1, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x200000000ull, 0);
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 1));
+    assert(fbd.ready && !fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    latched();
+
+    /* (a) asleep config change (gen bumped without immediate reconfigure) reconciles on next awake fbd_show() */
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("80,44,200,80,20", &gFBIslandCfg));
+    gFBIslandCfg.gen++;
+    assert(fbd.islandGen != gFBIslandCfg.gen && !fbd.island);
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 2));
+    assert(fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    assert(fbd.islandX0 + fbd.islandW <= (int32_t)seam);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0xc0u << 8) | 0x42u));
+    latched();
+
+    /* asleep disable also reconciles on next awake fbd_show() */
+    gFBIslandCfg.enabled = false;
+    gFBIslandCfg.gen++;
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 3));
+    assert(!fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0xc0c0u);
+    latched();
+
+    /* (b) reconfigure failure with enabled == true forces copy-path fallback instead of unmasked direct scanout */
+    gMdss[(FLIP_MDP + flipPipe[2].base + FLIP_SSPP_SRC_SIZE) / 4u] = 0x100010u; /* vig2 busy -> stage fails */
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("default", &gFBIslandCfg));
+    gFBIslandCfg.gen++;
+    assert(!fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 4));
+    assert(!fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    /* subsequent frames continue falling back cleanly until config changes and stage succeeds */
+    assert(!fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 5));
+    gMdss[(FLIP_MDP + flipPipe[2].base + FLIP_SSPP_SRC_SIZE) / 4u] = 0;
+    gFBIslandCfg.gen++;
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 6));
+    assert(fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    assert(fbd.islandX0 == 397 && fbd.islandY0 == 42 && fbd.islandW == 362 && fbd.islandH == 103);
+    printf("  [PASS] runtime island reconfigure: disable, single-pipe vig2/vig3, asleep reconcile & failure fallback\n");
 }
 
 static void test_island_refused(void)

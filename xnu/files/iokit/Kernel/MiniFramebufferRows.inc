@@ -4,6 +4,11 @@
  * has to draw at all (dirtyBand). Included by MiniIOMobileFramebuffer.cpp.
  */
 
+#ifndef FB_ISLAND_CFG_DEFINED
+#define FB_ISLAND_CFG_DEFINED 1
+static struct fb_island_config gFBIslandCfg = FB_ISLAND_CONFIG_INIT;
+#endif
+
 /*
  * Where the middle of the `i`th of `out` pixels falls among `in` of them, in 256ths of a pixel,
  * kept within the first and the last.
@@ -260,9 +265,12 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 	/*
 	 * fb_direct blackens the island with overlay pipes in the layer mixers (fbd_island_stage), so a
 	 * mask the frames themselves carry is emptied, whatever grid it was made for: under both, the
-	 * island's edge would be darkened twice.
+	 * island's edge would be darkened twice. Rebuild immediately if hardware overlay drops out.
 	 */
-	if (m->gw == gw && m->gh == gh && (m->cover == NULL || !fbd_island_masked())) {
+	bool want_mask = !fbd_island_masked() && gFBIslandCfg.enabled &&
+	    fWidth == FB_ISLAND_DISPLAY_WIDTH && fHeight == FB_ISLAND_DISPLAY_HEIGHT;
+	if (m->gw == gw && m->gh == gh && m->gen == gFBIslandCfg.gen &&
+	    ((m->cover != NULL) == want_mask)) {
 		return;
 	}
 	if (m->cover != NULL) {
@@ -273,7 +281,8 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 	bzero(m, sizeof(*m));
 	m->gw = gw;
 	m->gh = gh;
-	if (fbd_island_masked() || !fb_island_shape_for_display(fWidth, fHeight, &shape) ||
+	m->gen = gFBIslandCfg.gen;
+	if (fbd_island_masked() || !fb_island_shape_for_config(fWidth, fHeight, &gFBIslandCfg, &shape) ||
 	    !fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
 		return;
 	}
@@ -281,6 +290,7 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 
 	if (store != NULL) {
 		fb_island_build(m, &shape, fWidth, fHeight, gw, gh, x0, y0, w, h, (uint8_t *) (void *) store);
+		m->gen = gFBIslandCfg.gen;
 	}
 }
 
@@ -776,6 +786,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	filter = filter && fBlendRow != NULL;
+	islandMask(&fIsland, fPanelWidth, fPanelHeight);
 	/* a row each drawer makes the island's rows in (drawRows()); a drawer without one masks in place */
 	if (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL) {
 		for (unsigned i = 0; i < fThreads && i < 8; i++) {

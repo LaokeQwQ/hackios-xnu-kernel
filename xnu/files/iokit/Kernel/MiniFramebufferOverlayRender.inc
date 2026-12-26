@@ -9,12 +9,15 @@
 
 #define FB_OVERLAY_RENDER_WIDTH   FB_OVERLAY_WIDTH
 #define FB_OVERLAY_RENDER_HEIGHT  FB_OVERLAY_HEIGHT
+#define FB_OVERLAY_RENDER_COMPACT_HEIGHT FB_OVERLAY_COMPACT_HEIGHT
 #define FB_OVERLAY_RENDER_FRAMES  FB_OVERLAY_FRAMES
 
 struct fb_overlay_render_input {
 	uint32_t fps_x100;
 	uint32_t refresh_hz;
 	uint32_t p95_us;
+	uint32_t p99_us;
+	uint32_t jank_1s;
 	uint32_t ca_us;
 	uint32_t fb_us;
 	uint32_t budget_us;
@@ -32,6 +35,7 @@ struct fb_overlay_render_input {
 	uint32_t cpu_cap_mask;
 	bool cpu1_parked;
 	struct fb_overlay_power_view power;
+	struct fb_overlay_sleep_view sleep;
 	uint32_t chart_fps_x100[FB_OVERLAY_RENDER_FRAMES];
 	uint32_t chart_count;
 };
@@ -46,15 +50,17 @@ fb_overlay_layout_same(const struct fb_overlay_layout *a, const struct fb_overla
 
 /* Positions are in the panel-native scanout. landscapeRight content reaches that scanout turned
  * clockwise; its visual top-right corner is the scanout's lower-right. landscapeLeft is the
- * mirror case in the upper-left. The unrotated panel bitmap is always 440x180. */
+ * mirror case in the upper-left. Unrotated bitmaps are 440x180 (full) or 440x36 (compact). */
 static inline struct fb_overlay_layout
-fb_overlay_layout_for(uint32_t panel_width, uint32_t panel_height, uint32_t island_bottom, uint32_t orientation)
+fb_overlay_layout_for(uint32_t panel_width, uint32_t panel_height, uint32_t island_bottom,
+    uint32_t orientation, uint32_t mode)
 {
-	struct fb_overlay_layout layout = { 0, 0, FB_OVERLAY_WIDTH, FB_OVERLAY_HEIGHT, FB_OVERLAY_ROTATE_NONE };
+	uint32_t src_h = fb_overlay_mode_height(mode);
+	struct fb_overlay_layout layout = { 0, 0, FB_OVERLAY_WIDTH, src_h, FB_OVERLAY_ROTATE_NONE };
 	const uint32_t margin = 24;
 
 	if (orientation == FB_OVERLAY_ORIENTATION_LANDSCAPE_RIGHT) {
-		layout.width = FB_OVERLAY_HEIGHT;
+		layout.width = src_h;
 		layout.height = FB_OVERLAY_WIDTH;
 		layout.rotation = FB_OVERLAY_ROTATE_CW;
 		layout.x0 = panel_width > margin + layout.width ? panel_width - margin - layout.width : 0;
@@ -62,7 +68,7 @@ fb_overlay_layout_for(uint32_t panel_width, uint32_t panel_height, uint32_t isla
 		return layout;
 	}
 	if (orientation == FB_OVERLAY_ORIENTATION_LANDSCAPE_LEFT) {
-		layout.width = FB_OVERLAY_HEIGHT;
+		layout.width = src_h;
 		layout.height = FB_OVERLAY_WIDTH;
 		layout.rotation = FB_OVERLAY_ROTATE_CCW;
 		layout.x0 = margin;
@@ -82,14 +88,15 @@ fb_overlay_layout_for(uint32_t panel_width, uint32_t panel_height, uint32_t isla
 }
 
 static inline void
-fb_overlay_source_coords(uint32_t rotation, uint32_t x, uint32_t y, uint32_t *sx, uint32_t *sy)
+fb_overlay_source_coords(uint32_t rotation, uint32_t src_w, uint32_t src_h,
+    uint32_t x, uint32_t y, uint32_t *sx, uint32_t *sy)
 {
 	if (rotation == FB_OVERLAY_ROTATE_CCW) {
-		*sx = FB_OVERLAY_WIDTH - 1 - y;
+		*sx = src_w - 1 - y;
 		*sy = x;
 	} else if (rotation == FB_OVERLAY_ROTATE_CW) {
 		*sx = y;
-		*sy = FB_OVERLAY_HEIGHT - 1 - x;
+		*sy = src_h - 1 - x;
 	} else {
 		*sx = x;
 		*sy = y;
@@ -182,6 +189,7 @@ static const char *fb_overlay_glyph_F[] = { "11111", "10000", "10000", "11110", 
 static const char *fb_overlay_glyph_G[] = { "01110", "10001", "10000", "10111", "10001", "10001", "01111" };
 static const char *fb_overlay_glyph_H[] = { "10001", "10001", "10001", "11111", "10001", "10001", "10001" };
 static const char *fb_overlay_glyph_I[] = { "01110", "00100", "00100", "00100", "00100", "00100", "01110" };
+static const char *fb_overlay_glyph_J[] = { "00111", "00010", "00010", "00010", "10010", "10010", "01100" };
 static const char *fb_overlay_glyph_K[] = { "10001", "10010", "10100", "11000", "10100", "10010", "10001" };
 static const char *fb_overlay_glyph_L[] = { "10000", "10000", "10000", "10000", "10000", "10000", "11111" };
 static const char *fb_overlay_glyph_M[] = { "10001", "11011", "10101", "10101", "10001", "10001", "10001" };
@@ -218,7 +226,8 @@ static const struct fb_overlay_glyph_entry fb_overlay_glyphs[] = {
 	{ 'C', fb_overlay_glyph_C }, { 'D', fb_overlay_glyph_D },
 	{ 'E', fb_overlay_glyph_E }, { 'F', fb_overlay_glyph_F },
 	{ 'G', fb_overlay_glyph_G }, { 'H', fb_overlay_glyph_H },
-	{ 'I', fb_overlay_glyph_I }, { 'K', fb_overlay_glyph_K },
+	{ 'I', fb_overlay_glyph_I }, { 'J', fb_overlay_glyph_J },
+	{ 'K', fb_overlay_glyph_K },
 	{ 'L', fb_overlay_glyph_L }, { 'M', fb_overlay_glyph_M },
 	{ 'N', fb_overlay_glyph_N }, { 'O', fb_overlay_glyph_O },
 	{ 'P', fb_overlay_glyph_P }, { 'Q', fb_overlay_glyph_Q },
@@ -658,9 +667,191 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
 }
 
 static void
-fb_overlay_render_card_bg(uint32_t *out, uint32_t width, uint32_t height)
+fb_overlay_format_duration(char *text, size_t size, uint32_t ms)
 {
-	const int32_t w = (int32_t)width, h = (int32_t)height, r = 16;
+	uint32_t sec = (ms + 500u) / 1000u;
+
+	if (sec < 60u) {
+		snprintf(text, size, "%uS", sec);
+	} else if (sec < 3600u) {
+		snprintf(text, size, "%uM", (sec + 30u) / 60u);
+	} else {
+		uint32_t hr = (sec + 1800u) / 3600u;
+		if (hr > 99u) {
+			hr = 99u;
+		}
+		snprintf(text, size, "%uH", hr);
+	}
+}
+
+static void
+fb_overlay_format_sleep_tag(const struct fb_overlay_sleep_view *s, char *buf, size_t sz, uint32_t *rgb)
+{
+	char dur[8];
+
+	if (!s->supported || !s->valid) {
+		snprintf(buf, sz, "SLP --");
+		*rgb = 0x8da0b5;
+		return;
+	}
+	fb_overlay_format_duration(dur, sizeof(dur), s->last_dark_ms);
+	const char *prefix = s->source == FB_OVERLAY_SLP_SRC_AOSD ? "AOSD" :
+	    (s->source == FB_OVERLAY_SLP_SRC_SS3 ? "SS3" : "SLP");
+	snprintf(buf, sz, "%s %u%% %s", prefix, (unsigned)s->pct, dur);
+	if (s->pct >= 75u) {
+		*rgb = 0x76e39b;
+	} else if (s->pct >= 30u) {
+		*rgb = 0xffc95c;
+	} else {
+		*rgb = 0xff6b5f;
+	}
+}
+
+static void
+fb_overlay_format_watts_plain(char *text, size_t size, int32_t mw, bool force_plus)
+{
+	int64_t abs_mw = mw < 0 ? -(int64_t)mw : (int64_t)mw;
+	uint32_t tenths = (uint32_t)((abs_mw + 50LL) / 100LL);
+
+	if (tenths == 0u) {
+		snprintf(text, size, "0.0");
+		return;
+	}
+	const char *sign = mw < 0 ? "-" : (force_plus ? "+" : "");
+	if (tenths >= 1000u) {
+		uint32_t whole = (uint32_t)((abs_mw + 500LL) / 1000LL);
+		if (whole > 999u) {
+			whole = 999u;
+		}
+		snprintf(text, size, "%s%u", sign, whole);
+	} else {
+		snprintf(text, size, "%s%u.%u", sign, tenths / 10u, tenths % 10u);
+	}
+}
+
+static void
+fb_overlay_format_compact_power(const struct fb_overlay_power_view *p, char *mid, size_t msz, uint32_t *mid_rgb)
+{
+	char soc[8], wb[12], wi[12];
+
+	if (p->soc_pct >= 0 && p->soc_pct <= 100) {
+		snprintf(soc, sizeof(soc), "%d%%", p->soc_pct);
+	} else {
+		snprintf(soc, sizeof(soc), "--");
+	}
+	*mid_rgb = 0x8da0b5;
+
+	switch (p->mode) {
+	case FB_OVERLAY_PWR_BAT:
+		if (p->show_batt_w) {
+			fb_overlay_format_watts(wb, sizeof(wb), p->batt_mw, false);
+			snprintf(mid, msz, "%s %s", wb, soc);
+			*mid_rgb = fb_overlay_discharge_rgb(p->batt_mw);
+		} else {
+			snprintf(mid, msz, "BAT %s", soc);
+			*mid_rgb = 0xdce6f2;
+		}
+		break;
+	case FB_OVERLAY_PWR_NOCHG:
+		if (p->show_batt_w) {
+			fb_overlay_format_watts(wb, sizeof(wb), p->batt_mw, false);
+			snprintf(mid, msz, "NC %s %s", wb, soc);
+			*mid_rgb = 0x6fd3ff;
+		} else {
+			snprintf(mid, msz, "NC %s", soc);
+			*mid_rgb = 0x6fd3ff;
+		}
+		break;
+	case FB_OVERLAY_PWR_NOCHG_WAIT:
+		snprintf(mid, msz, "NC WAIT %s", soc);
+		*mid_rgb = 0xffc95c;
+		break;
+	case FB_OVERLAY_PWR_CHG:
+		if (p->cp_active) {
+			*mid_rgb = 0x6fd3ff;
+			if (p->show_batt_w && p->in_valid) {
+				uint32_t bw = p->batt_mw > 0 ? (uint32_t)(((int64_t)p->batt_mw + 500LL) / 1000LL) : 0u;
+				uint32_t iw = (p->in_mw + 500u) / 1000u;
+				if (bw > 999u) {
+					bw = 999u;
+				}
+				if (iw > 999u) {
+					iw = 999u;
+				}
+				snprintf(mid, msz, "CP +%u/%uW %s", bw, iw, soc);
+			} else if (p->show_batt_w) {
+				fb_overlay_format_watts(wb, sizeof(wb), p->batt_mw, true);
+				snprintf(mid, msz, "CP %s %s", wb, soc);
+			} else {
+				snprintf(mid, msz, "CP %s", soc);
+			}
+		} else {
+			*mid_rgb = 0x76e39b;
+			if (p->show_batt_w && p->in_valid) {
+				fb_overlay_format_watts_plain(wb, sizeof(wb), p->batt_mw, true);
+				fb_overlay_format_watts(wi, sizeof(wi), (int32_t)p->in_mw, false);
+				snprintf(mid, msz, "%s/%s %s", wb, wi, soc);
+			} else if (p->show_batt_w) {
+				fb_overlay_format_watts(wb, sizeof(wb), p->batt_mw, true);
+				snprintf(mid, msz, "%s %s", wb, soc);
+			} else if (p->in_valid) {
+				fb_overlay_format_watts(wi, sizeof(wi), (int32_t)p->in_mw, false);
+				snprintf(mid, msz, "IN%s %s", wi, soc);
+			} else {
+				snprintf(mid, msz, "CHG %s", soc);
+			}
+		}
+		break;
+	case FB_OVERLAY_PWR_LOW:
+		*mid_rgb = 0xffc95c;
+		if (p->in_valid) {
+			fb_overlay_format_watts(wi, sizeof(wi), (int32_t)p->in_mw, false);
+			snprintf(mid, msz, "LOW IN%s %s", wi, soc);
+		} else {
+			snprintf(mid, msz, "LOW %s", soc);
+		}
+		break;
+	case FB_OVERLAY_PWR_FULL:
+		*mid_rgb = 0x76e39b;
+		if (p->in_valid) {
+			fb_overlay_format_watts(wi, sizeof(wi), (int32_t)p->in_mw, false);
+			snprintf(mid, msz, "FULL IN%s %s", wi, soc);
+		} else {
+			snprintf(mid, msz, "FULL %s", soc);
+		}
+		break;
+	case FB_OVERLAY_PWR_HOLD:
+		*mid_rgb = 0xffc95c;
+		if (p->in_valid) {
+			fb_overlay_format_watts(wi, sizeof(wi), (int32_t)p->in_mw, false);
+			snprintf(mid, msz, "HOLD IN%s %s", wi, soc);
+		} else {
+			snprintf(mid, msz, "HOLD %s", soc);
+		}
+		break;
+	case FB_OVERLAY_PWR_FAULT_ISOL:
+		*mid_rgb = 0xff6b5f;
+		if (p->show_batt_w) {
+			fb_overlay_format_watts(wb, sizeof(wb), p->batt_mw, false);
+			snprintf(mid, msz, "FLT %s %s", wb, soc);
+		} else {
+			snprintf(mid, msz, "FLT %s", soc);
+		}
+		break;
+	case FB_OVERLAY_PWR_FAULT:
+		*mid_rgb = 0xff6b5f;
+		snprintf(mid, msz, "FLT CHG %s", soc);
+		break;
+	default:
+		snprintf(mid, msz, "PWR --");
+		break;
+	}
+}
+
+static void
+fb_overlay_render_card_bg(uint32_t *out, uint32_t width, uint32_t height, int32_t radius)
+{
+	const int32_t w = (int32_t)width, h = (int32_t)height, r = radius;
 	const uint32_t base_px = fb_overlay_premultiply(0x060a12, 176);
 	const uint32_t top_px = fb_pixel_src_over(base_px, fb_overlay_premultiply(0xffffff, 8));
 	const uint32_t border_px = fb_overlay_premultiply(0x91a8bf, 105);
@@ -723,32 +914,113 @@ fb_overlay_render_temps(uint32_t *out, uint32_t width, uint32_t height,
 }
 
 static void
+fb_overlay_render_compact_temps(uint32_t *out, uint32_t width, uint32_t height,
+    const struct fb_overlay_render_input *input, int32_t right_edge, int32_t y)
+{
+	char cpu_t[8], gpu_t[8], bat_t[8];
+
+	fb_overlay_format_temp(cpu_t, sizeof(cpu_t), input->cpu_c, false);
+	fb_overlay_format_temp(bat_t, sizeof(bat_t), input->battery_c, true);
+	if (input->cpu_cap_mask != 0u) {
+		size_t chars = 4u + strlen(cpu_t) + 1u + strlen(bat_t);
+		int32_t cx = right_edge - (int32_t)(chars * 12u);
+
+		fb_overlay_text(out, width, height, cx, y, 2, "CAP ", 0xff6b5f, 240);
+		cx += 48;
+		fb_overlay_text(out, width, height, cx, y, 2, cpu_t,
+		    fb_overlay_temp_rgb(input->cpu_c, 75, 90), 235);
+		cx += (int32_t)(strlen(cpu_t) * 12u);
+		fb_overlay_text(out, width, height, cx, y, 2, "/", 0x6f8296, 220);
+		cx += 12;
+		fb_overlay_text(out, width, height, cx, y, 2, bat_t,
+		    fb_overlay_temp_rgb(input->battery_c, 38, 42), 235);
+		return;
+	}
+	fb_overlay_format_temp(gpu_t, sizeof(gpu_t), input->gpu_c, false);
+	size_t chars = strlen(cpu_t) + 1u + strlen(gpu_t) + 1u + strlen(bat_t);
+	int32_t cx = right_edge - (int32_t)(chars * 12u);
+
+	fb_overlay_text(out, width, height, cx, y, 2, cpu_t,
+	    fb_overlay_temp_rgb(input->cpu_c, 75, 90), 235);
+	cx += (int32_t)(strlen(cpu_t) * 12u);
+	fb_overlay_text(out, width, height, cx, y, 2, "/", 0x6f8296, 220);
+	cx += 12;
+	fb_overlay_text(out, width, height, cx, y, 2, gpu_t,
+	    fb_overlay_temp_rgb(input->gpu_c, 70, 85), 235);
+	cx += (int32_t)(strlen(gpu_t) * 12u);
+	fb_overlay_text(out, width, height, cx, y, 2, "/", 0x6f8296, 220);
+	cx += 12;
+	fb_overlay_text(out, width, height, cx, y, 2, bat_t,
+	    fb_overlay_temp_rgb(input->battery_c, 38, 42), 235);
+}
+
+static void
+fb_overlay_render_compact(uint32_t *out, uint32_t width, uint32_t height,
+    const struct fb_overlay_render_input *input)
+{
+	char fps_text[12], pwr_text[24];
+	uint32_t fps_rgb, pwr_rgb;
+
+	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_COMPACT_HEIGHT) {
+		return;
+	}
+	fb_overlay_render_card_bg(out, width, height, 12);
+
+	if (input->fps_x100 == 0u) {
+		snprintf(fps_text, sizeof(fps_text), "--F");
+		fps_rgb = 0x8da0b5;
+	} else {
+		snprintf(fps_text, sizeof(fps_text), "%uF", (input->fps_x100 + 50u) / 100u);
+		if (input->jank_1s >= 3u) {
+			fps_rgb = 0xff6b5f;
+		} else if (input->jank_1s > 0u) {
+			fps_rgb = 0xffc95c;
+		} else {
+			fps_rgb = fb_overlay_fps_rgb(input->fps_x100);
+		}
+	}
+	fb_overlay_text(out, width, height, 14, 11, 2, fps_text, fps_rgb, 245);
+
+	fb_overlay_format_compact_power(&input->power, pwr_text, sizeof(pwr_text), &pwr_rgb);
+	fb_overlay_text(out, width, height, 72, 11, 2, pwr_text, pwr_rgb, 245);
+
+	fb_overlay_render_compact_temps(out, width, height, input, 426, 11);
+}
+
+static void
 fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
     const struct fb_overlay_render_input *input)
 {
-	char fps_text[12], hz_text[12], p95_num[12], p95_text[20];
-	char ca_num[12], fb_num[12], split_text[24], line[16], detail[16];
+	char fps_text[12], hz_text[12], p99_num[12], p99_text[20], jank_text[8];
+	char slp_text[20], ca_num[12], fb_num[12], split_text[24], line[16], detail[16];
 	char pwr_left[16], pwr_mid[16], pwr_right[24];
-	uint32_t pwr_left_rgb, pwr_mid_rgb, pwr_right_rgb;
+	uint32_t slp_rgb, pwr_left_rgb, pwr_mid_rgb, pwr_right_rgb;
 	static const int32_t columns[3] = { 18, 160, 302 };
 	uint32_t budget_us = input->budget_us != 0 ? input->budget_us : FB_OVERLAY_DEFAULT_BUDGET_US;
 	uint32_t hz = input->refresh_hz != 0 ? input->refresh_hz : FB_OVERLAY_DEFAULT_HZ;
+	uint32_t tail_us = input->p99_us != 0 ? input->p99_us : input->p95_us;
 
 	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_HEIGHT) {
 		return;
 	}
-	fb_overlay_render_card_bg(out, width, height);
+	fb_overlay_render_card_bg(out, width, height, 16);
 
 	if (input->fps_x100 == 0) {
 		snprintf(fps_text, sizeof(fps_text), "--");
 	} else {
 		snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50u) / 100u);
 	}
-	fb_overlay_format_ms(p95_num, sizeof(p95_num), input->p95_us);
-	snprintf(p95_text, sizeof(p95_text), "P95 %sMS", p95_num);
+	fb_overlay_format_ms(p99_num, sizeof(p99_num), tail_us);
+	snprintf(p99_text, sizeof(p99_text), "P99 %sMS", p99_num);
 	fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);
-	fb_overlay_text(out, width, height, 72, 9, 2, p95_text,
-	    input->p95_us > budget_us ? fb_overlay_time_rgb(input->p95_us, budget_us) : 0xaebdcd, 230);
+	fb_overlay_text(out, width, height, 64, 9, 2, p99_text,
+	    tail_us > budget_us ? fb_overlay_time_rgb(tail_us, budget_us) : 0xaebdcd, 230);
+	if (input->jank_1s > 0u) {
+		uint32_t j = input->jank_1s > 99u ? 99u : input->jank_1s;
+		snprintf(jank_text, sizeof(jank_text), "J%u", j);
+		fb_overlay_text(out, width, height, 192, 9, 2, jank_text,
+		    j >= 3u ? 0xff6b5f : 0xffc95c, 240);
+	}
 
 	fb_overlay_text(out, width, height, 18, 27, 5, fps_text, 0xf4f8fc, 255);
 	snprintf(hz_text, sizeof(hz_text), "/%u", hz);
@@ -763,7 +1035,9 @@ fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
 	snprintf(split_text, sizeof(split_text), "CA%s FB%s", ca_num, fb_num);
 	fb_overlay_text(out, width, height, 18, 65, 2, split_text, 0xaebdcd, 225);
 
-	fb_overlay_render_chart(out, width, height, input, 238, 14, 184, 44);
+	fb_overlay_format_sleep_tag(&input->sleep, slp_text, sizeof(slp_text), &slp_rgb);
+	fb_overlay_text(out, width, height, 238, 9, 2, slp_text, slp_rgb, 235);
+	fb_overlay_render_chart(out, width, height, input, 238, 26, 184, 33);
 	fb_overlay_render_temps(out, width, height, input, 238, 65);
 
 	snprintf(line, sizeof(line), "CPU %u%%", input->cpu_pct);
@@ -807,4 +1081,15 @@ fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
 	fb_overlay_text(out, width, height, 18, 152, 2, pwr_left, pwr_left_rgb, 240);
 	fb_overlay_text(out, width, height, 136, 152, 2, pwr_mid, pwr_mid_rgb, 250);
 	fb_overlay_text(out, width, height, 238, 152, 2, pwr_right, pwr_right_rgb, 230);
+}
+
+static void
+fb_overlay_render_mode(uint32_t *out, uint32_t width, uint32_t height, uint32_t mode,
+    const struct fb_overlay_render_input *input)
+{
+	if (mode == FB_OVERLAY_MODE_COMPACT) {
+		fb_overlay_render_compact(out, width, height, input);
+	} else {
+		fb_overlay_render(out, width, height, input);
+	}
 }

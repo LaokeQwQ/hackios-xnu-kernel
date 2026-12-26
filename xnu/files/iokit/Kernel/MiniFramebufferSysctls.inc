@@ -10,7 +10,7 @@ static int
 fb_overlay_control SYSCTL_HANDLER_ARGS
 {
 	IOMobileFramebuffer *owner = gFBInstance;
-	int value = owner != NULL && owner->fOverlay.enabled;
+	int value = owner != NULL ? (int)__atomic_load_n(&owner->fOverlay.mode, __ATOMIC_ACQUIRE) : 0;
 	int changed = 0;
 	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
 
@@ -20,14 +20,17 @@ fb_overlay_control SYSCTL_HANDLER_ARGS
 	if (owner == NULL) {
 		return ENOTSUP;
 	}
+	if (value < 0 || value > (int)FB_OVERLAY_MODE_COMPACT) {
+		return EINVAL;
+	}
 	IOLockLock(owner->fLock);
-	owner->overlaySetEnabled(value != 0);
+	fb_overlay_set_mode(owner, (uint32_t)value);
 	IOLockUnlock(owner->fLock);
 	return 0;
 }
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_overlay, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, fb_overlay_control, "I", "Draw the framebuffer performance overlay");
+    NULL, 0, fb_overlay_control, "I", "Framebuffer performance overlay mode (0=off, 1=full, 2=compact)");
 
 
 static int
@@ -112,9 +115,12 @@ static void
 still_over(IOMobileFramebuffer * fb, bool refresh)
 {
 	IOLockLock(dcs.lock);
-	panel_rate(false);
-	if (refresh && still.paused) {
-		flip_restore_autorefresh();
+	if (!panel.asleep && !panel.dark) {
+		panel_rate(false);
+		if (refresh && (still.paused || (!fb->fPowerOffRequested && flip.probe_deadline == 0 &&
+		    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0))) {
+			flip_restore_autorefresh();
+		}
 	}
 	__atomic_store_n(&still.busy, mach_absolute_time(), __ATOMIC_RELAXED);
 	IOLockUnlock(dcs.lock);
@@ -299,3 +305,177 @@ fb_autorefresh_probe SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, display_autorefresh_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, fb_autorefresh_probe, "I", "fb_idle_probe=2: 1 samples a short pause; 2 and 3 pause up to 8 and 80 seconds; 4 resumes");
+
+#include "MiniFramebufferTrack3.h"
+
+static uint32_t
+fb_pcc_probe_rd(void *, uint32_t off)
+{
+	return flip_rd(off);
+}
+
+/* Strictly read-only SM8750 DPU 12.0 DSPP IGC/PCC/GC state snapshot (zero MMIO writes). */
+static int
+fb_pcc_probe_sysctl SYSCTL_HANDLER_ARGS
+{
+	char text[256];
+	struct fb_pcc_probe_snapshot snap;
+
+	memset(&snap, 0, sizeof(snap));
+	if (dcs.lock != NULL) {
+		IOLockLock(dcs.lock);
+		if (!panel.asleep && !linkSleep.asleep && flip.ready && flip.mdss != 0 &&
+		    flip.dispcc != 0 && flip.ctl < FB_DPU_CTL_COUNT) {
+			uint32_t gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
+			uint32_t ahb = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_AHB_CBCR);
+			uint32_t mdp = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_MDP_CBCR);
+			if ((gdsc >> 31) != 0 && ((ahb | mdp) >> 31) == 0) {
+				struct fb_pcc_mmio_ops ops = { fb_pcc_probe_rd, NULL, NULL };
+				(void)fb_pcc_probe_read_only(&ops, flip.ctl, &snap);
+			}
+		}
+		IOLockUnlock(dcs.lock);
+	}
+	int n = snprintf(text, sizeof(text),
+	    "valid=%u ctl=%u dspp=0x%x igc=%#x,%#x,%#x,%#x pcc=%#x,%#x,%#x,%#x gc=%#x,%#x,%#x,%#x",
+	    (unsigned)snap.valid, snap.ctl, snap.dspp_mask,
+	    snap.igc_ctrl[0], snap.igc_ctrl[1], snap.igc_ctrl[2], snap.igc_ctrl[3],
+	    snap.pcc_en[0], snap.pcc_en[1], snap.pcc_en[2], snap.pcc_en[3],
+	    snap.gc_ctrl[0], snap.gc_ctrl[1], snap.gc_ctrl[2], snap.gc_ctrl[3]);
+	if (n < 0 || (size_t)n >= sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_pcc_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fb_pcc_probe_sysctl, "A", "Read-only SM8750 DPU 12.0 DSPP IGC/PCC/GC state snapshot");
+
+static void
+fb_island_apply_locked(IOMobileFramebuffer * owner)
+{
+	bool wake_swap = false;
+
+	gFBIslandCfg.gen++;
+	if (dcs.lock != NULL) {
+		IOLockLock(dcs.lock);
+		if (!panel.asleep && !panel.dark && !linkSleep.asleep) {
+			/* Keep dcs.lock held across autorefresh restore and DPU MMIO so link_sleep_due() cannot gate clocks. */
+			panel_rate(false);
+			if (still.paused || (!owner->fPowerOffRequested && flip.probe_deadline == 0 &&
+			    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0)) {
+				flip_restore_autorefresh();
+			}
+			__atomic_store_n(&still.busy, mach_absolute_time(), __ATOMIC_RELAXED);
+			(void)fbd_island_reconfigure();
+			wake_swap = true;
+		}
+		IOLockUnlock(dcs.lock);
+	} else {
+		(void)fbd_island_reconfigure();
+	}
+	if (wake_swap) {
+		IOLockLock(owner->fSwapLock);
+		IOLockWakeup(owner->fSwapLock, owner->fSwap, false);
+		IOLockUnlock(owner->fSwapLock);
+	}
+	owner->islandMask(&owner->fIsland, owner->fPanelWidth, owner->fPanelHeight);
+	if (owner->fIslandCopy.gw != 0 && owner->fIslandCopy.gh != 0) {
+		owner->islandMask(&owner->fIslandCopy, owner->fIslandCopy.gw, owner->fIslandCopy.gh);
+	}
+	owner->fAllChangedSeq = ++owner->fRowSeq;
+	flip.stale0 = 0;
+	flip.stale1 = (int32_t)flip.rows;
+}
+
+static int
+fb_island_control SYSCTL_HANDLER_ARGS
+{
+	IOMobileFramebuffer *owner = gFBInstance;
+	int value = 0;
+	int changed = 0;
+
+	if (owner != NULL) {
+		IOLockLock(owner->fLock);
+		value = gFBIslandCfg.enabled ? 1 : 0;
+		IOLockUnlock(owner->fLock);
+	} else {
+		value = gFBIslandCfg.enabled ? 1 : 0;
+	}
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 0 || value > 1) {
+		return EINVAL;
+	}
+	if (owner == NULL) {
+		return ENOTSUP;
+	}
+	IOLockLock(owner->fLock);
+	gFBIslandCfg.enabled = (value != 0);
+	fb_island_apply_locked(owner);
+	IOLockUnlock(owner->fLock);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_island, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_island_control, "I", "Enable (1) or disable (0) the resting Dynamic Island black mask");
+
+static int
+fb_island_rect_control SYSCTL_HANDLER_ARGS
+{
+	IOMobileFramebuffer *owner = gFBInstance;
+	char buf[64];
+	struct fb_island_config cur;
+
+	if (owner != NULL) {
+		IOLockLock(owner->fLock);
+		cur = gFBIslandCfg;
+		IOLockUnlock(owner->fLock);
+	} else {
+		cur = gFBIslandCfg;
+	}
+	int n = snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d", cur.x, cur.y, cur.w, cur.h, cur.r);
+	if (n < 0 || (size_t)n >= sizeof(buf)) {
+		return EOVERFLOW;
+	}
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, buf, (size_t)n + 1);
+	}
+	int error = SYSCTL_OUT(req, buf, (size_t)n + 1);
+	if (error != 0) {
+		return error;
+	}
+	if (req->newlen == 0 || req->newlen >= sizeof(buf)) {
+		return EINVAL;
+	}
+	char in[64];
+	memset(in, 0, sizeof(in));
+	error = SYSCTL_IN(req, in, req->newlen);
+	if (error != 0) {
+		return error;
+	}
+	in[req->newlen] = '\0';
+	for (size_t i = 0; i + 1 < req->newlen; i++) {
+		if (in[i] == '\0') {
+			return EINVAL;
+		}
+	}
+	if (owner == NULL) {
+		return ENOTSUP;
+	}
+	IOLockLock(owner->fLock);
+	struct fb_island_config next = gFBIslandCfg;
+	if (!fb_island_parse_rect(in, &next)) {
+		IOLockUnlock(owner->fLock);
+		return EINVAL;
+	}
+	gFBIslandCfg = next;
+	fb_island_apply_locked(owner);
+	IOLockUnlock(owner->fLock);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_island_rect, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_island_rect_control, "A", "Dynamic Island black mask geometry x,y,w,h,r in display pixels or 'default'");

@@ -7,9 +7,15 @@
 
 #define FB_OVERLAY_WIDTH        440u
 #define FB_OVERLAY_HEIGHT       180u
+#define FB_OVERLAY_COMPACT_HEIGHT 36u
 #define FB_OVERLAY_FRAMES       48u
+#define FB_OVERLAY_WORK_FRAMES  120u
 #define FB_OVERLAY_SWAP_SLOTS   16u
 #define FB_OVERLAY_MAX_CPUS     16u
+
+#define FB_OVERLAY_MODE_OFF     0u
+#define FB_OVERLAY_MODE_FULL    1u
+#define FB_OVERLAY_MODE_COMPACT 2u
 
 #define FB_OVERLAY_ORIENTATION_PORTRAIT         1u
 #define FB_OVERLAY_ORIENTATION_LANDSCAPE_RIGHT  3u
@@ -21,10 +27,99 @@
 
 #define FB_OVERLAY_FRAME_MAX_US         999999u
 #define FB_OVERLAY_AVG_WINDOW_US        500000u
+#define FB_OVERLAY_JANK_WINDOW_US       1000000u
 #define FB_OVERLAY_STREAM_PAUSE_US      250000u
 #define FB_OVERLAY_SAMPLE_MS            125u
 #define FB_OVERLAY_DEFAULT_HZ           120u
 #define FB_OVERLAY_DEFAULT_BUDGET_US    8333u
+
+static inline uint32_t
+fb_overlay_mode_height(uint32_t mode)
+{
+	return mode == FB_OVERLAY_MODE_COMPACT ? FB_OVERLAY_COMPACT_HEIGHT : FB_OVERLAY_HEIGHT;
+}
+
+/* Must match ANNIBALE_SLEEP_HUD_* in bsd/sys/annibale_rest.h and annibale_rest_hud.h. */
+#define FB_OVERLAY_SLP_FLAG_SUPPORTED   (1u << 0)
+#define FB_OVERLAY_SLP_FLAG_LAST_VALID  (1u << 1)
+#define FB_OVERLAY_SLP_FLAG_AOSD        (1u << 2)
+#define FB_OVERLAY_SLP_FLAG_SS3         (1u << 3)
+#define FB_OVERLAY_SLP_MIN_DARK_MS      3000u
+
+/* Exact 32-byte ABI mirror of struct annibale_sleep_hud in bsd/sys/annibale_rest.h. */
+struct fb_overlay_sleep_raw {
+	uint32_t size;
+	uint32_t sessions;
+	uint32_t last_dark_ms;
+	uint32_t last_slept_ms;
+	uint32_t last_aosd_entries;
+	uint32_t flags;
+	uint64_t total_slept_ms;
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct fb_overlay_sleep_raw) == 32, "fb_overlay_sleep_raw must be 32 bytes");
+static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, sessions) == 4, "sessions offset");
+static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, last_dark_ms) == 8, "last_dark_ms offset");
+static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, last_slept_ms) == 12, "last_slept_ms offset");
+static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, last_aosd_entries) == 16, "last_aosd_entries offset");
+static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, flags) == 20, "flags offset");
+static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, total_slept_ms) == 24, "total_slept_ms offset");
+#else
+_Static_assert(sizeof(struct fb_overlay_sleep_raw) == 32, "fb_overlay_sleep_raw must be 32 bytes");
+_Static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, sessions) == 4, "sessions offset");
+_Static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, last_dark_ms) == 8, "last_dark_ms offset");
+_Static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, last_slept_ms) == 12, "last_slept_ms offset");
+_Static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, last_aosd_entries) == 16, "last_aosd_entries offset");
+_Static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, flags) == 20, "flags offset");
+_Static_assert(__builtin_offsetof(struct fb_overlay_sleep_raw, total_slept_ms) == 24, "total_slept_ms offset");
+#endif
+
+enum fb_overlay_sleep_source {
+	FB_OVERLAY_SLP_SRC_NONE = 0,
+	FB_OVERLAY_SLP_SRC_AOSD = 1,
+	FB_OVERLAY_SLP_SRC_SS3  = 2,
+};
+
+struct fb_overlay_sleep_view {
+	bool     supported;
+	bool     valid;
+	uint8_t  source;                /* enum fb_overlay_sleep_source */
+	uint8_t  pct;                   /* 0..100 */
+	uint32_t last_dark_ms;
+	uint32_t last_slept_ms;
+	uint32_t sessions;
+};
+
+static inline void
+fb_overlay_sleep_eval(const struct fb_overlay_sleep_raw *raw, struct fb_overlay_sleep_view *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (raw == NULL || raw->size != sizeof(*raw) ||
+	    (raw->flags & FB_OVERLAY_SLP_FLAG_SUPPORTED) == 0u) {
+		return;
+	}
+	out->supported = true;
+	out->sessions = raw->sessions;
+	if ((raw->flags & FB_OVERLAY_SLP_FLAG_LAST_VALID) == 0u ||
+	    raw->sessions == 0u || raw->last_dark_ms < FB_OVERLAY_SLP_MIN_DARK_MS) {
+		return;
+	}
+	uint32_t slept = raw->last_slept_ms > raw->last_dark_ms ? raw->last_dark_ms : raw->last_slept_ms;
+	uint64_t pct = ((uint64_t)slept * 100ull + (uint64_t)(raw->last_dark_ms / 2u)) / raw->last_dark_ms;
+
+	out->valid = true;
+	out->last_dark_ms = raw->last_dark_ms;
+	out->last_slept_ms = slept;
+	out->pct = pct > 100ull ? 100u : (uint8_t)pct;
+	if ((raw->flags & FB_OVERLAY_SLP_FLAG_AOSD) != 0u) {
+		out->source = FB_OVERLAY_SLP_SRC_AOSD;
+	} else if ((raw->flags & FB_OVERLAY_SLP_FLAG_SS3) != 0u) {
+		out->source = FB_OVERLAY_SLP_SRC_SS3;
+	} else {
+		out->source = FB_OVERLAY_SLP_SRC_NONE;
+	}
+}
 
 #define FB_OVERLAY_PWR_STALE_EXT_US     15000000ull
 #define FB_OVERLAY_PWR_STALE_BAT_US     35000000ull
@@ -292,11 +387,12 @@ struct fb_overlay_swap_slot {
 };
 
 struct fb_overlay_work_ring {
-	uint64_t at_us[FB_OVERLAY_FRAMES];
-	uint32_t total_us[FB_OVERLAY_FRAMES];
-	uint32_t eff_us[FB_OVERLAY_FRAMES];
-	uint32_t ca_us[FB_OVERLAY_FRAMES];
-	uint32_t fb_us[FB_OVERLAY_FRAMES];
+	uint64_t at_us[FB_OVERLAY_WORK_FRAMES];
+	uint32_t total_us[FB_OVERLAY_WORK_FRAMES];
+	uint32_t eff_us[FB_OVERLAY_WORK_FRAMES];
+	uint32_t ca_us[FB_OVERLAY_WORK_FRAMES];
+	uint32_t fb_us[FB_OVERLAY_WORK_FRAMES];
+	uint8_t  jank[FB_OVERLAY_WORK_FRAMES];
 	uint32_t next;
 	uint32_t count;
 	uint32_t large_streak;
@@ -355,8 +451,9 @@ fb_overlay_work_record(struct fb_overlay_work_ring *ring, uint32_t ca_us, uint32
 	ring->eff_us[ring->next] = eff;
 	ring->ca_us[ring->next] = c;
 	ring->fb_us[ring->next] = f;
-	ring->next = (ring->next + 1) % FB_OVERLAY_FRAMES;
-	if (ring->count < FB_OVERLAY_FRAMES) {
+	ring->jank[ring->next] = total > budget ? 1u : 0u;
+	ring->next = (ring->next + 1) % FB_OVERLAY_WORK_FRAMES;
+	if (ring->count < FB_OVERLAY_WORK_FRAMES) {
 		ring->count++;
 	}
 	ring->bucket_eff_us += eff;
@@ -381,20 +478,27 @@ fb_overlay_work_take_bucket_fps_x100(struct fb_overlay_work_ring *ring, uint32_t
 
 static inline void
 fb_overlay_work_summary(const struct fb_overlay_work_ring *ring, uint64_t now_us, uint32_t refresh_hz,
-    uint32_t *fps_x100, uint32_t *p95_us, uint32_t *ca_avg_us, uint32_t *fb_avg_us)
+    uint32_t *fps_x100, uint32_t *p95_us, uint32_t *p99_us, uint32_t *jank_1s,
+    uint32_t *ca_avg_us, uint32_t *fb_avg_us)
 {
-	uint32_t sorted[FB_OVERLAY_FRAMES];
-	uint32_t count = ring->count <= FB_OVERLAY_FRAMES ? ring->count : FB_OVERLAY_FRAMES;
+	uint32_t sorted[FB_OVERLAY_WORK_FRAMES];
+	uint32_t count = ring->count <= FB_OVERLAY_WORK_FRAMES ? ring->count : FB_OVERLAY_WORK_FRAMES;
 	uint32_t cap = (refresh_hz != 0 ? refresh_hz : FB_OVERLAY_DEFAULT_HZ) * 100u;
 	uint64_t sum_eff = 0, sum_ca = 0, sum_fb = 0;
-	uint32_t recent = 0;
+	uint32_t recent = 0, janks = 0;
 
 	*fps_x100 = *p95_us = *ca_avg_us = *fb_avg_us = 0;
+	if (p99_us != NULL) {
+		*p99_us = 0;
+	}
+	if (jank_1s != NULL) {
+		*jank_1s = 0;
+	}
 	if (count == 0) {
 		return;
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		uint32_t idx = (ring->next + FB_OVERLAY_FRAMES - 1 - i) % FB_OVERLAY_FRAMES;
+		uint32_t idx = (ring->next + FB_OVERLAY_WORK_FRAMES - 1 - i) % FB_OVERLAY_WORK_FRAMES;
 		uint32_t val = ring->total_us[idx];
 		uint32_t pos = i;
 
@@ -405,11 +509,17 @@ fb_overlay_work_summary(const struct fb_overlay_work_ring *ring, uint64_t now_us
 		sorted[pos] = val;
 
 		uint64_t ts = ring->at_us[idx];
-		if (ts <= now_us && now_us - ts < FB_OVERLAY_AVG_WINDOW_US) {
-			sum_eff += ring->eff_us[idx];
-			sum_ca += ring->ca_us[idx];
-			sum_fb += ring->fb_us[idx];
-			recent++;
+		if (ts <= now_us) {
+			uint64_t age = now_us - ts;
+			if (age < FB_OVERLAY_AVG_WINDOW_US) {
+				sum_eff += ring->eff_us[idx];
+				sum_ca += ring->ca_us[idx];
+				sum_fb += ring->fb_us[idx];
+				recent++;
+			}
+			if (ring->jank[idx] != 0 && age < FB_OVERLAY_JANK_WINDOW_US && janks < 99u) {
+				janks++;
+			}
 		}
 	}
 	if (recent != 0 && sum_eff != 0) {
@@ -419,7 +529,7 @@ fb_overlay_work_summary(const struct fb_overlay_work_ring *ring, uint64_t now_us
 		*fb_avg_us = (uint32_t)(sum_fb / recent);
 	} else {
 		/* Retain the latest rendered frame's effective rate when idle instead of dropping to zero. */
-		uint32_t latest = (ring->next + FB_OVERLAY_FRAMES - 1) % FB_OVERLAY_FRAMES;
+		uint32_t latest = (ring->next + FB_OVERLAY_WORK_FRAMES - 1) % FB_OVERLAY_WORK_FRAMES;
 		*fps_x100 = fb_overlay_eff_to_fps_x100(ring->eff_us[latest], refresh_hz);
 		*ca_avg_us = ring->ca_us[latest];
 		*fb_avg_us = ring->fb_us[latest];
@@ -429,6 +539,16 @@ fb_overlay_work_summary(const struct fb_overlay_work_ring *ring, uint64_t now_us
 		p95_idx = count - 1;
 	}
 	*p95_us = sorted[p95_idx];
+	if (p99_us != NULL) {
+		uint32_t p99_idx = ((count - 1) * 99 + 99) / 100;
+		if (p99_idx >= count) {
+			p99_idx = count - 1;
+		}
+		*p99_us = sorted[p99_idx];
+	}
+	if (jank_1s != NULL) {
+		*jank_1s = janks;
+	}
 }
 
 struct fb_overlay_layout {
@@ -441,6 +561,8 @@ struct fb_overlay_metrics {
 	uint32_t fps_x100;
 	uint32_t refresh_hz;
 	uint32_t p95_us;
+	uint32_t p99_us;
+	uint32_t jank_1s;
 	uint32_t ca_us;
 	uint32_t fb_us;
 	uint32_t budget_us;
@@ -458,6 +580,7 @@ struct fb_overlay_metrics {
 	uint32_t cpu_cap_mask;
 	bool cpu1_parked;
 	struct fb_overlay_power_view power;
+	struct fb_overlay_sleep_view sleep;
 };
 
 struct fb_overlay_state {
@@ -466,6 +589,7 @@ struct fb_overlay_state {
 	uint32_t *shadow[2];
 	bool supported;
 	bool enabled;
+	uint32_t mode;
 	bool prepared;
 	bool valid[2];
 	bool restore[2];
@@ -477,8 +601,10 @@ struct fb_overlay_state {
 	uint32_t motion_orientation;
 	uint32_t generation;
 	uint32_t rendered;
+	uint32_t rendered_mode;
 	uint32_t rotated_generation;
 	uint32_t rotated_rotation;
+	uint32_t rotated_mode;
 	bool drawn[2];
 	struct fb_pixel_mirror mirror;
 	uint64_t sample_at;

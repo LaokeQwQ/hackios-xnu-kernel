@@ -28,6 +28,7 @@
 #define FBD_IOVA_SLOT           0x1000000u      /* 16 MB, a frame of 1206x2622 BGRA and its state page */
 #define FBD_IOVA_SLOTS          64u
 #define FBD_IOVA_ISLAND         0x7fe00000u     /* ... and the island overlay's own bitmap below them */
+#define FBD_IOVA_ISLAND_LIMIT   0x200000u       /* 2 MiB window below FBD_IOVA_BASE */
 #define FBD_MAPS                4u              /* surfaces mapped at once: the window server rotates three */
 #define FBD_MAP_IDLE_NS         (1000ull * NSEC_PER_MSEC)       /* one unused this long is unmapped */
 #define FBD_ADDR_ALIGN          0x100u          /* what an SSPP source address is required to be here */
@@ -79,7 +80,13 @@ static struct {
 	uint32_t        islandStage[DIM_LMS], islandMixers;
 	uint32_t        islandSavedSel[DIM_LMS], islandSavedOp[DIM_LMS], islandSavedAlpha[DIM_LMS];
 	uint32_t        savedFetchActive, savedPipeActive;
+	uint32_t        islandGen;
 } fbd;
+
+#ifndef FB_ISLAND_CFG_DEFINED
+#define FB_ISLAND_CFG_DEFINED 1
+static struct fb_island_config gFBIslandCfg = FB_ISLAND_CONFIG_INIT;
+#endif
 
 static bool
 fbd_active(void)
@@ -280,9 +287,9 @@ fbd_island_bitmap(void)
 	uint64_t * store;
 
 	bzero(&mask, sizeof(mask));
-	if (!fb_island_shape_for_display(fbd.displayW, fbd.displayH, &shape) ||
+	if (!fb_island_shape_for_config(fbd.displayW, fbd.displayH, &gFBIslandCfg, &shape) ||
 	    !fb_island_box(&shape, fbd.displayW, fbd.displayH, fbd.panelW, fbd.panelH, &x0, &y0, &w, &h) ||
-	    w <= 0 || h <= 0) {
+	    w <= 0 || h <= 0 || (uint64_t) w * 4u * (uint64_t) h > FBD_IOVA_ISLAND_LIMIT) {
 		return false;
 	}
 	store = IONew(uint64_t, (fb_island_bytes(w, h) + 7) / 8);
@@ -383,14 +390,15 @@ fbd_island_unstage(void)
 	}
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, fbd.savedFetchActive);
 	flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, fbd.savedPipeActive);
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, fbd.islandFlush);
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, fbd.islandFlush | flipPipe[2].flush | flipPipe[3].flush);
 	flip_taken(40000, false);
 	fbd.island = false;
 }
 
 /*
- * The island's two pipes blended over the picture in every mixer the panel's CTL drives, one stage
- * above the stage the loader left the picture in. Taken back whole if anything does not read back.
+ * The island's overlay pipe(s) blended over the picture in every mixer the panel's CTL drives, one stage
+ * above the stage the loader left the picture in. Supports dual-pipe straddling the seam as well as
+ * single-pipe left-only or right-only geometries. Taken back whole if anything does not read back.
  */
 static bool
 fbd_island_stage(void)
@@ -399,7 +407,6 @@ fbd_island_stage(void)
 	uint32_t boot_format = dpuScale.boot[0].src_format;
 	uint32_t boot_unpack = dpuScale.boot[0].unpack_pattern;
 	uint32_t boot_op = dpuScale.boot[0].op_mode;
-	uint32_t selector = (FBD_SEL_VIG(3) << 8) | FBD_SEL_VIG(2);
 	uint32_t seam = dpuScale.dst_w[0], left, right;
 
 	for (unsigned p = 0; p < FBD_ISLAND_PIPES; p++) {
@@ -410,7 +417,7 @@ fbd_island_stage(void)
 		}
 	}
 	fbd.islandMixers = 0;
-	fbd.islandFlush = flipPipe[2].flush | flipPipe[3].flush | FLIP_CTL_FLUSH_CTL;
+	fbd.islandFlush = FLIP_CTL_FLUSH_CTL;
 	for (unsigned n = 0; n < DIM_LMS && fbd.islandMixers < DIM_LMS; n++) {
 		uint32_t m = FLIP_LM(n), picture = DIM_LM_STAGES;
 
@@ -440,28 +447,36 @@ fbd_island_stage(void)
 	}
 	left = (uint32_t) fbd.islandX0;
 	right = (uint32_t) (fbd.islandX0 + fbd.islandW);
-	/* (a pipe to each side of the panel's seam: the island is over it) */
-	if (seam <= left || seam >= right ||
+	bool use_left = left < seam;
+	bool use_right = right > seam;
+	if ((!use_left && !use_right) ||
 	    !fbs_map(FBD_IOVA_ISLAND, fbd.islandMemory->getPhysicalSegment(0, NULL), fbd.islandBytes, true) ||
 	    !fbs_tlb()) {
 		fbd_island_free();
 		return false;
 	}
+	uint32_t selector = ((use_right ? FBD_SEL_VIG(3) : 0xc0u) << 8) | (use_left ? FBD_SEL_VIG(2) : 0xc0u);
+	uint32_t fetch_bits = (use_left ? FBD_CTL_FETCH_BIT(2) : 0u) | (use_right ? FBD_CTL_FETCH_BIT(3) : 0u);
+	fbd.islandFlush |= (use_left ? flipPipe[2].flush : 0u) | (use_right ? flipPipe[3].flush : 0u);
 	fbd.savedFetchActive = flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE);
 	fbd.savedPipeActive = flip_rd(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE);
-	fbd_island_pipe(2, 0, seam - left, left, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
-	fbd_island_pipe(3, seam - left, right - seam, seam, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
+	if (use_left) {
+		uint32_t lw = (right < seam ? right : seam) - left;
+		fbd_island_pipe(2, 0, lw, left, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
+	}
+	if (use_right) {
+		uint32_t rx = left > seam ? left : seam;
+		fbd_island_pipe(3, rx - left, right - rx, rx, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
+	}
 	for (unsigned i = 0; i < fbd.islandMixers; i++) {
 		flip_wr(fbd.islandStage[i] + DIM_STAGE_CONST_ALPHA, FBD_BLEND_ALPHA_FULL);
 		flip_wr(fbd.islandStage[i] + DIM_STAGE_OP, FBD_BLEND_PREMUL);
 		flip_wr(fbd.islandStage[i] + DIM_STAGE_SRC_SEL, selector);
 	}
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE,
-	    fbd.savedFetchActive | FBD_CTL_FETCH_BIT(2) | FBD_CTL_FETCH_BIT(3));
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, fbd.savedFetchActive | fetch_bits);
 	/* (0 where the loader's DPU does not use it: the fetch bits alone then say which pipes run) */
 	if (fbd.savedPipeActive != 0) {
-		flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE,
-		    fbd.savedPipeActive | FBD_CTL_FETCH_BIT(2) | FBD_CTL_FETCH_BIT(3));
+		flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, fbd.savedPipeActive | fetch_bits);
 	}
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, fbd.islandFlush);
 	bool ok = flip_taken(50000, true);
@@ -470,9 +485,12 @@ fbd_island_stage(void)
 		ok = flip_rd(fbd.islandStage[i] + DIM_STAGE_SRC_SEL) == selector &&
 		    flip_rd(fbd.islandStage[i] + DIM_STAGE_OP) == FBD_BLEND_PREMUL;
 	}
-	for (unsigned p = 0; p < FBD_ISLAND_PIPES && ok; p++) {
-		uint32_t b = FLIP_MDP + flipPipe[2u + p].base;
-
+	if (use_left && ok) {
+		uint32_t b = FLIP_MDP + flipPipe[2].base;
+		ok = flip_rd(b + FLIP_SSPP_SRC_SIZE) != 0 && flip_rd(b + FLIP_SSPP_SRC0_ADDR) != 0;
+	}
+	if (use_right && ok) {
+		uint32_t b = FLIP_MDP + flipPipe[3].base;
 		ok = flip_rd(b + FLIP_SSPP_SRC_SIZE) != 0 && flip_rd(b + FLIP_SSPP_SRC0_ADDR) != 0;
 	}
 	fbd.island = ok;
@@ -481,10 +499,60 @@ fbd_island_stage(void)
 		fbd_island_free();
 		return false;
 	}
-	IOLog("MiniIOMobileFramebuffer: direct: the island is an overlay now: %dx%d at %d,%d, vig2 and vig3 in "
-	    "%u mixers, flush %#x\n", fbd.islandW, fbd.islandH, fbd.islandX0, fbd.islandY0, fbd.islandMixers,
-	    fbd.islandFlush);
+	IOLog("MiniIOMobileFramebuffer: direct: the island is an overlay now: %dx%d at %d,%d, %s in "
+	    "%u mixers, flush %#x\n", fbd.islandW, fbd.islandH, fbd.islandX0, fbd.islandY0,
+	    use_left && use_right ? "vig2 and vig3" : (use_left ? "vig2" : "vig3"),
+	    fbd.islandMixers, fbd.islandFlush);
 	return true;
+}
+
+/*
+ * Re-stage or unstage the hardware island overlay after runtime config change.
+ * Caller holds owner->fLock AND (when dcs.lock != NULL) dcs.lock with panel awake.
+ */
+static bool
+fbd_island_reconfigure(void)
+{
+	uint32_t gen = gFBIslandCfg.gen;
+
+	if (!fbd.ready || gFbDirect != 1) {
+		return true;
+	}
+	if (flip.pending) {
+		(void)flip_taken(40000, true);
+	}
+	if (fbd.island) {
+		fbd_island_unstage();
+		fbd_island_free();
+	}
+	if (!gFBIslandCfg.enabled) {
+		fbd.islandGen = gen;
+		return true;
+	}
+	bool ok = fbd_island_stage();
+	fbd.islandGen = gen;
+	return ok;
+}
+
+/* Lock-safe wrapper for fbd_show() reconciling config changes made while asleep. */
+static bool
+fbd_island_reconfigure_guarded(void)
+{
+#ifdef FB_DIRECT_HOST_TEST
+	return fbd_island_reconfigure();
+#else
+	if (dcs.lock == NULL) {
+		return fbd_island_reconfigure();
+	}
+	IOLockLock(dcs.lock);
+	if (panel.asleep || panel.dark || linkSleep.asleep) {
+		IOLockUnlock(dcs.lock);
+		return false;
+	}
+	bool ok = fbd_island_reconfigure();
+	IOLockUnlock(dcs.lock);
+	return ok;
+#endif
 }
 
 /* * * * bringing it up and putting frames on the panel * * * */
@@ -531,12 +599,14 @@ fbd_start(uint32_t displayW, uint32_t displayH, uint32_t panelW, uint32_t panelH
 		fbd.failed = true;
 		return false;
 	}
-	if (gFbDirect == 1 && !fbd_island_stage()) {
+	uint32_t island_gen = gFBIslandCfg.gen;
+	if (gFbDirect == 1 && gFBIslandCfg.enabled && !fbd_island_stage()) {
 		IOLog("MiniIOMobileFramebuffer: direct: no island overlay: the copy path keeps the frames\n");
 		fbs_unroute(false);
 		fbd.failed = true;
 		return false;
 	}
+	fbd.islandGen = island_gen;
 	fbd.ready = true;
 	IOLog("MiniIOMobileFramebuffer: direct: surfaces go to the panel as they are (fb_direct=%u, island %s, "
 	    "frames %u in 30 ms)\n", gFbDirect, fbd.island ? "an overlay" : "not masked",
@@ -630,6 +700,12 @@ fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t d
 		return false;
 	}
 	if (!fbd.ready && !fbd_start(displayW, displayH, panelW, panelH)) {
+		return false;
+	}
+	if (gFbDirect == 1 && fbd.islandGen != gFBIslandCfg.gen) {
+		(void)fbd_island_reconfigure_guarded();
+	}
+	if (gFbDirect == 1 && gFBIslandCfg.enabled && !fbd.island) {
 		return false;
 	}
 	now = mach_absolute_time();

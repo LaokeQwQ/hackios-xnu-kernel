@@ -219,8 +219,60 @@ static void test_hole(void) {
 }
 #endif
 
+static void test_runtime_config(void) {
+    struct fb_island_config cfg = FB_ISLAND_CONFIG_INIT;
+    struct fb_island_shape s_def, s_cfg;
+    assert(fb_island_config_valid(&cfg));
+    assert(fb_island_shape_for_display(1206, 2622, &s_def));
+    assert(fb_island_shape_for_config(1206, 2622, &cfg, &s_cfg));
+    /* Factory default config (415,44,376,107,54) must match exact 53.5 px capsule bit-for-bit */
+    assert(s_cfg.island.l == s_def.island.l && s_cfg.island.t == s_def.island.t &&
+           s_cfg.island.r == s_def.island.r && s_cfg.island.b == s_def.island.b &&
+           s_cfg.island.radius == s_def.island.radius);
+
+    /* Disabled config yields no shape */
+    cfg.enabled = false;
+    assert(!fb_island_shape_for_config(1206, 2622, &cfg, &s_cfg));
+    cfg.enabled = true;
+
+    /* Custom geometry + sharp radius 0 */
+    assert(fb_island_parse_rect("300,50,400,100,20", &cfg));
+    assert(cfg.x == 300 && cfg.y == 50 && cfg.w == 400 && cfg.h == 100 && cfg.r == 20);
+    assert(fb_island_shape_for_config(1206, 2622, &cfg, &s_cfg));
+    assert(s_cfg.island.l == 300 * Q && s_cfg.island.t == 50 * Q &&
+           s_cfg.island.r == 700 * Q && s_cfg.island.b == 150 * Q && s_cfg.island.radius == 20 * Q);
+    assert(fb_island_parse_rect("80,30,200,60,0\n", &cfg));
+    assert(cfg.r == 0 && fb_island_shape_for_config(1206, 2622, &cfg, &s_cfg) && s_cfg.island.radius == 0);
+    /* Sharp corner (80,30) is inside the rectangle when r=0 */
+    assert(fb_island_in(&s_cfg.island, 80 * Q, 30 * Q));
+
+    /* "default" restores exact factory rect while preserving enabled & gen */
+    cfg.enabled = false;
+    cfg.gen = 42;
+    assert(fb_island_parse_rect("default", &cfg));
+    assert(!cfg.enabled && cfg.gen == 42 && cfg.x == 415 && cfg.y == 44 &&
+           cfg.w == 376 && cfg.h == 107 && cfg.r == 54);
+
+    /* Reject invalid/OOR rects without mutating cfg */
+    assert(!fb_island_parse_rect("1000,44,376,107,54", &cfg)); /* x+w > 1206 */
+    assert(!fb_island_parse_rect("415,400,376,107,54", &cfg)); /* y > 360 and y+h > 500 */
+    assert(!fb_island_parse_rect("415,300,376,220,54", &cfg)); /* y+h > 500 */
+    assert(!fb_island_parse_rect("100,44,721,100,20", &cfg));  /* w > 720 */
+    assert(!fb_island_parse_rect("100,44,47,100,20", &cfg));   /* w < 48 */
+    assert(!fb_island_parse_rect("100,44,200,241,20", &cfg));  /* h > 240 */
+    assert(!fb_island_parse_rect("100,44,200,23,10", &cfg));   /* h < 24 */
+    assert(!fb_island_parse_rect("415,44,376,107,55", &cfg));  /* r > (107+1)/2 */
+    assert(!fb_island_parse_rect("-1,44,376,107,54", &cfg));   /* negative */
+    assert(!fb_island_parse_rect("415,44,376,107", &cfg));     /* too few fields */
+    assert(!fb_island_parse_rect("415,44,376,107,54,1", &cfg));/* extra field */
+    assert(!fb_island_parse_rect("defaultx", &cfg));
+    assert(cfg.x == 415 && cfg.y == 44 && cfg.w == 376 && cfg.h == 107 && cfg.r == 54);
+    printf("  [PASS] runtime fb_island_config: factory parity, custom rect, r=0, disable & OOR rejection\n");
+}
+
 int main(void) {
     test_geometry();
+    test_runtime_config();
 #ifndef HOLE_TEST
     test_panel();
     test_copy();
@@ -404,6 +456,35 @@ int main(void) {
         gMockDpuCapable = false;
     }
     printf("  [PASS] fb_dpu_scale copy: island in display pixels, BGRA and l10r; surface unchanged\n");
+
+    /* 4. Runtime disable & custom geometry via gFBIslandCfg.gen */
+    surf.info.pixelFormat = FOURCC('B', 'G', 'R', 'A');
+    gFBIslandCfg.enabled = false;
+    gFBIslandCfg.gen++;
+    fb.islandMask(&fb.fIsland, PW, PH);
+    ref.islandMask(&ref.fIsland, PW, PH);
+    assert(fb.fIsland.h == 0 && fb.fIsland.cover == NULL && ref.fIsland.h == 0);
+    fb.fSingleLayer = true;
+    fill_band(&surf, 0, H, 0xff224466u);
+    fb.fBase = flip_target(fb.fBase);
+    fb.fAllChangedSeq = ++fb.fRowSeq;
+    fb.drawLayer(&surf, full, full);
+    flip_present();
+    compute_expected(&ref, &surf, full, full, expected);
+    assert((((const uint32_t *)flip.va[flip.shown])[middle] & 0xffffffu) != 0);
+    assert(memcmp(flip.va[flip.shown], expected, (size_t)PH * fb.fRowBytes) == 0);
+
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("100,60,200,80,10", &gFBIslandCfg));
+    gFBIslandCfg.gen++;
+    fb.islandMask(&fb.fIsland, PW, PH);
+    assert(fb.fIsland.h > 0 && fb.fIsland.x0 < 120 && fb.fIsland.x0 + fb.fIsland.w < 320);
+
+    assert(fb_island_parse_rect("default", &gFBIslandCfg));
+    gFBIslandCfg.gen++;
+    fb.islandMask(&fb.fIsland, PW, PH);
+    assert(fb.fIsland.x0 == 397 && fb.fIsland.y0 == 42 && fb.fIsland.w == 362 && fb.fIsland.h == 103);
+    printf("  [PASS] runtime islandMask: disable, custom rect & default restore via gen bump\n");
     printf("MiniFramebufferIsland driver tests: PASS\n");
     return 0;
 }
