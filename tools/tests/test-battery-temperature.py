@@ -839,7 +839,11 @@ int main(int argc, char **argv) {
         answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);
         answer(1, 0x2000c, 0, 10); check_charger(1, 1, 62, false, 500, 3000);
         answer_pdo(3000); assert(mca_recent(MCA_PDOS, &v) && v == 3000);
+#ifdef CHARGE_PD_5V_ICL_MA
+        check_charger(1, 1, 62, false, CHARGE_PD_5V_ICL_MA, 3000);
+#else
         check_charger(1, 1, 62, false, 1600, 3000);
+#endif
         answer(1, 0x2000c, 3, 1); check_charger(1, 1, 62, false);
         answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);
         fake_now += MCA_RECENT_NS + 1; answer(1, 0x20002, 0, 5100000);
@@ -924,7 +928,12 @@ int main(int argc, char **argv) {
         assert(dict_properties["AdapterDetails"].numbers["Watts"] == 15);
 #endif
         fake_now += NSEC_PER_SEC; gauge(60, 548, 3600, 6000);
-        check_charger(1, 1, 62, false, 1600, 3000); assert(!battery_soon);
+#ifdef CHARGE_PD_5V_ICL_MA
+        const uint32_t pd_5v_icl = CHARGE_PD_5V_ICL_MA;
+#else
+        const uint32_t pd_5v_icl = 1600;
+#endif
+        check_charger(1, 1, 62, false, pd_5v_icl, 3000); assert(!battery_soon);
 #ifdef SPLIT_CHARGER_STAGE1
         /* Verify SUSP_SETTLED requires applied.input_suspend BOTH before and after sample() */
         {
@@ -947,8 +956,17 @@ int main(int argc, char **argv) {
         }
 #endif
         fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 1500}};
-        check_charger(1, 1, 62, false, 1600, 3000); assert(battery_soon);
+        check_charger(1, 1, 62, false, pd_5v_icl, 3000); assert(battery_soon);
         fake_now += NSEC_PER_SEC; check_charger(1, 1, 62, false, 1500, 3000); assert(!battery_soon);
+#ifdef CHARGE_PD_5V_ICL_MA
+        /* VBUS rising above 6 V (e.g. autonomous 9 V) wakes soon and clamps ICL back to 1600 mA. */
+        fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 9000000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 3000}};
+        check_charger(1, 1, 62, false, 1500, 3000); assert(battery_soon);
+        fake_now += NSEC_PER_SEC; check_charger(1, 1, 62, false, CHARGE_PD_9V_ICL_MA, 3000); assert(!battery_soon);
+        fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 1500}};
+        check_charger(1, 1, 62, false, CHARGE_PD_9V_ICL_MA, 3000); assert(battery_soon);
+        fake_now += NSEC_PER_SEC; check_charger(1, 1, 62, false, 1500, 3000); assert(!battery_soon);
+#endif
         fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 10}, {0x21011, 1500}};
         check_charger(1, 1, 62, false, 1500, 3000); assert(battery_soon);
         fake_now += 5 * NSEC_PER_SEC; replies = none;
@@ -991,7 +1009,11 @@ int main(int argc, char **argv) {
         fake_now += NSEC_PER_SEC; replies = pd_chg;
         fake_chls = {0u, 0u, 1u, 0u, 2u};
         gauge(78, 800, 4656, 6000);
+#ifdef CHARGE_PD_5V_ICL_MA
+        check_charger(1, 1, 80, false, CHARGE_PD_5V_ICL_MA, 3000);
+#else
         check_charger(1, 1, 80, false, 1600, 3000);
+#endif
         assert(last_limits_given && last_limits.enable && !last_limits.input_suspend);
         assert(pmic_glink_state.diag_fsm == CHG_STATE_BUCK && !pmic_glink_state.diag_chls_hold);
 
@@ -1026,24 +1048,29 @@ int main(int argc, char **argv) {
             fake_adc5[ANN_ADC5_CHARGER_THERM0] = {ANN_ADC5_OK, chg0, 0x2400u, true};
             fake_adc5[ANN_ADC5_CHG_TEMP] = {ANN_ADC5_OK, pmih, 0x3500u, true};
         };
+#ifdef CHARGE_PD_5V_ICL_MA
+        const uint32_t adc5_pd_icl = CHARGE_PD_5V_ICL_MA;
+#else
+        const uint32_t adc5_pd_icl = 1600;
+#endif
         fake_adc5_calls = 0;
         fake_now += NSEC_PER_SEC;
         set_all(30000, 29500, 31000, 32000, 34000);
-        check_charger(1, 1, 62, false, 1600, 3000);
+        check_charger(1, 1, 62, false, adc5_pd_icl, 3000);
         assert(fake_adc5_calls == 5u && pmic_glink_state.diag_adc5_active && pmic_glink_state.diag_adc5_valid_mask == 0x1fu);
         assert(pmic_glink_state.diag_adc5_mc[0] == 30000 && pmic_glink_state.diag_adc5_raw[0] == 0x4123u);
         assert(!pmic_glink_state.diag_ab_active && !pmic_glink_state.diag_ab_hv_allowed); /* first sample lacks rate */
 
         fake_now += NSEC_PER_SEC;
         set_all(31000, 30000, 31500, 32500, 34500);
-        check_charger(1, 1, 62, false, 1600, 3000);
+        check_charger(1, 1, 62, false, adc5_pd_icl, 3000);
         assert(pmic_glink_state.diag_adc5_active && !pmic_glink_state.diag_ab_active && pmic_glink_state.diag_ab_hv_allowed);
         assert(pmic_glink_state.diag_ab_hot_c == 31 && pmic_glink_state.diag_ab_rate_cs == 1);
 
         /* 3. Shadow overheat (>= 65 C): latches shadow antiburn ONLY, never sets CHG_FAULT_ANTIBURN or suspends input. */
         fake_now += NSEC_PER_SEC;
         set_all(66000, 32000, 32000, 33000, 35000);
-        check_charger(1, 1, 62, false, 1600, 3000);
+        check_charger(1, 1, 62, false, adc5_pd_icl, 3000);
         assert(pmic_glink_state.diag_ab_active && pmic_glink_state.diag_ab_reason == CHARGER_ANTIBURN_TEMP_HIGH);
         assert(!pmic_glink_state.diag_ab_hv_allowed && (pmic_glink_state.fault_mask & CHG_FAULT_ANTIBURN) == 0u);
         assert(!last_limits.input_suspend && last_limits.enable);
@@ -1052,7 +1079,7 @@ int main(int argc, char **argv) {
         fake_adc5_calls = 0;
         fake_now += NSEC_PER_SEC;
         fake_adc5[ANN_ADC5_CONN_THERM2] = {ANN_ADC5_ERR_QUARANTINED, 0, 0, false};
-        check_charger(1, 1, 62, false, 1600, 3000);
+        check_charger(1, 1, 62, false, adc5_pd_icl, 3000);
         assert(fake_adc5_calls == 2u && !pmic_glink_state.diag_adc5_active);
         assert(pmic_glink_state.diag_adc5_err == ANN_ADC5_ERR_QUARANTINED);
         assert(!pmic_glink_state.diag_ab_active && !pmic_glink_state.diag_ab_hv_allowed);

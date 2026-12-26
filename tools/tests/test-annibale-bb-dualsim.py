@@ -28,7 +28,7 @@ def excerpt(text, start, end):
 
 
 SIM_POLICY = excerpt(policy, "static uint32_t\nbb_tlv(", "static bool\nbb_bsp(")
-NAS_POLICY = excerpt(policy, "#define BB_MODE_4G", "/*\n * Requests the modem has not answered.")
+NAS_POLICY = excerpt(policy, "#define BB_MODE_DEFAULT", "/*\n * Requests the modem has not answered.")
 
 HARNESS = r'''
 #include <cassert>
@@ -61,6 +61,11 @@ IOLog(const char *fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     logs.emplace_back(buf);
+}
+
+static void
+annibale_modem_kick(void)
+{
 }
 
 static void

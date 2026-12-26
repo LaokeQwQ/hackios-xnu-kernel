@@ -1,27 +1,9 @@
 /*
- * Where the driver meets 802.11 itself: under Linux that is mac80211 and cfg80211, under FreeBSD
- * LinuxKPI's stand-in for them on top of net80211, and here it is ours -- the functions that
- * LinuxKPI's headers (net/mac80211.h, net/cfg80211.h) declare under linuxkpi_ names, as far as
- * the driver calls them, and a station: the layer that asks the driver for things, in
- * mac80211's order (FreeBSD's linux_80211.c shows it).
- *
- * What is here: the radio as the driver describes it when it registers; the regulatory domain
- * the driver hands over, applied to the radio's channels the way cfg80211 applies it; one
- * interface in station mode; a scan of every channel the domain allows; and the joining of one
- * network that is protected with WPA2 and a passphrase -- found by its name, authenticated to
- * (open system), associated with, the keys agreed in the four-way handshake (lx_wpa.c) and
- * given to the driver --, after which Ethernet frames pass between the kernel and the driver
- * (the firmware puts them into 802.11 and ciphers them: the driver's "frame mode" Ethernet).
- *
- * What is not: more than one network, roaming, power saving, 40 MHz and wider channels, HE,
- * protected management frames, and the check of the packet numbers of the group's frames that
- * the driver leaves to this layer.
- *
- * On the phone, 13 October, this scans -- 26 channels in 4.1 s, the access points around heard
- * with their channels and strengths -- and joins: the handshake is through 130 ms after the
- * association, and iOS has the network (bsd/dev/annibale_wifi.c, step_driver(), has the
- * account). What is said of other people's networks names them: it is for the log of the run.
- * The name of the network to join and its passphrase are never said, only their lengths.
+ * 802.11 station and LinuxKPI mac80211/cfg80211 shim for ath12k (lx_80211.h):
+ * radio registration, regulatory domain application, station interface lifecycle,
+ * channel scans, 802.11/Ethernet frame conversion, and RX/TX data path dispatch.
+ * Association, WPA2 four-way handshake, block-ack, and station boundary callbacks
+ * live in lx_join.c.
  */
 #include "lx_80211.h"
 
@@ -710,23 +692,29 @@ say_heard(struct lx_radio *radio)
 
 /* ---- frames ------------------------------------------------------------------------------------------ */
 
-/* A frame for the driver to send: `length` bytes at the returned place, in a buffer the radio can read. */
+/* A frame for the driver to send: `length` bytes at *bytes, aligned so data + pull_bytes hits 128 B. */
 struct sk_buff *
-lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes)
+lx_frame_new_aligned(struct lx_radio *radio, unsigned length, unsigned pull_bytes, uint8_t **bytes)
 {
-	struct sk_buff *skb = dev_alloc_skb(length + 256);
+	struct sk_buff *skb = dev_alloc_skb(length + 384);
 	struct ieee80211_tx_info *info;
 
 	if (skb == NULL) {
 		return (NULL);
 	}
-	skb_reserve(skb, 128);			/* (room in front for what the driver puts there) */
+	skb_reserve(skb, lx_tx_reserve((uintptr_t)skb->data, pull_bytes));
 	*bytes = skb_put(skb, length);
 	info = IEEE80211_SKB_CB(skb);
 	bzero(info, sizeof(*info));
 	info->control.vif = radio->vif;
 	info->band = radio->channel != NULL ? radio->channel->def.chan->band : NL80211_BAND_2GHZ;
 	return (skb);
+}
+
+struct sk_buff *
+lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes)
+{
+	return (lx_frame_new_aligned(radio, length, 0, bytes));
 }
 
 void
@@ -749,14 +737,7 @@ lx_management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 	return (frame + 24);
 }
 
-/*
- * An Ethernet frame, through the driver's data path. When the interface is in the firmware's Ethernet mode
- * (IEEE80211_OFFLOAD_ENCAP_ENABLED) the firmware makes 802.11 of it, and ciphers it once there is a key. Otherwise it
- * goes as mac80211 sends one: a data frame to the access point (QoS data if it has WMM: TID 7 for the handshake, 0 for
- * the rest), LLC and SNAP before the type, marked protected once there is a key, which the hardware applies. ath12k's
- * Wi-Fi 7 descriptors take the frame's kind from the interface and not from the frame, and the WCN7850's firmware on
- * this phone offers no Ethernet mode.
- */
+/* Ethernet frame through ath12k's data path (native 802.11 QoS + LLC/SNAP on WCN7850). */
 bool
 lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
@@ -768,7 +749,8 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	uint8_t *bytes;
 
 	if (radio->vif == NULL || radio->sta == NULL || length < 14 ||
-	    (skb = lx_frame_new(radio, ethernet ? length : header + 8 + length - 12, &bytes)) == NULL) {
+	    (skb = lx_frame_new_aligned(radio, ethernet ? length : header + 8 + length - 12,
+	    !ethernet && qos ? 2u : 0u, &bytes)) == NULL) {
 		radio->sent_lost++;
 		return (false);
 	}
@@ -792,7 +774,7 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
 	radio->sent++;
 	lx_frame_send(radio, skb);
-	lx_pci_wake_rings();
+	lx_pci_wake_rings_tx();
 	return (true);
 }
 
@@ -1057,9 +1039,16 @@ lx_station_up(struct lx_radio *radio)
 		    IEEE80211_OFFLOAD_DECAP_ENABLED ? "from" : "NOT from");
 		if (ret == 0) {
 			radio->vif = vif;
+		} else {
+			radio->ops->stop(hw, false);
+			radio->started = false;
 		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
+	if (ret != 0) {
+		kfree(radio->vif_memory);
+		radio->vif_memory = NULL;
+	}
 	return (-ret);
 }
 

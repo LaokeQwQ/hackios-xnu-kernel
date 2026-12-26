@@ -643,6 +643,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 			if (r.service == BBQ_SERVICE_NAS) {
 				bb_nas_serving(bbq_mux_sub(m), r.slot, sdu, (uint32_t)length);
+				bb_nas_observe_pref(bbq_mux_sub(m), sdu, (uint32_t)length);
 			}
 		}
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
@@ -674,7 +675,7 @@ annibale_bb_pending(void)
 		return 0;
 	}
 	IOLockLock(bb_lock);
-	pending = bb_tx_count != 0 || bbq_next_closing(&bb_qmux) >= 0;
+	pending = bb_tx_count != 0 || bbq_next_closing(&bb_qmux) >= 0 || bb_policy_pending();
 	IOLockUnlock(bb_lock);
 	return pending;
 }

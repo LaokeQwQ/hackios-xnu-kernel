@@ -83,10 +83,14 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 	}
 	if ((e = lx_element(elements, length, 191)) != NULL && e[1] >= 12 && band->vht_cap.vht_supported) {	/* VHT capabilities */
 		struct ieee80211_sta_vht_cap *vht = &sta->deflink.vht_cap;
+		uint16_t rx_map = (uint16_t)(e[6] | e[7] << 8);
 
 		vht->vht_supported = true;
 		vht->cap = e[2] | e[3] << 8 | e[4] << 16 | (uint32_t)e[5] << 24;
 		memcpy(&vht->vht_mcs, e + 6, sizeof(vht->vht_mcs));
+		if (((rx_map >> 2) & 3u) != 3u && sta->deflink.rx_nss < 2) {
+			sta->deflink.rx_nss = 2;
+		}
 	}
 	if ((e = lx_element(elements, length, 61)) != NULL && e[1] >= 22) {	/* HT operation: the protection in use */
 		conf->ht_operation_mode = (uint16_t)(e[4] | e[5] << 8);

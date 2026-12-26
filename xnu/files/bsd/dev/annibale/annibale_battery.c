@@ -677,7 +677,7 @@ sample(void)
 	state.present = 1;
 	static struct charge_latch latch = { .band = -1 };
 	struct charge_limits limits;
-	int32_t type = XM_UNKNOWN, pdo_ma = 0;
+	int32_t type = XM_UNKNOWN, pdo_ma = 0, prev_vbus_uv = 0;
 	bool prev_type_valid = mca_recent(MCA_USB_REAL_TYPE, &type);
 	if (!prev_type_valid) {
 		type = XM_UNKNOWN;
@@ -685,6 +685,13 @@ sample(void)
 	if (!mca_recent(MCA_PDOS, &pdo_ma)) {
 		pdo_ma = 0;
 	}
+	bool prev_vbus_valid = mca_recent(MCA_VBUS, &prev_vbus_uv);
+	struct mca_pdo_table prev_pdos;
+	mca_copy_pdos(&prev_pdos);
+	bool prev_vbus_5v = prev_vbus_valid && prev_vbus_uv > VBUS_PRESENT_UV &&
+	    prev_vbus_uv <= CHARGE_PD_5V_MAX_UV;
+	bool pdo0_is_5v = pdo_ma > 0 && prev_pdos.slots[0].valid && !prev_pdos.slots[0].is_pps &&
+	    prev_pdos.slots[0].min_mv >= 4500u && prev_pdos.slots[0].max_mv <= 5500u;
 	uint32_t faults = mca_fault_mask_snapshot();
 	struct annibale_smc_charge_limit chls = { 0 };
 	annibale_smc_get_charge_limit(&chls);
@@ -692,6 +699,7 @@ sample(void)
 	charger_chls_evaluate(chls.written != 0u, chls.soc, chls.flags, percent, true, battery_only != 0,
 	    &chls_eval);
 	struct charge_policy_constraints policy_c = {
+		.confirmed_volt_mv = (prev_vbus_5v && pdo0_is_5v) ? CHARGE_PD_5V_MV : 0u,
 		.fault_mask = faults,
 		.battery_only = battery_only != 0,
 		.force_stop = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT,
@@ -736,8 +744,10 @@ sample(void)
 	    ((state.external != 0 || (pmic_glink_state.fault_mask & CHG_FAULT_ISOLATE_MASK) != 0) &&
 	    !pmic_glink_state.applied_set));
 	lck_mtx_unlock(&pmic_glink_lock);
+	bool now_vbus_5v = vbus_now && vbus_uv > VBUS_PRESENT_UV && vbus_uv <= CHARGE_PD_5V_MAX_UV;
 	battery_soon = state.external != was_external || state.status != was_status ||
-	    (type_answered && type_now != type) || (pdo_answered && pdo_now != pdo_ma) || retry_write;
+	    (type_answered && type_now != type) || (pdo_answered && pdo_now != pdo_ma) ||
+	    (vbus_now && now_vbus_5v != prev_vbus_5v) || retry_write;
 	was_external = state.external;
 	was_status = state.status;
 

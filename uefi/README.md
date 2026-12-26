@@ -1,6 +1,6 @@
 # uefi/：Mu-Silicium 的覆盖文件
 
-K90（annibale）的 UEFI 源码在 [hackios-mu-silicium](https://github.com/iola1999/hackios-mu-silicium) 的 `k90-port` 分支，克隆到 `Mu-Silicium/` 后直接构建。构建步骤见顶层工作区的 [annibale UEFI 与 loader 镜像构建](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/annibale-uefi-build.md)。
+K90（annibale）的 UEFI 源码在 [hackios-mu-silicium-redmi-k90-annibale](https://github.com/iola1999/hackios-mu-silicium-redmi-k90-annibale) 的 `k90-port` 分支，克隆到 `Mu-Silicium/` 后直接构建。构建步骤见顶层工作区的 [annibale UEFI 与 loader 镜像构建](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/annibale-uefi-build.md)。
 
 - `files/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.[ch]`：从载荷启动 `loader.efi`，没有可启动的载荷或 loader 返回时直接发送 PSCI SYSTEM_RESET 复位（`loader-v17` 起）。两个文件与 Mu 仓库 `k90-port` 的同名文件逐字节相同，[tools/tests/test-xnu-payload-terminal.py](../tools/tests/test-xnu-payload-terminal.py) 检查一致性和控制流。
 - `annibale/`：annibale 专属文件的维护副本，见 [annibale/README.md](annibale/README.md)。

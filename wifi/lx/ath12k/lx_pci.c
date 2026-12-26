@@ -77,6 +77,8 @@ static struct {
 	volatile bool looks;			/* ... and runs */
 	volatile bool data;			/* ... and looks at the data path's groups as well */
 	volatile bool in_pass;			/* ... and is in the middle of a look */
+	volatile bool tx_lpi_trusted;		/* lockless fast-path: trusted wifi_lpi=3 drives DP completions */
+	unsigned dp_groups;			/* bitmask of ext_irq_grp indices with configured rings */
 	unsigned long long msi_address;	/* where the radio writes its vectors; 0: none is configured */
 	unsigned msi_data;
 	unsigned lpi;				/* LPI_OFF, or how far wifi_lpi goes */
@@ -421,6 +423,16 @@ lx_pci_wake_rings(void)
 	ring_wake(RING_SIGNAL);
 }
 
+/* Under trusted wifi_lpi=3, TX completions raise DP LPIs directly; skip per-packet lx_lock wakeups. */
+void
+lx_pci_wake_rings_tx(void)
+{
+	if (__atomic_load_n(&bus.tx_lpi_trusted, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	ring_wake(RING_SIGNAL);
+}
+
 /*
  * After a look: FIRED are the vectors taken before it, WORK what the data path's groups had, REASON why the
  * thread looked. With DRIVE (wifi_lpi=3) the vectors are trusted once a copy engine's has fired and, when the
@@ -469,6 +481,32 @@ ring_sleep_ns(bool trusted, bool data, unsigned *active_loops, unsigned idle_pol
 	return idle_poll_ms * 1000000ull;
 }
 
+/* On a pure DP LPI interrupt under trusted wifi_lpi=3, skip the 9 copy-engine scans. */
+static bool
+ring_service_ce(bool trusted_drive, enum ring_wake reason, unsigned fired)
+{
+	return (!trusted_drive || reason != RING_IRQ || fired == 0 || (fired & CE_VECTORS) != 0);
+}
+
+/* On a trusted LPI interrupt pass, service only active DP groups whose MSI vector (8 + (i % 8)) fired. */
+static unsigned
+ring_dp_group_mask(bool trusted_drive, enum ring_wake reason, unsigned fired, unsigned active_groups)
+{
+	if (!trusted_drive || reason != RING_IRQ || fired == 0) {
+		return (active_groups);
+	}
+	if ((fired & DP_VECTORS) == 0) {
+		return (0);
+	}
+	unsigned mask = 0;
+	for (unsigned i = 0; i < 16; i++) {
+		if ((active_groups & (1u << i)) != 0 && (fired & (1u << (8u + (i & 7u)))) != 0) {
+			mask |= (1u << i);
+		}
+	}
+	return (mask);
+}
+
 static void
 bus_looks(void *argument)
 {
@@ -497,17 +535,24 @@ bus_looks(void *argument)
 			lx_memory_say();
 		}
 		bus.in_pass = true;
+		bool trusted_drive = bus.lpi == LPI_DRIVE && view.trusted;
 		lx_clock_read();
 		wmi_rx_wrap(ab);
-		for (unsigned i = 0; i < ab->hw_params->ce_count && i < nitems(ce_locks); i++) {
-			spin_lock_bh(&ce_locks[i]);
-			ath12k_ce_per_engine_service(ab, i);
-			spin_unlock_bh(&ce_locks[i]);
+		if (ring_service_ce(trusted_drive, reason, fired)) {
+			for (unsigned i = 0; i < ab->hw_params->ce_count && i < nitems(ce_locks); i++) {
+				spin_lock_bh(&ce_locks[i]);
+				ath12k_ce_per_engine_service(ab, i);
+				spin_unlock_bh(&ce_locks[i]);
+			}
 		}
 		if (bus.data && watch.said < TX_SAID_MOST) {
 			tx_watch(ab);
 		}
-		for (unsigned i = 0; bus.data && i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
+		unsigned dp_mask = bus.data ? ring_dp_group_mask(trusted_drive, reason, fired, bus.dp_groups) : 0;
+		for (unsigned i = 0; dp_mask != 0 && i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
+			if ((dp_mask & (1u << i)) == 0) {
+				continue;
+			}
 			spin_lock_bh(&srng_locks[i]);
 			int serviced = ath12k_dp_service_srng(ath12k_ab_to_dp(ab), &ab->ext_irq_grp[i], LX_DATA_BUDGET);
 			if (serviced > 0) {
@@ -545,6 +590,7 @@ bus_looks(void *argument)
 
 		lx_os_lock();
 		bus.view = view;
+		__atomic_store_n(&bus.tx_lpi_trusted, bus.lpi == LPI_DRIVE && view.trusted && bus.data, __ATOMIC_RELEASE);
 		bus.wake_stats[reason].scans++;
 		bus.wake_stats[reason].work += work;
 		if (bus.wake_pending) {
@@ -579,6 +625,7 @@ bus_looks(void *argument)
 static void
 bus_data_off(void)
 {
+	__atomic_store_n(&bus.tx_lpi_trusted, false, __ATOMIC_RELEASE);
 	bus.data = false;
 	lx_pci_wake_rings();
 	while (bus.looks && bus.in_pass) {
@@ -590,6 +637,7 @@ bus_data_off(void)
 static void
 bus_quiet(void)
 {
+	__atomic_store_n(&bus.tx_lpi_trusted, false, __ATOMIC_RELEASE);
 	bus.data = false;
 	bus.looking = false;
 	lx_pci_wake_rings();
@@ -694,10 +742,19 @@ bus_power_down(struct ath12k_base *ab, bool is_suspend)
 static void
 bus_irq_enable(struct ath12k_base *ab)
 {
+	const struct ath12k_hw_ring_mask *rm = ab->hw_params->ring_mask;
+	unsigned groups = 0;
+
 	for (unsigned i = 0; i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
 		ab->ext_irq_grp[i].ab = ab;
 		ab->ext_irq_grp[i].grp_id = i;
+		if (rm == NULL || (rm->tx[i] | rm->rx[i] | rm->rx_err[i] | rm->rx_wbm_rel[i] |
+		    rm->reo_status[i] | rm->rx_mon_status[i] | rm->rx_mon_dest[i] |
+		    rm->host2rxdma[i] | rm->tx_mon_dest[i]) != 0) {
+			groups |= (1u << i);
+		}
 	}
+	bus.dp_groups = groups;
 	set_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
 	bus.data = true;
 	lx_pci_wake_rings();			/* (the thread may be asleep for a second, wifi_lpi=3) */
@@ -905,6 +962,7 @@ lpi_close(void)
 	lx_os_lock();
 	bool open = bus.lpi != LPI_OFF;
 	bus.lpi = LPI_OFF;
+	__atomic_store_n(&bus.tx_lpi_trusted, false, __ATOMIC_RELEASE);
 	bus.msi_address = 0;
 	lx_os_unlock();
 	if (open) {

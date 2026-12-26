@@ -123,6 +123,10 @@ static const struct charge_band charge_bands[] = {
 #define CHARGE_VBAT_OVP_BACK_MV 50      /* vbat_ovp_recharge_delta */
 
 #define CHARGE_PD_NO_PDO_MA     500     /* DEFAULT_PD_CURRENT_MA: PD without a valid PDO current */
+#define CHARGE_PD_5V_MV         5000    /* confirmed 5 V VBUS band */
+#define CHARGE_PD_5V_MAX_UV     6000000 /* CHECK_VBUS_5V_LOW_TH: >6 V is not 5 V */
+#define CHARGE_PD_5V_ICL_MA     2500    /* K90 mca_strategy_buckchg.ko:0x1900 (0x9c4) & 5 V Buck baseline */
+#define CHARGE_PD_9V_ICL_MA     1600    /* K90 DTS in_pd (0x640) at 9 V (14.4 W) or unconfirmed VBUS */
 #define CHARGE_HVDCP_9V_MV      9000    /* STATEGY_CHARGE_VBUS_9V */
 
 struct charge_input {
@@ -564,8 +568,9 @@ charge_limits_for_ex(int32_t hundredths, int32_t vbat_mv, int32_t type, int32_t 
 	}
 	if (norm_type >= XM_PD && norm_type <= XM_PPS) {
 		uint32_t pdo = pdo_ma > 0 ? (uint32_t)pdo_ma : CHARGE_PD_NO_PDO_MA;
+		uint32_t cap = (confirmed_mv == CHARGE_PD_5V_MV) ? CHARGE_PD_5V_ICL_MA : CHARGE_PD_9V_ICL_MA;
 
-		icl_ma = pdo < icl_ma ? pdo : icl_ma;
+		icl_ma = pdo < cap ? pdo : cap;
 	}
 	ma = latch->staged ? b->staged_ma : b->ma;
 	uint32_t ichg_ma = ma < type_ichg_ma ? ma : type_ichg_ma;
@@ -666,15 +671,32 @@ charger_select_contract(bool external, bool vbus_valid, int32_t vbus_uv, bool ty
 		return;
 	}
 	if (xm_type >= XM_PD && xm_type <= XM_PPS) {
-		if (pdos != NULL && pdos->slots[0].valid && !pdos->slots[0].is_pps) {
-			uint32_t mv = pdos->slots[0].max_mv;
+		if (pdos != NULL) {
 			uint32_t vbus_mv = (uint32_t)(vbus_uv / 1000);
+			int best_idx = -1;
+			uint32_t best_diff = UINT32_MAX;
 
-			if (vbus_mv >= mv - mv / 5 && vbus_mv <= mv + mv / 5) {
+			for (unsigned i = 0; i < MCA_PDO_MAX; i++) {
+				const struct mca_pdo *slot = &pdos->slots[i];
+
+				if (!slot->valid || slot->is_pps) {
+					continue;
+				}
+				uint32_t mv = slot->max_mv;
+				uint32_t margin = mv / 5u;
+				if (vbus_mv >= mv - margin && vbus_mv <= mv + margin) {
+					uint32_t diff = vbus_mv >= mv ? (vbus_mv - mv) : (mv - vbus_mv);
+					if (diff < best_diff) {
+						best_diff = diff;
+						best_idx = (int)i;
+					}
+				}
+			}
+			if (best_idx >= 0) {
 				out->confirmed = true;
-				out->source = CHG_CONTRACT_PDO_5V;
-				out->voltage_mv = mv;
-				out->current_ma = pdos->slots[0].max_ma;
+				out->source = (best_idx == 0) ? CHG_CONTRACT_PDO_5V : CHG_CONTRACT_PDO_FIXED;
+				out->voltage_mv = pdos->slots[best_idx].max_mv;
+				out->current_ma = pdos->slots[best_idx].max_ma;
 			}
 		}
 		return;

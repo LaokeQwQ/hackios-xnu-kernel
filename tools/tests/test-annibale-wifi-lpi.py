@@ -241,6 +241,30 @@ int main(void)
     assert(ring_sleep_ns(false, true, &loops, 5) == 1000000ull && ring_sleep_ns(false, true, &loops, 5) == 1000000ull);
     assert(loops == 0 && ring_sleep_ns(false, true, &loops, 5) == 5000000ull);
     assert(ring_sleep_ns(false, true, &loops, 10) == 10000000ull);
+
+    /* Selective CE/DP dispatch under trusted wifi_lpi=3: pure DP LPI skips CE scans and empty/unfired DP groups. */
+    assert(!ring_service_ce(true, RING_IRQ, 1u << 11));
+    assert(ring_service_ce(true, RING_IRQ, 1u << 4));
+    assert(ring_service_ce(true, RING_IRQ, (1u << 4) | (1u << 11)));
+    assert(ring_service_ce(true, RING_IRQ, 0));
+    assert(ring_service_ce(true, RING_TIMEOUT, 0));
+    assert(ring_service_ce(true, RING_SIGNAL, 0));
+    assert(ring_service_ce(true, RING_OTHER, 0));
+    assert(ring_service_ce(false, RING_IRQ, 1u << 11));
+
+    const unsigned wcn7850_active = 0x007fu; /* groups 0..6 active; 7..10 empty */
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 11, wcn7850_active) == (1u << 3));
+    assert(ring_dp_group_mask(true, RING_IRQ, (1u << 8) | (1u << 14), wcn7850_active) == ((1u << 0) | (1u << 6)));
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 15, wcn7850_active) == 0); /* group 7 empty on WCN7850 */
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 4, wcn7850_active) == 0);  /* pure CE IRQ skips DP */
+    assert(ring_dp_group_mask(true, RING_IRQ, (1u << 4) | (1u << 9), wcn7850_active) == (1u << 1));
+    assert(ring_dp_group_mask(true, RING_TIMEOUT, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(true, RING_SIGNAL, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(true, RING_OTHER, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(true, RING_IRQ, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(false, RING_IRQ, 1u << 11, wcn7850_active) == wcn7850_active);
+    /* Modulo-8 vector sharing for chips with >8 active groups. */
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 8, 0x0101u) == 0x0101u);
     return 0;
 }
 """
@@ -249,7 +273,7 @@ with tempfile.TemporaryDirectory() as directory:
     fixture = Path(directory) / "lpi.c"
     binary = fixture.with_suffix("")
     fixture.write_text(GLUE + irq + names + "\n" + rule + CASES)
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=undefined",
-                    str(fixture), "-o", str(binary)], check=True)
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                    "-fsanitize=address,undefined", str(fixture), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print("Wi-Fi LPI: open and close, vector bookkeeping, race-free sleep and the trust rule passed")
+print("Wi-Fi LPI: open and close, vector bookkeeping, race-free sleep, trust rule and selective dispatch passed")

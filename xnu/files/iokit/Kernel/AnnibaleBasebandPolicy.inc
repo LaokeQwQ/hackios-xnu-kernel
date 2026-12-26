@@ -318,23 +318,54 @@ bb_coex_local(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
  * Apple's 5G switch (GH #7). Settings > Cellular > Voice & Data sends NAS 0x0033 with Apple TLVs
  * 0xa5 (EnableNr: 0 = 4G, 1 = 5G), 0xa4 (EnableNrUpdateReason), 0xa6 (NrRoamingConfig), which SM8750
  * MPSS ignores. Forward per-subscription via standard Qualcomm NAS 0x0033 carrying TLV 0x11
- * (mode_pref without/with NR5G bit 6), TLV 0x2e (4-byte NRDisableMode: 3 = SA+NSA off, 0 = none,
- * matching 23G90 enable5GStandalone), and TLV 0x17 = 0 (power cycle, no persistent NV write).
- * While off, also clear bit 6 of any forwarded CommCenter 0x0033 TLV 0x11 so later init messages do
- * not re-enable 5G. Protected by bb_lock.
+ * (mode_pref without/with NR5G bit 6, anchored on the modem's observed 0x34 mask and defaulting to
+ * K90 MPSS's 0x005c GSM/UMTS/LTE/NR5G) and TLV 0x17 = 0 (power cycle, no persistent NV write).
+ * Standard Qualcomm nas_nr5g_disable_mode_type_v01 defines only {0=NONE, 1=SA, 2=NSA}; matching
+ * 23G90 QMINetworkRegistrationDriver::setSystemSelectionPreference (0x23e36713c..0x23e367210), omit
+ * TLV 0x2e when disabling 5G (bit 6 clear) and send TLV 0x2e = 0 (NONE) when re-enabling 5G.
+ * While off, clear bit 6 of any forwarded CommCenter 0x0033 TLV 0x11 and re-apply once after each
+ * registration transition (reg == 1) in case subscription activation reloads MPSS defaults.
+ * Protected by bb_lock.
  */
-#define BB_MODE_4G                      0x003fu /* CDMA/GSM/UMTS/LTE/TD-SCDMA without NR5G (bit 6) */
-#define BB_MODE_5G                      0x007fu /* same with NR5G (bit 6, 0x40) */
+#define BB_MODE_DEFAULT                 0x005cu /* K90 MPSS 0x34 baseline: GSM | UMTS | LTE | NR5G */
 #define BB_MODE_NR5G_BIT                0x0040u
 #define BB_NR_DISABLE_NONE              0u
-#define BB_NR_DISABLE_SA_NSA            3u
 #define BB_USAGE_TXN_USAGE              1u
 #define BB_USAGE_TXN_BIND               2u
 #define BB_USAGE_TXN_RAT                3u
 static struct {
-	bool want, off;
+	bool known, usage_sent;
+	uint8_t reg, cs, ps, rat;
+} bb_serving[BBQ_NAS_SUBS];
+static struct {
+	bool want, off, reg_applied;
+	uint16_t base_mode;                     /* non-zero: last successful 0x34 mode_pref observed from MPSS */
 	uint32_t node, port;
 } bb_rat[BBQ_NAS_SUBS];
+
+/* Record MPSS's own mode_pref (TLV 0x11) from successful NAS 0x34 responses so 4G/5G toggles preserve supported RAT bits. */
+static void
+bb_nas_observe_pref(unsigned sub, const uint8_t *sdu, uint32_t n)
+{
+	uint32_t vlen = 0;
+	const uint8_t *v;
+
+	if (sub >= BBQ_NAS_SUBS || n < BBQ_SDU_HDR || sdu[0] != BBQ_RESPONSE || bbq_rd16(sdu + 3) != 0x34u ||
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) != n) {
+		return;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &vlen);
+	if (v == NULL || vlen != 4u || bbq_rd16(v) != 0u || bbq_rd16(v + 2) != 0u) {
+		return;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x11, &vlen);
+	if (v != NULL && vlen == 2u) {
+		uint16_t mode = (uint16_t)bbq_rd16(v);
+		if ((mode & ~BB_MODE_NR5G_BIT) != 0u) {
+			bb_rat[sub].base_mode = mode;
+		}
+	}
+}
 
 /* Clear NR5G bit 6 (0x40) in TLV 0x11 of a NAS 0x0033 SDU when 5G is off for this subscription. */
 static bool
@@ -465,8 +496,10 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 		    (v[0] == 0) != bb_rat[sub].off) {
 			bb_rat[sub].off = v[0] == 0;
 			bb_rat[sub].want = true;
+			bb_rat[sub].reg_applied = bb_rat[sub].off && bb_serving[sub].known && bb_serving[sub].reg == 1u;
 			bb_rat[sub].node = c->node;
 			bb_rat[sub].port = c->port;
+			annibale_modem_kick();
 		}
 		apple = bb_apple_tlvs_only(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5));
 		if (!apple) {
@@ -613,16 +646,13 @@ bb_pending_expire(void)
  * when it changes. With modem_nas_usage=2 each registration is followed by NAS Set System Selection Preference: usage preference 2
  * (data centric) until the modem power cycles, as the standalone driver does (P13 开机自动激活). A voice-centric modem without IMS
  * voice leaves 5G about 90 seconds after registering; with CommCenter attached that move ends in the MPSS assert of P13 9.22.4.
- * Activating the subscription loads the voice-centric setting again, hence after every registration.
+ * Activating the subscription loads the voice-centric setting again, hence after every registration; the same applies to a 4G-only
+ * mode preference requested before registration completes.
  *
  * The request leaves on a QRTR port of its own, a NAS client the modem sees apart from CommCenter's shared one, like the standalone
  * driver's: sent on the shared port, the modem stopped answering CommCenter's NAS requests after it (round k24, P13 9.22.5).
  */
 static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests, bb_wds_selftest_arg;
-static struct {
-	bool known, usage_sent;
-	uint8_t reg, cs, ps, rat;
-} bb_serving[BBQ_NAS_SUBS];
 static struct {
 	bool want, close;                       /* bb_lock: a request to send, the port to close (the MPSS stopped) */
 	uint32_t node, port;                    /* the NAS server */
@@ -630,11 +660,24 @@ static struct {
 static struct annibale_qrtr_port *bb_usage_port[BBQ_NAS_SUBS];    /* the worker thread's only */
 static bool bb_usage_bound[BBQ_NAS_SUBS];                         /* worker thread: secondary port bound via 0x45 */
 
+/* Whether policy work (usage preference, 4G/5G mode preference, or reset close) needs the worker now (bb_lock held). */
+static bool
+bb_policy_pending(void)
+{
+	for (unsigned sub = 0; sub < BBQ_NAS_SUBS; sub++) {
+		if (bb_usage[sub].want || bb_usage[sub].close || bb_rat[sub].want) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 {
 	uint32_t vlen = 0;
 	const uint8_t *v;
+	bool kick = false;
 
 	if (sub >= BBQ_NAS_SUBS || slot < 0 || n < BBQ_SDU_HDR || sdu[0] != BBQ_INDICATION || bbq_rd16(sdu + 3) != 0x24u ||
 	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || (v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen)) == NULL || vlen < 5u) {
@@ -653,15 +696,26 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	}
 	if (v[0] != 1u) {
 		sv.usage_sent = false;
+		bb_rat[sub].reg_applied = false;
 		return;
 	}
-	if (bb_usage_arg != 2u || sv.usage_sent) {
-		return;
+	if (bb_usage_arg == 2u && !sv.usage_sent) {
+		sv.usage_sent = true;
+		bb_usage[sub].want = true;
+		bb_usage[sub].node = bb_qmux.client[slot].node;
+		bb_usage[sub].port = bb_qmux.client[slot].port;
+		kick = true;
 	}
-	sv.usage_sent = true;
-	bb_usage[sub].want = true;
-	bb_usage[sub].node = bb_qmux.client[slot].node;
-	bb_usage[sub].port = bb_qmux.client[slot].port;
+	if (bb_rat[sub].off && !bb_rat[sub].reg_applied) {
+		bb_rat[sub].reg_applied = true;
+		bb_rat[sub].want = true;
+		bb_rat[sub].node = bb_qmux.client[slot].node;
+		bb_rat[sub].port = bb_qmux.client[slot].port;
+		kick = true;
+	}
+	if (kick) {
+		annibale_modem_kick();
+	}
 }
 
 static void
@@ -683,6 +737,9 @@ bb_qrtr_usage_receive(void *context, uint32_t, uint32_t, const void *data, size_
 	uint32_t err = v != NULL && vlen == 4u ? bbq_rd16(v + 2) : 0xffffu;
 	if (msg == 0x45u) {
 		if (err != 0) {
+			if (sub < BBQ_NAS_SUBS) {
+				bb_usage_bound[sub] = false;
+			}
 			IOLog("annibale-bb: NAS usage bind sub %u answer: error %u\n", sub, err);
 		}
 		return;
@@ -697,7 +754,7 @@ bb_usage_poll(void)
 {
 	/* Change Duration 0 (until power cycle), Usage Preference 2 */
 	static const uint8_t req[] = { BBQ_REQUEST, BB_USAGE_TXN_USAGE, 0, 0x33, 0, 11, 0, 0x17, 1, 0, 0, 0x21, 4, 0, 2, 0, 0, 0 };
-	/* Mode Preference (TLV 0x11, 2B) + Change Duration 0 (TLV 0x17, 1B) + NRDisableMode (TLV 0x2e, 4B) */
+	/* Mode Preference (TLV 0x11, 2B) + Change Duration 0 (TLV 0x17, 1B) [+ NRDisableMode=0 (TLV 0x2e, 4B) for 5G] */
 	uint8_t mode[] = {
 		BBQ_REQUEST, BB_USAGE_TXN_RAT, 0, 0x33, 0, 16, 0,
 		0x11, 2, 0, 0, 0,
@@ -707,6 +764,7 @@ bb_usage_poll(void)
 
 	for (unsigned sub = 0; sub < BBQ_NAS_SUBS; sub++) {
 		bool want, close, rat, rat_off;
+		uint16_t rat_base;
 		uint32_t node, to, rat_node, rat_to;
 		int error;
 
@@ -717,6 +775,7 @@ bb_usage_poll(void)
 		to = bb_usage[sub].port;
 		rat = bb_rat[sub].want;
 		rat_off = bb_rat[sub].off;
+		rat_base = bb_rat[sub].base_mode;
 		rat_node = bb_rat[sub].node;
 		rat_to = bb_rat[sub].port;
 		bb_usage[sub].want = bb_usage[sub].close = bb_rat[sub].want = false;
@@ -749,21 +808,34 @@ bb_usage_poll(void)
 		}
 		if (want) {
 			int uerr = error == 0 ? annibale_qrtr.send(bb_usage_port[sub], node, to, req, sizeof(req)) : error;
-			bb_usage_requests += uerr == 0;
-			IOLog("annibale-bb: NAS usage preference sub %u data centric until the modem power cycles: sent to %u:%u, error %d\n",
-			    sub, node, to, uerr);
+			if (uerr == EAGAIN) {
+				IOLockLock(bb_lock);
+				bb_usage[sub].want = true;
+				IOLockUnlock(bb_lock);
+			} else {
+				bb_usage_requests += uerr == 0;
+				IOLog("annibale-bb: NAS usage preference sub %u data centric until the modem power cycles: sent to %u:%u, error %d\n",
+				    sub, node, to, uerr);
+			}
 		}
 		if (rat) {
-			bbq_wr16(mode + 10, rat_off ? BB_MODE_4G : BB_MODE_5G);
-			bbq_wr32(mode + 19, rat_off ? BB_NR_DISABLE_SA_NSA : BB_NR_DISABLE_NONE);
-			int rerr = error == 0 ? annibale_qrtr.send(bb_usage_port[sub], rat_node, rat_to, mode, sizeof(mode)) : error;
+			uint16_t base = rat_base != 0u ? rat_base : BB_MODE_DEFAULT;
+			uint16_t mode_val = rat_off ? (uint16_t)(base & ~BB_MODE_NR5G_BIT) : (uint16_t)(base | BB_MODE_NR5G_BIT);
+			if (mode_val == 0u) {
+				mode_val = (uint16_t)(BB_MODE_DEFAULT & ~BB_MODE_NR5G_BIT);
+			}
+			uint32_t mlen = rat_off ? (BBQ_SDU_HDR + 9u) : (BBQ_SDU_HDR + 16u);
+			bbq_wr16(mode + 5, mlen - BBQ_SDU_HDR);
+			bbq_wr16(mode + 10, mode_val);
+			bbq_wr32(mode + 19, BB_NR_DISABLE_NONE);
+			int rerr = error == 0 ? annibale_qrtr.send(bb_usage_port[sub], rat_node, rat_to, mode, mlen) : error;
 			if (rerr == EAGAIN) {
 				IOLockLock(bb_lock);
 				bb_rat[sub].want = true;
 				IOLockUnlock(bb_lock);
 			} else {
-				IOLog("annibale-bb: NAS mode preference sub %u %s 5G (Apple TLV 0xa5 -> 0x11+0x2e): sent to %u:%u, error %d\n",
-				    sub, rat_off ? "without" : "with", rat_node, rat_to, rerr);
+				IOLog("annibale-bb: NAS mode preference sub %u %s 5G (0x%04x%s): sent to %u:%u, error %d\n",
+				    sub, rat_off ? "without" : "with", mode_val, rat_off ? "" : " +0x2e=0", rat_node, rat_to, rerr);
 			}
 		}
 	}

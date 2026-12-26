@@ -139,8 +139,24 @@ unsigned lx_channel_of(unsigned frequency);		/* the channel's number, of its fre
 /* an element of a frame's elements by its number (and a vendor's by the bytes it begins with); NULL if it is not there */
 const uint8_t *lx_element(const uint8_t *elements, unsigned length, unsigned number);
 const uint8_t *lx_vendor_element(const uint8_t *elements, unsigned length, const uint8_t *begins);
+#define LX_TX_DMA_ALIGN 128u
+
+/*
+ * Reserve [128, 255] bytes so (data + reserve + pull_bytes) is 128-byte aligned.
+ * WCN7850 sets iova_mask = 127 and strips 2-byte QoS control via skb_pull() in
+ * ath12k_dp_tx_encap_nwifi(), so pre-offsetting avoids uncached memmove() on every TX.
+ */
+static inline unsigned
+lx_tx_reserve(uintptr_t data, unsigned pull_bytes)
+{
+	unsigned off = (unsigned)((data + LX_TX_DMA_ALIGN + pull_bytes) & (LX_TX_DMA_ALIGN - 1u));
+
+	return (LX_TX_DMA_ALIGN + ((LX_TX_DMA_ALIGN - off) & (LX_TX_DMA_ALIGN - 1u)));
+}
+
 /* frames to send: a buffer, a management frame's header in it, the buffer to the driver; an Ethernet frame to the network */
 struct sk_buff *lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes);
+struct sk_buff *lx_frame_new_aligned(struct lx_radio *radio, unsigned length, unsigned pull_bytes, uint8_t **bytes);
 uint8_t *lx_management(struct lx_radio *radio, uint8_t *frame, unsigned kind);
 void lx_frame_send(struct lx_radio *radio, struct sk_buff *skb);
 bool lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length);
@@ -154,5 +170,6 @@ void lx_country_follow(struct lx_radio *radio);		/* lx_country.c: after a scan, 
 int lx_radio_state_mode(void);
 int lx_awdl_listen(unsigned frequency);
 void lx_pci_wake_rings(void);
+void lx_pci_wake_rings_tx(void);
 
 #endif

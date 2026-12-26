@@ -390,17 +390,19 @@ static LCK_MTX_DECLARE(lx_queue_lock, &lx_lock_group);
 static struct lx_frame *lx_queue;
 static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
 static uint64_t lx_queue_dropped;
-static bool lx_sending, lx_draining;
+static bool lx_sending, lx_draining, lx_queue_sleeping;
 
 static void
 lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 {
+	lck_mtx_lock(&lx_queue_lock);
 	for (;;) {
 		struct lx_frame *frame;
 
-		lck_mtx_lock(&lx_queue_lock);
 		while (lx_draining || lx_queue_in == lx_queue_out) {
+			lx_queue_sleeping = true;
 			lck_mtx_sleep(&lx_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_queue_in, THREAD_UNINT);
+			lx_queue_sleeping = false;
 		}
 		lx_sending = true;
 		frame = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */
@@ -412,7 +414,6 @@ lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 		if (lx_draining) {
 			thread_wakeup((event_t)&lx_sending);
 		}
-		lck_mtx_unlock(&lx_queue_lock);
 	}
 }
 
@@ -420,6 +421,7 @@ static bool
 lx_link_transmit(mbuf_t packet, size_t length)
 {
 	struct lx_frame *frame;
+	bool wake;
 
 	lck_mtx_lock(&lx_queue_lock);
 	if (length > ANNIBALE_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {
@@ -434,8 +436,11 @@ lx_link_transmit(mbuf_t packet, size_t length)
 	}
 	frame->length = (uint16_t)length;
 	lx_queue_in++;
+	wake = lx_queue_sleeping;
 	lck_mtx_unlock(&lx_queue_lock);
-	thread_wakeup((event_t)&lx_queue_in);
+	if (wake) {
+		thread_wakeup((event_t)&lx_queue_in);
+	}
 	return true;
 }
 

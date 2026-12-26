@@ -131,6 +131,44 @@ static void test_hvdcp_5v_and_9v(void) {
     c = (struct charge_policy_constraints){ .port_icl_cap_ma = 500, .port_ichg_cap_ma = 500 };
     charge_limits_for_ex(2500, 3900, XM_SDP, 0, &c, &latch, &l);
     assert(l.enable && l.icl_ma == 500 && l.ichg_ma == 500);
+
+    /* PD / PD_VERIFY / PPS 5 V vs unconfirmed vs 9 V ICL caps (K90 mca_strategy_buckchg 0x9c4). */
+    const int32_t pd_types[] = { XM_PD, XM_PD_VERIFY, XM_PPS };
+    for (unsigned i = 0; i < 3; i++) {
+        /* Unconfirmed VBUS (0 mV) stays conservative at 1600 mA. */
+        c = (struct charge_policy_constraints){ .confirmed_volt_mv = 0 };
+        charge_limits_for_ex(2500, 3900, pd_types[i], 3000, &c, &latch, &l);
+        assert(l.enable && l.icl_ma == 1600 && l.ichg_ma == 3000);
+
+        /* Confirmed 5 V lifts Buck ICL to min(2500, pdo_ma), never exceeding PDO[0]. */
+        c = (struct charge_policy_constraints){ .confirmed_volt_mv = 5000 };
+        charge_limits_for_ex(2500, 3900, pd_types[i], 3000, &c, &latch, &l);
+        assert(l.enable && l.icl_ma == 2500 && l.ichg_ma == 3000);
+        charge_limits_for_ex(2500, 3900, pd_types[i], 2000, &c, &latch, &l);
+        assert(l.enable && l.icl_ma == 2000 && l.ichg_ma == 3000);
+        charge_limits_for_ex(2500, 3900, pd_types[i], 1500, &c, &latch, &l);
+        assert(l.enable && l.icl_ma == 1500 && l.ichg_ma == 3000);
+        charge_limits_for_ex(2500, 3900, pd_types[i], 0, &c, &latch, &l);
+        assert(l.enable && l.icl_ma == 500 && l.ichg_ma == 3000);
+
+        /* Confirmed 9 V clamps strictly back to K90 DTS in_pd = 1600 mA (14.4 W). */
+        c = (struct charge_policy_constraints){ .confirmed_volt_mv = 9000 };
+        charge_limits_for_ex(2500, 3900, pd_types[i], 3000, &c, &latch, &l);
+        assert(l.enable && l.icl_ma == 1600 && l.ichg_ma == 3000);
+    }
+
+    /* Thermal table, port cap, and fault/hold still override 5 V PD 2500 mA. */
+    c = (struct charge_policy_constraints){
+        .confirmed_volt_mv = 5000, .thermal_level_valid = true, .thermal_level = 1,
+    };
+    charge_limits_for_ex(2500, 3900, XM_PD, 3000, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1800 && l.ichg_ma == 1800);
+    c = (struct charge_policy_constraints){ .confirmed_volt_mv = 5000, .port_icl_cap_ma = 1200 };
+    charge_limits_for_ex(2500, 3900, XM_PD_VERIFY, 3000, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1200 && l.ichg_ma == 3000);
+    c = (struct charge_policy_constraints){ .confirmed_volt_mv = 5000, .force_stop = true };
+    charge_limits_for_ex(2500, 3900, XM_PPS, 3000, &c, &latch, &l);
+    assert(!l.enable && !l.input_suspend);
 }
 
 /* ---- Row 5: Wired thermal 15x10 table (levels 0, 1, 8, 15, 16 + mask 0x1980) ---- */
@@ -283,6 +321,11 @@ static void test_pdo_and_encoders(void) {
     struct charger_contract ctr;
     charger_select_contract(true, true, 5050000, true, XM_PD, &t, &ctr);
     assert(ctr.confirmed && ctr.source == CHG_CONTRACT_PDO_5V && ctr.voltage_mv == 5000 && ctr.current_ma == 3000);
+    /* Confirmed 9 V fixed PDO matches slot 3 without fabricating when VBUS is out of range. */
+    charger_select_contract(true, true, 9050000, true, XM_PD, &t, &ctr);
+    assert(ctr.confirmed && ctr.source == CHG_CONTRACT_PDO_FIXED && ctr.voltage_mv == 9000 && ctr.current_ma == 3000);
+    charger_select_contract(true, true, 7000000, true, XM_PD, &t, &ctr);
+    assert(!ctr.confirmed && ctr.voltage_mv == 0 && ctr.current_ma == 0);
     struct mca_pdo_table empty_pdos = { 0 };
     charger_select_contract(true, true, 5050000, true, XM_PD, &empty_pdos, &ctr);
     assert(!ctr.confirmed && ctr.voltage_mv == 0 && ctr.current_ma == 0);
