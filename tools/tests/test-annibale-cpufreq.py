@@ -142,7 +142,8 @@ static unsigned ticks, stop_after, run_length;
 static jmp_buf out_of_thread;
 static thread_continue_t thread_fn;
 static ml_topology_info_t topology = { 2, { { 0x10100 }, { 0x10000 } } };
-static unsigned gpu_idle_calls, set_order_gpu_idle_after_set;
+static unsigned gpu_idle_calls, set_order_gpu_idle_after_set, adc5_inits;
+static void annibale_spmi_adc5_init(void) { adc5_inits++; }
 
 #define LINES 64
 static char lines[LINES][512];
@@ -369,7 +370,7 @@ static void reset(uint32_t m)
     set_inject_status = 0;
     set_inject_timeout = set_inject_wrong_hdr = set_inject_bad_len = set_inject_chan_err = 0;
     tick_step_ns = 50000000ULL;
-    gpu_idle_calls = set_order_gpu_idle_after_set = 0;
+    gpu_idle_calls = set_order_gpu_idle_after_set = adc5_inits = 0;
     busy_now = 50; temp_now = 400; touch_at = 0; governing = false;
     wi_boost_until = wi_overrun_until = wi_rush_until = fp_work_until = 0;
     overrun_levels = 2;
@@ -407,9 +408,10 @@ static unsigned now_mhz(void) { return perf_domain[1].khz[perf_domain[1].now] / 
 
 int main(void)
 {
-    /* Snapshot returns ENOTTY when cpufreq is disabled (mode 0). */
+    /* Snapshot returns ENOTTY when cpufreq is disabled (mode 0), while adc5 init still runs. */
     reset(0);
     annibale_cpufreq_init();
+    assert(adc5_inits == 1);
     struct annibale_thermal_snapshot_v1 snap;
     assert(annibale_cpufreq_thermal_snapshot(&snap) == ENOTTY);
 
@@ -1067,6 +1069,39 @@ int main(void)
     annibale_cpufreq_hud_state(&hud_cap, &hud_parked);
     assert((hud_cap & CAP_SRC_THERMAL_CUT) != 0 && !hud_parked);
     annibale_cpufreq_hud_state(NULL, NULL);
+
+    /* Parked domain 1 skips routine PERF_LEVEL_GET (K90 CPUCP returns -2 when cluster 1 is collapsed),
+     * while domain 0 still polls normally and uncertain !accepted_valid still triggers verification GET. */
+    topology = (ml_topology_info_t){ 4, { { 0x00000 }, { 0x00100 }, { 0x10000 }, { 0x10100 } } };
+    reset(1);
+    annibale_cpufreq_init();
+    assert(adc5_inits == 1 && perf_domain[0].known && perf_domain[1].known);
+    /* Run one tick so park_measure parks cluster 1 (matching post-boot K90 idle state). */
+    busy_now = 100;
+    run(2);
+    assert(park_parked(1));
+    get_status[1] = SCMI_FW_INVALID_PARAM;
+    level_gets[0] = level_gets[1] = 0;
+    perf_domain[0].get_ok = perf_domain[0].get_fail = 0;
+    perf_domain[1].get_ok = perf_domain[1].get_fail = 0;
+    perf_domain[1].last_err = 0;
+    run(25);
+    assert(park_parked(1));
+    assert(level_gets[0] >= 2 && perf_domain[0].get_ok >= 2);
+    assert(level_gets[1] == 0 && perf_domain[1].get_fail == 0 && perf_domain[1].last_err == 0);
+    /* Uncertain state (!accepted_valid) still forces a verification GET even while parked. */
+    perf_domain[1].accepted_valid = false;
+    perf_domain[1].next_get_at = now_ns;
+    get_status[1] = 0;
+    level_key[1] = 0;
+    run(2);
+    assert(park_parked(1) && level_gets[1] == 1 && perf_domain[1].accepted_valid);
+    /* Once unparked (park_enabled=0), routine PERF_LEVEL_GET resumes on domain 1. */
+    park_enabled = 0;
+    level_gets[1] = 0;
+    run(20);
+    assert(!park_parked(1) && level_gets[1] >= 1);
+    topology = (ml_topology_info_t){ 2, { { 0x10100 }, { 0x10000 } } };
 
     puts("annibale cpufreq: ok");
     return 0;

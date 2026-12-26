@@ -1,8 +1,8 @@
 diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
-index 5a6cd33683e4..4c435aeb89e5 100644
+index 5a6cd33683e4..46a0d6496a4b 100644
 --- a/pexpert/pexpert/arm64/board_config.h
 +++ b/pexpert/pexpert/arm64/board_config.h
-@@ -302,6 +302,15 @@
+@@ -302,6 +302,20 @@
  
  
  
@@ -11,7 +11,12 @@ index 5a6cd33683e4..4c435aeb89e5 100644
 +
 +#define MAX_L2_CLINE                   6
 +#define MAX_CPUS                       8 /* the Raspberry Pi has four; the boards this runs on now have up to eight */
++#ifdef ANNIBALE_DUAL_CLUSTER
++#define MAX_CPU_CLUSTERS               2
++#define __ARM_AMP__                    1
++#else
 +#define MAX_CPU_CLUSTERS               1
++#endif
 +
 +#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
 +#endif  /* ARM64_BOARD_CONFIG_BCM2837 */

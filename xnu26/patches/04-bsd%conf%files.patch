@@ -1,8 +1,8 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 60d8aa6148d8..16a452f410dd 100644
+index 60d8aa6148d8..e18c6c27c777 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,84 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,85 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -58,6 +58,7 @@ index 60d8aa6148d8..16a452f410dd 100644
 +bsd/dev/annibale/annibale_battery.c		standard
 +bsd/dev/annibale/annibale_cpufreq.c		standard
 +bsd/dev/annibale/annibale_buttons.c		standard
++bsd/dev/annibale/annibale_spmi_adc5.c		standard
 +bsd/dev/annibale/annibale_bt_uart.c		standard
 +bsd/dev/annibale/annibale_bt_hci.c		standard
 +bsd/dev/annibale/annibale_bt_ios.c		standard
@@ -87,7 +88,7 @@ index 60d8aa6148d8..16a452f410dd 100644
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +233,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +234,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -102,7 +103,7 @@ index 60d8aa6148d8..16a452f410dd 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +466,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +467,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -110,7 +111,7 @@ index 60d8aa6148d8..16a452f410dd 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +490,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +491,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard

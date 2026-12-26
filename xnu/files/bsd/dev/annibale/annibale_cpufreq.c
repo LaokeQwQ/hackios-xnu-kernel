@@ -54,6 +54,7 @@
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
 #include <sys/annibale_sensors.h>
+#include <sys/annibale_spmi_adc5.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -577,7 +578,8 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 			if (urgent_set_ran || scmi_channel_dirty) {
 				for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 					__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-					if (pd->ours && pd->known && pd->accepted_valid && get_abs != 0 && now >= pd->next_get_at) {
+					if (pd->ours && pd->known && pd->accepted_valid && !park_parked(d) &&
+					    get_abs != 0 && now >= pd->next_get_at) {
 						pd->get_skipped++;
 						pd->next_get_at = now + get_abs;
 					}
@@ -594,10 +596,20 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				if (pick < 0 && get_abs != 0) {
 					for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 						__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-						if (pd->ours && pd->known && now >= pd->next_get_at) {
-							pick = (int)d;
-							break;
+						if (!pd->ours || !pd->known || now < pd->next_get_at) {
+							continue;
 						}
+						/*
+						 * K90 CPUCP returns SCMI_FW_INVALID_PARAM (-2) for PERF_LEVEL_GET on a
+						 * parked/power-collapsed cluster; skip routine polls while parked so we do
+						 * not wake CPUCP or count spurious GET failures.
+						 */
+						if (park_parked(d) && !pd->pending_protective) {
+							pd->next_get_at = now + get_abs;
+							continue;
+						}
+						pick = (int)d;
+						break;
 					}
 				}
 				if (pick >= 0) {
@@ -701,6 +713,7 @@ annibale_cpufreq_init(void)
 	thread_t thread;
 	int32_t status;
 
+	annibale_spmi_adc5_init();
 	if (!PE_parse_boot_argn("cpufreq", &mode, sizeof(mode)) || mode < 1 || mode > 3) {
 		thermal_snapshot_reset(false);
 		return;

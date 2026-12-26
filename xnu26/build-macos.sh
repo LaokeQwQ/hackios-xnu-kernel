@@ -9,11 +9,22 @@ source "$(dirname "${BASH_SOURCE[0]}")/env-macos.sh"
 cd -P "$XNU26_SRC" || exit 1
 SRC=$PWD
 # Honor the make override when locating prerequisites and the finished kernel.
-objroot=${OBJROOT:-"$SRC/BUILD/obj"}
+# ANNIBALE_DUAL_CLUSTER=1 opts into the isolated dual-cluster (MAX_CPU_CLUSTERS=2 / CONFIG_SCHED_EDGE)
+# build in BUILD/obj-dual so it never touches the default single-cluster BUILD/obj cache.
+dual_cluster=${ANNIBALE_DUAL_CLUSTER:-0}
+default_objroot="$SRC/BUILD/obj"
+if [ "$dual_cluster" = "1" ]; then
+  default_objroot="$SRC/BUILD/obj-dual"
+fi
+objroot=${OBJROOT:-"$default_objroot"}
+objroot_in_args=0
 for arg in "$@"; do
-  case "$arg" in OBJROOT=*|OBJROOT:=*) objroot=${arg#*=} ;; esac
+  case "$arg" in OBJROOT=*|OBJROOT:=*) objroot=${arg#*=}; objroot_in_args=1 ;; esac
 done
 case "$objroot" in /*) ;; *) objroot="$SRC/$objroot" ;; esac
+if [ "$dual_cluster" = "1" ] && [ "$objroot_in_args" = "0" ]; then
+  export OBJROOT="$objroot"
+fi
 if [ "$objroot" = "$SRC/BUILD/obj" ]; then
   python3 "$XNU26_ROOT/xnu26/prepare-build-root.py" "$SRC" || exit $?
 fi
@@ -93,6 +104,9 @@ done
 # checked code had: an overflow wraps, and the optimizer does not assume that there is none. For the
 # checks give UBSAN_MINIMAL_RUNTIME=DEVELOPMENT; kern.ubsan.minimal.fixups counts what they catch.
 cflags="-ffile-prefix-map=$SRC/= -Wno-reserved-identifier -Wno-reserved-macro-identifier -fwrapv"
+if [ "$dual_cluster" = "1" ]; then
+  cflags="$cflags -DANNIBALE_DUAL_CLUSTER=1"
+fi
 ubsan=UBSAN_MINIMAL_RUNTIME=DEBUG
 
 # No object depends on the compiler's flags or on the options in config/MASTER*, and the block below

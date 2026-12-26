@@ -1,5 +1,5 @@
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 768efa7..7cf846f 100644
+index 768efa7f2733..12170e091018 100644
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
 @@ -34,6 +34,7 @@
@@ -79,15 +79,15 @@ index 768efa7..7cf846f 100644
 -		cpu_used_adjusted = (adjust_factor > cpu_used) ? 0 : (cpu_used - adjust_factor);
 +	if ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) == 0u || bucket > TH_BUCKET_SHARE_DF) {
 +		return score;
-+	}
+ 	}
+-	return cpu_used_adjusted;
 +	uint8_t floor = score;
 +	if (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN) {
 +		const uint32_t max_score = (uint32_t)sched_clutch_bucket_group_interactive_pri * 2u;
 +		floor = max_score > UINT8_MAX ? UINT8_MAX : (uint8_t)max_score;
 +	} else if (bucket == TH_BUCKET_SHARE_DF) {
 +		floor = sched_clutch_bucket_group_interactive_pri;
- 	}
--	return cpu_used_adjusted;
++	}
 +	return score < floor ? floor : score;
  }
  
@@ -247,3 +247,18 @@ index 768efa7..7cf846f 100644
  		pulled_thread_queue_enqueue(threadq, thread);
  	}
  }
+@@ -6424,6 +6433,14 @@ sched_edge_cpu_init_completed(void)
+ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 				/* Set tunables for an edge based on the pset types at either ends of it */
+ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
++#if defined(ANNIBALE_DUAL_CLUSTER)
++				/* On E-boot (cpumask=0x3f bootcpu=5), open E->P weighted spill for non-BG/UT buckets. */
++				if (sched_boot_pset->pset_type == PSET_AMP_E &&
++				    src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P &&
++				    bucket != TH_BUCKET_SHARE_UT && bucket != TH_BUCKET_SHARE_BG) {
++					edge_config = weighted_spill;
++				}
++#endif /* ANNIBALE_DUAL_CLUSTER */
+ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
+ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
+ 					if (bucket == TH_BUCKET_SHARE_BG) {
