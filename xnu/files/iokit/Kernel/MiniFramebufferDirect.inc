@@ -580,7 +580,7 @@ fbd_flip(MiniIOSurface * s, int32_t sw, int32_t sh, uint32_t swap_id, uint64_t n
 	return true;
 }
 
-/* A frame the direct path cannot take: the copy path draws it, into a buffer it must rewrite whole. */
+/* Only a submitted copy replaces the direct surface. Keep its mapping until that flip latches. */
 static void
 fbd_leave(void)
 {
@@ -588,7 +588,7 @@ fbd_leave(void)
 		return;
 	}
 	fbd.liveBase = 0;
-	fbd.previous = NULL;
+	fbd.previous = fbd.current;
 	fbd.current = NULL;
 	fbd.fallbacks++;
 }
@@ -612,7 +612,6 @@ fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t d
 	if (gFbDirect == 0 || fbd.failed || s == NULL || s->info.bytesPerElement != 4 ||
 	    s->info.planeCount != 0 || s->info.width == 0 || s->info.height == 0 ||
 	    (s->info.pixelFormat != FLIP_FOURCC_BGRA && s->info.pixelFormat != FLIP_FOURCC_L10R)) {
-		fbd_leave();
 		return false;
 	}
 	if (sw <= 0 || sh <= 0) {
@@ -628,18 +627,13 @@ fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t d
 	/* the whole of one surface over the whole display: a part of either goes the copy way */
 	if (sx != 0 || sy != 0 || (uint32_t) sw != s->info.width || (uint32_t) sh != s->info.height ||
 	    dx != 0 || dy != 0 || dw != (int32_t) displayW || dh != (int32_t) displayH) {
-		fbd_leave();
 		return false;
 	}
 	if (!fbd.ready && !fbd_start(displayW, displayH, panelW, panelH)) {
-		fbd_leave();
 		return false;
 	}
 	now = mach_absolute_time();
 	done = fbd_flip(s, sw, sh, swap_id, now);
-	if (!done) {
-		fbd_leave();
-	}
 	fbd_trim(now);
 	return done;
 }

@@ -322,7 +322,7 @@ def main():
         'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
         'mic_apply_combo', 'mic_dump_regs', 'start_graphs', 'mic_hw_release', 'start_capture_graphs', 'stop_capture_graphs',
         'queue_capture_slot_async', 'harvest_capture_period', 'annibale_mic_gpr_event',
-        'mic_capture_active', 'mic_capture_thread', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
+        'mic_capture_active', 'mic_capture_thread', 'mic_read_samples', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
     source += MAIN
     mutations = (
         ('validate frame count in place of word 13', 'words[13] != 0', 'words[9] != 0'),

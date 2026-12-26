@@ -366,14 +366,14 @@ int main(void) {
     /* 2. IO_NDELAY short reads without zero-padding */
     struct uio u = { .remaining = 16 };
     memset(u.data, 0x77, sizeof(u.data));
-    assert(annibale_mic_read(&u, IO_NDELAY) == 0);
+    assert(mic_cdev_read(0, &u, IO_NDELAY) == 0);
     assert(u.remaining == 10 && u.offset == 6);
     assert(u.data[0] == 321 && u.data[1] == -654 && u.data[2] == 987 && u.data[3] == 0x7777);
 
     /* Empty ring + IO_NDELAY -> EAGAIN, zero uiomove calls */
     unsigned moves_before = moves;
     u = (struct uio){ .remaining = 16 };
-    assert(annibale_mic_read(&u, IO_NDELAY) == EAGAIN && moves == moves_before && u.remaining == 16);
+    assert(mic_cdev_read(0, &u, IO_NDELAY) == EAGAIN && moves == moves_before && u.remaining == 16);
 
     /* Multi-chunk IO_NDELAY read (> 1024 samples) returns exact available samples */
     for (uint32_t i = 0; i < 1200u; i++) {
@@ -381,7 +381,7 @@ int main(void) {
         mic_ring_head++;
     }
     u = (struct uio){ .remaining = 3000 };
-    assert(annibale_mic_read(&u, IO_NDELAY) == 0);
+    assert(mic_cdev_read(0, &u, IO_NDELAY) == 0);
     assert(u.offset == 2400 && u.remaining == 600);
     assert(u.data[0] == 1 && u.data[1199] == 1200);
 
@@ -389,7 +389,7 @@ int main(void) {
     storage[mic_ring_head & ((65536u) - 1u)] = 42;
     mic_ring_head++;
     u = (struct uio){ .remaining = 8 };
-    assert(annibale_mic_read(&u, 0) == 0);
+    assert(mic_cdev_read(0, &u, 0) == 0);
     assert(u.remaining == 0 && u.offset == 8 && u.data[0] == 42 && u.data[1] == 0 && u.data[3] == 0);
 
     /* Odd byte count and unsolicited slot completion are rejected */
@@ -412,7 +412,7 @@ int main(void) {
     assert(mic_capture_error == EIO && !mic_graphs_started && !mic_busy && graph_stops == 2);
     assert(stopped_sgs[0] == SG_CAPTURE && stopped_sgs[1] == SG_MIC);
     u = (struct uio){ .remaining = 8 };
-    assert(annibale_mic_read(&u, IO_NDELAY) == EIO);
+    assert(mic_cdev_read(0, &u, IO_NDELAY) == EIO);
 
     /* Last client close stops & clears error; second open increments refcount cleanly */
     recording = false;
@@ -420,9 +420,25 @@ int main(void) {
     assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && mic_graphs_started);
     assert(graph_opens == 2 && graph_prepares == 4); /* prepared+started without re-opening */
     assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 2);
+    u = (struct uio){ .remaining = 8 };
+    assert(mic_cdev_read(0, &u, IO_NDELAY) == EAGAIN);
     /* every open comes here, but only the last close */
     assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 && !mic_graphs_started && graph_stops == 4);
-    assert(!mic_busy);
+    mock_time_ns += NSEC_PER_MSEC;
+    assert(!mic_capture_active());
+    assert(run_thread_once(2) == 2);
+    assert(!mic_busy && !mic_graphs_started && graph_prepares == 4);
+
+    /* The audio node has no mic open count. Its reads keep capture running independently. */
+    reset_state();
+    u = (struct uio){ .remaining = 8 };
+    assert(annibale_mic_read(&u, IO_NDELAY) == EAGAIN && wakeups == 1);
+    assert(mic_cdev_open(0, 0, 0, NULL) == 0);
+    assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_busy && graph_stops == 0);
+    mock_time_ns += NSEC_PER_SEC;
+    assert(run_thread_once(2) == 2 && async_sends == 4);
+    mock_time_ns += 2 * NSEC_PER_SEC;
+    assert(run_thread_once(2) == 2 && !mic_busy && graph_stops == 2);
 
     /* Stall detection after 25 consecutive wait ticks inside mic_capture_thread */
     reset_state();
@@ -450,8 +466,8 @@ def main():
                  "mic_configure_va_macro", "mic_hw_prepare", "open_capture_graphs",
                  "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_graphs", "mic_hw_release",
                  "start_capture_graphs", "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
-                 "annibale_mic_gpr_event", "mic_capture_active", "mic_capture_thread", "annibale_mic_read",
-                 "mic_cdev_open", "mic_cdev_close"):
+                 "annibale_mic_gpr_event", "mic_capture_active", "mic_capture_thread", "mic_read_samples", "annibale_mic_read",
+                 "mic_cdev_open", "mic_cdev_close", "mic_cdev_read"):
         source += extract_function(MIC, name)
     source += extract_function(REACH, "reach_gpr_event")
     source += MAIN
@@ -464,8 +480,8 @@ def main():
          "if (nonblock && take == 0) {\n\t\t\tif (!moved_any) {\n\t\t\t\terror = EAGAIN;\n\t\t\t}\n\t\t\tbreak;\n\t\t}",
          "if (false && nonblock && take == 0) {\n\t\t\tif (!moved_any) {\n\t\t\t\terror = EAGAIN;\n\t\t\t}\n\t\t\tbreak;\n\t\t}"),
         ("never recover mic_capture_error on close",
-         "if (mic_open_clients == 0 && !annibale_audio_recording_mic()) {\n\t\tstop_capture_graphs();\n\t\tmic_capture_error = 0;\n\t}",
-         "if (mic_open_clients == 0 && !annibale_audio_recording_mic()) {\n\t\tstop_capture_graphs();\n\t}"),
+         "if (!mic_capture_active()) {\n\t\tstop_capture_graphs();\n\t\tmic_capture_error = 0;\n\t}",
+         "if (!mic_capture_active()) {\n\t\tstop_capture_graphs();\n\t}"),
         ("reject odd byte count dropped",
          "(words[4] % sizeof(int16_t)) != 0",
          "false"),

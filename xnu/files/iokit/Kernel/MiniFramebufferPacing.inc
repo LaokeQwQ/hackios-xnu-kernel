@@ -98,7 +98,6 @@ IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces)
 	int32_t src[4], dst[4];
 
 	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || fOverlay.enabled || fDiff) {
-		fbd_leave();
 		return false;
 	}
 	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));

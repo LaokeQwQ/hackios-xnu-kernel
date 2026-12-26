@@ -180,16 +180,15 @@ fp_parse_dl_csi_pkt(const uint8_t *pkt, size_t plen, struct fp_dl_csi_metrics *o
 }
 
 /*
- * In active display-on mode (FD mode 0), fingerpr_ann csi_enroll_inject (0x15dd48)
- * always emits cont=0 and delegates held-finger retry to HLOS. Keep sampling while
- * the finger stays pressed inside FOD unless sub_code == -29 (0xE3 duplicate region,
- * where the user must lift and shift finger pose).
+ * A retry after -25 on the same contact repeated the reply without a new
+ * scan. Preserve it and wait for another contact, as with -29.
  */
 static inline bool
 fp_enroll_should_retry_held(int8_t cap_code, int8_t sub_code, bool fod_down,
     unsigned hold_try, unsigned max_tries)
 {
-	return fod_down && (hold_try + 1u < max_tries) && (cap_code < 0) && (sub_code != -29);
+	return fod_down && (hold_try + 1u < max_tries) && cap_code < 0 &&
+	       sub_code != -25 && sub_code != -29;
 }
 
 /*
@@ -204,7 +203,7 @@ fp_enroll_effective_code(int8_t cap_code, int8_t sub_code, bool fod_down_after,
 	if (cap_code >= 0) {
 		return (int32_t)cap_code;
 	}
-	if (!fod_down_after && hold_ms < 420ULL && sub_code != -29) {
+	if (!fod_down_after && hold_ms < 420ULL && sub_code != -25 && sub_code != -29) {
 		return -16;
 	}
 	return (sub_code < 0) ? (int32_t)sub_code : (int32_t)cap_code;

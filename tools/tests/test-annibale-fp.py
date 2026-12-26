@@ -628,6 +628,9 @@ test_csi_telemetry_and_retry_classification(void)
 	assert(!fp_enroll_should_retry_held(-2, -3, true, 3u, 4u));  /* max_tries reached */
 	assert(!fp_enroll_should_retry_held(-2, -3, false, 0u, 4u)); /* finger lifted */
 	assert(!fp_enroll_should_retry_held(-2, -29, true, 0u, 4u)); /* duplicate region must lift */
+	assert(!fp_enroll_should_retry_held(-1, -25, true, 0u, 4u));
+	assert(!fp_enroll_should_retry_held(-2, -25, true, 1u, 4u));
+	assert(fp_enroll_effective_code(-1, -25, false, 280ULL) == -25);
 	assert(!fp_enroll_should_retry_held(2, 0, true, 0u, 4u));    /* accepted step */
 
 	assert(fp_enroll_effective_code(2, 0, false, 200ULL) == 2);

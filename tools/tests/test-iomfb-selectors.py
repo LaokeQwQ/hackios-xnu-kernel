@@ -138,6 +138,9 @@ struct FakeOwner {
     unsigned fScreenOffTries = 7;
     uint32_t fWidth, fHeight;
     volatile int32_t fSwapID;
+    struct { bool enabled; } fOverlay;
+    uint32_t overlaySwap;
+    void overlayNoteSwapBegin(uint32_t sid, uint64_t at) { assert(at == mach_absolute_time()); overlaySwap = sid; }
     MiniIOSurface *defaultSurface(void) { return NULL; }
     bool fFrameInfoOffered;
     void present(const uint8_t *s) { (void)s; }
@@ -173,6 +176,14 @@ main(void)
     FakeOwner owner = { .fWidth = 1206, .fHeight = 2622 };
     IOLock lock = { 0 };
     IOMobileFramebufferUserClient uc = { .fOwner = &owner, .fLock = &lock, .fDisplayType = 0xdead };
+
+    uint64_t sid = 0;
+    IOExternalMethodArguments begin = { .scalarOutput = &sid, .scalarOutputCount = 1 };
+    assert(uc.externalMethod(kFBMethodSwapBegin, &begin, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(sid == 1 && owner.overlaySwap == 0);
+    owner.fOverlay.enabled = true;
+    assert(uc.externalMethod(kFBMethodSwapBegin, &begin, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(sid == 2 && owner.overlaySwap == sid);
 
     FakeCall call = {};
     owner.fScreenOffCall = &call;

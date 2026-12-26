@@ -546,6 +546,7 @@ flip_present(uint32_t swap)
 	if (!flip.ready || !flip.drew) {
 		return;
 	}
+	fbd_leave();
 	flip_point(flip.shown ^ 1);
 	flip.pending = true;
 	flip.pending_swap = swap;
@@ -697,13 +698,12 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	}
 	struct flip_refresh_sample before = (timed || until_wake) ? flip_refresh_sample{} : flip_sample_refresh(base);
 	panel_rate(false);
-	flip_pause_refresh(refresh);
+	int error = flip_pause_refresh(refresh);
+	if (error != 0) {
+		return error;
+	}
 	uint32_t paused = flip_rd(base + FLIP_INTF_AUTOREFRESH);
 	if (timed || until_wake) {
-		if (paused != (refresh & ~FLIP_AUTOREFRESH_ENABLE)) {
-			flip_restore_autorefresh();
-			return EIO;
-		}
 		if (timed) {
 			clock_interval_to_deadline(pause_seconds, NSEC_PER_SEC, &flip.probe_deadline);
 			thread_call_enter_delayed(flip.probe_timer, flip.probe_deadline);

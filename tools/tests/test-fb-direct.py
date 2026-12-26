@@ -37,6 +37,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INC_DIR = ROOT / "xnu/files/iokit/Kernel"
 
+
+def flip_function(name):
+    source = (INC_DIR / "MiniFramebufferFlip.inc").read_text()
+    start = source.index(f"static void\n{name}(")
+    return source[start:source.index("\n}", start) + 2]
+
+
 HARNESS = r'''
 #include <assert.h>
 #include <stdarg.h>
@@ -478,6 +485,7 @@ static void flip_program(int which)
 #include "MiniFramebufferDpuScale.inc"
 #include "MiniFramebufferDisplaySmmu.inc"
 #include "MiniFramebufferDirect.inc"
+''' + flip_function("flip_point") + "\n" + flip_function("flip_present") + r'''
 
 /* ---- the state the kernel's flip_start() leaves, as the K90's loader does --------------- */
 
@@ -787,30 +795,44 @@ static void test_fallbacks(void)
     latched();
     assert(fbd_active());
 
-    /* a part of the display: the copy path takes it, and the pipes read the splash region again */
+    /* The old address is still on the pipes when a new surface fails to map. */
+    uint32_t address = flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC0_ADDR);
+    MiniIOSurface *wrapped = make_surface(2, 3, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x380000000ull, 0);
+    wrapped->client = (void *)1;
+    gNow += FBD_MAP_IDLE_NS + 1;
+    assert(!fbd_show(wrapped, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 2));
+    assert(walk(fbs.cb_off, address, NULL) == a->memory->pa + PAGE_SIZE);
+    assert(a->holders == 2);
+    flip_present(2);  /* no pixels drawn, so the same surface stays on screen */
+    assert(fbd_active() && !flip.pending);
+
     const int32_t part_dst[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H / 2 };
-    assert(!fbd_show(a, whole_src, part_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 2));
+    assert(!fbd_show(a, whole_src, part_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 3));
+    flip.drew = true;
+    flip_present(3);
     assert(!fbd_active() && fbd.fallbacks == 1);
-    flip_program(1);
     assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC0_ADDR) == (uint32_t)flip.pa[1]);
+    fbd_trim(gNow);
+    assert(walk(fbs.cb_off, address, NULL) == a->memory->pa + PAGE_SIZE);
+    latched();
 
     /* back to a whole frame, then a format the pipes do not fetch */
-    assert(fbd_show(a, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 3));
+    assert(fbd_show(a, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 4));
     latched();
     MiniIOSurface *yuv = make_surface(1, 2, DISPLAY_W, DISPLAY_H, FOURCC('4', '2', '0', 'v'), 0x300000000ull, 0);
     yuv->info.planeCount = 2;
     yuv->info.bytesPerElement = 1;
-    assert(!fbd_show(yuv, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 4));
+    assert(!fbd_show(yuv, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 5));
+    flip.drew = true;
+    flip_present(5);
     assert(!fbd_active());
-
-    /* a surface made around a client's own pages never goes direct */
-    MiniIOSurface *wrapped = make_surface(2, 3, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x380000000ull, 0);
-    wrapped->client = (void *)1;
-    assert(!fbd_show(wrapped, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 5));
+    latched();
 
     /* l10r is fetched, with the 10-bit format bit set */
     MiniIOSurface *wide = make_surface(3, 4, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_L10R, 0x400000000ull, 0);
+    gNow += FBD_MAP_IDLE_NS + 1;
     assert(fbd_show(wide, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 6));
+    assert(walk(fbs.cb_off, address, NULL) == 0 && a->holders == 1);
     assert((flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC_FORMAT) & (1u << 14)) != 0);
     printf("  [PASS] partial, multi-plane, wrapped and 10-bit swaps\n");
 }
