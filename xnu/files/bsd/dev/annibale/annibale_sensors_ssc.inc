@@ -59,8 +59,8 @@ static uint32_t ssc_pending_lookups, ssc_pending_configs, ssc_pending_stops;
 static uint32_t ssc_streaming;          /* the sensors that were asked to report, a bit each */
 static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
-static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_mag_suid __attribute__((unused));
-static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
+static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_cct_suid, ssc_mag_suid __attribute__((unused));
+static uint32_t ssc_resp_logs, ssc_als_logs, ssc_cct_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
 static uint32_t ssc_cfg_logs;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
@@ -70,11 +70,11 @@ static struct ssc_motion_stream {
 } ssc_accel, ssc_gyro, ssc_mag;
 
 enum ssc_sensor_id {
-	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_MAG, SSC_SENSOR_COUNT
+	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_MAG, SSC_CCT, SSC_SENSOR_COUNT
 };
 
 /* what stops while the panel is off */
-#define SSC_RESTS       (1u << SSC_ACCEL | 1u << SSC_GYRO | 1u << SSC_MAG | 1u << SSC_ALS)
+#define SSC_RESTS       (1u << SSC_ACCEL | 1u << SSC_GYRO | 1u << SSC_MAG | 1u << SSC_ALS | 1u << SSC_CCT)
 
 static uint32_t ssc_unwanted;           /* what iOS has no use for at present: ANNIBALE_SENSORS_PROX_MODE */
 
@@ -88,6 +88,7 @@ static const struct {
 	[SSC_ACCEL] = { "accel", &ssc_accel.suid },
 	[SSC_GYRO] = { "gyro", &ssc_gyro.suid },
 	[SSC_MAG] = { "mag", &ssc_mag.suid },
+	[SSC_CCT] = { "cct_front", &ssc_cct_suid },
 };
 
 static int
@@ -518,8 +519,9 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 		ssc_cfg_logs++;
 		say("sensors-ssc: %s stream config: %u Hz\n",
 		    ssc_suid_is(uid, &ssc_accel.suid) ? "accel" : ssc_suid_is(uid, &ssc_gyro.suid) ? "gyro" :
-		    ssc_suid_is(uid, &ssc_mag.suid) ? "mag" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
-		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor")), ssc_f32_bits_to_u32(rate, 100000u));
+		    ssc_suid_is(uid, &ssc_mag.suid) ? "mag" : ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
+		    ssc_suid_is(uid, &ssc_cct_suid) ? "cct_front" :
+		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor"), ssc_f32_bits_to_u32(rate, 100000u));
 	}
 }
 
@@ -614,6 +616,30 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 			ssc_als_logs++;
 			say("sensors-ssc: ambient_light lux=%u raw=%u status=%llu (n=%u)\n",
 			    lux, raw, (unsigned long long)status, n);
+		}
+	} else if (ssc_suid_is(uid, &ssc_cct_suid)) {
+		/* GLS6151 cct_front emits f32[0] = calibrated front CCT in Kelvin. */
+		if (((f32[0] >> 23) & 0xffu) == 0xffu) {
+			return;
+		}
+		uint32_t cct = ssc_f32_bits_to_u32(f32[0], ANNIBALE_ALS_CCT_MAX_K + 1u);
+		if (cct < ANNIBALE_ALS_CCT_MIN_K || cct > ANNIBALE_ALS_CCT_MAX_K) {
+			return;
+		}
+		lck_mtx_lock(&sensors_lck);
+		if (!ssc_srv_up || !ssc_suid_is(uid, &ssc_cct_suid)) {
+			lck_mtx_unlock(&sensors_lck);
+			return;
+		}
+		front_cct_kelvin = cct;
+		front_cct_status = (uint32_t)status;
+		front_cct_flags = ANNIBALE_SENSOR_SRC_ADSP_SSC | ANNIBALE_SENSOR_SRC_FRONT_OK;
+		record_environment_locked(ENV_CCT, true);
+		lck_mtx_unlock(&sensors_lck);
+		if (ssc_cct_logs < 8u) {
+			ssc_cct_logs++;
+			say("sensors-ssc: cct_front cct=%uK status=%llu (n=%u)\n",
+			    cct, (unsigned long long)status, n);
 		}
 	}
 }
@@ -820,9 +846,15 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
 	if (ssc_channels & ENV_ALS) als_received_at = 0;
 	if (ssc_channels & ENV_PROX) prox_received_at = 0;
+	if (ssc_channels & ENV_CCT) {
+		cct_received_at = 0;
+		front_cct_kelvin = 0;
+		front_cct_status = 0;
+		front_cct_flags = 0;
+	}
 	ssc_channels = 0;
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
-	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid =
+	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_cct_suid.valid = ssc_accel.suid.valid =
 	    ssc_gyro.suid.valid = ssc_mag.suid.valid = false;
 	ssc_pending_configs = ssc_pending_stops = ssc_streaming = 0;
 	ssc_pending_lookups = 0;

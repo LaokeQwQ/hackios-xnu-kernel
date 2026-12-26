@@ -72,6 +72,8 @@ enum {
 	kFBMethodGetDotPitch            = 28,
 	kFBMethodGetDisplayArea         = 29,
 	kFBMethodSwapCancel             = 52,
+	kFBMethodGetMatrix              = 54,
+	kFBMethodSetMatrix              = 55,
 	kFBMethodGetColorRemapMode      = 57,
 	kFBMethodNotifications          = 72,
 	kFBMethodChangeFrameInfo        = 73,

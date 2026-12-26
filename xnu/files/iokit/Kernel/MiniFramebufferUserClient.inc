@@ -276,6 +276,36 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapCancelAll:
 		return kIOReturnSuccess;
 
+	case kFBMethodGetMatrix: {                      /* in: matrixType; out: 72 B row-major S31.32 int64[3][3] */
+		if (args->scalarInputCount != 1 || in == NULL || in[0] >= FB_MATRIX_SLOTS ||
+		    args->structureOutput == NULL || args->structureOutputSize < FB_MATRIX_BYTES) {
+			return kIOReturnBadArgument;
+		}
+		int64_t matrix[FB_MATRIX_ELEMENTS];
+		IOLockLock(fOwner->fLock);
+		bool ok = fb_pcc_get_matrix_locked((uint32_t)in[0], matrix);
+		IOLockUnlock(fOwner->fLock);
+		if (!ok) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(args->structureOutput, matrix, FB_MATRIX_BYTES);
+		args->structureOutputSize = FB_MATRIX_BYTES;
+		return kIOReturnSuccess;
+	}
+
+	case kFBMethodSetMatrix: {                      /* in: matrixType + 72 B row-major S31.32 int64[3][3] */
+		if (args->scalarInputCount != 1 || in == NULL || in[0] >= FB_MATRIX_SLOTS ||
+		    args->structureInput == NULL || args->structureInputSize != FB_MATRIX_BYTES) {
+			return kIOReturnBadArgument;
+		}
+		int64_t matrix[FB_MATRIX_ELEMENTS];
+		memcpy(matrix, args->structureInput, FB_MATRIX_BYTES);
+		IOLockLock(fOwner->fLock);
+		bool ok = fb_pcc_set_matrix_locked(fOwner->fPowerOffRequested, (uint32_t)in[0], matrix);
+		IOLockUnlock(fOwner->fLock);
+		return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+	}
+
 	case kFBMethodChangeFrameInfo:                  /* in: notification type 3, the fields wanted from now on */
 		if (args->scalarInputCount >= 2 && in[0] == kFBNotifyFrameInfo) {
 			IOLockLock(fLock);

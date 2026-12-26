@@ -116,12 +116,14 @@ static bool hw_refused;         /* SE clock activity seen: another master may ow
 
 enum environment_channel {
 	ENV_ALS = 1,
-	ENV_PROX = 2
+	ENV_PROX = 2,
+	ENV_CCT = 4
 };
 
-static uint64_t als_received_at, prox_received_at;
+static uint64_t als_received_at, prox_received_at, cct_received_at;
 static uint64_t back_received_at;
 static uint32_t back_als_raw;
+static uint32_t front_cct_kelvin, front_cct_status, front_cct_flags;
 static bool front_ir_valid;
 static unsigned ssc_channels;
 
@@ -175,6 +177,9 @@ record_environment_locked(unsigned channels, bool from_ssc)
 	sensor_reported_locked();
 	if (channels & ENV_ALS) {
 		als_received_at = now;
+	}
+	if (channels & ENV_CCT) {
+		cct_received_at = now;
 	}
 	if (channels & ENV_PROX) {
 		prox_received_at = now;
@@ -526,8 +531,45 @@ sysctl_prox_near(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 	return 0;
 }
 
+static int
+sysctl_als_cct(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value, error;
+
+	lck_mtx_lock(&sensors_lck);
+	value = cct_received_at ? (int)front_cct_kelvin : 0;
+	lck_mtx_unlock(&sensors_lck);
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value != 0 && (value < (int)ANNIBALE_ALS_CCT_MIN_K || value > (int)ANNIBALE_ALS_CCT_MAX_K)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sensors_lck);
+	if (value == 0) {
+		cct_received_at = 0;
+		front_cct_kelvin = 0;
+		front_cct_status = 0;
+		front_cct_flags = 0;
+		ssc_channels &= ~ENV_CCT;
+		sensor_reported_locked();
+	} else {
+		front_cct_kelvin = (uint32_t)value;
+		front_cct_status = 0;
+		front_cct_flags = ANNIBALE_SENSOR_SRC_INJECTED;
+		record_environment_locked(ENV_CCT, false);
+	}
+	lck_mtx_unlock(&sensors_lck);
+	say("sensors: sysctl kern.annibale.als_cct set to %d K\n", value);
+	return 0;
+}
+
 SYSCTL_PROC(_kern_annibale, OID_AUTO, als_lux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sysctl_als_lux, "I", "ambient light sensor illuminance in lux");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, als_cct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_als_cct, "I", "ambient light sensor correlated color temperature in Kelvin");
 SYSCTL_PROC(_kern_annibale, OID_AUTO, prox_near, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sysctl_prox_near, "I", "proximity sensor state (0 = far, 1 = near)");
 
@@ -640,6 +682,23 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			record_environment_locked(ENV_PROX, false);
 			update_proximity_from_raw_locked(v, 0);
 		}
+	} else if (strncmp(buf, "cct", 3) == 0) {
+		uint32_t v = 0;
+		if (parse_uint(buf + 3, &v)) {
+			if (v == 0) {
+				cct_received_at = 0;
+				front_cct_kelvin = 0;
+				front_cct_status = 0;
+				front_cct_flags = 0;
+				ssc_channels &= ~ENV_CCT;
+				sensor_reported_locked();
+			} else if (v >= ANNIBALE_ALS_CCT_MIN_K && v <= ANNIBALE_ALS_CCT_MAX_K) {
+				front_cct_kelvin = v;
+				front_cct_status = 0;
+				front_cct_flags = ANNIBALE_SENSOR_SRC_INJECTED;
+				record_environment_locked(ENV_CCT, false);
+			}
+		}
 	} else if (strncmp(buf, "lux", 3) == 0) {
 		uint32_t v = 0;
 		if (parse_uint(buf + 3, &v) && v <= 100000) {
@@ -692,10 +751,12 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
 	}
-	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V2: {
+	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V2:
+	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V3: {
 		struct annibale_environment_snapshot_v2 *out = (struct annibale_environment_snapshot_v2 *)data;
+		bool v3 = (cmd == ANNIBALE_SENSORS_GET_ENVIRONMENT_V3);
 		lck_mtx_lock(&sensors_lck);
-		memset(out, 0, sizeof(*out));
+		memset(out, 0, v3 ? sizeof(struct annibale_environment_snapshot_v3) : sizeof(*out));
 		out->front.sample = sensor_state.sample;
 		out->front.als_received_at = als_received_at;
 		out->front.prox_received_at = prox_received_at;
@@ -721,6 +782,16 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 			out->edges[i].received_at = prox_edges[slot].received_at;
 			out->edges[i].sequence = prox_edges[slot].sequence;
 			out->edges[i].near = prox_edges[slot].near;
+		}
+		if (v3) {
+			struct annibale_environment_snapshot_v3 *out3 = (struct annibale_environment_snapshot_v3 *)data;
+			if (cct_received_at && front_cct_kelvin > 0) {
+				out3->v2.valid |= ANNIBALE_ENV_VALID_FRONT_CCT;
+				out3->cct_received_at = cct_received_at;
+				out3->cct_kelvin = front_cct_kelvin;
+				out3->cct_status = front_cct_status;
+				out3->cct_flags = front_cct_flags;
+			}
 		}
 		lck_mtx_unlock(&sensors_lck);
 		return 0;

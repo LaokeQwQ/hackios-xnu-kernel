@@ -351,6 +351,97 @@ fb_pcc_probe_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_pcc_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, fb_pcc_probe_sysctl, "A", "Read-only SM8750 DPU 12.0 DSPP IGC/PCC/GC state snapshot");
 
+static int
+fb_pcc_control SYSCTL_HANDLER_ARGS
+{
+	IOMobileFramebuffer *owner = gFBInstance;
+	int value = (int)(gFBPcc <= 3u ? gFBPcc : 0u);
+	int changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 0 || value > 3) {
+		return EINVAL;
+	}
+	if (owner == NULL) {
+		return ENOTSUP;
+	}
+	IOLockLock(owner->fLock);
+	gFBPcc = (uint32_t)value;
+	fb_pcc_ensure_init();
+	fb_pcc_apply_tunable_locked(gFBPcc);
+	fb_pcc_apply_now_locked(owner->fPowerOffRequested);
+	IOLockUnlock(owner->fLock);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_pcc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_pcc_control, "I", "SM8750 DPU 12.0 DSPP PCC color matrix mode (0=off, 1=auto, 2=sRGB, 3=linear)");
+
+static int32_t
+fb_s3132_to_permille(int64_t v)
+{
+	const int64_t lim = 100LL * FB_MATRIX_S3132_ONE;
+	if (v >= lim) {
+		return 100000;
+	}
+	if (v <= -lim) {
+		return -100000;
+	}
+	__int128 scaled = (__int128)v * 1000;
+	__int128 half = (__int128)FB_MATRIX_S3132_ONE / 2;
+	__int128 q = (scaled >= 0) ? ((scaled + half) >> 32) : -((-scaled + half) >> 32);
+	return (int32_t)q;
+}
+
+static int
+fb_color_matrix_state SYSCTL_HANDLER_ARGS
+{
+	IOMobileFramebuffer *owner = gFBInstance;
+	int64_t m[FB_MATRIX_ELEMENTS];
+	uint32_t mode = 0, ctl = 0, dspp_mask = 0;
+	bool hw_ready = false, hw_active = false, eff_linear = false, dirty = false;
+	uint64_t set_calls = 0, set_color_calls = 0, hw_writes = 0, hw_bypasses = 0;
+	char text[256];
+
+	fb_matrix_fill_identity(m);
+	if (owner != NULL) {
+		IOLockLock(owner->fLock);
+		fb_pcc_ensure_init();
+		mode = gFBPcc <= 3u ? gFBPcc : 0u;
+		hw_ready = gColorPCC.hw_ready;
+		hw_active = gColorPCC.hw_active;
+		eff_linear = fb_color_pcc_effective_linear(&gColorPCC);
+		ctl = gColorPCC.ctl;
+		dspp_mask = gColorPCC.dspp_mask;
+		dirty = gColorPCC.dirty;
+		set_calls = gColorPCC.set_calls;
+		set_color_calls = gColorPCC.set_color_calls;
+		hw_writes = gColorPCC.hw_writes;
+		hw_bypasses = gColorPCC.hw_bypasses;
+		memcpy(m, gColorPCC.stored[FB_MATRIX_TYPE_COLOR], sizeof(m));
+		IOLockUnlock(owner->fLock);
+	}
+	int n = snprintf(text, sizeof(text),
+	    "mode=%u ready=%u active=%u linear=%u ctl=%u dspp=0x%x dirty=%u set=%llu color=%llu wr=%llu byp=%llu "
+	    "m9=%d,%d,%d;%d,%d,%d;%d,%d,%d",
+	    mode, (unsigned)hw_ready, (unsigned)hw_active, (unsigned)eff_linear, ctl, dspp_mask, (unsigned)dirty,
+	    (unsigned long long)set_calls, (unsigned long long)set_color_calls,
+	    (unsigned long long)hw_writes, (unsigned long long)hw_bypasses,
+	    fb_s3132_to_permille(m[0]), fb_s3132_to_permille(m[1]), fb_s3132_to_permille(m[2]),
+	    fb_s3132_to_permille(m[3]), fb_s3132_to_permille(m[4]), fb_s3132_to_permille(m[5]),
+	    fb_s3132_to_permille(m[6]), fb_s3132_to_permille(m[7]), fb_s3132_to_permille(m[8]));
+	if (n < 0 || (size_t)n >= sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_color_matrix, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fb_color_matrix_state, "A", "IOMobileFramebufferSetMatrix(9) state and SM8750 DSPP PCC counters");
+
 static void
 fb_island_apply_locked(IOMobileFramebuffer * owner)
 {

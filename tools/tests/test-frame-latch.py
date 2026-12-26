@@ -200,6 +200,11 @@ static struct flip_refresh_sample flip_sample_refresh(uint32_t base)
     return (struct flip_refresh_sample){1, 1, 0};
 }
 static bool dim_quiesce(void) { return true; }
+static uint32_t pcc_flush_bits;
+static bool pcc_quiesce_ok;
+static unsigned pcc_quiesce_calls;
+static uint32_t fb_pcc_flip_prepare(void) { return pcc_flush_bits; }
+static bool fb_pcc_quiesce_hw(bool wait_latch) { assert(wait_latch); pcc_quiesce_calls++; return pcc_quiesce_ok; }
 static bool flip_dpu_scale_restore(bool poweroff) { (void)poweroff; return false; }
 static void loader_set_scanout_pa(uint64_t pa) { assert(pa == 0); scanout_reset = true; }
 ''' + limits + routines + r'''
@@ -218,6 +223,9 @@ static void reset(void)
     dcs = (typeof(dcs)){ .dsi = 1, .state = DCS_READY };
     dma = tpg = 0;
     brightness_wanted = brightness_retries = 0;
+    pcc_flush_bits = 0;
+    pcc_quiesce_ok = true;
+    pcc_quiesce_calls = 0;
 }
 
 int main(void)
@@ -314,8 +322,23 @@ int main(void)
     brightness_wanted = 573;
     clear_after = 1;
     assert(MiniIOMobileFramebufferQuiesce());
+    assert(pcc_quiesce_calls == 1);
     assert(!still.paused && hardware_auto == 0x80000001u && brightness_retries == 0 && handed_back && !flip.ready && scanout_reset);
     direct = false;
+
+    /* Hardware PCC: flip_program merges BIT(29) into CTL_FLUSH; quiesce aborts cleanly if PCC disable unconfirmed. */
+    reset();
+    flip.ready = true;
+    flip.pipes = 1;
+    flip.pa[0] = 0x1000;
+    pcc_flush_bits = 1u << 29;
+    flip_program(0);
+    assert(hardware_flush == (flip.flush | (1u << 29)));
+    reset();
+    flip.ready = true;
+    pcc_quiesce_ok = false;
+    assert(!MiniIOMobileFramebufferQuiesce());
+    assert(pcc_quiesce_calls == 1 && flip.ready && !scanout_reset);
 
     /* A latched frame can still be in flight, including just as external TE is gated. */
     reset();

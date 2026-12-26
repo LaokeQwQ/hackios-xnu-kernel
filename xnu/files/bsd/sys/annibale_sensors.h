@@ -93,6 +93,11 @@ struct annibale_environment_edge_v1 {
 #define ANNIBALE_ENV_VALID_FRONT_ALS   (1u << 0)
 #define ANNIBALE_ENV_VALID_FRONT_IR    (1u << 1)
 #define ANNIBALE_ENV_VALID_BACK_RAW    (1u << 2)
+#define ANNIBALE_ENV_VALID_FRONT_CCT   (1u << 3)
+
+/* Physical CCT bounds accepted by /dev/annibale-sensors (Kelvin). */
+#define ANNIBALE_ALS_CCT_MIN_K         1000u
+#define ANNIBALE_ALS_CCT_MAX_K         30000u
 
 struct annibale_environment_snapshot_v2 {
 	struct annibale_environment_snapshot_v1 front;
@@ -105,6 +110,17 @@ struct annibale_environment_snapshot_v2 {
 	struct annibale_environment_edge_v1 edges[4];
 };
 #define ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 9, struct annibale_environment_snapshot_v2)
+
+/* Fixed 168-byte little-endian arm64 ABI extending v2 with front CCT (GLS6151 cct_front). */
+struct annibale_environment_snapshot_v3 {
+	struct annibale_environment_snapshot_v2 v2; /* offset   0, size 144 */
+	uint64_t cct_received_at;                   /* offset 144: mach_absolute_time(), 0 until valid */
+	uint32_t cct_kelvin;                        /* offset 152: calibrated front CCT in Kelvin */
+	uint32_t cct_status;                        /* offset 156: raw SSC status (0 if injected) */
+	uint32_t cct_flags;                         /* offset 160: ANNIBALE_SENSOR_SRC_* for CCT */
+	uint32_t reserved;                          /* offset 164: zero */
+};
+#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V3 _IOR('S', 15, struct annibale_environment_snapshot_v3)
 
 /* Each timestamp belongs to this sample. The SSC clock has not been aligned to Mach time. */
 struct annibale_motion_snapshot_v2 {

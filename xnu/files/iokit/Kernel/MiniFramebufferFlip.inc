@@ -339,6 +339,8 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
  */
 static uint64_t fbd_scanout_base(uint64_t splash);
 static bool fbd_active(void);
+static uint32_t fb_pcc_flip_prepare(void);
+static bool fb_pcc_quiesce_hw(bool wait_latch);
 
 static void
 flip_program(int which)
@@ -351,7 +353,8 @@ flip_program(int which)
 			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (base + flip.offset[p]));
 		}
 	}
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
+	uint32_t pcc_flush = fb_pcc_flip_prepare();
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | pcc_flush);
 	if (flip.needStart) {
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
 	}
@@ -380,6 +383,7 @@ static bool still_paused(void);
 #include "MiniFramebufferDisplaySmmu.inc"
 #include "MiniFramebufferDirect.inc"
 #include "MiniFramebufferStill.inc"
+#include "MiniFramebufferPCC.inc"
 
 /*
  * A stuck flip pointed again, in two writes: the flip itself first (a SRC write that never
@@ -489,6 +493,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.band1 = INT32_MIN;
 	PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
 	flip.ready = true;
+	fb_pcc_attach(flip.ctl);
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
 	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
 }
@@ -750,8 +755,8 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false, true);
-	if (!flip_restore_autorefresh() || !dim_quiesce()) {
-		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
+	if (!flip_restore_autorefresh() || !dim_quiesce() || !fb_pcc_quiesce_hw(true)) {
+		annibale_tl("fb return: refresh, mixer or pcc restore unconfirmed\n");
 		return false;
 	}
 	if (!flip.ready) {
@@ -810,6 +815,7 @@ MiniIOMobileFramebufferPowerOff(void)
 	flip_resume_probe_locked("poweroff", false, true);
 	flip_restore_autorefresh();
 	dim_poweroff();
+	(void)fb_pcc_quiesce_hw(false);
 	if (fbd_active() || fbs.routed) {
 		fbd_quiesce(true);
 	}

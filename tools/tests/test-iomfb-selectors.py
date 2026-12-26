@@ -29,6 +29,7 @@ HARNESS = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "MiniFramebufferColorMatrix.h"
 
 #define kIOReturnSuccess 0
 #define kIOReturnBadArgument (-536870206)
@@ -61,6 +62,8 @@ enum {
     kFBMethodGetDotPitch = 28,
     kFBMethodGetDisplayArea = 29,
     kFBMethodSwapCancel = 52,
+    kFBMethodGetMatrix = 54,
+    kFBMethodSetMatrix = 55,
     kFBMethodGetColorRemapMode = 57,
     kFBMethodNotifications = 72,
     kFBMethodChangeFrameInfo = 73,
@@ -99,6 +102,27 @@ static bool gTouchLat = false;
 static unsigned gNotImplLogs = 0;
 static unsigned resumeCalls = 0;
 static bool resumeOK = true;
+static struct fb_color_pcc_state gTestPCC;
+static bool gTestPCCInit = false;
+static bool gLastMatrixPowerOff = false;
+static bool fb_pcc_get_matrix_locked(uint32_t matrix_type, int64_t out[FB_MATRIX_ELEMENTS])
+{
+    if (!gTestPCCInit) {
+        fb_color_pcc_init(&gTestPCC);
+        gTestPCCInit = true;
+    }
+    return fb_color_pcc_get_matrix(&gTestPCC, matrix_type, out);
+}
+static bool fb_pcc_set_matrix_locked(bool power_off_requested, uint32_t matrix_type,
+    const int64_t matrix[FB_MATRIX_ELEMENTS])
+{
+    if (!gTestPCCInit) {
+        fb_color_pcc_init(&gTestPCC);
+        gTestPCCInit = true;
+    }
+    gLastMatrixPowerOff = power_off_requested;
+    return fb_color_pcc_set_matrix(&gTestPCC, matrix_type, matrix);
+}
 static constexpr uint32_t kMillisecondScale = 1000000u;
 struct FakeCall { uint64_t pendingDeadline; };
 
@@ -250,6 +274,76 @@ main(void)
     assert(uc.externalMethod(kFBMethodNotifications, &a72, NULL, NULL, NULL) == kIOReturnSuccess);
     assert(owner.relbufCalls == 2 && !owner.relbufEnabled);
 
+    /* Selector 54/55: GetMatrix / SetMatrix (72 B row-major S31.32 3x3). */
+    uint64_t mtype = FB_MATRIX_TYPE_COLOR;
+    int64_t got[FB_MATRIX_ELEMENTS] = { 0 };
+    IOExternalMethodArguments gm = {
+        .scalarInput = &mtype, .scalarInputCount = 1,
+        .structureOutput = got, .structureOutputSize = FB_MATRIX_BYTES + 16,
+    };
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(gm.structureOutputSize == FB_MATRIX_BYTES);
+    assert(fb_matrix_is_identity(got));
+
+    const int64_t warm[FB_MATRIX_ELEMENTS] = {
+        FB_MATRIX_S3132_ONE, -(1LL << 28), (1LL << 27),
+        (1LL << 26), (int64_t)(FB_MATRIX_S3132_ONE * 3 / 4), -(1LL << 25),
+        0, (1LL << 24), (int64_t)(FB_MATRIX_S3132_ONE / 2),
+    };
+    IOExternalMethodArguments sm = {
+        .scalarInput = &mtype, .scalarInputCount = 1,
+        .structureInput = warm, .structureInputSize = FB_MATRIX_BYTES,
+    };
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(!gLastMatrixPowerOff);
+    memset(got, 0, sizeof(got));
+    gm.structureOutputSize = FB_MATRIX_BYTES;
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(memcmp(got, warm, FB_MATRIX_BYTES) == 0);
+
+    /* Non-color slot 3 is isolated from color slot 9. */
+    uint64_t slot3 = 3;
+    int64_t other[FB_MATRIX_ELEMENTS] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    sm.scalarInput = &slot3;
+    sm.structureInput = other;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnSuccess);
+    gm.scalarInput = &slot3;
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(memcmp(got, other, FB_MATRIX_BYTES) == 0);
+    gm.scalarInput = &mtype;
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(memcmp(got, warm, FB_MATRIX_BYTES) == 0);
+
+    /* Reject malformed sizes, scalar counts, out-of-range slots, and 64->32 truncation spoofing. */
+    uint64_t bad_oob = FB_MATRIX_SLOTS;
+    uint64_t bad_hi32 = (1ULL << 32) | FB_MATRIX_TYPE_COLOR;
+    sm.scalarInput = &mtype;
+    sm.structureInput = warm;
+    sm.structureInputSize = FB_MATRIX_BYTES - 1;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    sm.structureInputSize = FB_MATRIX_BYTES + 1;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    sm.structureInputSize = FB_MATRIX_BYTES;
+    sm.scalarInputCount = 0;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    sm.scalarInputCount = 2;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    sm.scalarInputCount = 1;
+    sm.scalarInput = &bad_oob;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    sm.scalarInput = &bad_hi32;
+    assert(uc.externalMethod(kFBMethodSetMatrix, &sm, NULL, NULL, NULL) == kIOReturnBadArgument);
+
+    gm.scalarInput = &mtype;
+    gm.structureOutputSize = FB_MATRIX_BYTES - 1;
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    gm.structureOutputSize = FB_MATRIX_BYTES;
+    gm.scalarInput = &bad_oob;
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    gm.scalarInput = &bad_hi32;
+    assert(uc.externalMethod(kFBMethodGetMatrix, &gm, NULL, NULL, NULL) == kIOReturnBadArgument);
+    assert(gNotImplLogs == 0);
+
     /* S6 l10r_to_bgra conversion check: B[9:0] G[19:10] R[29:20] A[31:30]. */
     assert(l10r_to_bgra(0x00000000u) == 0x00000000u);
     assert(l10r_to_bgra(0xffffffffu) == 0xffffffffu);
@@ -281,6 +375,7 @@ def main() -> int:
                 "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-Wno-unused-parameter",
                 "-fsanitize=address,undefined",
+                f"-I{KERNEL}",
                 str(src), "-o", str(exe),
             ],
             check=True,
