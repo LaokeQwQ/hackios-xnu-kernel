@@ -624,7 +624,7 @@ start_graphs(void)
 	    !mic_graph_cmd_retry(OP_GRAPH_START, SG_MIC, "START SG_MIC")) return false;
 
 	__atomic_store_n(&mic_async_failed, false, __ATOMIC_RELEASE);
-	mic_graphs_started = true;
+	__atomic_store_n(&mic_graphs_started, true, __ATOMIC_RELEASE);
 	say("AudioReach capture graphs SG_MIC (0x4007) & SG_CAPTURE (0x4003) started\n");
 	mic_dump_regs();
 	return true;

@@ -103,10 +103,23 @@ static void delay_for_interval(uint32_t n, uint32_t unit) {
     (void)unit;
     if (thread_test && locked == 0 && n == 20u) longjmp(thread_exit, 1);
 }
-static unsigned idle_waits, wakeups;
+static unsigned idle_waits, idle_indef_waits, idle_deadline_waits, clear_waits, wakeups;
+static void (*on_idle_assert_wait)(void);
 uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { return ms + off_ms; }
+__attribute__((unused))
+static int assert_wait(event_t e, int interruptible) {
+    (void)e; (void)interruptible;
+    idle_waits++;
+    idle_indef_waits++;
+    if (on_idle_assert_wait) on_idle_assert_wait();
+    return 0;
+}
+__attribute__((unused))
 static int assert_wait_deadline(event_t e, int interruptible, uint64_t deadline) {
-    (void)e; (void)interruptible; (void)deadline; idle_waits++; return 0;
+    (void)e; (void)interruptible; (void)deadline;
+    idle_waits++;
+    idle_deadline_waits++;
+    return 0;
 }
 static int assert_wait_timeout(event_t e, int interruptible, uint32_t interval, uint32_t scale) {
     (void)e; (void)interruptible; (void)interval; (void)scale;
@@ -114,7 +127,7 @@ static int assert_wait_timeout(event_t e, int interruptible, uint32_t interval, 
     return 0;
 }
 static thread_t current_thread(void) { return NULL; }
-static int clear_wait(thread_t t, int result) { (void)t; (void)result; return 0; }
+static int clear_wait(thread_t t, int result) { (void)t; (void)result; clear_waits++; return 0; }
 static int thread_block(void *continuation) {
     (void)continuation;
     if (thread_test && thread_stop_mode > 0) longjmp(thread_exit, thread_stop_mode);
@@ -174,6 +187,10 @@ static int16_t storage[65536], *mic_ring = storage;
 static uint32_t mic_ring_head, mic_ring_tail, mic_open_clients, mic_token = 500;
 static uint32_t mic_graphs_opened;
 static bool mic_graphs_started, mic_hw_prepared;
+static void race_set_graphs_started(void) {
+    on_idle_assert_wait = NULL;
+    __atomic_store_n(&mic_graphs_started, true, __ATOMIC_RELEASE);
+}
 static uint32_t mic_prm_held;
 static int mic_capture_error;
 static uint64_t last_blocking_read_ns;
@@ -513,6 +530,23 @@ int main(void) {
     assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_capture_error == 0);
 
     assert(locked == 0 && spin_locked == 0);
+
+    /* Idle park uses indefinite assert_wait (zero periodic deadline timer) and catches open races. */
+    reset_state();
+    idle_indef_waits = 0;
+    idle_deadline_waits = 0;
+    clear_waits = 0;
+    on_idle_assert_wait = NULL;
+    assert(run_thread_once(2) == 2 && idle_indef_waits == 1 && idle_deadline_waits == 0 && clear_waits == 0);
+
+    reset_state();
+    idle_indef_waits = 0;
+    idle_deadline_waits = 0;
+    clear_waits = 0;
+    on_idle_assert_wait = race_set_graphs_started;
+    assert(run_thread_once(2) == 2 && clear_waits >= 1 && idle_deadline_waits == 0);
+    assert(locked == 0 && spin_locked == 0);
+
     puts("PASS: 4-slot async mic GPR demux, stop/recovery lifecycle, and IO_NDELAY short reads");
     return 0;
 }
@@ -569,6 +603,9 @@ def main():
         ("never latch EIO after permanent deferred start failure",
          "if (!mic_sweep && mic_capture_error == 0 && !mic_graphs_started) {\n\t\t\t\t\tmic_capture_error = EIO;",
          "if (false && !mic_sweep && mic_capture_error == 0 && !mic_graphs_started) {\n\t\t\t\t\tmic_capture_error = EIO;"),
+        ("reintroduce periodic idle timer in mic_capture_thread",
+         "assert_wait((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE);",
+         "assert_wait_deadline((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE, annibale_rest_deadline(250, 1000));"),
     )
 
     with tempfile.TemporaryDirectory(prefix="mic-async-") as directory:

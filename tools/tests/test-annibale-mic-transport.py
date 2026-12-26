@@ -87,8 +87,8 @@ typedef void *thread_t;
 #define THREAD_CONTINUE_NULL NULL
 static unsigned idle_waits,wakeups;
 uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { return ms + off_ms; }
-static int assert_wait_deadline(event_t e, int interruptible, uint64_t deadline) {
-    (void)e; (void)interruptible; (void)deadline; idle_waits++; return 0;
+static int assert_wait(event_t e, int interruptible) {
+    (void)e; (void)interruptible; idle_waits++; return 0;
 }
 static int assert_wait_timeout(event_t e,int interruptible,uint32_t interval,uint32_t scale) {
     (void)e;(void)interruptible;(void)interval;(void)scale;idle_waits++;return 0;

@@ -459,7 +459,7 @@ stop_capture_graphs(void)
 		mic_peak = 0;
 		(void)mic_graph_cmd(OP_GRAPH_STOP, SG_CAPTURE, "STOP SG_CAPTURE");
 		(void)mic_graph_cmd(OP_GRAPH_STOP, SG_MIC, "STOP SG_MIC");
-		mic_graphs_started = false;
+		__atomic_store_n(&mic_graphs_started, false, __ATOMIC_RELEASE);
 	}
 	mic_hw_release();
 	annibale_busy(ANNIBALE_BUSY_MICROPHONE, false);
@@ -843,8 +843,9 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 			lck_mtx_unlock(&amic_lock);
 			last_done = 0;
 			stall_ticks = 0;
-			assert_wait_deadline((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE, annibale_rest_deadline(250, 1000));
-			if (mic_capture_active()) {
+			/* At rest, park strictly on open/read wakeups with no periodic polling timer. */
+			assert_wait((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE);
+			if (mic_capture_active() || __atomic_load_n(&mic_graphs_started, __ATOMIC_ACQUIRE)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
