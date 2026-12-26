@@ -27,6 +27,8 @@ static struct {
 	uint32_t heavy;                 /* measurements in a row that asked for the fast cores */
 	uint64_t light_since, back_abs, out_at;
 	uint32_t outs;
+	uint32_t last_busy[MAX_CORES];
+	bool     launch_active;
 } park;
 SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_parked, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&park.now, 0,
     "The processors that take work, a bit each");
@@ -42,6 +44,7 @@ park_init(const ml_topology_info_t *topology)
 	park.now = park.fast | park.medium;
 	nanoseconds_to_absolutetime(PARK_BACK_MS * NSEC_PER_MSEC, &park.back_abs);
 	PE_parse_boot_argn("cpufreq_park", &park_enabled, sizeof(park_enabled));
+	launch_boost_init(park.fast, park.fast | park.medium);
 }
 
 /* Is domain d one whose cores are all parked? Nothing that asks for speed means it then. */
@@ -61,7 +64,8 @@ park_level(uint32_t d, uint32_t want, uint32_t cap, uint64_t now)
 	if (park_parked(d)) {
 		return 0;
 	}
-	while (d == 1 && park.out_at != 0 && now - park.out_at < 2 * TICK_MS * (park.back_abs / PARK_BACK_MS) &&
+	while (d == 1 && (park.launch_active ||
+	    (park.out_at != 0 && now - park.out_at < 2 * TICK_MS * (park.back_abs / PARK_BACK_MS))) &&
 	    want < cap && pd->khz[want] < PARK_OUT_KHZ) {
 		want++;
 	}
@@ -87,13 +91,47 @@ park_heavy_set(const uint32_t busy[MAX_CORES])
 	return kept | park.fast;
 }
 
+/* Sync bounded launch boosts on every governor wake so fast cores unpark immediately and
+ * boosted threads are always unbound before re-parking. */
+static void
+park_launch_sync(uint64_t now)
+{
+	bool fast_blocked = batt_thermal_state >= 2 ||
+	    (perf_domain[1].hot && perf_domain[1].limit == 0);
+	bool active = launch_boost_tick_and_unplace(now, fast_blocked, park.fast, park.fast | park.medium);
+
+	park.launch_active = active;
+	if (park.fast == 0 || park.medium == 0) {
+		return;
+	}
+	if (active && park_enabled && (park.now & park.fast) == 0) {
+		uint32_t want = park_heavy_set(park.last_busy);
+		if (want != park.now) {
+			park.now = want;
+			park.heavy = 0;
+			park.light_since = 0;
+			park.outs++;
+			park.out_at = now;
+			sched_perfcontrol_update_recommended_cores(want);
+			annibale_tl("tl: park %#x\n", want);
+		}
+	}
+	if (active && (park.now & park.fast) != 0) {
+		launch_boost_apply_pending(park.now);
+	}
+}
+
 /* After a measurement: each processor's thousandths busy, and what the busiest of either cluster needs. */
 static void
 park_measure(const uint32_t busy[MAX_CORES], const uint32_t need_khz[PERF_DOMAINS], uint64_t now)
 {
 	uint32_t want = park.now;
 	bool all_busy = true, parked;
+	bool fast_blocked = batt_thermal_state >= 2 ||
+	    (perf_domain[1].hot && perf_domain[1].limit == 0);
 
+	memcpy(park.last_busy, busy, sizeof(park.last_busy));
+	park.launch_active = launch_boost_tick_and_unplace(now, fast_blocked, park.fast, park.fast | park.medium);
 	if (park.fast == 0 || park.medium == 0) {
 		return;
 	}
@@ -105,19 +143,25 @@ park_measure(const uint32_t busy[MAX_CORES], const uint32_t need_khz[PERF_DOMAIN
 		}
 		parked = (park.now & park.fast) == 0;
 		if (parked) {
-			bool fast_blocked = batt_thermal_state >= 2 ||
-			    (perf_domain[1].hot && perf_domain[1].limit == 0);
-			park.heavy = !fast_blocked && (need_khz[0] >= PARK_OUT_KHZ || all_busy) ? park.heavy + 1 : 0;
-			if (park.heavy >= PARK_OUT_WINDOWS) {
+			if (!fast_blocked && park.launch_active) {
 				want = park_heavy_set(busy);
 				park.heavy = 0;
 				park.light_since = 0;
 				park.outs++;
 				park.out_at = now;
+			} else {
+				park.heavy = !fast_blocked && (need_khz[0] >= PARK_OUT_KHZ || all_busy) ? park.heavy + 1 : 0;
+				if (park.heavy >= PARK_OUT_WINDOWS) {
+					want = park_heavy_set(busy);
+					park.heavy = 0;
+					park.light_since = 0;
+					park.outs++;
+					park.out_at = now;
+				}
 			}
 		} else if (park.now == (park.fast | park.medium)) {
-			want = park.medium;     /* (since boot, or since the switch was turned) */
-		} else if (all_busy || MAX(need_khz[0], need_khz[1]) >= PARK_BACK_KHZ) {
+			want = park.launch_active ? park_heavy_set(busy) : park.medium;     /* (since boot, or since the switch was turned) */
+		} else if (park.launch_active || all_busy || MAX(need_khz[0], need_khz[1]) >= PARK_BACK_KHZ) {
 			park.light_since = 0;
 		} else if (park.light_since == 0) {
 			park.light_since = now;
@@ -129,5 +173,8 @@ park_measure(const uint32_t busy[MAX_CORES], const uint32_t need_khz[PERF_DOMAIN
 		park.now = want;
 		sched_perfcontrol_update_recommended_cores(want);
 		annibale_tl("tl: park %#x\n", want);
+	}
+	if (park.launch_active && (park.now & park.fast) != 0) {
+		launch_boost_apply_pending(park.now);
 	}
 }

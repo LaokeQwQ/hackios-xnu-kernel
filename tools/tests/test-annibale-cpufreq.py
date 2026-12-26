@@ -23,12 +23,14 @@ for part in (
     "annibale_cpufreq_tsens.inc",
     "annibale_cpufreq_scmi.inc",
     "annibale_cpufreq_report.inc",
+    "annibale_cpufreq_launch.inc",
     "annibale_cpufreq_park.inc",
     "annibale_cpufreq_frames.inc",
 ):
     inc = f'#include "{part}"\n'
     assert inc in text, f"missing include {part}"
     text = text.replace(inc, (ANNIBALE / part).read_text())
+text = text.replace('#include "annibale_launch_boost.h"\n', (ANNIBALE / "annibale_launch_boost.h").read_text())
 
 block = """struct sysctl_req { int value; char out[512]; size_t out_len; };
 #define SYSCTL_DECL(parent)
@@ -60,8 +62,18 @@ head = r'''
 typedef uintptr_t vm_offset_t;
 typedef unsigned long vm_size_t;
 typedef int boolean_t, wait_result_t, kern_return_t;
-typedef void *thread_t, *event_t;
+typedef void *thread_t, *task_t, *event_t;
 typedef void (*thread_continue_t)(void *, wait_result_t);
+static int mock_lb_refs, mock_lb_placed_cpu = -1, mock_lb_unplaced, mock_lb_stopped;
+static uint64_t thread_tid(thread_t t) { return (uint64_t)(uintptr_t)t; }
+static void thread_reference(thread_t t) { (void)t; mock_lb_refs++; }
+static bool annibale_thread_launch_is_stopped(thread_t t) { (void)t; return mock_lb_stopped != 0; }
+static bool annibale_thread_launch_place(thread_t t, int target_cpu, int expected_cpu, bool bind) {
+    (void)t;
+    if (bind) { mock_lb_placed_cpu = target_cpu; return true; }
+    if (mock_lb_placed_cpu == expected_cpu) { mock_lb_placed_cpu = -1; mock_lb_unplaced++; return true; }
+    return false;
+}
 typedef struct { uint32_t phys_id; } ml_topology_cpu_t;
 typedef struct { unsigned int num_cpus; ml_topology_cpu_t cpus[8]; } ml_topology_info_t;
 #define FALSE 0
@@ -170,7 +182,7 @@ static boolean_t ml_set_interrupts_enabled(boolean_t on) { (void)on; return 1; }
 static uint64_t mach_absolute_time(void) { return now_ns++; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
-static void thread_deallocate(thread_t t) { (void)t; }
+static void thread_deallocate(thread_t t) { if (t != NULL && mock_lb_refs > 0) mock_lb_refs--; }
 static kern_return_t kernel_thread_start(thread_continue_t f, void *arg, thread_t *t) { (void)arg; thread_fn = f; *t = 0; threads++; return 0; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
 static uint32_t off_tick;
@@ -380,6 +392,7 @@ static void reset(uint32_t m)
     nscript = 0; reports = 0;
     memset(perf_domain, 0, sizeof(perf_domain));
     memset(&park, 0, sizeof(park));
+    launch_boost_ready = 0; launch_boost_active_cnt = 0;
     park_enabled = 1; recommended = recommends = 0; busy_each = false;
     memset(tsens_seen, 0, sizeof(tsens_seen));
     memset(blank, 0, sizeof(blank));
@@ -1119,6 +1132,27 @@ int main(void)
     level_gets[1] = 0;
     run(20);
     assert(!park_parked(1) && level_gets[1] >= 1);
+
+    /* Bounded foreground .app launch_boost coordinates cleanly with cpufreq_park=1 and thermal ceilings. */
+    reset(1);
+    annibale_cpufreq_init();
+    busy_now = 100;
+    run(2);
+    assert(park_parked(1));
+    struct sysctl_req lreq = { .value = 1 };
+    assert(launch_boost_enable_sysctl(NULL, NULL, 0, &lreq) == 0);
+    mock_lb_refs = 0; mock_lb_placed_cpu = -1; mock_lb_unplaced = 0; mock_lb_stopped = 0;
+    thread_t fake_main = (thread_t)(uintptr_t)0x5100;
+    task_t fake_task = (task_t)(uintptr_t)0x6100;
+    annibale_launch_boost_exec("/Applications/Preferences.app/Preferences", 0x100u, false, fake_main, fake_task);
+    assert(mock_lb_refs == 1 && wakeups >= 1);
+    run(1);
+    assert(!park_parked(1) && (mock_lb_placed_cpu == 2 || mock_lb_placed_cpu == 3));
+    /* Thermal emergency (95 C) immediately unplaces thread and restores thermal ceiling priority. */
+    temp_now = 950;
+    run(2);
+    assert(mock_lb_placed_cpu == -1 && mock_lb_unplaced == 1 && mock_lb_refs == 0);
+    assert(perf_domain[1].cap == 0);
     topology = (ml_topology_info_t){ 2, { { 0x10100 }, { 0x10000 } } };
 
     puts("annibale cpufreq: ok");

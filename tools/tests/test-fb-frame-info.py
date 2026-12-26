@@ -387,7 +387,52 @@ int main() {
     assert(c7o.got.size() == 1 && port_refs == 0);
     decode_relbuf(c7o.got.back(), &rswap, &rt1, &rt2);
     assert(rswap == swap && rt1 == now_ticks - 500 + ASLEEP && rt2 == now_ticks + ASLEEP);
-    printf("frame info: %u selector 74 scenarios, 4000 swaps + type-7 RelbufInfo suite passed\n", scenarios);
+
+    /* Opt-in adaptive FramePhase: default off keeps static lead; enabled adapts down on early swaps and back up on late swaps. */
+    assert(gFramePhase == 0);
+    bootargs["fb_frameinfo"] = 1; bootargs["fb_frameinfo_lead_us"] = 5000;
+    bootargs["fb_framephase"] = 1; bootargs["fb_relbuf"] = 0;
+    IOMobileFramebuffer fbp; Client cp; cp.fOwner = &fbp; fbp.frameInfoStart();
+    assert(fbp.fFrameInfoOffered && gFramePhase == 1 && gFrameInfoLeadUs == 5000);
+    cp.fPorts[3] = &cp; cp.fCallbacks[3] = 0x1234;
+    assert(fbp.frameInfoClient(&cp, true) == kIOReturnSuccess);
+    change[0] = 3; change[1] = 7;
+    assert(cp.dispatch(73, &args) == kIOReturnSuccess);
+    fbPanel.period = PERIOD;
+    uint64_t static_lead = 5000ull * 1000ull * 12 / 625;
+    uint64_t p_swap = 12000;
+    start_line = 2510;
+    /* 64 consecutive light swaps finishing ~2 ms after beat -> lead steps smoothly below static 5 ms ceiling. */
+    for (int i = 0; i < 64; i++) {
+        p_swap++;
+        uint64_t next = next_start(now_ticks, 0);
+        uint64_t cur_l = fb_frame_phase_lead(&fbFramePhase, static_lead);
+        uint64_t work = PERIOD / 5; /* ~1.67 ms work */
+        now_ticks = next > cur_l ? next - cur_l + work : next;
+        fbp.frameInfoRequested((uint32_t)p_swap, next - cur_l + ASLEEP);
+        fbp.frameInfoFlushed((uint32_t)p_swap, now_ticks);
+        now_ticks = next + 500;
+        fbp.frameInfoDone((uint32_t)p_swap, 0);
+    }
+    uint64_t adapted = fb_frame_phase_lead(&fbFramePhase, static_lead);
+    assert(fbFramePhase.active && adapted < static_lead && adapted >= PERIOD / 4);
+    /* Sustained late swaps (wanted refresh missed) restore lead back up toward static ceiling. */
+    for (int i = 0; i < 64; i++) {
+        p_swap++;
+        uint64_t next = next_start(now_ticks, 0);
+        uint64_t cur_l = fb_frame_phase_lead(&fbFramePhase, static_lead);
+        now_ticks = next + 2000;
+        /* Requested the refresh that just passed (next - PERIOD) -> missed by 1 refresh -> negative slack. */
+        fbp.frameInfoRequested((uint32_t)p_swap, next - PERIOD - cur_l + ASLEEP);
+        fbp.frameInfoFlushed((uint32_t)p_swap, now_ticks);
+        now_ticks = next_start(now_ticks, 0) + 500;
+        fbp.frameInfoDone((uint32_t)p_swap, 0);
+    }
+    assert(fb_frame_phase_lead(&fbFramePhase, static_lead) > adapted);
+    assert(fb_frame_phase_lead(&fbFramePhase, static_lead) <= static_lead);
+    gFramePhase = 0;
+
+    printf("frame info: %u selector 74 scenarios, 4000 swaps + type-7 RelbufInfo + FramePhase suite passed\n", scenarios);
 }
 '''
 
@@ -408,7 +453,7 @@ def main():
         source, binary = Path(directory) / "frame-info.cc", Path(directory) / "frame-info"
         source.write_text(prefix + (KERNEL / "MiniFramebufferFrameInfo.inc").read_text() + suffix)
         subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O1",
-                        "-fsanitize=address,undefined", str(source), "-o", str(binary)], check=True)
+                        "-fsanitize=address,undefined", f"-I{KERNEL}", str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
 
 

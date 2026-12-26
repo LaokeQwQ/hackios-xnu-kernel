@@ -15,6 +15,8 @@
  * Times on this interface are continuous time; the framework converts to absolute time.
  * Included by MiniIOMobileFramebuffer.cpp after both of its classes.
  */
+#include "MiniFramebufferFramePhase.h"
+
 #define FLIP_INTF_TEAR_INIT     0x294
 #define FLIP_INTF_TEAR_THRESH   0x29c
 #define FLIP_INTF_TEAR_START    0x2a0
@@ -38,9 +40,30 @@ static const char * const gFrameInfoNames[kFBFrameInfoTags] = {
  * 23G90 QuartzCore subscribes to notification type 7 (5 scalars: swap_id, t1 lo/hi, t2 lo/hi).
  */
 static uint32_t gFrameInfo = 1, gFrameInfoLeadUs = 5000, gFrameInfoHold = 1;
+static uint32_t gFramePhase = 0;
 static uint32_t gFBRelbuf = 0, gRelbufPhase = 0;
 static uint64_t gFrameInfoSent, gFrameInfoUnsent;
 static uint64_t gRelbufSent, gRelbufDropped;
+static struct fb_frame_phase fbFramePhase;
+static uint64_t fbFrameHoldFirstNext[FRAME_INFO_SWAPS];
+static uint64_t fbFrameHoldEntryAt[FRAME_INFO_SWAPS];
+
+/* Active heartbeat lead in Mach absolute ticks; fFrameInfoLock held. */
+static uint64_t
+frame_info_lead_locked(uint64_t * out_ceiling)
+{
+	uint32_t lead_us = __atomic_load_n(&gFrameInfoLeadUs, __ATOMIC_RELAXED);
+	uint64_t ceiling;
+
+	nanoseconds_to_absolutetime((uint64_t) lead_us * NSEC_PER_USEC, &ceiling);
+	if (out_ceiling != NULL) {
+		*out_ceiling = ceiling;
+	}
+	if (__atomic_load_n(&gFramePhase, __ATOMIC_RELAXED) == 0) {
+		return ceiling;
+	}
+	return fb_frame_phase_lead(&fbFramePhase, ceiling);
+}
 
 static inline bool
 fb_port_valid(mach_port_t port)
@@ -112,11 +135,16 @@ void
 IOMobileFramebuffer::frameInfoStart(void)
 {
 	fFrameInfoLock = IOLockAlloc();
+	fb_frame_phase_init(&fbFramePhase);
+	memset(fbFrameHoldFirstNext, 0, sizeof(fbFrameHoldFirstNext));
+	memset(fbFrameHoldEntryAt, 0, sizeof(fbFrameHoldEntryAt));
 	PE_parse_boot_argn("fb_frameinfo", &gFrameInfo, sizeof(gFrameInfo));
 	PE_parse_boot_argn("fb_frameinfo_lead_us", &gFrameInfoLeadUs, sizeof(gFrameInfoLeadUs));
+	PE_parse_boot_argn("fb_framephase", &gFramePhase, sizeof(gFramePhase));
 	PE_parse_boot_argn("fb_relbuf", &gFBRelbuf, sizeof(gFBRelbuf));
 	PE_parse_boot_argn("fb_relbuf_phase", &gRelbufPhase, sizeof(gRelbufPhase));
 	gFrameInfoLeadUs = MIN(gFrameInfoLeadUs, FRAME_INFO_LEAD_MAX_US);
+	gFramePhase = gFramePhase != 0 ? 1u : 0u;
 	fFrameInfoOffered = gFrameInfo != 0 && flip.ready && fFrameInfoLock != NULL;
 	fRelbufOffered = gFBRelbuf != 0 && flip.ready && fFrameInfoLock != NULL;
 	if (fFrameInfoOffered) {
@@ -190,6 +218,8 @@ IOMobileFramebuffer::frameInfoRequested(uint32_t swap, uint64_t requested)
 	info->swap = swap;
 	info->requested = requested;
 	info->ready = info->taken = 0;
+	fbFrameHoldFirstNext[swap % FRAME_INFO_SWAPS] = 0;
+	fbFrameHoldEntryAt[swap % FRAME_INFO_SWAPS] = 0;
 	IOLockUnlock(fFrameInfoLock);
 }
 
@@ -204,19 +234,24 @@ void
 IOMobileFramebuffer::frameInfoHold(uint32_t swap)
 {
 	struct FrameInfo * info = &fFrameInfo[swap % FRAME_INFO_SWAPS];
-	uint64_t next, wanted, lead, latch, until = 0;
+	uint64_t entry_at, next, first_next, wanted, lead, latch, until = 0;
 
 	if (!fFrameInfoOffered || gFrameInfo == 0 || gFrameInfoHold == 0) {
 		return;
 	}
-	nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
+	entry_at = mach_absolute_time();
 	IOLockLock(fFrameInfoLock);
-	next = panel_next_start();
+	lead = frame_info_lead_locked(NULL);
+	next = first_next = panel_next_start();
 	if (next != 0 && info->swap == swap && info->requested != 0) {
 		wanted = continuoustime_to_absolutetime(info->requested) + lead;
 		for (unsigned i = 0; i < FRAME_INFO_HELD_MAX && next + fbPanel.period * 3 / 2 < wanted; i++) {
 			until = next;
 			next += fbPanel.period;
+		}
+		if (until != 0) {
+			fbFrameHoldFirstNext[swap % FRAME_INFO_SWAPS] = first_next;
+			fbFrameHoldEntryAt[swap % FRAME_INFO_SWAPS] = entry_at;
 		}
 	}
 	IOLockUnlock(fFrameInfoLock);
@@ -271,9 +306,10 @@ IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t si
 	}
 	IOLockLock(fFrameInfoLock);
 	if (info->swap == swap) {
+		uint64_t ceiling_lead = 0;
 		info->ready = ready;
 		flip.due = info->taken = panel_next_start();
-		nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
+		lead = frame_info_lead_locked(&ceiling_lead);
 		uint64_t wanted = info->requested != 0 ? continuoustime_to_absolutetime(info->requested) + lead : 0;
 		frame_near_miss(ready, info->taken, wanted);
 		uint64_t raw_due = wanted != 0 ? wanted : info->taken;
@@ -281,6 +317,35 @@ IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t si
 		nanoseconds_to_absolutetime((uint64_t) FRAME_INFO_DUE_MARGIN_US * NSEC_PER_USEC, &margin);
 		frame_due = raw_due > margin ? raw_due - margin : raw_due;
 		frame_period = fbPanel.period;
+		if (__atomic_load_n(&gFramePhase, __ATOMIC_RELAXED) != 0 &&
+		    info->taken != 0 && fbPanel.period != 0 && ceiling_lead != 0) {
+			unsigned slot = swap % FRAME_INFO_SWAPS;
+			uint64_t hold_first = fbFrameHoldFirstNext[slot];
+			uint64_t hold_entry = fbFrameHoldEntryAt[slot];
+			uint64_t flush_at = mach_absolute_time();
+			uint64_t finish_t = (hold_first != 0 && hold_entry != 0) ?
+			    (ready > hold_entry ? ready : hold_entry) :
+			    (ready > flush_at ? ready : flush_at);
+			uint64_t latch_due = info->taken;
+			if (wanted != 0 && wanted + fbPanel.period / 2 < info->taken) {
+				latch_due = wanted;
+			} else if (hold_first != 0 && hold_first < info->taken) {
+				latch_due = hold_first;
+			}
+			uint64_t phase_due = latch_due > margin ? latch_due - margin : latch_due;
+			bool phase_valid = ready != 0;
+			int64_t slack = 0;
+			if (phase_valid) {
+				if (phase_due >= finish_t) {
+					uint64_t diff = phase_due - finish_t;
+					slack = diff <= (uint64_t) INT64_MAX ? (int64_t) diff : INT64_MAX;
+				} else {
+					uint64_t diff = finish_t - phase_due;
+					slack = diff <= (uint64_t) INT64_MAX ? -(int64_t) diff : INT64_MIN;
+				}
+			}
+			fb_frame_phase_observe(&fbFramePhase, info->taken, fbPanel.period, ceiling_lead, slack, phase_valid);
+		}
 	}
 	IOLockUnlock(fFrameInfoLock);
 	if (since != 0 && ready > since && frame_due != 0 && frame_period != 0) {
@@ -322,7 +387,7 @@ IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latch
 			info->ready = ready;
 			info->taken = panel_next_start();
 		}
-		nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
+		lead = frame_info_lead_locked(NULL);
 		/* (without the panel's clock there is only the time at which the flush was seen to be taken) */
 		for (shown = info->taken != 0 ? info->taken - lead : now; shown > now; shown -= fbPanel.period) {
 		}
@@ -426,3 +491,61 @@ IOMobileFramebufferUserClient::relbufInfo(uint32_t swap, uint64_t t1, uint64_t t
 	ipc_port_release_send(port);
 	__atomic_fetch_add(sent ? &gRelbufSent : &gRelbufDropped, 1, __ATOMIC_RELAXED);
 }
+
+#ifdef SYSCTL_PROC
+SYSCTL_DECL(_kern_annibale);
+
+static int
+fb_framephase_control SYSCTL_HANDLER_ARGS
+{
+	int value = (int) __atomic_load_n(&gFramePhase, __ATOMIC_RELAXED);
+	int changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (gFBInstance == NULL || !gFBInstance->fFrameInfoOffered || gFBInstance->fFrameInfoLock == NULL) {
+		return ENOTSUP;
+	}
+	if (value < 0 || value > 1) {
+		return EINVAL;
+	}
+	IOLockLock(gFBInstance->fFrameInfoLock);
+	__atomic_store_n(&gFramePhase, (uint32_t) value, __ATOMIC_RELAXED);
+	fb_frame_phase_reset(&fbFramePhase);
+	IOLockUnlock(gFBInstance->fFrameInfoLock);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_framephase, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_framephase_control, "I", "Opt-in adaptive FramePhase heartbeat lead (0=static, 1=adaptive)");
+
+static int
+fb_framephase_state SYSCTL_HANDLER_ARGS
+{
+	IOMobileFramebuffer * owner = gFBInstance;
+	char text[192];
+	uint64_t eff_ticks = 0, ceil_ticks = 0, period_ticks = 0;
+	uint32_t active = 0, adj = 0, resets = 0, enabled = __atomic_load_n(&gFramePhase, __ATOMIC_RELAXED);
+
+	if (owner != NULL && owner->fFrameInfoOffered && owner->fFrameInfoLock != NULL) {
+		IOLockLock(owner->fFrameInfoLock);
+		eff_ticks = frame_info_lead_locked(&ceil_ticks);
+		period_ticks = fbPanel.period;
+		active = fbFramePhase.active ? 1u : 0u;
+		adj = fbFramePhase.adjustments;
+		resets = fbFramePhase.resets;
+		IOLockUnlock(owner->fFrameInfoLock);
+	}
+	int n = snprintf(text, sizeof(text),
+	    "enabled=%u active=%u eff_lead_us=%llu ceil_us=%llu period_us=%llu adj=%u resets=%u",
+	    enabled, active, (unsigned long long) micros(eff_ticks),
+	    (unsigned long long) micros(ceil_ticks), (unsigned long long) micros(period_ticks),
+	    adj, resets);
+	return n < 0 || (size_t) n >= sizeof(text) ? EOVERFLOW : SYSCTL_OUT(req, text, (size_t) n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_framephase_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fb_framephase_state, "A", "Adaptive FramePhase lead state and adjustment counters");
+#endif /* SYSCTL_PROC */

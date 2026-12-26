@@ -406,6 +406,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 }
 
 #include "annibale_cpufreq_report.inc"
+#include "annibale_cpufreq_launch.inc"
 #include "annibale_cpufreq_park.inc"
 
 static void
@@ -488,6 +489,8 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			park_measure(core_busy, need_khz, now);
 			measured = now;
+		} else {
+			park_launch_sync(now);
 		}
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
@@ -752,13 +755,19 @@ annibale_cpufreq_init(void)
 	}
 	thermal_snapshot_reset(true);
 	tsens_diag_capture();
-	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+	uint32_t fast_mask = 0, allowed_mask = 0;
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CORES; i++) {
 		uint32_t cluster = (topology->cpus[i].phys_id >> 16) & 0xff;
 
+		allowed_mask |= 1u << i;
+		if (cluster == 1u) {
+			fast_mask |= 1u << i;
+		}
 		if (cluster < PERF_DOMAINS) {
 			perf_domain[cluster].ours = true;
 		}
 	}
+	launch_boost_init(fast_mask, allowed_mask);
 	scmi_shmem = (volatile uint32_t *)ml_io_map(SCMI_SHMEM_PHYS, SCMI_SHMEM_SIZE);
 	scmi_doorbell = (volatile uint32_t *)(ml_io_map(SCMI_DOORBELL_PHYS, SCMI_DOORBELL_SIZE) + SCMI_DOORBELL);
 	scmi_channel_dirty = false;
