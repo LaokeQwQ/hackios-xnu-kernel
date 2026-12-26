@@ -221,6 +221,26 @@ def main() -> int:
             check=True,
         )
         print("  [PASS] freestanding aarch64-unknown-windows (-mgeneral-regs-only -Werror) compile")
+
+        # Verify live loader.c wiring compiles cleanly in both generic and DIRECT_PHONE_PLAT modes
+        loader_c = (LOADER_DIR / "loader.c").read_text()
+        layout_inc = (LOADER_DIR / "loader_05_layout_run_kernel.inc").read_text()
+        assert '#include "loader_04b_nvram_bootargs.inc"' in loader_c
+        call_pos = layout_inc.index("nvram_append_annibale_bootargs(")
+        ext_pos = layout_inc.index("if (pi.extended_cmdline)")
+        dt_pos = layout_inc.index('dt_prop(&w, "nvram-proxy-data"')
+        assert call_pos < ext_pos < dt_pos, "nvram_append must run before extended_cmdline copy and DT emit"
+        for label, extra in (("generic", []), ("phone", ["-DDIRECT_PHONE_PLAT", "-Wno-unused-function"])):
+            obj = tmpdir / f"loader-{label}.obj"
+            subprocess.run(
+                ["clang", '-DLOADER_VERSION="test"', "--target=aarch64-unknown-windows",
+                 "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fshort-wchar",
+                 "-mgeneral-regs-only", "-O1", "-Wall", "-Wextra", "-Wno-unused-parameter",
+                 "-Werror", *extra, "-c", str(LOADER_DIR / "loader.c"), "-o", str(obj)],
+                check=True,
+            )
+            assert obj.is_file() and obj.stat().st_size > 16384
+        print("  [PASS] live xnuloader/loader.c generic & DIRECT_PHONE_PLAT compile (-Werror, 0 warnings)")
     print("PASS: all xnuloader NVRAM annibale-boot-args tests passed")
     return 0
 
