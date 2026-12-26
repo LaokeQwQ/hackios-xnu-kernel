@@ -496,6 +496,8 @@ wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count)
 		int error;
 
 		if (ch == NULL) {
+			apfs_log("write: spaceman free_now out-of-range block %llu (+%llu)\n",
+			    (unsigned long long)addr, (unsigned long long)count);
 			return EIO;
 		}
 		here = ch->addr + ch->blocks - addr;
@@ -508,6 +510,8 @@ wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count)
 		}
 		for (uint64_t i = 0; i < here; i++) {
 			if (!bit_get(ch->bitmap, (uint32_t)(addr - ch->addr + i))) {
+				apfs_log("write: spaceman free_now block %llu already free\n",
+				    (unsigned long long)(addr + i));
 				return EIO;             /* freeing what is free: a tree was misread */
 			}
 		}
@@ -679,6 +683,8 @@ wsp_commit(struct apfs_wtx *w)
 			uint64_t here;
 
 			if (ch == NULL) {
+				apfs_log("write: spaceman commit out-of-range freed block %llu (+%llu)\n",
+				    (unsigned long long)addr, (unsigned long long)count);
 				return EIO;
 			}
 			here = ch->addr + ch->blocks - addr;
@@ -821,6 +827,7 @@ wsp_commit(struct apfs_wtx *w)
 		uint16_t after = w_le16(sp->sm + next_off + 2 * head);
 
 		if (head == old) {
+			apfs_log("write: spaceman ip bitmap ring exhausted (slot %u)\n", old);
 			error = EIO;
 			goto out;
 		}

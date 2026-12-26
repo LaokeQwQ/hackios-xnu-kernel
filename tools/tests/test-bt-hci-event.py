@@ -249,6 +249,14 @@ static uint64_t bt_stat_cmd_tx, bt_stat_acl_tx, bt_stat_sco_tx;
 static uint64_t bt_stat_event_rx, bt_stat_acl_rx, bt_stat_sco_rx, bt_stat_acl_completed;
 static uint32_t bt_stat_last_opcode, bt_stat_last_status;
 @BAUD_STATE@
+#include <time.h>
+#include "annibale_bt_session_handoff.h"
+#ifndef PCATCH
+#define PCATCH 0
+#endif
+#ifndef ERESTART
+#define ERESTART (-1)
+#endif
 static kern_pbufpool_t btsk_rx_pp;
 static kern_pbufpool_t btsk_pending_pp;
 static kern_channel_t btsk_active_ch;
@@ -256,6 +264,7 @@ static kern_channel_t btsk_pending_ch;
 static void *btsk_txring, *btsk_rxring;
 static uint32_t btsk_session, btsk_busy;
 static bool btsk_closing;
+static struct bt_handoff_state bt_handoff;
 static volatile int btsk_up, bt_kctl_up;
 
 static uint8_t mock_uart_rx[8192];
@@ -276,12 +285,17 @@ static void lck_mtx_unlock(lck_mtx_t *l) {
 }
 static void wakeup(void *ch) { (void)ch; }
 static void selwakeup(struct selinfo *s) { (void)s; }
-static int msleep(void *ch, lck_mtx_t *l, int pri, const char *w, void *t) {
-    (void)ch; (void)l; (void)pri; (void)w; (void)t; return 0;
-}
-static int kern_channel_notify(void *ring, unsigned flags) { (void)ring; (void)flags; return 0; }
 static uint64_t ticks;
 static void (*on_delay)(void);
+static int msleep(void *ch, lck_mtx_t *l, int pri, const char *w, void *t) {
+    (void)ch; (void)l; (void)pri; (void)w;
+    if (t != NULL) {
+        const struct timespec *ts = (const struct timespec *)t;
+        ticks += (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+    }
+    return 0;
+}
+static int kern_channel_notify(void *ring, unsigned flags) { (void)ring; (void)flags; return 0; }
 static uint64_t mach_absolute_time(void) { return ticks; }
 static void clock_interval_to_deadline(uint32_t n, uint32_t u, uint64_t *out) { *out = ticks + (uint64_t)n * u; }
 static void delay_for_interval(uint64_t n, uint64_t u) {
@@ -459,6 +473,7 @@ int main(void) {
     /* 1. One Skywalk session owns the stream; an old delayed close cannot clobber its successor. */
     void *ch_ctx = NULL;
     kern_channel_t ch1 = (kern_channel_t)0x1111, ch2 = (kern_channel_t)0x2222;
+    assert(bt_handoff_kctl_claim(&bt_handoff, 1u) == 0);
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == EBUSY);
     assert(btsk_connected(NULL, NULL, ch1) == 0 && btsk_up == 1 && btsk_rx_pp != NULL && btsk_active_ch == ch1);

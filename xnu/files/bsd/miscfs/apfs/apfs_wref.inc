@@ -22,6 +22,8 @@ wpe_find(struct apfs_wtx *w, struct wtree *tree, uint64_t p, struct wpe *r)
 	}
 	if (kl != 8 || wk_type(k) != APFS_TYPE_EXTENT || vl != sizeof(v) ||
 	    w_le64(v) >> APFS_PEXT_KIND_SHIFT != WKIND_NEW) {
+		apfs_log("write: eref malformed at phys %llu (kl=%u type=%u vl=%u)\n",
+		    (unsigned long long)p, kl, kl >= 8 ? wk_type(k) : 0u, vl);
 		return EIO;
 	}
 	r->start = wk_id(k);
@@ -30,6 +32,9 @@ wpe_find(struct apfs_wtx *w, struct wtree *tree, uint64_t p, struct wpe *r)
 	r->owner = w_le64(v + 8);
 	r->refs = w_le32(v + 16);
 	if (r->refs == 0 || r->refs > INT32_MAX || !blocks_are_free_ground(w->nx, r->start, blocks)) {
+		apfs_log("write: eref invalid at phys %llu (start=%llu blks=%llu refs=%u)\n",
+		    (unsigned long long)p, (unsigned long long)r->start,
+		    (unsigned long long)blocks, r->refs);
 		return EIO;
 	}
 	r->end = r->start + blocks;
@@ -72,6 +77,9 @@ wpe_change(struct apfs_wtx *w, uint64_t p, uint64_t blocks, bool retain)
 		int error = wpe_find(w, &w->eref, p, &r);
 
 		if (error) {
+			apfs_log("write: eref %s phys %llu (+%llu) failed (%d)\n",
+			    retain ? "retain" : "release", (unsigned long long)p,
+			    (unsigned long long)blocks, error);
 			return error == ENOENT ? EIO : error;
 		}
 		if (retain && r.refs == INT32_MAX) {
@@ -119,6 +127,8 @@ wpe_write_run(struct apfs_wtx *w, uint64_t stream, uint64_t p, uint64_t *n, bool
 	int error = wpe_find(w, &w->eref, p, &r);
 
 	if (error) {
+		apfs_log("write: eref write_run stream %llu phys %llu failed (%d)\n",
+		    (unsigned long long)stream, (unsigned long long)p, error);
 		return error == ENOENT ? EIO : error;
 	}
 	if (*n > r.end - p) {

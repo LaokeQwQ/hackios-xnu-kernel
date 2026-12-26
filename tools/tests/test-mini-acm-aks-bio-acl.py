@@ -117,10 +117,6 @@ static bool host_ctr(const uint8_t * key, const uint8_t * iv, MiniAKSRefAcl::Byt
 	return bytes == input.len;
 }
 
-static bool host_ctr_legacy(const uint8_t * key, const uint8_t * iv, MiniAKSRef::Bytes input, uint8_t * output) {
-	return host_ctr(key, iv, { input.data, input.len }, output);
-}
-
 static MiniACMAclKeychainDecision kc_verify_cb(void * ctx, const uint8_t * acmh, size_t acmh_len,
     const uint8_t * c_der, size_t c_len) {
 	Env * e = (Env *)ctx;
@@ -392,25 +388,31 @@ static void test_key_classes_and_legacy_compatibility(void) {
 	assert(!MiniAKSRefAcl::classAccessible(MiniAKSRefAcl::kClassAKPU, locked_afu));
 	assert(MiniAKSRefAcl::classAccessible(MiniAKSRefAcl::kClassAKPU, unlocked_pass));
 
-	/* 2. Bit-for-bit compatibility: blob created by legacy MiniAKSRefKey.h (bc=10) decrypts via MiniAKSRefAcl.h! */
-	uint8_t root[32], leg_out[320], new_out[MiniAKSRefAcl::kMaxReplyBytes];
+	/* 2. Bit-for-bit compatibility: bc=10 domain ("HKRK-v1:bag0:cku:sym") matches pre-Wave-3 layout! */
+	uint8_t root[32], leg_out[MiniAKSRefAcl::kMaxReplyBytes], new_out[MiniAKSRefAcl::kMaxReplyBytes];
 	for (size_t i = 0; i < 32; i++) root[i] = (uint8_t)(0x33 + i);
 	Buffer ext = der_dict({{"acl", der_dict({{"dacl", der_bool(true)}})}});
 	Buffer create = der_dict({{"bc", der_u8(10)}, {"ed", ext}, {"kt", der_u8(0)}, {"o", der_str("oc")}});
 	MiniAKSRef::Request lreq = {};
 	assert(lreq.parse({ create.data(), create.size() }) == 0);
 	MiniAKSRef::Writer lw = { leg_out, sizeof(leg_out), 0 };
-	assert(MiniAKSRef::process(lreq, root, kAKSCB, host_ctr_legacy, lw) == 0);
+	assert(MiniAKSRef::process(lreq, locked_afu, root, kAKSCB, host_ctr, nullptr, nullptr, lw) == 0);
 	Buffer legacy_blob(leg_out, leg_out + lw.used);
+
+	/* Verify domain tag byte-for-byte for bc=10 matches legacy "HKRK-v1:bag0:cku:sym" (with NUL). */
+	uint8_t dom[32] = {};
+	static const uint8_t want_dom[] = "HKRK-v1:bag0:cku:sym";
+	assert(MiniAKSRefAcl::domainForClass(MiniAKSRefAcl::kClassCKU, dom) == sizeof(want_dom));
+	assert(memcmp(dom, want_dom, sizeof(want_dom)) == 0);
 
 	Buffer plain(32, 0x77);
 	Buffer enc = der_dict({{"rk", legacy_blob}, {"o", der_str("oe")}, {"d", tlv(0x04, plain)}});
 	assert(lreq.parse({ enc.data(), enc.size() }) == 0);
 	lw.used = 0;
-	assert(MiniAKSRef::process(lreq, root, kAKSCB, host_ctr_legacy, lw) == 0);
+	assert(MiniAKSRef::process(lreq, locked_afu, root, kAKSCB, host_ctr, nullptr, nullptr, lw) == 0);
 	Buffer legacy_cipher(leg_out, leg_out + lw.used);
 
-	/* Decrypt legacy blob + ciphertext through MiniAKSRefAcl::process! */
+	/* Decrypt via MiniAKSRefAcl::process! */
 	Buffer dec = der_dict({{"rk", legacy_blob}, {"o", der_str("od")}, {"d", legacy_cipher}});
 	MiniAKSRefAcl::Request nreq = {};
 	assert(nreq.parse({ dec.data(), dec.size() }) == 0);

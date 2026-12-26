@@ -23,9 +23,15 @@ STUBS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/annibale_rest.h>
+#include "annibale_bt_session_handoff.h"
 static void bt_say(const char *fmt, ...) {
     (void)fmt;
 }
+static int bt_ring_lock_obj;
+static int *bt_ring_lock = &bt_ring_lock_obj;
+static struct bt_handoff_state bt_handoff;
+static void lck_mtx_lock(int *l) { (void)l; }
+static void lck_mtx_unlock(int *l) { (void)l; }
 static bool busy;
 void annibale_busy(enum annibale_busy who, bool yes) {
     assert(who == ANNIBALE_BUSY_BLUETOOTH && !(yes && busy));
@@ -153,7 +159,7 @@ with tempfile.TemporaryDirectory(prefix="bt-startup-state-") as tmp:
     exe = src.with_suffix("")
     src.write_text("\n".join([STUBS, *functions, CASES]))
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-pthread", "-I", str(DRIVERS.parents[1]), str(src), "-o", str(exe)], check=True)
+                    "-pthread", "-I", str(DRIVERS), "-I", str(DRIVERS.parents[1]), str(src), "-o", str(exe)], check=True)
     for scenario in ("allocation-failure", "rom-failure", "download-failure", "reset-failure",
                      "success", "recover", "fallback", "late"):
         subprocess.run([str(exe), scenario], check=True, timeout=10)

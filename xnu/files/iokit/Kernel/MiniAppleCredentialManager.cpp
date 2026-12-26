@@ -12,6 +12,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/annibale_fp.h>
 
 #include "MiniDrivers.h"
 #include "MiniAppleCredentialManagerCore.h"
@@ -42,6 +43,12 @@ acmCanUseBiometry(void * ctx __unused)
 	return MiniAppleKeyStoreCanUseBiometry();
 }
 
+static bool
+acmGetBioHash(void * ctx __unused, uint8_t out_hash[32])
+{
+	return annibale_fp_current_bio_hash(out_hash);
+}
+
 static void
 acmFillRandom(void * ctx __unused, uint8_t * buf, size_t len)
 {
@@ -67,6 +74,7 @@ static const MiniACMCallbacks gACMCallbacks = {
 	.fill_random = acmFillRandom,
 	.log_unknown = acmLogUnknown,
 	.can_use_biometry = acmCanUseBiometry,
+	.get_bio_hash = acmGetBioHash,
 };
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -333,6 +341,20 @@ MiniAppleCredentialManagerClearAllBiometry(void)
 	IOLockLock(gACMLock);
 	mini_acm_clear_all_biometry(gACMState);
 	IOLockUnlock(gACMLock);
+}
+
+extern "C" uint32_t
+MiniAppleCredentialManagerCheckKeychainAcl(const uint8_t * acmh, size_t acmh_len,
+    const uint8_t * constraint_der, size_t constraint_len)
+{
+	if (gACMLock == NULL || gACMState == NULL) {
+		return (uint32_t)kACMAclKeychainDenied;
+	}
+	IOLockLock(gACMLock);
+	MiniACMAclKeychainDecision dec = mini_acm_check_keychain_acl(gACMState, &gACMCallbacks, NULL,
+	    acmh, acmh_len, constraint_der, constraint_len);
+	IOLockUnlock(gACMLock);
+	return (uint32_t)dec;
 }
 
 void

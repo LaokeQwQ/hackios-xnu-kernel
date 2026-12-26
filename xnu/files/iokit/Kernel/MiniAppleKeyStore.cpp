@@ -24,6 +24,14 @@ extern "C" void read_random(void * buffer, unsigned int numBytes);
 #include "MiniAKSRefKey.h"
 #include "MiniAKSRefStorage.h"
 
+static MiniACMAclKeychainDecision
+aksVerifyRefAcl(void * ctx __unused, const uint8_t * acmh, size_t acmh_len,
+    const uint8_t * constraint_der, size_t constraint_len)
+{
+	return (MiniACMAclKeychainDecision)MiniAppleCredentialManagerCheckKeychainAcl(
+	    acmh, acmh_len, constraint_der, constraint_len);
+}
+
 enum {
 	kAKSOpenCheck           = 0x00,
 	kAKSCreateBag           = 0x02,         /* in: 7 scalars; out: handle */
@@ -716,7 +724,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		if (args->scalarInputCount != 1 || !in || in[0] != 0 || !gRefLock || !MiniAKSRef::isKeychainService()) {
 			return kIOReturnUnsupported;
 		}
-		uint8_t input[768], output[320], root[32];
+		uint8_t input[1024], output[640], root[32];
 		size_t length = 0;
 		MiniAKSRef::Writer reply = {output, sizeof(output), 0};
 		MiniAKSRef::Request request = {};
@@ -725,19 +733,25 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			result = request.parse({input, length});
 		}
 		if (!result) {
+			uint64_t now = aksNowSec();
 			IOLockLock(gRefLock);
 			IOLockLock(gAKSLock);
-			bool available = gAKSState->sys_loaded && gAKSState->bags[0].unlocked_since_boot;
+			mini_aks_refresh_timers(&gAKSState->bags[0], now);
+			MiniAKSRef::BagAvailability bag = {
+				.sys_loaded = gAKSState->sys_loaded,
+				.has_passcode = gAKSState->bags[0].has_passcode,
+				.locked = gAKSState->bags[0].locked && !gAKSState->bags[0].bio_unlocked,
+				.unlocked_since_boot = gAKSState->bags[0].unlocked_since_boot,
+			};
 			IOLockUnlock(gAKSLock);
-			if (!available) {
+			if (!MiniAKSRef::classAccessible(request.key_class, bag)) {
 				result = kMiniAKSReturnNoPermission;
 			} else if (MiniAKSRef::loadKey(root, request.create)) {
 				result = kIOReturnIOError;
 			} else {
-				IOLockLock(gAKSLock);
-				result = gAKSState->bags[0].unlocked_since_boot ?
-				    MiniAKSRef::process(request, root, gAKSCallbacks, MiniAKSRef::cryptCTR, reply) : kMiniAKSReturnNoPermission;
-				IOLockUnlock(gAKSLock);
+				/* Lock order: gRefLock -> gACMLock -> gAKSLock (gAKSLock is NOT held here). */
+				result = MiniAKSRef::process(request, bag, root, gAKSCallbacks,
+				    MiniAKSRef::cryptCTR, aksVerifyRefAcl, NULL, reply);
 			}
 			IOLockUnlock(gRefLock);
 		}

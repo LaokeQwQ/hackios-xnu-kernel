@@ -1,8 +1,11 @@
+#include "annibale_bt_session_handoff.h"
+
 static kern_channel_t btsk_pending_ch;
 static kern_pbufpool_t btsk_pending_pp;
 static uint64_t btsk_tx_slots, btsk_rx_slots;
 static uint32_t btsk_session, btsk_busy;
 static bool btsk_closing;
+static struct bt_handoff_state bt_handoff;
 static uint32_t bt_spec_requested[3];
 
 struct bt_termios64 {
@@ -80,6 +83,7 @@ static errno_t
 bt_sk_pre_connect(kern_nexus_t nexus, nexus_port_t port, kern_channel_t channel, void **ch_ctx)
 {
 	kern_pbufpool_t tx_pp = NULL, rx_pp = NULL;
+	uint64_t deadline = 0;
 	errno_t error = 0;
 
 	*ch_ctx = NULL;
@@ -87,14 +91,41 @@ bt_sk_pre_connect(kern_nexus_t nexus, nexus_port_t port, kern_channel_t channel,
 		return ENXIO;
 	}
 	error = kern_nexus_get_pbufpool(nexus, &tx_pp, &rx_pp);
+	if (error != 0) {
+		BTSK_SAY("bluetoothd opens a channel (port %u): pbufpool %d\n", port, error);
+		return error;
+	}
+	clock_interval_to_deadline(BT_SK_TEARDOWN_WAIT_MS, NSEC_PER_MSEC, &deadline);
 	lck_mtx_lock(bt_ring_lock);
-	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
-		error = ENXIO;
-	} else if (error == 0 && (btsk_pending_ch != NULL || btsk_active_ch != NULL || btsk_closing)) {
-		error = EBUSY;
-	} else if (error == 0) {
-		btsk_pending_ch = channel;
-		btsk_pending_pp = rx_pp;
+	for (;;) {
+		enum bt_handoff_action act = bt_handoff_pre_connect_decide(&bt_handoff,
+		    __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE) != 0);
+
+		if (act == BT_HANDOFF_ENXIO) {
+			error = ENXIO;
+			break;
+		}
+		if (act == BT_HANDOFF_EBUSY) {
+			error = EBUSY;
+			break;
+		}
+		if (act == BT_HANDOFF_ADMIT) {
+			btsk_pending_ch = channel;
+			btsk_pending_pp = rx_pp;
+			bt_handoff_mark_pending(&bt_handoff);
+			error = 0;
+			break;
+		}
+		if (mach_absolute_time() >= deadline) {
+			error = EBUSY;
+			break;
+		}
+		struct timespec ts = { 0, BT_SK_TEARDOWN_POLL_STEP_MS * NSEC_PER_MSEC };
+		int werr = msleep(&btsk_active_ch, bt_ring_lock, PZERO | PCATCH, "btskhandoff", &ts);
+		if (werr == EINTR || werr == ERESTART) {
+			error = EINTR;
+			break;
+		}
 	}
 	lck_mtx_unlock(bt_ring_lock);
 	BTSK_SAY("bluetoothd opens a channel (port %u): pending %d\n", port, error);
@@ -118,6 +149,7 @@ bt_sk_connected(kern_channel_t channel)
 		btsk_closing = false;
 		btsk_up = 1;
 		btsk_session++;
+		bt_handoff_mark_connected(&bt_handoff);
 	}
 	lck_mtx_unlock(bt_ring_lock);
 	if (error == 0) {
@@ -130,17 +162,22 @@ bt_sk_connected(kern_channel_t channel)
 static void
 bt_sk_pre_disconnect(kern_channel_t channel)
 {
-	bool active = false;
+	bool was_pending = false, active = false;
 
 	lck_mtx_lock(bt_ring_lock);
 	if (btsk_pending_ch == channel) {
 		btsk_pending_ch = NULL;
 		btsk_pending_pp = NULL;
+		was_pending = true;
 	}
 	if (btsk_active_ch == channel) {
 		active = true;
 		btsk_closing = true;
 		btsk_up = 0;
+	}
+	bt_handoff_mark_closing(&bt_handoff, was_pending, active);
+	if (was_pending) {
+		wakeup(&btsk_active_ch);
 	}
 	while (active && btsk_busy != 0) {
 		(void)msleep(&btsk_busy, bt_ring_lock, PZERO, "btskclose", NULL);
@@ -154,14 +191,19 @@ bt_sk_pre_disconnect(kern_channel_t channel)
 static void
 bt_sk_disconnected(kern_channel_t channel)
 {
+	bool was_pending = false, was_active = false;
+
 	lck_mtx_lock(bt_ring_lock);
 	if (btsk_pending_ch == channel) {
 		btsk_pending_ch = NULL;
 		btsk_pending_pp = NULL;
+		was_pending = true;
 	}
 	if (btsk_active_ch == channel) {
+		was_active = true;
 		btsk_closing = true;
 		btsk_up = 0;
+		bt_handoff_mark_closing(&bt_handoff, false, true);
 		while (btsk_busy != 0) {
 			(void)msleep(&btsk_busy, bt_ring_lock, PZERO, "btskdrop", NULL);
 		}
@@ -175,6 +217,9 @@ bt_sk_disconnected(kern_channel_t channel)
 		btsk_closing = false;
 		btsk_up = 0;
 	}
+	if (bt_handoff_mark_disconnected(&bt_handoff, was_pending, was_active)) {
+		wakeup(&btsk_active_ch);
+	}
 	lck_mtx_unlock(bt_ring_lock);
 	BTSK_SAY("channel is closed\n");
 }
@@ -187,6 +232,9 @@ bt_sk_ring_init(kern_channel_t channel, kern_channel_ring_t ring, boolean_t is_t
 		if (btsk_pending_ch == channel) {
 			btsk_pending_ch = NULL;
 			btsk_pending_pp = NULL;
+			if (bt_handoff_mark_disconnected(&bt_handoff, true, false)) {
+				wakeup(&btsk_active_ch);
+			}
 		}
 		lck_mtx_unlock(bt_ring_lock);
 		return EINVAL;

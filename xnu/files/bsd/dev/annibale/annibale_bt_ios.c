@@ -589,11 +589,17 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 		bt_say("bt: control socket unit %u unavailable after %d ms\n", sac->sc_unit, waited);
 		return ENXIO;
 	}
-	if (__atomic_exchange_n(&bt_kctl_up, 1, __ATOMIC_ACQ_REL)) {
-		bt_say("bt: control socket unit %u refused: another unit owns the stream\n", sac->sc_unit);
-		return EBUSY;
+	lck_mtx_lock(bt_ring_lock);
+	int claim_err = bt_handoff_kctl_claim(&bt_handoff, sac->sc_unit);
+	if (claim_err == 0) {
+		bt_kctl_unit = sac->sc_unit;
+		__atomic_store_n(&bt_kctl_up, 1, __ATOMIC_RELEASE);
 	}
-	bt_kctl_unit = sac->sc_unit;
+	lck_mtx_unlock(bt_ring_lock);
+	if (claim_err != 0) {
+		bt_say("bt: control socket unit %u refused: another unit owns the stream\n", sac->sc_unit);
+		return claim_err;
+	}
 	bt_say("bt: connected to com.apple.uart.sk.bluetooth (unit %u, waited %d ms, ready %d)\n",
 	    sac->sc_unit, waited, ready);
 	return 0;
@@ -602,9 +608,12 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 static errno_t
 bt_kctl_disconnect(kern_ctl_ref ref __unused, u_int32_t unit, void *unitinfo __unused)
 {
-	if (unit == bt_kctl_unit) {
+	lck_mtx_lock(bt_ring_lock);
+	if (bt_handoff_kctl_release(&bt_handoff, unit)) {
 		__atomic_store_n(&bt_kctl_up, 0, __ATOMIC_RELEASE);
+		wakeup(&btsk_active_ch);
 	}
+	lck_mtx_unlock(bt_ring_lock);
 	bt_say("bt: disconnected from com.apple.uart.sk.bluetooth\n");
 	return 0;
 }

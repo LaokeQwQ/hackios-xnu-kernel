@@ -17,14 +17,14 @@
  * Kept free of IOKit headers so host unit tests and kernel code share the exact
  * same implementation.
  */
+#include "MiniAppleCredentialManagerCore.h"
+
 #ifndef _IOKIT_MINIACMACL_H
 #define _IOKIT_MINIACMACL_H
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-
-#include "MiniAppleCredentialManagerCore.h"
 
 enum {
 	kACMCmdProcessAcl                  = 12,

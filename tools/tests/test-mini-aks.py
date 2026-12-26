@@ -102,14 +102,18 @@ static bool host_ctr(const uint8_t *key, const uint8_t *iv, MiniAKSRef::Bytes in
 
 static void test_ref_key() {
 	using namespace MiniAKSRef;
-	uint8_t root[32], output[320];
+	uint8_t root[32], output[640];
 	test_rng(nullptr, root, sizeof(root));
 	Writer reply = {output, sizeof(output), 0};
+	BagAvailability bag = { true, true, false, true };
+	auto allow_acl = [](void *, const uint8_t *, size_t, const uint8_t *, size_t) -> MiniACMAclKeychainDecision {
+		return kACMAclKeychainAllow;
+	};
 	auto call = [&](Buffer wire) -> int32_t {
 		Request request = {};
 		reply.used = 0;
 		int32_t status = request.parse({wire.data(), wire.size()});
-		return status ? status : process(request, root, kCB, host_ctr, reply);
+		return status ? status : process(request, bag, root, kCB, host_ctr, allow_acl, nullptr, reply);
 	};
 	Buffer allow{1,1,1}, deny{1,1,0}, op{12,2,'o','c'};
 	Buffer external = dictionary({{"acl", dictionary({{"dacl", allow}})}});
@@ -146,12 +150,26 @@ static void test_ref_key() {
 	assert(call(create) == 0);
 	blob.assign(output, output + reply.used);
 	assert(read() == decodeError);
-	for (auto acl : {dictionary({{"dacl",deny}}), dictionary({{"dacl",allow},{"od",deny}}),
-	    dictionary({{"dacl",allow},{"dacl",allow}}), dictionary({{"od",allow}}), dictionary({{"prp",allow}}),
+	for (auto acl : {dictionary({{"dacl",deny}}),
+	    dictionary({{"dacl",allow},{"dacl",allow}}), dictionary({{"od",allow}}),
 	    dictionary({{"oe", dictionary({{"pk",allow}})}})}) {
 		assert(call(dictionary({{"bc",{2,1,10}}, {"ed",dictionary({{"acl",acl}})}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
 	}
-	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	/* Explicit od=false allows create (oc) under dacl=true, while decrypt (od) is denied (unsupported) */
+	Buffer deny_read_ed = dictionary({{"acl", dictionary({{"dacl", allow}, {"od", deny}})}});
+	assert(call(dictionary({{"bc",{2,1,10}}, {"ed",deny_read_ed}, {"kt",{2,1,0}}, {"o",op}})) == 0);
+	Buffer dr_blob(output, output + reply.used);
+	assert(call(dictionary({{"rk",dr_blob}, {"o",{12,2,'o','e'}}, {"d",tlv(4,plain)}})) == 0);
+	Buffer dr_cipher(output, output + reply.used);
+	assert(call(dictionary({{"rk",dr_blob}, {"o",{12,2,'o','d'}}, {"d",dr_cipher}})) == unsupported);
+	/* All iOS Keychain classes bc = 6..12 (including akpu = 12) succeed when unlocked; out-of-range bc rejected */
+	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == 0);
+	assert(call(dictionary({{"bc",{2,1,13}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	assert(call(dictionary({{"bc",{2,1,5}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	/* Locked bag refuses akpu (bc=12) with kMiniAKSReturnNoPermission (-25308) */
+	bag.locked = true;
+	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == kMiniAKSReturnNoPermission);
+	bag.locked = false;
 	create.pop_back();
 	assert(call(create) == invalid);
 }

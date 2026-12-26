@@ -104,6 +104,9 @@ struct MiniACMContext {
 	uint32_t          refcount;
 	uint8_t           encoding_seed[32];
 	MiniACMCredential creds[kACMMaxCredsPerCtx];
+	bool              has_acl_auth_method;
+	uint32_t          acl_auth_method_len;
+	uint8_t           acl_auth_method[256];
 };
 
 struct MiniACMDataSlot {
@@ -137,6 +140,7 @@ struct MiniACMCallbacks {
 	void (*fill_random)(void * ctx, uint8_t * buf, size_t len);
 	void (*log_unknown)(void * ctx, uint8_t cmd_id, uint32_t sub_code, size_t in_len);
 	bool (*can_use_biometry)(void * ctx);
+	bool (*get_bio_hash)(void * ctx, uint8_t out_hash[32]) = nullptr;
 };
 
 static inline uint32_t
@@ -482,6 +486,47 @@ mini_acm_handle_add_credential(MiniACMState * st, const uint8_t * payload, size_
 }
 
 #include "MiniAppleCredentialManagerBio.h"
+#include "MiniACMAcl.h"
+
+static inline void
+mini_acm_fill_bio_state(const MiniACMCallbacks * cb, void * cb_ctx, MiniACMAclBioState * out_bio)
+{
+	memset(out_bio, 0, sizeof(*out_bio));
+	if (cb != NULL && cb->get_bio_hash != NULL && cb->get_bio_hash(cb_ctx, out_bio->db_hash)) {
+		out_bio->has_db_hash = true;
+	}
+}
+
+static inline void
+mini_acm_save_ctx_auth_method(MiniACMState * st, const uint8_t * payload, size_t plen,
+    const MiniACMAclAuthMethodStore * store)
+{
+	if (st == NULL || payload == NULL || plen < kACMHandleSize || store == NULL || !store->valid ||
+	    store->length == 0u || store->length > sizeof(st->contexts[0].acl_auth_method)) {
+		return;
+	}
+	MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
+	if (ctx != NULL && ctx->cs_id == store->cs_id) {
+		ctx->has_acl_auth_method = true;
+		ctx->acl_auth_method_len = store->length;
+		memcpy(ctx->acl_auth_method, store->bytes, store->length);
+	}
+}
+
+static inline MiniACMAclKeychainDecision
+mini_acm_check_keychain_acl(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
+    const uint8_t * acmh, size_t acmh_len, const uint8_t * constraint_der, size_t constraint_len)
+{
+	MiniACMAclBioState bio_state = {};
+	mini_acm_fill_bio_state(cb, cb_ctx, &bio_state);
+	return mini_acm_acl_check_keychain_op(st, cb, cb_ctx, &bio_state, acmh, acmh_len,
+	    constraint_der, constraint_len);
+}
+
+#ifdef KERNEL
+extern "C" uint32_t MiniAppleCredentialManagerCheckKeychainAcl(const uint8_t * acmh, size_t acmh_len,
+    const uint8_t * constraint_der, size_t constraint_len);
+#endif
 
 static inline int32_t
 mini_acm_handle_sep_control(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
@@ -656,10 +701,49 @@ mini_acm_dispatch(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
 		return mini_acm_handle_verify_policy(st, cb, cb_ctx, payload, plen, out_buf, io_out_len);
 
 	case kACMCmdVerifyAclConstraint:
-		return mini_acm_handle_verify_acl(st, cb, cb_ctx, false, payload, plen, out_buf, io_out_len);
+	case kACMCmdVerifyAclConstraintForOp: {
+		MiniACMAclBioState bio_state = {};
+		MiniACMAclAuthMethodStore auth_store = {};
+		mini_acm_fill_bio_state(cb, cb_ctx, &bio_state);
+		int32_t rc = mini_acm_acl_handle_verify(st, cb, cb_ctx, &bio_state, &auth_store,
+		    cmd_id == kACMCmdVerifyAclConstraintForOp, payload, plen, out_buf, io_out_len);
+		if (rc == kACMStatusSuccess) {
+			mini_acm_save_ctx_auth_method(st, payload, plen, &auth_store);
+		}
+		return rc;
+	}
 
-	case kACMCmdVerifyAclConstraintForOp:
-		return mini_acm_handle_verify_acl(st, cb, cb_ctx, true, payload, plen, out_buf, io_out_len);
+	case kACMCmdProcessAcl:
+	case kACMCmdProcessAclAndCopyAuthMethod: {
+		MiniACMAclBioState bio_state = {};
+		MiniACMAclAuthMethodStore auth_store = {};
+		mini_acm_fill_bio_state(cb, cb_ctx, &bio_state);
+		int32_t rc = mini_acm_acl_handle_process_acl(st, cb, cb_ctx, &bio_state, &auth_store,
+		    cmd_id == kACMCmdProcessAclAndCopyAuthMethod, payload, plen, out_buf, io_out_len);
+		if (rc == kACMStatusSuccess) {
+			mini_acm_save_ctx_auth_method(st, payload, plen, &auth_store);
+		}
+		return rc;
+	}
+
+	case kACMCmdParseAcl:
+		return mini_acm_acl_handle_parse_acl(payload, plen, out_buf, io_out_len);
+
+	case kACMCmdGetAclAuthMethod: {
+		if (plen < kACMHandleSize) {
+			return kACMStatusInvalidParam;
+		}
+		MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
+		MiniACMAclAuthMethodStore auth_store = {};
+		if (ctx != NULL && ctx->has_acl_auth_method &&
+		    ctx->acl_auth_method_len <= sizeof(auth_store.bytes)) {
+			auth_store.valid = true;
+			auth_store.cs_id = ctx->cs_id;
+			auth_store.length = ctx->acl_auth_method_len;
+			memcpy(auth_store.bytes, ctx->acl_auth_method, ctx->acl_auth_method_len);
+		}
+		return mini_acm_acl_handle_get_auth_method(st, &auth_store, payload, plen, out_buf, io_out_len);
+	}
 
 	case kACMCmdContainsCredType: {
 		if (plen < 24 || out_buf == NULL || out_cap < 4) {

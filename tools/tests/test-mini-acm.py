@@ -500,6 +500,56 @@ int main(void) {
 		olen = sizeof(resp);
 		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
 		assert(mini_acm_rd32(resp + 0) == 0 && mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+
+		/* 12. Wired DRCS cmd 17 (ParseAcl), cmd 12/30 (ProcessAcl*), cmd 31 (GetAclAuthMethod) & OrCompanion */
+		static const uint8_t kBioHash[32] = { 0x42, 0x99, 0x11, 0x77 };
+		auto cb_hash = [](void *, uint8_t out_h[32]) -> bool {
+			memcpy(out_h, kBioHash, 32);
+			return true;
+		};
+		MiniACMCallbacks bioCB = kCB;
+		bioCB.get_bio_hash = cb_hash;
+		assert(mini_acm_grant_biometry(&bst, &bioCB, &benv, bh, 16));
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometricsOrCompanion", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp) == 1);
+		assert(memcmp(resp + 20 + 0x34, kBioHash, 32) == 0);
+
+		/* cmd 31 GetAclAuthMethod returns -7 (NotFound) before any ACL processed on bh */
+		rlen = build_cmd(req, kACMCmdGetAclAuthMethod, bh, 16);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == kACMStatusNotFound);
+
+		/* DER constraint: { "cbio": true } -> SET(SEQ(UTF8 "cbio", BOOL true)) */
+		const uint8_t cbio_der[] = { 0x31, 0x0b, 0x30, 0x09, 0x0c, 0x04, 'c', 'b', 'i', 'o', 0x01, 0x01, 0x01 };
+		uint8_t p17[4 + sizeof(cbio_der)];
+		mini_acm_wr32(p17, (uint32_t)sizeof(cbio_der));
+		memcpy(p17 + 4, cbio_der, sizeof(cbio_der));
+		rlen = build_cmd(req, kACMCmdParseAcl, p17, sizeof(p17));
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0 && olen == 4);
+		assert((mini_acm_rd32(resp) & kACMAclCharBiometry) != 0);
+
+		/* cmd 30 ProcessAclAndCopyAuthMethod stores per-context auth method, readable via cmd 31 */
+		uint8_t p30[16 + 4 + sizeof(cbio_der) + 4 + 2 + 4 + 4] = {};
+		size_t poff = 0;
+		memcpy(p30 + poff, bh, 16); poff += 16;
+		mini_acm_wr32(p30 + poff, (uint32_t)sizeof(cbio_der)); poff += 4;
+		memcpy(p30 + poff, cbio_der, sizeof(cbio_der)); poff += sizeof(cbio_der);
+		mini_acm_wr32(p30 + poff, 2); poff += 4;
+		memcpy(p30 + poff, "od", 2); poff += 2;
+		poff += 8; /* purpose=0, params=0 */
+		rlen = build_cmd(req, kACMCmdProcessAclAndCopyAuthMethod, p30, poff);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 12 + sizeof(cbio_der) && mini_acm_rd32(resp) == 0 && mini_acm_rd32(resp + 4) == 1);
+
+		rlen = build_cmd(req, kACMCmdGetAclAuthMethod, bh, 16);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == sizeof(cbio_der) && memcmp(resp, cbio_der, sizeof(cbio_der)) == 0);
 	}
 
 	printf("test-mini-acm: all assertions passed\n");

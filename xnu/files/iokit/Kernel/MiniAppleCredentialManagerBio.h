@@ -100,7 +100,9 @@ mini_acm_handle_verify_policy(MiniACMState * st, const MiniACMCallbacks * cb, vo
 
 	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
 	bool bio_allowed = mini_acm_biometry_allowed(cb, cb_ctx, has_passcode);
-	bool biometry_only = (strcmp(policy, "DeviceOwnerAuthenticationWithBiometrics") == 0);
+	bool biometry_only = (strcmp(policy, "DeviceOwnerAuthenticationWithBiometrics") == 0 ||
+	    strcmp(policy, "DeviceOwnerAuthenticationWithBiometricsOrCompanion") == 0 ||
+	    strcmp(policy, "DeviceOwnerAuthenticationWithBiometricsOrWatch") == 0);
 	bool is_ratchet_policy = (strcmp(policy, "BiometricRatchetAuthentication") == 0);
 
 	uint32_t satisfied = 0;
@@ -140,93 +142,13 @@ mini_acm_handle_verify_policy(MiniACMState * st, const MiniACMCallbacks * cb, vo
 	mini_acm_wr32(out_buf + 8, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
 	mini_acm_wr32(out_buf + 12, 1u);
 	mini_acm_wr32(out_buf + 16, req_payload_len);
-	*io_out_len = need;
-	return kACMStatusSuccess;
-}
-
-static inline int32_t
-mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
-    bool has_op, const uint8_t * payload, size_t len, uint8_t * out_buf, size_t * io_out_len)
-{
-	/* SerializeVerifyAclConstraint: handle[16] + u32 clen + constraint[clen]
-	 * (+ u32 olen + op[olen] when cmd==32) + u8 preflight + u32 purpose + params. */
-	if (len < kACMHandleSize + 4) {
-		return kACMStatusInvalidParam;
-	}
-	MiniACMContext * ctx = NULL;
-	if (!mini_acm_is_zero_handle(payload)) {
-		ctx = mini_acm_find_ctx(st, payload);
-		if (ctx == NULL) {
-			return kACMStatusNotFound;
+	if (req_type == kACMReqBiometryMatched && cb != NULL && cb->get_bio_hash != NULL) {
+		/* Populate pbioh (prop 301, 32 B at +0x34 in 221 B ModuleACM bio requirement). */
+		uint8_t bio_hash[32] = {};
+		if (cb->get_bio_hash(cb_ctx, bio_hash)) {
+			memcpy(out_buf + 20u + 0x34u, bio_hash, sizeof(bio_hash));
 		}
 	}
-
-	size_t off = kACMHandleSize;
-	uint32_t clen = mini_acm_rd32(payload + off);
-	off += 4;
-	if (clen > len - off) {
-		return kACMStatusInvalidParam;
-	}
-	const uint8_t * constraint = payload + off;
-	bool key_operation = false;
-	off += clen;
-	if (has_op) {
-		if (off + 4 > len) {
-			return kACMStatusInvalidParam;
-		}
-		uint32_t olen = mini_acm_rd32(payload + off);
-		off += 4;
-		if (olen > len - off) {
-			return kACMStatusInvalidParam;
-		}
-		const uint8_t * operation = payload + off;
-		key_operation = (olen == 2 && (!memcmp(operation, "oe", 2) || !memcmp(operation, "od", 2))) ||
-		    (olen == 4 && !memcmp(operation, "odel", 4));
-		off += olen;
-	}
-	if (off + 5 > len) {
-		return kACMStatusInvalidParam;
-	}
-	off += 5; /* u8 preflight + u32 purpose */
-	if (!mini_acm_skip_params(payload, len, &off) || off != len) {
-		return kACMStatusInvalidParam;
-	}
-
-	bool unconditional = false;
-	if (clen >= 2 && constraint[0] == 1) {
-		if (clen != 3 || constraint[1] != 1) {
-			return kACMStatusInvalidParam;
-		}
-		if (!key_operation || (constraint[2] != 1 && constraint[2] != 0xff)) {
-			return kACMStatusAccessDenied;
-		}
-		unconditional = true;
-	}
-	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
-	bool bio_allowed = mini_acm_biometry_allowed(cb, cb_ctx, has_passcode);
-	bool has_cred = false;
-	bool ok = unconditional;
-	if (!ok && ctx != NULL) {
-		ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
-	}
-	if (!ok) {
-		ok = mini_acm_table_verifies_passcode(st->global_creds, kACMMaxGlobalCreds, cb, cb_ctx, &has_cred);
-	}
-	if (!ok && ctx != NULL && bio_allowed && ctx->biometry_matched) {
-		ok = true;
-	}
-	uint32_t satisfied = (ok || (!has_passcode && !has_cred)) ? 1u : 0u;
-	uint32_t req_payload_len = 4u;
-	size_t need = 4u + 16u + (size_t)req_payload_len;
-	if (out_buf == NULL || *io_out_len < need) {
-		return kACMStatusBufferTooSmall;
-	}
-	memset(out_buf, 0, need);
-	mini_acm_wr32(out_buf + 0, satisfied);
-	mini_acm_wr32(out_buf + 4, kACMReqPasscodeValidated);
-	mini_acm_wr32(out_buf + 8, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
-	mini_acm_wr32(out_buf + 12, 1u);
-	mini_acm_wr32(out_buf + 16, req_payload_len);
 	*io_out_len = need;
 	return kACMStatusSuccess;
 }
