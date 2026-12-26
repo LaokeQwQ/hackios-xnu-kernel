@@ -744,26 +744,29 @@ fp_gk_mint_auth_token(uint64_t challenge, bool allow_reenroll_on_fail,
 	return (err == 0 && st == 0) ? 0 : (err != 0 ? err : EPROTO);
 }
 
-/* Verify caller is Apple's signed /usr/libexec/biometrickitd with applemesa entitlement. */
 static bool
-fp_caller_is_biometrickitd(void)
+fp_caller_executable(const char *path)
 {
-	if (!IOCurrentTaskHasEntitlement("com.apple.private.applemesa.allow")) {
-		return false;
-	}
 	vnode_t actual = proc_getexecutablevnode(current_proc());
 	if (actual == NULLVP) {
 		return false;
 	}
 	vnode_t expected = NULLVP;
 	bool ok = false;
-	if (vnode_lookup("/usr/libexec/biometrickitd", VNODE_LOOKUP_NOFOLLOW_ANY,
+	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY,
 	    &expected, vfs_context_kernel()) == 0) {
 		ok = (actual == expected);
 		vnode_put(expected);
 	}
 	vnode_put(actual);
 	return ok;
+}
+
+static bool
+fp_caller_is_biometrickitd(void)
+{
+	return IOCurrentTaskHasEntitlement("com.apple.private.applemesa.allow") &&
+	       fp_caller_executable("/usr/libexec/biometrickitd");
 }
 
 /* Match libqc_hal.so QfpTz::qfp_init: 0 and [-307..-300] are non-fatal DB/framework init statuses. */

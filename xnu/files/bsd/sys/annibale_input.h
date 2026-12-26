@@ -37,6 +37,7 @@ extern uint32_t annibale_frames_shown;
 #define ANNIBALE_TOUCH_UP        3       /* it has lifted (x, y: where it was last) */
 #define ANNIBALE_BUTTON_DOWN     4       /* a hardware button; `finger` says which (ANNIBALE_BUTTON_*), x and y are 0 */
 #define ANNIBALE_BUTTON_UP       5
+#define ANNIBALE_TOUCH_FOD_WAKE  6       /* wake request only, never a coordinate sample */
 
 #define ANNIBALE_BUTTON_LOCK     1       /* the side button */
 #define ANNIBALE_BUTTON_VOLUME_UP 2
@@ -60,6 +61,15 @@ struct annibale_touch {
 };
 
 #ifdef KERNEL
+enum annibale_contact_route {
+	ANNIBALE_CONTACT_SHARED,
+	ANNIBALE_CONTACT_SCREEN,
+	ANNIBALE_CONTACT_SENSOR,
+};
+bool annibale_fp_lock_target(void);
+bool annibale_fp_wake_enabled(void);
+void annibale_contact_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y,
+    enum annibale_contact_route route);
 /* For drivers; not from interrupt context. */
 void annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 

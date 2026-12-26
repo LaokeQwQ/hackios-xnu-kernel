@@ -298,40 +298,43 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
 }
 
 static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver,
+    enum annibale_contact_route route)
 {
-	struct annibale_touch *t;
+	struct annibale_touch sample;
 
 	lck_mtx_lock(&touch_lock);
-	if (touch_tail - touch_head == TOUCH_QUEUE) {
-		touch_head++;                   /* nobody reads: drop the oldest */
-	}
-	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = mach_absolute_time();
+	sample.time = mach_absolute_time();
 	if (from_driver) {
-		touch_feel_add(type, finger, t->time);
-	}
-	if (type <= ANNIBALE_TOUCH_UP) {
-		__atomic_store_n(&screen_touched, t->time, __ATOMIC_RELAXED);
-	}
-	if (latency_lines()) {
-		uint64_t ns;
-
-		absolutetime_to_nanoseconds(t->time, &ns);
-		annibale_tl("tl: p %u %u %u %u at %llu\n", type, finger, x, y, ns / 1000);
-	}
-	t->type = type;
-	t->finger = finger;
-	t->x = x > 65535 ? 65535 : x;
-	t->y = y > 65535 ? 65535 : y;
-	if (from_driver) {
+		touch_feel_add(type, finger, sample.time);
 		count_fingers(type, finger);
 	}
+	if (type <= ANNIBALE_TOUCH_UP) {
+		__atomic_store_n(&screen_touched, sample.time, __ATOMIC_RELAXED);
+	}
+	if (route != ANNIBALE_CONTACT_SENSOR && latency_lines()) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(sample.time, &ns);
+		annibale_tl("tl: p %u %u %u %u at %llu\n", type, finger, x, y, ns / 1000);
+	}
+	if (route != ANNIBALE_CONTACT_SENSOR) {
+		if (touch_tail - touch_head == TOUCH_QUEUE) {
+			touch_head++;
+		}
+		sample.type = type;
+		sample.finger = finger;
+		sample.x = x > 65535 ? 65535 : x;
+		sample.y = y > 65535 ? 65535 : y;
+		touch_queue[touch_tail++ % TOUCH_QUEUE] = sample;
+	}
 	lck_mtx_unlock(&touch_lock);
-	if (from_driver) {
+	if (from_driver && route != ANNIBALE_CONTACT_SCREEN) {
 		annibale_fp_notify_touch(type, finger, x, y);
 	}
-	wakeup(&touch_queue);
+	if (route != ANNIBALE_CONTACT_SENSOR) {
+		wakeup(&touch_queue);
+	}
 	annibale_cpufreq_touch();
 	if (type == ANNIBALE_TOUCH_DOWN) {
 		MiniIOMobileFramebufferTouched();
@@ -342,7 +345,13 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 void
 annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	touch_post(type, finger, x, y, true);
+	touch_post(type, finger, x, y, true, ANNIBALE_CONTACT_SHARED);
+}
+
+void
+annibale_contact_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, enum annibale_contact_route route)
+{
+	touch_post(type, finger, x, y, true, route);
 }
 
 /* Samples posted that the input service has not read yet (for the freeze watchdog's line; unlocked). */
@@ -427,7 +436,7 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (t.type < ANNIBALE_TOUCH_DOWN || t.type > ANNIBALE_BUTTON_UP) {
 			return EINVAL;
 		}
-		touch_post(t.type, t.finger, t.x, t.y, false);
+		touch_post(t.type, t.finger, t.x, t.y, false, ANNIBALE_CONTACT_SCREEN);
 	}
 	return error;
 }

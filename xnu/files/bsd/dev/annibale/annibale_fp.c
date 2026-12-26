@@ -83,6 +83,63 @@ struct fp_enroll_ctx {
 };
 static struct fp_enroll_ctx fp_enroll;
 
+/* SpringBoard owns presentation, biometrickitd owns the unlock request.
+ * Neither alone can divert a new contact from the normal touch queue. */
+static uint32_t fp_unlock_waiting;
+static uint64_t fp_target_until_ms;
+static uint32_t fp_published_count;
+
+bool
+annibale_fp_wake_enabled(void)
+{
+	return fp_initialized && os_atomic_load(&fp_published_count, acquire) != 0;
+}
+
+bool
+annibale_fp_lock_target(void)
+{
+	return os_atomic_load(&fp_unlock_waiting, acquire) != 0 &&
+	       os_atomic_load(&fp_panel_state, acquire) != 0 &&
+	       fp_now_ms() < os_atomic_load(&fp_target_until_ms, acquire);
+}
+
+static int
+fp_target_sysctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	int visible = 0;
+	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(visible)) {
+		return EINVAL;
+	}
+	if (!fp_caller_executable("/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
+		return EPERM;
+	}
+	int err = SYSCTL_IN(req, &visible, sizeof(visible));
+	if (err != 0 || (visible != 0 && visible != 1)) {
+		return err ? err : EINVAL;
+	}
+	/* The HUD refreshes every two seconds. A dead presenter cannot keep
+	 * consuming contacts after two missed refreshes and scheduling slack. */
+	bool before = annibale_fp_lock_target();
+	os_atomic_store(&fp_target_until_ms, visible ? fp_now_ms() + 5000u : 0, release);
+	if (before != annibale_fp_lock_target()) {
+		fp_klog("lock target=%d\n", visible);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fp_lock_target, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, fp_target_sysctl, "I", "visibility of the lock screen fingerprint target");
+
+static void
+fp_end_lock_target(void)
+{
+	os_atomic_store(&fp_unlock_waiting, 0u, release);
+	os_atomic_store(&fp_target_until_ms, 0, release);
+}
+
 static int
 fp_ta_cmd(uint32_t cmd_id, void *req, size_t req_len, void *rsp, size_t rsp_len, int32_t *ta_st_out)
 {
@@ -99,6 +156,7 @@ fp_ta_cmd(uint32_t cmd_id, void *req, size_t req_len, void *rsp, size_t rsp_len,
 static void
 fp_session_power_off(void)
 {
+	fp_end_lock_target();
 	if (fp_fw_opened && fp_ta.obj != 0) {
 		uint8_t req[4] = { 0 }, rsp[4] = { 0 };
 		if (fp_enroll.active) {
@@ -318,6 +376,8 @@ fp_acquire_op_locked(uint32_t op_kind, uint32_t *cancel_snap_out)
 static void
 fp_release_op_locked(void)
 {
+	/* Only read the index here while its owner still holds the operation. */
+	os_atomic_store(&fp_published_count, fp_ids.count, release);
 	fp_op_busy = false;
 	fp_active_op = ANNIBALE_FP_OP_IDLE;
 	wakeup(&fp_busy_wait_chan);
@@ -339,6 +399,7 @@ annibale_fp_panel(bool on)
 	}
 	os_atomic_store(&fp_panel_state, on ? 1u : 0u, release);
 	if (!on) {
+		fp_end_lock_target();
 		os_atomic_store(&fp_fod_fingers_mask, 0u, relaxed);
 		os_atomic_store(&fp_fod_down, 0u, release);
 		os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
@@ -698,6 +759,7 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 		return ENOENT;
 	}
 	if (mr->wait_finger == 2u) {
+		os_atomic_store(&fp_unlock_waiting, caller_is_bkd && mr->for_unlock ? 1u : 0u, release);
 		return 0;
 	}
 	if (mr->wait_finger != 0) {
@@ -884,7 +946,7 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 		st.fod_down         = os_atomic_load(&fp_fod_down, acquire);
 		st.fod_px           = os_atomic_load(&fp_fod_px, relaxed);
 		st.fod_py           = os_atomic_load(&fp_fod_py, relaxed);
-		st.identity_count   = fp_ids.count;
+		st.identity_count   = os_atomic_load(&fp_published_count, acquire);
 		st.active_op        = fp_active_op;
 		st.last_ta_status   = fp_last_ta_status;
 		st.last_errno       = fp_last_errno;
@@ -897,6 +959,7 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 		return 0;
 	}
 	if (command == ANNIBALE_FP_IOC_CANCEL) {
+		fp_end_lock_target();
 		os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 		wakeup(&fp_wait_chan);
 		wakeup(&fp_settle_chan);

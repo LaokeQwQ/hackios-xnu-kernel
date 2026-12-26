@@ -199,6 +199,12 @@ goodix_probe(bool verbose)
 #define GOODIX_CMD_SLEEP        0x84            /* no data; only a reset ends it, and the next one */
 #define GOODIX_CMD_GESTURE      0xa6            /* data: a bit clear for each gesture to look for */
 #define GOODIX_ONLY_SINGLE_TAP  0xefff
+#define GOODIX_TAP_AND_FOD      0xcfff          /* brl_gesture: active-low bits 12 and 13 */
+#define GOODIX_GESTURE_TAP      0x4c
+#define GOODIX_GESTURE_FOD_DOWN 0x46
+#define GOODIX_GESTURE_FOD_UP   0x55
+#define GOODIX_WAKE_HOLD_US     2000000u       /* bound a lost release while waiting for the display */
+#define GOODIX_FIRST_FRAME_US   250000u        /* after coordinate mode is acknowledged */
 #define GOODIX_CMD_HIGH_RATE    0xc0            /* data 1: report 480 times a second instead of 240 (Xiaomi's game mode) */
 #define GOODIX_CMD_FOD_ATTN     0xd2            /* GT9916K ATTN -> QFS4008 INTR2/TIC line (goodix_core brl_fod_attn) */
 #define GOODIX_FOD_ATTN_PRESS   0x04            /* fod area down: drive ATTN high */
@@ -296,8 +302,11 @@ static struct {
 	bool down, seen;
 	uint32_t missed;
 	uint32_t x, y;
+	enum annibale_contact_route route;
 } contact[GOODIX_MAX_TOUCHES];
 static uint32_t flip;           /* boot-arg touch_flip: 1 = mirror left-right, 2 = mirror top-bottom */
+static uint64_t micros_now(void);
+static uint64_t fod_resume_until;
 
 static void
 goodix_report(const uint8_t *touches, uint32_t count)
@@ -308,6 +317,10 @@ goodix_report(const uint8_t *touches, uint32_t count)
 	} pending[2 * GOODIX_MAX_TOUCHES];
 	unsigned npending = 0;
 	bool fod_down = false;
+	/* Only the first coordinate frame after the reset can continue the
+	 * gesture. A delayed new touch must not inherit the old destination. */
+	bool resume = fod_resume_until != 0 && micros_now() < fod_resume_until;
+	fod_resume_until = 0;
 
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
@@ -338,6 +351,19 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		contact[id].seen = true;
 		contact[id].missed = 0;
 		if (!contact[id].down) {
+			/* Changing destinations during a stroke lets input26 turn a MOVE
+			 * into a new DOWN, or leaves an existing screen touch stuck. */
+			contact[id].route = ANNIBALE_CONTACT_SHARED;
+			bool lock_target = annibale_fp_lock_target();
+			if (lock_target || resume) {
+				uint32_t px, py;
+				annibale_fp_norm_to_px(x, y, &px, &py);
+				if (annibale_fp_px_in_fod_box(px, py)) {
+					contact[id].route = ANNIBALE_CONTACT_SENSOR;
+				} else if (lock_target) {
+					contact[id].route = ANNIBALE_CONTACT_SCREEN;
+				}
+			}
 			pending[npending++] = (typeof(pending[0])){ ANNIBALE_TOUCH_DOWN, id, x, y };
 		} else if (contact[id].x != x || contact[id].y != y) {
 			pending[npending++] = (typeof(pending[0])){ ANNIBALE_TOUCH_MOVE, id, x, y };
@@ -357,7 +383,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 				};
 			}
 		}
-		if (contact[id].down && !fod_down) {
+		if (contact[id].down && contact[id].route != ANNIBALE_CONTACT_SCREEN && !fod_down) {
 			uint32_t px = 0, py = 0;
 
 			annibale_fp_norm_to_px(contact[id].x, contact[id].y, &px, &py);
@@ -366,10 +392,14 @@ goodix_report(const uint8_t *touches, uint32_t count)
 			}
 		}
 	}
-	/* Drive GT9916K ATTN -> QFS4008 INTR2/TIC before waking annibale_fp via annibale_touch_post. */
+	/* Drive GT9916K ATTN before notifying the sensor of the contact. */
 	goodix_sync_fod_attn(fod_down);
+	if (resume) {
+		printf("goodix: fod wake contact=%u attn=%u\n", fod_down, fod_attn_high);
+	}
 	for (unsigned i = 0; i < npending; i++) {
-		annibale_touch_post(pending[i].type, pending[i].id, pending[i].x, pending[i].y);
+		uint32_t id = pending[i].id;
+		annibale_contact_post(pending[i].type, id, pending[i].x, pending[i].y, contact[id].route);
 	}
 }
 
@@ -711,29 +741,60 @@ goodix_any_contact_down(void)
 	return false;
 }
 
-/* The chip saw something while it looked for a tap only. */
+/* The firmware can reject a gesture combination. Keep ordinary tap-to-wake
+ * working in that case, and do not interpret a tap as a sensor contact. */
 static bool
-goodix_tapped(void)
+goodix_arm_gestures(bool *fod)
+{
+	if (*fod) {
+		if (goodix_command(GOODIX_CMD_GESTURE, GOODIX_TAP_AND_FOD, 2)) {
+			return true;
+		}
+		*fod = false;
+		printf("goodix: fod wake unavailable, using single tap\n");
+	}
+	return goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2);
+}
+
+/* goodix_gesture_ist reads an 8-byte header and 10 bytes of contact data.
+ * Only the gesture type can request wake. Sensor samples always come from
+ * fresh coordinate reports and the normal biometric service. */
+static uint8_t
+goodix_read_gesture(bool *fod)
 {
 	const uint8_t zero = 0;
-	uint8_t head[8];
-	bool good;
+	uint8_t report[18];
 
-	if (!goodix_read(touch_address, head, sizeof(head))) {
+	if (!goodix_read(touch_address, report, *fod ? sizeof(report) : 8u)) {
 		touch_reset();          /* (the line stays low until the report is taken) */
-		goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2);
-		return false;
+		(void)goodix_arm_gestures(fod);
+		return 0;
 	}
-	if (head[0] == 0) {
-		return false;
+	if (report[0] == 0) {
+		/* The stock driver also accepts this firmware quirk for lift
+		 * only. It can cancel a pending wake, never start one. */
+		if (*fod && report[4] == GOODIX_GESTURE_FOD_UP) {
+			return GOODIX_GESTURE_FOD_UP;
+		}
+		return 0;
 	}
-	good = goodix_checksum_ok(head, sizeof(head));
-	goodix_write(touch_address, &zero, 1);
-	if (good && (head[0] & GOODIX_STATUS_REQUEST)) {
+	bool good = goodix_checksum_ok(report, 8u);
+	if (!goodix_write(touch_address, &zero, 1) || (good && (report[0] & GOODIX_STATUS_REQUEST))) {
 		touch_reset();
+		good = false;
 	}
-	goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2);          /* wanted again after each */
-	return good && (head[0] & GOODIX_STATUS_GESTURE);       /* (a touch report is from before the rest) */
+	if (good && (report[0] & GOODIX_STATUS_GESTURE)) {
+		uint8_t id = report[4];
+		if (*fod && (id == GOODIX_GESTURE_FOD_DOWN || id == GOODIX_GESTURE_FOD_UP)) {
+			return id;
+		}
+		if (id == GOODIX_GESTURE_TAP) {
+			(void)goodix_arm_gestures(fod);
+			return id;
+		}
+	}
+	(void)goodix_arm_gestures(fod);
+	return 0;
 }
 
 /*
@@ -746,11 +807,14 @@ goodix_rest(void)
 	static struct annibale_wake_pin int_pin = { .gpio = PIN_INT, .pdc = 109, .intid = 32 + 609 + 11, .fell = int_rang };
 	uint32_t mode, now = ANNIBALE_TOUCH_MODE_ON;
 	bool wakes = annibale_wake_pin_setup(&int_pin);
+	bool fod = false;
+	uint64_t held_until = 0;
+	fod_resume_until = 0;
 
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down) {
 			contact[id].down = false;
-			annibale_touch_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y);
+			annibale_contact_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y, contact[id].route);
 		}
 	}
 	goodix_sync_fod_attn(false);
@@ -762,9 +826,13 @@ goodix_rest(void)
 				touch_reset();
 			}
 			now = mode;
-			if (!(mode == ANNIBALE_TOUCH_MODE_TAP ? goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2) :
+			held_until = 0;
+			fod = mode == ANNIBALE_TOUCH_MODE_TAP && annibale_fp_wake_enabled();
+			if (!(mode == ANNIBALE_TOUCH_MODE_TAP ? goodix_arm_gestures(&fod) :
 			    goodix_command(GOODIX_CMD_SLEEP, 0, 0))) {
 				printf("goodix: rest %#x was not acknowledged\n", mode);
+			} else if (fod) {
+				printf("goodix: fod wake armed pdc=%u\n", wakes);
 			}
 		}
 		if (mode == ANNIBALE_TOUCH_MODE_TAP && wakes) {
@@ -774,15 +842,28 @@ goodix_rest(void)
 		if (int_pin.armed) {
 			annibale_wake_pin_disarm(&int_pin);
 		}
-		if (mode == ANNIBALE_TOUCH_MODE_TAP && __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != rung && goodix_tapped() &&
-		    mode_wanted() == ANNIBALE_TOUCH_MODE_TAP) {
-			annibale_touch_post(ANNIBALE_TOUCH_DOWN, 0, 32768, 32768);
-			annibale_touch_post(ANNIBALE_TOUCH_UP, 0, 32768, 32768);
+		if (mode == ANNIBALE_TOUCH_MODE_TAP && __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != rung) {
+			uint8_t gesture = goodix_read_gesture(&fod);
+			if (gesture == GOODIX_GESTURE_FOD_UP) {
+				held_until = 0;
+				printf("goodix: fod wake lift\n");
+			} else if (micros_now() >= held_until && mode_wanted() == ANNIBALE_TOUCH_MODE_TAP) {
+				if (gesture == GOODIX_GESTURE_FOD_DOWN) {
+					held_until = micros_now() + GOODIX_WAKE_HOLD_US;
+					printf("goodix: fod wake down\n");
+					annibale_contact_post(ANNIBALE_TOUCH_FOD_WAKE, 0, 32768, 32768, ANNIBALE_CONTACT_SCREEN);
+				} else if (gesture == GOODIX_GESTURE_TAP) {
+					annibale_touch_post(ANNIBALE_TOUCH_DOWN, 0, 32768, 32768);
+					annibale_touch_post(ANNIBALE_TOUCH_UP, 0, 32768, 32768);
+				}
+			}
 		}
 	}
 	touch_reset();
 	if (!goodix_start()) {
 		printf("goodix: coordinate mode was not acknowledged after a rest\n");
+	} else if (micros_now() < held_until) {
+		fod_resume_until = micros_now() + GOODIX_FIRST_FRAME_US;
 	}
 }
 
