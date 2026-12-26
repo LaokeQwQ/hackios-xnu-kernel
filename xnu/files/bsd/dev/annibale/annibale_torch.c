@@ -70,8 +70,11 @@
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_sensors.h>
+#include <sys/annibale_spmi_adc5.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#include "annibale_torch_thermal.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -757,6 +760,25 @@ static uint32_t max_secs;              /* 0 = no time limit; optional cap via to
 static bool cut;                       /* Protected by torch_hv_lck; an explicit off request rearms the service. */
 static uint32_t req_gen, ack_gen;      /* Protected by torch_hv_lck; synchronizes torch_write() with serve_thread. */
 static bool service_running;           /* Protected by torch_hv_lck; true while serve_thread serves requests. */
+static struct torch_thermal_state torch_therm; /* Protected by torch_hv_lck. */
+
+/*
+ * Optional PM8550 rear-LED thermistor read (0x145, ANN_ADC5_FLASH_THERM).
+ * Must be called strictly outside torch_hv_lck because annibale_adc5_read()
+ * acquires sleepable adc5_sdam_mtx. Zero MMIO when pmic_adc5=0/1.
+ */
+static void
+torch_read_flash_ntc_unlocked(bool *valid_out, int *temp_c_out)
+{
+	struct annibale_adc5_reading r;
+
+	*valid_out = false;
+	*temp_c_out = -273;
+	if (annibale_adc5_read(ANN_ADC5_FLASH_THERM, &r) == ANN_ADC5_OK && r.valid) {
+		*valid_out = true;
+		*temp_c_out = (r.temp_mc + (r.temp_mc < 0 ? -500 : 500)) / 1000;
+	}
+}
 
 static uint32_t
 request_level(uint32_t level)
@@ -912,10 +934,13 @@ static void
 serve_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint64_t since = 0, limit = 0;
-	uint32_t times = 0;
+	uint32_t times = 0, adc5_div = 0;
+	bool flash_ntc_valid = false;
+	int flash_ntc_c = -273;
 	int major;
 
 	lck_mtx_lock(&torch_hv_lck);
+	torch_thermal_init(&torch_therm);
 	if (!bring_up_locked()) {
 		lck_mtx_unlock(&torch_hv_lck);
 		goto done;
@@ -938,15 +963,35 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 		    milliamps, max_secs);
 		nanoseconds_to_absolutetime((uint64_t)max_secs * NSEC_PER_SEC, &limit);
 	} else {
-		say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, thermal and fault guarded\n",
+		say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, thermal step-down and fault guarded\n",
 		    milliamps);
 	}
 	for (;;) {
+		bool need_ntc = false;
+
+		lck_mtx_lock(&torch_hv_lck);
+		need_ntc = !cut && wanted > 0 && (shown == 0 || adc5_div == 0);
+		lck_mtx_unlock(&torch_hv_lck);
+		if (need_ntc) {
+			torch_read_flash_ntc_unlocked(&flash_ntc_valid, &flash_ntc_c);
+		}
+
 		lck_mtx_lock(&torch_hv_lck);
 		uint32_t seen_gen = req_gen;
-		uint32_t want = cut ? 0 : wanted;
+		uint32_t req = cut ? 0 : wanted;
+		uint8_t tier = torch_thermal_eval(&torch_therm, annibale_battery_temperature(),
+		    flash_ntc_valid, flash_ntc_c);
+		uint32_t want = torch_thermal_cap_level(req, tier);
 		uint32_t ma = (milliamps * want + 500) / 1000;
-		if (want != shown) {
+		if (req > 0 && tier >= TORCH_THERMAL_TIER_CUTOFF) {
+			if (lit) {
+				dark_locked();
+			}
+			shown = 0;
+			cut = true;
+			say("torch: thermal cutoff (batt=%dC flash=%dC valid=%u): off until iOS asks for 0\n",
+			    torch_therm.batt_c, torch_therm.flash_c, torch_therm.flash_valid ? 1u : 0u);
+		} else if (want != shown) {
 			bool ok = true;
 
 			broken = false;           /* clear transient SPMI error flag on new request */
@@ -960,7 +1005,8 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			shown = lit ? want : 0;
 			cut = cut || !ok;         /* (a light refused stays dark until iOS asks for 0: no retrying every look) */
-			say("torch: iOS asks for %u of 1000: %s (total lit %u)\n", wanted, shown ? "lit" : "dark", times);
+			say("torch: iOS asks for %u of 1000 -> %u (tier=%u batt=%dC flash=%dC total lit %u)\n",
+			    wanted, shown, (unsigned)tier, torch_therm.batt_c, torch_therm.flash_c, times);
 		}
 		if (lit && !watch_locked()) {
 			shown = 0;
@@ -971,6 +1017,7 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 			shown = 0;
 			cut = true;
 		}
+		adc5_div = lit ? ((adc5_div + 1u) % 10u) : 0u;
 		if (ack_gen != seen_gen) {
 			ack_gen = seen_gen;
 			thread_wakeup((event_t)&ack_gen);
@@ -986,6 +1033,41 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 done:
 	thread_terminate(current_thread());
 }
+
+static int
+torch_state_sysctl SYSCTL_HANDLER_ARGS
+{
+	char text[192];
+	struct torch_thermal_state st;
+	bool is_lit, is_cut;
+	uint32_t w, s, ma;
+	int n;
+
+	lck_mtx_lock(&torch_hv_lck);
+	st = torch_therm;
+	is_lit = lit;
+	is_cut = cut;
+	w = wanted;
+	s = shown;
+	ma = (milliamps * s + 500) / 1000;
+	lck_mtx_unlock(&torch_hv_lck);
+
+	n = snprintf(text, sizeof(text),
+	    "lit=%u wanted=%u shown=%u ma=%u tier=%u cap=%u batt_c=%d flash_valid=%u flash_c=%d cut=%u steps=%u cutoffs=%u",
+	    is_lit ? 1u : 0u, w, s, ma, (unsigned)st.eff_tier, torch_thermal_tier_cap(st.eff_tier),
+	    st.batt_c, st.flash_valid ? 1u : 0u, st.flash_c, is_cut ? 1u : 0u, st.step_downs, st.cutoffs);
+	if (n < 0) {
+		n = 0;
+	}
+	if ((size_t)n >= sizeof(text)) {
+		n = (int)sizeof(text) - 1;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1u);
+}
+
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_PROC(_kern_annibale, OID_AUTO, torch_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, torch_state_sysctl, "A", "Read-only torch brightness and progressive thermal step-down state");
 
 void
 annibale_torch_init(void)
