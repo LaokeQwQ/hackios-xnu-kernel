@@ -56,7 +56,7 @@ Start by validating the loader, CPU and framebuffer, then input and userland sta
 
 ## 4. Firmware
 
-Check the distribution terms for each firmware file. K90's redistributable GPU firmware and its device-specific signed firmware are documented in the userland [Adreno 830 firmware guide](https://github.com/iola1999/hackios-xnu-userland/blob/k90-port/firmware-gen8/README.md). Wi-Fi and Bluetooth extraction steps are in the workspace [development guide](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/development.md#4-提取硬件固件).
+Check the distribution terms for each firmware file. K90's redistributable GPU firmware and its device-specific signed firmware are documented in the userland [Adreno 830 firmware guide](https://github.com/iola1999/hackios-xnu-userland-redmi-k90-annibale/blob/k90-port/firmware-gen8/README.md). Wi-Fi and Bluetooth extraction steps are in the workspace [development guide](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/development.md#4-提取硬件固件).
 
 A new profile's `FIRMWARE` list must match that device; inspect the packaged files and initialization log before testing a driver.
 
