@@ -385,6 +385,7 @@ static void reset(uint32_t m)
     memset(blank, 0, sizeof(blank));
     memset(tsens_base, 0, sizeof(tsens_base));
     memset(tsens_diag_cache, 0, sizeof(tsens_diag_cache));
+    memset(&thermal_sources_cache, 0, sizeof(thermal_sources_cache));
     tsens_diag_seq = 0;
     memset(sched_cpu_stats, 0, sizeof(sched_cpu_stats));
     thermal_snapshot_reset(false);
@@ -1030,19 +1031,36 @@ int main(void)
     annibale_cpufreq_init();
     assert(sets == 0 && threads == 0 && !perf_domain[1].known);
 
-    /* P12 read-only TSENS diagnostic snapshot & D0 per-CPU csw/QoS residency observability */
+    /* P12 read-only TSENS diagnostic snapshot (incl. wdog/cc/wlog/hit) & D0 per-CPU csw/QoS residency */
     reset(1);
     tsens[1][TSENS_TM_TRDY / 4] = 1;
     tsens[1][TSENS_TM_INT_EN / 4] = 7;
+    tsens[1][TSENS_TM_CRIT_STATUS / 4] = (1u << 31) | (1u << 30) | 0x4u;
     tsens[1][TSENS_TM_CRIT_MASK / 4] = 0x3e;
+    tsens[1][TSENS_TM_WDOG_LOG / 4] = 0x2au;
     tsens[1][TSENS_TM_CRIT_THRESH(1) / 4] = 1150; /* 115.0 C */
     tsens[1][TSENS_TM_CRIT_THRESH(2) / 4] = 1250; /* 125.0 C */
+    tsens[1][TSENS_STATUS(1) / 4] |= (5u << TSENS_STATUS_HIT_SHIFT); /* lower + crit hit */
     annibale_cpufreq_init();
     struct sysctl_req dreq = { .value = 0 };
     assert(tsens_diag_sysctl(NULL, NULL, 0, &dreq) == 0);
     assert(strstr(dreq.out, "seq=1") != NULL);
-    assert(strstr(dreq.out, "g1(trdy=0x1 en=0x7 cs=0 cm=0x3e") != NULL);
-    assert(strstr(dreq.out, "crit=115.0..125.0C/2)") != NULL);
+    assert(strstr(dreq.out, "g1(trdy=0x1 en=0x7 cs=0x4 cm=0x3e") != NULL);
+    assert(strstr(dreq.out, "wdog=1 cc=1 wlog=0x2a hit=0x5 crit=115.0..125.0C/2)") != NULL);
+
+    /* P22 interactive request-source attribution (kern.annibale.thermal_sources) */
+    struct sysctl_req treq = { .value = 0 };
+    assert(thermal_sources_sysctl(NULL, NULL, 0, &treq) == 0 && strcmp(treq.out, "pending") == 0);
+    busy_now = 50;
+    temp_now = 910; /* >= 90 C hot tick while touch elevates clock above load */
+    annibale_cpufreq_touch();
+    run(4);
+    assert(perf_domain[1].src_touch_abs > 0 && perf_domain[1].hot_touch_abs > 0);
+    temp_now = 450;
+    run(605);
+    assert(thermal_sources_sysctl(NULL, NULL, 0, &treq) == 0);
+    assert(strstr(treq.out, "win=1") != NULL && strstr(treq.out, "d1(load=") != NULL);
+    assert(strstr(treq.out, "hot=0/0/0/0ms") == NULL); /* hot_touch_ms > 0 recorded */
 
     struct perfcontrol_thread_data t_ui = { .perfctl_class = PERFCONTROL_CLASS_UI, .scheduling_latency_at_same_basepri = 1234 };
     struct perfcontrol_thread_data t_bg = { .perfctl_class = PERFCONTROL_CLASS_BACKGROUND, .scheduling_latency_at_same_basepri = 5678 };

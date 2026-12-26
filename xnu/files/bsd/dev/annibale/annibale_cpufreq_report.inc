@@ -34,6 +34,54 @@ catf(char *line, int at, size_t size, const char *format, ...)
 #define REPORT_LINE             256
 #define REPORT_SUFFIX_RESERVE   92      /* reserves space for "; N changes, N us each; N times at the limit; hottest X.Y C" */
 
+struct thermal_sources_domain_snap {
+	uint64_t load_ms, touch_ms, wi_ms, overrun_ms, rush_ms;
+	uint64_t hot_touch_ms, hot_wi_ms, hot_overrun_ms, hot_rush_ms;
+	bool     valid;
+};
+
+struct thermal_sources_snap {
+	uint32_t                           win;
+	struct thermal_sources_domain_snap dom[PERF_DOMAINS];
+};
+
+static struct thermal_sources_snap thermal_sources_cache;
+
+static int
+thermal_sources_sysctl SYSCTL_HANDLER_ARGS
+{
+	struct thermal_sources_snap snap;
+	char text[512];
+	int at = 0;
+
+	lck_mtx_lock(&thermal_snap_lck);
+	snap = thermal_sources_cache;
+	lck_mtx_unlock(&thermal_snap_lck);
+
+	if (snap.win == 0) {
+		return SYSCTL_OUT(req, "pending", sizeof("pending"));
+	}
+	at = snprintf(text, sizeof(text), "win=%u", snap.win);
+	for (uint32_t d = 0; d < PERF_DOMAINS && at < (int)sizeof(text) - 1; d++) {
+		const struct thermal_sources_domain_snap *s = &snap.dom[d];
+		if (!s->valid) {
+			at = catf(text, at, sizeof(text), " d%u=inactive", d);
+			continue;
+		}
+		at = catf(text, at, sizeof(text),
+		    " d%u(load=%llums touch=%llums wi=%llums ovr=%llums rush=%llums hot=%llu/%llu/%llu/%llums)",
+		    d, (unsigned long long)s->load_ms, (unsigned long long)s->touch_ms,
+		    (unsigned long long)s->wi_ms, (unsigned long long)s->overrun_ms,
+		    (unsigned long long)s->rush_ms, (unsigned long long)s->hot_touch_ms,
+		    (unsigned long long)s->hot_wi_ms, (unsigned long long)s->hot_overrun_ms,
+		    (unsigned long long)s->hot_rush_ms);
+	}
+	return SYSCTL_OUT(req, text, (size_t)at + 1u);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, thermal_sources, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, thermal_sources_sysctl, "A", "Last 30 s window P22 frequency-elevation and hot-tick attribution by source");
+
 static void
 perf_account_interval(uint32_t d, uint64_t now)
 {
@@ -57,6 +105,17 @@ perf_account_interval(uint32_t d, uint64_t now)
 		pd->limited_abs += pd->request > pd->cap ? dt : 0;
 		pd->unmet_abs += pd->accepted_valid && pd->now > pd->cap ? dt : 0;
 		pd->unknown_abs += !pd->accepted_valid ? dt : 0;
+		pd->src_load_abs += (pd->req_src_mask & REQ_SRC_LOAD) ? dt : 0;
+		pd->src_touch_abs += (pd->req_src_mask & REQ_SRC_TOUCH) ? dt : 0;
+		pd->src_wi_abs += (pd->req_src_mask & REQ_SRC_WI) ? dt : 0;
+		pd->src_overrun_abs += (pd->req_src_mask & REQ_SRC_OVERRUN) ? dt : 0;
+		pd->src_rush_abs += (pd->req_src_mask & REQ_SRC_RUSH) ? dt : 0;
+		if (pd->hot) {
+			pd->hot_touch_abs += (pd->req_src_mask & REQ_SRC_TOUCH) ? dt : 0;
+			pd->hot_wi_abs += (pd->req_src_mask & REQ_SRC_WI) ? dt : 0;
+			pd->hot_overrun_abs += (pd->req_src_mask & REQ_SRC_OVERRUN) ? dt : 0;
+			pd->hot_rush_abs += (pd->req_src_mask & REQ_SRC_RUSH) ? dt : 0;
+		}
 	}
 	pd->work += dt * pd->khz[pd->now];
 }
@@ -64,10 +123,13 @@ perf_account_interval(uint32_t d, uint64_t now)
 static void
 report(uint64_t span, uint64_t now)
 {
+	struct thermal_sources_snap src_snap;
 	char line[REPORT_LINE];
 	int at = 0;
 
+	bzero(&src_snap, sizeof(src_snap));
 	reports++;
+	src_snap.win = reports;
 	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 		__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 		uint64_t ns, hot_ns = 0, cap_ns = 0, lim_ns = 0, unmet_ns = 0, unk_ns = 0, rb_age_ns = 0;
@@ -197,6 +259,27 @@ report(uint64_t span, uint64_t now)
 		    pd->gap_max_ms, pd->gap_events);
 		printf("%s\n", line);
 
+		uint64_t s_ns = 0;
+		src_snap.dom[d].valid = true;
+		absolutetime_to_nanoseconds(pd->src_load_abs, &s_ns);
+		src_snap.dom[d].load_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->src_touch_abs, &s_ns);
+		src_snap.dom[d].touch_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->src_wi_abs, &s_ns);
+		src_snap.dom[d].wi_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->src_overrun_abs, &s_ns);
+		src_snap.dom[d].overrun_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->src_rush_abs, &s_ns);
+		src_snap.dom[d].rush_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->hot_touch_abs, &s_ns);
+		src_snap.dom[d].hot_touch_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->hot_wi_abs, &s_ns);
+		src_snap.dom[d].hot_wi_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->hot_overrun_abs, &s_ns);
+		src_snap.dom[d].hot_overrun_ms = s_ns / NSEC_PER_MSEC;
+		absolutetime_to_nanoseconds(pd->hot_rush_abs, &s_ns);
+		src_snap.dom[d].hot_rush_ms = s_ns / NSEC_PER_MSEC;
+
 		pd->raw_samples = 0;
 		pd->cached_samples = 0;
 		pd->expired_samples = 0;
@@ -219,6 +302,15 @@ report(uint64_t span, uint64_t now)
 		pd->limited_abs = 0;
 		pd->unmet_abs = 0;
 		pd->unknown_abs = 0;
+		pd->src_load_abs = 0;
+		pd->src_touch_abs = 0;
+		pd->src_wi_abs = 0;
+		pd->src_overrun_abs = 0;
+		pd->src_rush_abs = 0;
+		pd->hot_touch_abs = 0;
+		pd->hot_wi_abs = 0;
+		pd->hot_overrun_abs = 0;
+		pd->hot_rush_abs = 0;
 		pd->set_fail = 0;
 		pd->set_retries = 0;
 		pd->get_ok = 0;
@@ -232,6 +324,9 @@ report(uint64_t span, uint64_t now)
 			pd->smin[s] = pd->smax[s] = NO_READING;
 		}
 	}
+	lck_mtx_lock(&thermal_snap_lck);
+	thermal_sources_cache = src_snap;
+	lck_mtx_unlock(&thermal_snap_lck);
 	at = snprintf(line, sizeof(line), "cpufreq: ");
 	temperatures(line + at, sizeof(line) - at);
 	printf("%s\n", line);

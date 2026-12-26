@@ -169,12 +169,19 @@ static uint32_t boost_mhz = BOOST_MHZ;
 static uint8_t batt_thermal_state;      /* 0: normal, 1: >=42 C (cap at boost), 2: >=45 C (cap at level 0) */
 
 /* domain N is cluster N, whose sensors are tsens_groups[N]; levels slowest first */
+enum {
+	REQ_SRC_LOAD    = 1u << 0,
+	REQ_SRC_TOUCH   = 1u << 1,
+	REQ_SRC_WI      = 1u << 2,
+	REQ_SRC_OVERRUN = 1u << 3,
+	REQ_SRC_RUSH    = 1u << 4,
+};
 static struct {
 	bool ours, known, table_valid, set_allowed, refused, hot;
 	bool accepted_valid, rb_valid, pending_protective;
 	uint32_t count, key[MAX_LEVELS], khz[MAX_LEVELS];       /* key: what LEVEL_SET takes (index or value) */
 	uint32_t boot, ceiling, boost, now, limit;              /* indices into key[] and khz[]; limit: thermal cap */
-	uint32_t request, cap, cap_mask, target;
+	uint32_t request, req_src_mask, cap, cap_mask, target;
 	uint32_t rb_index, rb_key, rate_limit_us, fault_streak, last_failed_cap;
 	int32_t last_err;
 	uint64_t rate_limit_abs, last_set_at, retry_after, rb_at, next_get_at;
@@ -187,6 +194,8 @@ static struct {
 	uint32_t mean_khz;                                      /* the mean clock of the stretch the load was taken over */
 	uint64_t at[MAX_LEVELS], asking;                        /* time at each level and in LEVEL_SET, since last report */
 	uint64_t cap_active_abs, limited_abs, unmet_abs, unknown_abs;
+	uint64_t src_load_abs, src_touch_abs, src_wi_abs, src_overrun_abs, src_rush_abs;
+	uint64_t hot_touch_abs, hot_wi_abs, hot_overrun_abs, hot_rush_abs;
 	uint32_t changes, hot_entries;
 	uint32_t hot_by_temp, hot_by_no_reading;
 	uint32_t set_fail, set_retries, get_ok, get_fail, get_mismatch_low, get_mismatch_high, get_skipped;
@@ -359,19 +368,39 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 	pd->cap_mask = cap_mask;
 	if (mode == 3) {
 		pd->request = pd->ceiling;
+		pd->req_src_mask = pd->ceiling > 0 ? REQ_SRC_LOAD : 0u;
 		return cap;
 	}
+	uint32_t src_mask = 0u;
+	bool touch_active = touched != 0 && now - touched < boost_abs;
 	while (want < pd->ceiling && pd->khz[want] < khz) {
 		want++;
 	}
-	if (((touched != 0 && now - touched < boost_abs) || wi_boost) && want < pd->boost) {
+	if (want > 0) {
+		src_mask |= REQ_SRC_LOAD;
+	}
+	if ((touch_active || wi_boost) && want < pd->boost) {
+		if (touch_active) {
+			src_mask |= REQ_SRC_TOUCH;
+		}
+		if (wi_boost) {
+			src_mask |= REQ_SRC_WI;
+		}
 		want = pd->boost;
 	}
-	want = MAX(want, push);
+	if (push > want) {
+		src_mask |= REQ_SRC_OVERRUN;
+		want = push;
+	}
+	uint32_t before_rush = want;
 	while (rush && want < pd->ceiling && pd->khz[want + 1] <= rush_mhz * 1000) {
 		want++;
 	}
+	if (want > before_rush) {
+		src_mask |= REQ_SRC_RUSH;
+	}
 	pd->request = want;
+	pd->req_src_mask = src_mask;
 	pd->rushed |= rush;
 	return MIN(want, cap);
 }

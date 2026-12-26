@@ -53,8 +53,12 @@ static bool thermal_snap_enabled;
 #define TSENS_TM_UPLOW_MASK     0x10u
 #define TSENS_TM_CRIT_STATUS    0x14u
 #define TSENS_TM_CRIT_MASK      0x1cu
+#define TSENS_TM_UPLOW_THRESH(n) (0x20u + 4u * (n))
 #define TSENS_TM_CRIT_THRESH(n)  (0x60u + 4u * (n))
 #define TSENS_TM_TRDY           0xe4u
+#define TSENS_TM_WDOG_LOG       0x13cu
+#define TSENS_STATUS_HIT_SHIFT  17u
+#define TSENS_STATUS_HIT_MASK   0x7u
 
 struct tsens_group_diag {
 	uint32_t trdy;
@@ -63,6 +67,8 @@ struct tsens_group_diag {
 	uint32_t uplow_mask;
 	uint32_t crit_status;
 	uint32_t crit_mask;
+	uint32_t wdog_log;
+	uint32_t hit_bits;
 	int32_t  crit_min_tenths;
 	int32_t  crit_max_tenths;
 	uint32_t crit_valid_count;
@@ -93,10 +99,13 @@ tsens_diag_capture(void)
 		local[g].uplow_mask = *(volatile uint32_t *)(base + TSENS_TM_UPLOW_MASK);
 		local[g].crit_status = *(volatile uint32_t *)(base + TSENS_TM_CRIT_STATUS);
 		local[g].crit_mask = *(volatile uint32_t *)(base + TSENS_TM_CRIT_MASK);
+		local[g].wdog_log = *(volatile uint32_t *)(base + TSENS_TM_WDOG_LOG) & 0xffu;
 		for (uint32_t s = tsens_groups[g].first; s <= tsens_groups[g].last; s++) {
 			uint32_t raw = *(volatile uint32_t *)(base + TSENS_TM_CRIT_THRESH(s));
+			uint32_t st = *(volatile uint32_t *)(base + TSENS_STATUS(s));
 			int32_t ct = (int32_t)(raw << 20) >> 20;
 
+			local[g].hit_bits |= (st >> TSENS_STATUS_HIT_SHIFT) & TSENS_STATUS_HIT_MASK;
 			if (raw != 0 && raw != 0xffffffffu) {
 				cmin = ccnt == 0 ? ct : MIN(cmin, ct);
 				cmax = ccnt == 0 ? ct : MAX(cmax, ct);
@@ -118,7 +127,7 @@ tsens_diag_sysctl SYSCTL_HANDLER_ARGS
 {
 	struct tsens_group_diag snap[TSENS_GROUPS];
 	uint32_t seq;
-	char text[512];
+	char text[640];
 	int at = 0;
 
 	lck_mtx_lock(&thermal_snap_lck);
@@ -141,17 +150,19 @@ tsens_diag_sysctl SYSCTL_HANDLER_ARGS
 			uint32_t max_mag = d->crit_max_tenths < 0 ? (uint32_t)(-d->crit_max_tenths) : (uint32_t)d->crit_max_tenths;
 
 			n = snprintf(text + at, sizeof(text) - (size_t)at,
-			    " g%u(trdy=%#x en=%#x cs=%#x cm=%#x us=%#x um=%#x crit=%s%u.%u..%s%u.%uC/%u)",
+			    " g%u(trdy=%#x en=%#x cs=%#x cm=%#x us=%#x um=%#x wdog=%u cc=%u wlog=%#x hit=%#x crit=%s%u.%u..%s%u.%uC/%u)",
 			    g, d->trdy & 1u, d->int_en & 7u, d->crit_status & 0xffffu, d->crit_mask & 0xffffu,
-			    d->uplow_status, d->uplow_mask,
+			    d->uplow_status, d->uplow_mask, (d->crit_status >> 31) & 1u, (d->crit_status >> 30) & 1u,
+			    d->wdog_log & 0xffu, d->hit_bits & TSENS_STATUS_HIT_MASK,
 			    d->crit_min_tenths < 0 ? "-" : "", min_mag / 10u, min_mag % 10u,
 			    d->crit_max_tenths < 0 ? "-" : "", max_mag / 10u, max_mag % 10u,
 			    d->crit_valid_count);
 		} else {
 			n = snprintf(text + at, sizeof(text) - (size_t)at,
-			    " g%u(trdy=%#x en=%#x cs=%#x cm=%#x us=%#x um=%#x crit=none)",
+			    " g%u(trdy=%#x en=%#x cs=%#x cm=%#x us=%#x um=%#x wdog=%u cc=%u wlog=%#x hit=%#x crit=none)",
 			    g, d->trdy & 1u, d->int_en & 7u, d->crit_status & 0xffffu, d->crit_mask & 0xffffu,
-			    d->uplow_status, d->uplow_mask);
+			    d->uplow_status, d->uplow_mask, (d->crit_status >> 31) & 1u, (d->crit_status >> 30) & 1u,
+			    d->wdog_log & 0xffu, d->hit_bits & TSENS_STATUS_HIT_MASK);
 		}
 		if (n > 0) {
 			at = MIN(at + n, (int)sizeof(text) - 1);
