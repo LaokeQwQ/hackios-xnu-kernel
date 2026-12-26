@@ -210,6 +210,69 @@ static void enqueue_status(void) {
     require([buffer status] == RW_CB_COMPLETED, "enqueue after completion does not regress status");
     [buffer release]; pending_release();
 }
+static void handler_before_wait(void) {
+    /* 1. Slow scheduled & completed handlers must finish before waitUntilScheduled / waitUntilCompleted
+     *    return, matching Apple Metal so callers (e.g. CA::OGL::MetalContext) can safely destroy state
+     *    immediately after -waitUntilCompleted without UAF on the handler queue. */
+    AnnibaleMetalCommandBuffer *buffer = make_buffer(NO);
+    int *ctx = calloc(1, sizeof(*ctx));
+    require(ctx != NULL, "allocate caller context");
+    *ctx = 42;
+    __block unsigned sched_done = 0, comp_done = 0;
+    [buffer annibaleAddScheduled:^(id raw) {
+        pause_ms(35);
+        require(*ctx == 42, "scheduled handler observes live caller context");
+        __atomic_store_n(&sched_done, 1, __ATOMIC_RELEASE);
+        [raw waitUntilScheduled]; /* self-reentry on delivering thread must not deadlock */
+    }];
+    [buffer annibaleAddCompleted:^(id raw) {
+        pause_ms(35);
+        require(__atomic_load_n(&sched_done, __ATOMIC_ACQUIRE) == 1, "completed handler sees finished scheduled handler");
+        *ctx = 99;
+        __atomic_store_n(&comp_done, 1, __ATOMIC_RELEASE);
+        [raw waitUntilCompleted]; /* self-reentry on delivering thread must not deadlock */
+    }];
+    commit_thread = pthread_self();
+    [buffer commit];
+    [buffer waitUntilScheduled];
+    require(__atomic_load_n(&sched_done, __ATOMIC_ACQUIRE) == 1, "waitUntilScheduled waits for scheduled handlers");
+    require(wait_count(&wait_entries, 1), "handler-before-wait awaits GPU fence");
+    resolve_fence(1, YES);
+    [buffer waitUntilCompleted];
+    require(__atomic_load_n(&comp_done, __ATOMIC_ACQUIRE) == 1 && *ctx == 99,
+            "waitUntilCompleted waits for completed handlers");
+    free(ctx); /* Immediate teardown after waitUntilCompleted must stay ASan-clean. */
+    /* Late handlers added after completion still run asynchronously. */
+    dispatch_semaphore_t late_done = dispatch_semaphore_create(0);
+    __block unsigned late_ran = 0;
+    [buffer annibaleAddCompleted:^(id raw) {
+        require([raw status] == RW_CB_COMPLETED, "late completed handler observes completed status");
+        __atomic_store_n(&late_ran, 1, __ATOMIC_RELEASE);
+        dispatch_semaphore_signal(late_done);
+    }];
+    await(late_done, "late completed handler runs asynchronously");
+    require(__atomic_load_n(&late_ran, __ATOMIC_ACQUIRE) == 1, "late completed handler ran");
+    dispatch_release(late_done);
+    [buffer release];
+
+    /* 2. Even with zero completed handlers, waitUntilCompleted must wait for a slow scheduled handler. */
+    AnnibaleMetalCommandBuffer *buffer2 = make_buffer(NO);
+    __block unsigned sched2_done = 0;
+    [buffer2 annibaleAddScheduled:^(id raw) {
+        (void)raw;
+        pause_ms(40);
+        __atomic_store_n(&sched2_done, 1, __ATOMIC_RELEASE);
+    }];
+    commit_thread = pthread_self();
+    [buffer2 commit];
+    require(wait_count(&wait_entries, 2), "second buffer awaits GPU fence");
+    resolve_fence(2, YES);
+    [buffer2 waitUntilCompleted];
+    require(__atomic_load_n(&sched2_done, __ATOMIC_ACQUIRE) == 1,
+            "waitUntilCompleted waits for in-flight scheduled handler");
+    [buffer2 release];
+    pending_release();
+}
 int main(int argc, char **argv) { @autoreleasepool {
     require(argc == 2, "one bounded scenario per process");
     owner = [AnnibaleMetalDevice new]; queue = [[AnnibaleMetalCommandQueue alloc] initWithDevice:owner];
@@ -231,6 +294,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else if (!strcmp(argv[1], "rotation-failure")) rotation_failure();
     else if (!strcmp(argv[1], "phase")) phase_reads();
     else if (!strcmp(argv[1], "enqueue-status")) enqueue_status();
+    else if (!strcmp(argv[1], "handler-before-wait")) handler_before_wait();
     else require(NO, "known scenario");
     dispatch_sync(queue->handlerQueue, ^{});
     require(wait_count(&cb_destroyed, queue->took), "every completion item and callback releases command ownership");

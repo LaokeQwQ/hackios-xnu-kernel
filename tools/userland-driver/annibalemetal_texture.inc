@@ -703,26 +703,41 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	id buffer;
 	size_t row;
 
-	MTLTextureSwizzleChannels sw = [d swizzle];
-	row = selected->rowBytes;
-	key = [NSString stringWithFormat:@"%p %lu %lu %lux%lu %u,%u,%u,%u", surface, (unsigned long)plane,
-	       (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
-	       sw.red, sw.green, sw.blue, sw.alpha];
 	pthread_mutex_lock(&shared_lock);
+	if (selected == NULL && (shared == nil || [shared count] == 0)) {
+		pthread_mutex_unlock(&shared_lock);
+		return nil;
+	}
 	if (shared == nil)
 		shared = [[NSMutableDictionary alloc] init];
 	for (NSString *gone in [shared allKeys])
 		if ([[shared objectForKey:gone] retainCount] == 1)
 			[shared removeObjectForKey:gone];
+	MTLTextureSwizzleChannels sw = [d swizzle];
+	key = [NSString stringWithFormat:@"%p %lu %lu %lux%lu %u,%u,%u,%u", surface, (unsigned long)plane,
+	       (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
+	       sw.red, sw.green, sw.blue, sw.alpha];
 	before = [shared objectForKey:key];
-	if (before != nil && ([before usage] & usage) == usage) {
+	if (before != nil &&
+	    ([before usage] == 0 ||
+	     (usage != 0 ? ([before usage] & usage) == usage :
+	      (([before usage] & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+				  MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)) ==
+	       (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView))))) {
 		[before retain];
 		pthread_mutex_unlock(&shared_lock);
 		return before;
 	}
+	if (selected == NULL) {
+		pthread_mutex_unlock(&shared_lock);
+		return nil;
+	}
+	row = selected->rowBytes;
 	d = [[d copy] autorelease];
-	[d setUsage:usage | (before != nil ? [before usage] :
-	    (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView))];
+	[d setUsage:usage == 0 ? 0 :
+	    (usage | (before != nil ? [before usage] :
+	     (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)))];
 	/* the buffer reads and writes the surface's memory for as long as it lives */
 	CFRetain(surface);
 	buffer = [device newBufferWithBytesNoCopy:allocation_base length:selected->size
@@ -902,12 +917,38 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 			 rw_shape_text(&shape, described, sizeof(described)), why);
 		return nil;
 	}
-	if (took.rowBytes % 64 != 0 || took.offset % 64 != 0) {
+	/* freedreno's fdl6_layout_image requires max(64, 16 * bpp) bytes a row for explicit
+	 * linear imports bound as shader images (usage == 0 or MTLTextureUsageShaderWrite):
+	 * 128 B for 8-byte texels (RG32*, RGBA16*) and 256 B for 16-byte texels (RGBA32*).
+	 * MiniIOSurface aligns rows to 64 B, so pitches that only satisfy 64 B route through
+	 * rw_surface_through_copy instead of failing direct import. */
+	NSUInteger row_align = 64;
+	if (shape.usage == 0 || (shape.usage & MTLTextureUsageShaderWrite)) {
+		switch (shape.pixel_format) {
+		case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+		case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm:
+		case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
+			row_align = 128;
+			break;
+		case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
+			row_align = 256;
+			break;
+		default:
+			break;
+		}
+	}
+	if (took.rowBytes % row_align != 0 || took.offset % 64 != 0) {
 		copy = rw_surface_through_copy(self, d, s, p, &took, allocation_base);
 		if (copy == nil)
 			rw_print("surface plane %lu copy allocation failed\n", (unsigned long)p);
 		return copy;
 	}
+	/* Reuse an active copy-backed texture over this surface (e.g. an RGBA16Float ShaderWrite
+	 * target routed through rw_surface_through_copy) so follow-up narrower-usage reads in
+	 * the same commit share the same backing before completion writeback. */
+	copy = rw_surface_through_copy(self, d, s, p, NULL, NULL);
+	if (copy != nil)
+		return copy;
 	texture = ann_texture_for_surface(_mesa, &took, p, (const struct ann_texture_shape *)&shape,
 					 &client_memory, why, sizeof(why));
 	if (texture == NULL && client_memory) {

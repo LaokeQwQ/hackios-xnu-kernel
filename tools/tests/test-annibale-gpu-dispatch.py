@@ -263,18 +263,35 @@ using IOOptionBits = unsigned;
 enum { kIOServiceInactiveState=1, kIOServiceRegisteredState=2, kIOServiceSynchronous=2 };
 static const char *kIOUserClientClassKey="IOUserClientClass";
 static unsigned mode, allocated, released, attached, detached, registrations, lock_allocations, lock_frees, stopped;
-static bool cached_arg;
+static unsigned idle_calls_alloc, idle_calls_free, idle_calls_enter, idle_calls_cancel, idle_speed_runs;
+static bool cached_arg, gpu_accepting = true;
 struct IOLock { unsigned depth=0; };
 struct IOSimpleLock { unsigned depth=0; };
 static IOLock *IOLockAlloc() { if(mode==1) return nullptr; lock_allocations++; return new IOLock; }
 static void IOLockFree(IOLock *p) { assert(p && !p->depth); lock_frees++; delete p; }
 static void IOLockLock(IOLock *p) { assert(p && p->depth++==0); }
+static bool IOLockTryLock(IOLock *p) { if (!p || p->depth != 0) return false; p->depth = 1; return true; }
 static void IOLockUnlock(IOLock *p) { assert(p && p->depth--==1); }
 static IOSimpleLock *IOSimpleLockAlloc() { lock_allocations++; return new IOSimpleLock; }
 static void IOSimpleLockFree(IOSimpleLock *p) { assert(p && !p->depth); lock_frees++; delete p; }
 static IOLock *gGPULock;
 static IOSimpleLock *gGPURoleLock;
 static bool gGPUCached, gGPUCoherent;
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+struct fake_thread_call { thread_call_func_t fn; thread_call_param_t p0; bool queued; };
+using thread_call_t = fake_thread_call *;
+static thread_call_t thread_call_allocate(thread_call_func_t fn, thread_call_param_t p0) {
+    idle_calls_alloc++; return new fake_thread_call{fn, p0, false};
+}
+static bool thread_call_enter(thread_call_t call) {
+    assert(call); idle_calls_enter++; bool was = call->queued; call->queued = true; return was;
+}
+static bool thread_call_cancel_wait(thread_call_t call) {
+    assert(call && stopped > 0 && !gpu_accepting); idle_calls_cancel++; bool was = call->queued; call->queued = false; return was;
+}
+static void thread_call_free(thread_call_t call) { assert(call && !call->queued); idle_calls_free++; delete call; }
+static void annibale_gpu_speed_idle() { assert(gGPULock && gGPULock->depth == 1 && gpu_accepting); idle_speed_runs++; }
 static void IOLog(const char *, ...) {}
 static bool PE_parse_boot_argn(const char *, void *v, unsigned) { *(uint32_t *)v=cached_arg; return true; }
 struct IOService {
@@ -296,7 +313,7 @@ struct AnnibaleGPU : IOGPU { bool start(IOService *) override; };
 static AnnibaleGPU *make_gpu() { if(mode==3) return nullptr; allocated++; return new AnnibaleGPU; }
 #define OSTypeAlloc(type) make_gpu()
 #define OSSafeReleaseNULL(p) do { if(p) { (p)->release(); (p)=nullptr; } } while(0)
-static void annibale_gpu_stop() { assert(gGPULock && gGPULock->depth==1); stopped++; }
+static void annibale_gpu_stop() { assert(gGPULock && gGPULock->depth==1 && idle_calls_cancel==0); gpu_accepting = false; stopped++; }
 '''
 
 PUBLISH_CASES = r'''
@@ -308,11 +325,35 @@ int main() {
         AnnibaleGPUStop(); assert(!stopped);
     }
     mode=0; assert(AnnibaleGPUStart() && gGPUService && gGPULock && gGPURoleLock);
+    assert(gGPUIdleCall && idle_calls_alloc == 1 && idle_calls_free == 0);
+    /* Async AnnibaleGPUIdleSpeed: never takes gGPULock on caller thread and coalesces while pending. */
+    IOLockLock(gGPULock);
+    AnnibaleGPUIdleSpeed();
+    AnnibaleGPUIdleSpeed();
+    assert(idle_calls_enter == 1 && idle_speed_runs == 0 && gGPUIdleCall->queued);
+    /* Callback invoked while gGPULock is held skips safely without blocking. */
+    gGPUIdleCall->queued = false; gGPUIdleCall->fn(gGPUIdleCall->p0, nullptr);
+    assert(idle_speed_runs == 0 && !gGPUIdlePending);
+    IOLockUnlock(gGPULock);
+    /* Re-schedule and fire with lock free: runs annibale_gpu_speed_idle() under gGPULock. */
+    AnnibaleGPUIdleSpeed();
+    assert(idle_calls_enter == 2 && gGPUIdleCall->queued);
+    gGPUIdleCall->queued = false; gGPUIdleCall->fn(gGPUIdleCall->p0, nullptr);
+    assert(idle_speed_runs == 1 && !gGPULock->depth);
+    /* Simulate preempted cpufreq-governor holding call pointer across AnnibaleGPUStop(). */
+    thread_call_t saved_call = gGPUIdleCall;
     unsigned count=allocated, locks=lock_allocations, regs=registrations;
     assert(AnnibaleGPUStart() && allocated==count && locks==lock_allocations && regs==registrations);
-    AnnibaleGPUStop(); assert(stopped==1 && !gGPULock->depth);
+    AnnibaleGPUStop();
+    assert(stopped==1 && !gGPULock->depth && gGPUIdleCall == saved_call &&
+           idle_calls_cancel == 1 && idle_calls_free == 0);
+    /* Late entry / callback after stop cannot UAF or touch stopped GPU under gGPULock. */
+    thread_call_enter(saved_call);
+    saved_call->queued = false; saved_call->fn(saved_call->p0, nullptr);
+    assert(idle_speed_runs == 1 && !gGPULock->depth);
     gGPUService->state=3; assert(!AnnibaleGPUStart() && allocated==count);
     gGPUService->detach(IOService::getPlatform()); gGPUService->release(); gGPUService=nullptr;
+    thread_call_free(gGPUIdleCall); gGPUIdleCall = nullptr;
     IOSimpleLockFree(gGPURoleLock); gGPURoleLock=nullptr;
     IOLockFree(gGPULock); gGPULock=nullptr;
     puts("IOKit publication: real registered state, sync registration, cleanup, repeat and stop lock: PASS");
@@ -390,7 +431,9 @@ def main():
     source=(original.replace('#include "AnnibaleGPUSubmit.inc"',(IOKIT/"AnnibaleGPUSubmit.inc").read_text())
             .replace('#include "AnnibaleGPUWait.inc"',(IOKIT/"AnnibaleGPUWait.inc").read_text()))
     dispatch=(DEV/"annibale/annibale_gpu_dispatch.c").read_text().replace('#include "../adreno8/','#include "')
-    publisher=(function(source,"AnnibaleGPU::start")+"\nstatic AnnibaleGPU *gGPUService;\n"
+    idle_src=(IOKIT/"AnnibaleGPUWait.inc").read_text()
+    idle_code="static bool gGPUReported;\nstatic bool annibale_gpu_accepting() { return gpu_accepting; }\n"+idle_src[idle_src.index("static thread_call_t gGPUIdleCall;"):]
+    publisher=(idle_code+"\n"+function(source,"AnnibaleGPU::start")+"\nstatic AnnibaleGPU *gGPUService;\n"
                +function(source,"AnnibaleGPUStart")+function(source,"AnnibaleGPUStop"))
     with tempfile.TemporaryDirectory(prefix="annibale-gpu-dispatch-") as folder:
         target=Path(folder); (target/"sys").mkdir()

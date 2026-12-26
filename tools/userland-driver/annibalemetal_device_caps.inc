@@ -647,16 +647,19 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	/* 16 MiB covers what the window server composites: a full-screen BGRA image is 11 MB, about a
-	 * millisecond to copy when the kernel does not take the pages. The first limit, 64 KiB, left
-	 * backboardd's 114688-byte buffer over a 640x155 image undrawn (lock3cpu4, 2026-10-30). */
-	enum { NOCOPY_LIMIT = 16 << 20 };
+	/* Match maxBufferLengthInternal / kernel GPU_BUFFER_MAX (256 MiB): when gpu_coherent=1
+	 * memoryBuffer maps the caller's pages zero-copy; a 16 MiB cap previously rejected
+	 * 1440x3170 BGRA video frames (0x116c000 B) in backboardd. Guard against 4 KiB page
+	 * rounding in -initWithDevice:gpu:bytes:length:deallocator: exceeding the kernel cap. */
+	NSUInteger limit = (NSUInteger)[self maxBufferLengthInternal];
+	NSUInteger rounded = length <= NSUIntegerMax - 4095 ?
+	    ((length + 4095) & ~(NSUInteger)4095) : NSUIntegerMax;
 
 	(void)options;
-	if (bytes == NULL || length == 0 || length > NOCOPY_LIMIT) {
-		if (length > NOCOPY_LIMIT) {
-			rw_print("rwa buffer: %lu bytes left nil, over the %u this path copies\n",
-				 (unsigned long)length, (unsigned)NOCOPY_LIMIT);
+	if (bytes == NULL || length == 0 || rounded > limit) {
+		if (length > 0 && rounded > limit) {
+			rw_print("rwa buffer: %lu bytes left nil, over the %lu byte limit\n",
+				 (unsigned long)length, (unsigned long)limit);
 		}
 		return nil;
 	}

@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-DRIVER = (ROOT / "xnu/files/bsd/dev/adreno8/adreno8_hfi.c").read_text()
+DRIVER = (ROOT / "xnu/files/bsd/dev/adreno8/adreno8_hfi.c").read_text().replace(
+    '#include "adreno8_hfi_speed.inc"',
+    (ROOT / "xnu/files/bsd/dev/adreno8/adreno8_hfi_speed.inc").read_text(),
+)
 HEADER = ROOT / "xnu/files/bsd/dev/adreno8/adreno8_wire_private.h"
 FUNCTIONS = DRIVER[DRIVER.index("static unsigned adreno8_hfi_seq;"):DRIVER.index("/* ---- step 12:")]
 SOURCE = r'''
@@ -555,9 +558,12 @@ int main(void) {
     send_count = 0; clock_now += 100000000; hot_read = true; hot = 400; touched_at = clock_now; fail_id = 30;
     adreno8_speed_tick(); assert(send_count == 0);
     clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
-    assert(send_count == 1 && adreno8_speed_asked == 1);
-    clock_now += 100000000; fail_id = 0; adreno8_speed_tick(); assert(send_count == 1);
-    { uint32_t mhz, changes; adreno8_speed_state(&mhz, &changes); assert(mhz == 160 && changes == 8); }
+    /* Failed HFI ACK keeps adreno8_speed_asked intact, blocks upscale during 50 ms backoff, and recovers on ACK. */
+    assert(send_count == 1 && adreno8_speed_asked == 3 && adreno8_speed_vote_fails == 1);
+    clock_now += 10000000; fail_id = 0; touched_at = clock_now; adreno8_speed_tick(); assert(send_count == 1);
+    clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 2 && adreno8_speed_now == 3 && adreno8_speed_vote_fails == 0);
+    { uint32_t mhz, changes; adreno8_speed_state(&mhz, &changes); assert(mhz == 342 && changes == 9); }
     /* Interactive work-interval and focal GPU submit lift idle level 1 to step_floor immediately. */
     adreno8_gx_hz[4] = adreno8_boot_speeds[3].hz; adreno8_gx_count = 5;
     adreno8_speed_asked = 4; adreno8_speed_limit = 4; adreno8_speed_now = 1;
@@ -664,7 +670,7 @@ speed_mutations = [
     ("hurry never ends", "hurry_age < SPEED_HURRY_NS", "true"),
     ("touch speed ignored", "MIN(MAX(adreno8_touch_speed, step_floor), adreno8_speed_asked);", "adreno8_speed_asked;"),
     ("load target ignored", "MAX(adreno8_target, 100u)", "SPEED_TARGET_PERMILLE"),
-    ("missing reading kept at speed", "if (!annibale_gpu_temperature(&tenths) ||", "if ((annibale_gpu_temperature(&tenths), false) ||"),
+    ("missing reading kept at speed", "\n\tif (!annibale_gpu_temperature(&tenths) || tenths >= SPEED_CUT_TENTHS) {", "\n\tif ((annibale_gpu_temperature(&tenths), false) || tenths >= SPEED_CUT_TENTHS) {"),
     ("speed vote without rate limit", "since < SPEED_TICK_NS", "since < 0"),
     ("bus row of the slowest speed", "adreno8_speeds[speed - 1].bus", "adreno8_speeds[0].bus"),
     ("speed change without pipeline idle drain", 'if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US))', "if (false)"),

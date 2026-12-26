@@ -8,6 +8,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 DEV = ROOT / "xnu/files/bsd/dev/adreno8"
 HFI = (DEV / "adreno8_hfi.c").read_text()
+SPEED_FUNCTIONS = (DEV / "adreno8_hfi_speed.inc").read_text()
 CX = (DEV / "adreno8_cx.c").read_text()
 COMMON = (DEV / "adreno8.c").read_text()
 
@@ -16,7 +17,6 @@ BOOT_DATA = re.search(
     CX,
     re.S,
 ).group()
-SPEED_FUNCTIONS = HFI[HFI.index('#include "adreno8_governor.h"'):HFI.index("/* ---- step 16:")]
 RECOVERY_FN = re.search(
     r"void\nadreno8_hfi_reset_for_recovery\(void\)\n\{.*?\n\}",
     HFI,
@@ -509,11 +509,68 @@ static void test_hfi_guardrails_under_governor(void) {
     assert(adreno8_speed_now == 1u && !adreno8_gov_paused && adreno8_governor_khz(&adreno8_gov) == 0u);
 }
 
+static void test_hfi_vote_fault_and_idle_batt_cap(void) {
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_tick(); /* prime baseline */
+
+    /* Raise to speed 6, then simulate failed HFI ACK on upscale: adreno8_speed_asked stays 14,
+     * upscale is paced by backoff, and immediate thermal downclock (95 C) still runs immediately. */
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 6u);
+    touched_ticks = 0;
+
+    vote_ok = false;
+    clock_ticks += NS_TO_TICKS(100000000ull);
+    add_busy_ns(95000000ull);
+    adreno8_speed_tick();
+    assert(adreno8_speed_asked == 14u && adreno8_speed_now == 6u && adreno8_speed_vote_fails == 1u);
+
+    /* Within 50 ms backoff: thermal cut (95 C) must still bypass backoff and drop to speed 1. */
+    vote_ok = true;
+    gpu_temp_tenths = 950;
+    clock_ticks += NS_TO_TICKS(100000000ull); /* tick advances >= 100 ms; simulate 2nd fail + immediate cut */
+    vote_ok = false;
+    gpu_temp_tenths = 450;
+    add_busy_ns(95000000ull);
+    adreno8_speed_tick();
+    assert(adreno8_speed_vote_fails == 2u && adreno8_speed_now == 6u);
+    /* Next tick is 100 ms later (still within 100 ms backoff for fail 2 if < 100 ms; test 20 ms -> upscale skipped). */
+    vote_ok = true;
+    adreno8_speed_ticked = clock_ticks - NS_TO_TICKS(200000000ull);
+    clock_ticks += NS_TO_TICKS(20000000ull); /* 20 ms < 100 ms backoff */
+    unsigned votes_before = vote_calls;
+    add_busy_ns(95000000ull);
+    adreno8_speed_tick();
+    assert(vote_calls == votes_before && adreno8_speed_now == 6u); /* upscale blocked during backoff */
+
+    /* Now trigger 95 C cut still inside backoff: downclock MUST execute immediately and clear fault. */
+    gpu_temp_tenths = 950;
+    adreno8_speed_ticked = clock_ticks - NS_TO_TICKS(200000000ull);
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 1u && adreno8_speed_vote_fails == 0u);
+    gpu_temp_tenths = 450;
+
+    /* gov_on idle tick must enforce battery hot cap (45 C -> speed 1) even when floor == 4. */
+    adreno8_speed_limit = 14u;
+    adreno8_speed_floor = 4u;
+    adreno8_speed_now = 6u;
+    batt_temp_c = 45;
+    adreno8_speed_ticked = clock_ticks;
+    clock_ticks += NS_TO_TICKS(600000000ull);
+    adreno8_speed_idle_tick();
+    assert(adreno8_speed_now == 1u && adreno8_speed_cap == 1u);
+}
+
 int main(void) {
     test_hurry_ignored_when_governor_on();
     test_hfi_frame_120hz_9ms_and_drop();
     test_hfi_idle_pause_and_resume();
     test_hfi_guardrails_under_governor();
+    test_hfi_vote_fault_and_idle_batt_cap();
     puts("adreno8_hfi.c governor integration tests: PASS");
     return 0;
 }

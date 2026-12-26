@@ -73,6 +73,11 @@ static void check(const char *name, bool ok) {
 }
 static void rw_print(const char *format, ...) { (void)format; }
 static bool rw_one_sample(void) { return false; }
+static unsigned rw_textures_alive;
+static const char *rw_shape_text(const void *s, char *out, size_t n) { (void)s; snprintf(out, n, "shape"); return out; }
+static NSData *rw_glvm_air(NSData *air, char *why, size_t n) { (void)why; (void)n; return air; }
+static BOOL rw_descriptor_bool(id d, const char *name, BOOL fallback) { (void)d; (void)name; return fallback; }
+static NSInteger rw_descriptor_integer(id d, const char *name, NSInteger fallback) { (void)d; (void)name; return fallback; }
 static struct rwa_texture *create_texture(struct rwa_device *d,
     const struct rwa_texture_shape *s, char *why, size_t n) {
     (void)d; ordinary_shape=*s; calls++;
@@ -146,6 +151,8 @@ static struct {
 @interface AnnibaleMetalBuffer : NSObject {
 @public struct rwa_buffer *_mesa; AnnibaleMetalDevice *_owner;
 }
+- (void *)contents;
+- (NSUInteger)length;
 - (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
 @end
 @interface AnnibaleMetalRenderPipeline : NSObject
@@ -286,6 +293,7 @@ def build(preserve, revision):
     code += body(device, "- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor")
     code += body(texture, "- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:")
     code += "\n@end\n@implementation AnnibaleMetalBuffer\n"
+    code += "- (void *)contents { return NULL; }\n- (NSUInteger)length { return 0; }\n"
     code += body(texture, "- (id)newTextureWithDescriptor:(id)descriptor offset:")
     code += "\n@end\n@implementation AnnibaleMetalTexture\n"
     code += "- (id)initWithAnnibaleDevice:(id)d texture:(struct rwa_texture *)t shape:(const struct rwa_texture_shape *)s iosurface:(CFTypeRef)surface plane:(NSUInteger)plane { (void)d;(void)t;(void)surface;(void)plane; self=[super init]; if(self) _shape=*s; return self; }\n"

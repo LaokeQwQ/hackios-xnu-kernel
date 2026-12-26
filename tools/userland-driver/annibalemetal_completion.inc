@@ -139,30 +139,50 @@ rw_handler_queue(void)
 }
 
 static void *rw_completion_main(void *unused);
+static _Thread_local AnnibaleMetalCommandBuffer *rw_delivering_cb;
 
 @implementation AnnibaleMetalCommandBuffer (Completion)
 
-- (void)annibaleDeliverLater:(NSArray *)handlers
+- (void)annibaleDeliverLater:(NSArray *)handlers advancePhase:(unsigned)phase
 {
 	dispatch_queue_t queue = [_queue annibaleCompletionQueue];
 
-	if ([handlers count] == 0) {
+	if ([handlers count] == 0 && phase == 0) {
 		return;
 	}
 	dispatch_async(queue != nil ? queue : rw_handler_queue(), ^{
+		AnnibaleMetalCommandBuffer *previous = rw_delivering_cb;
+
+		rw_delivering_cb = self;
 		for (id handler in handlers) {
 			((void (^)(id))handler)(self);
+		}
+		rw_delivering_cb = previous;
+		if (phase != 0) {
+			pthread_mutex_lock(&rw_completion_lock);
+			if (__atomic_load_n(&_phase, __ATOMIC_RELAXED) < phase) {
+				__atomic_store_n(&_phase, phase, __ATOMIC_RELEASE);
+			}
+			pthread_cond_broadcast(&rw_completion_done);
+			pthread_mutex_unlock(&rw_completion_lock);
 		}
 	});
 }
 
-/* Takes the retained submission fence from -commit. Handlers remain asynchronous. */
+- (void)annibaleDeliverLater:(NSArray *)handlers
+{
+	[self annibaleDeliverLater:handlers advancePhase:0];
+}
+
+/* Takes the retained submission fence from -commit. Handlers remain asynchronous and run
+ * before -waitUntilScheduled / -waitUntilCompleted return, matching Apple Metal's contract. */
 - (void)annibaleCompleteLater:(unsigned)commit fence:(struct rwa_fence *)fence
 {
 	static dispatch_once_t once;
 	static BOOL worker_ready;
 	struct rw_completion *item = calloc(1, sizeof(*item));
 	NSArray *scheduled;
+	BOOL defer_schedule;
 
 	dispatch_once(&once, ^{
 		pthread_t thread;
@@ -177,10 +197,15 @@ static void *rw_completion_main(void *unused);
 	}
 	scheduled = _scheduled;
 	_scheduled = nil;
-	__atomic_store_n(&_phase, RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);
-	pthread_cond_broadcast(&rw_completion_done);
+	defer_schedule = [scheduled count] != 0;
+	if (!defer_schedule) {
+		__atomic_store_n(&_phase, RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);
+		pthread_cond_broadcast(&rw_completion_done);
+	}
 	pthread_mutex_unlock(&rw_completion_lock);
-	[self annibaleDeliverLater:scheduled];
+	if (defer_schedule) {
+		[self annibaleDeliverLater:scheduled advancePhase:RW_CB_PHASE_SCHEDULED];
+	}
 	[scheduled release];
 	if (item == NULL || !worker_ready) {
 		AnnibaleMetalCommandBuffer *buffer = [self retain];
@@ -316,16 +341,23 @@ static void *rw_completion_main(void *unused);
 			}
 		}
 	}
+	BOOL defer_finish;
 	pthread_mutex_lock(&rw_completion_lock);
 	__atomic_store_n(&_status, _failed ? RW_CB_ERROR : RW_CB_COMPLETED, __ATOMIC_RELEASE);
 	completed = _completed;
 	_completed = nil;
-	__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);
 	rw_completed_commit = commit;
+	defer_finish = ([completed count] != 0) ||
+	    (__atomic_load_n(&_phase, __ATOMIC_RELAXED) < RW_CB_PHASE_SCHEDULED);
+	if (!defer_finish) {
+		__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);
+	}
 	pthread_cond_broadcast(&rw_completion_done);
 	pthread_mutex_unlock(&rw_completion_lock);
 	rw_timing_completion(commit, began_us - queued_us, fence_us, writeback_us, !_failed);
-	[self annibaleDeliverLater:completed];
+	if (defer_finish) {
+		[self annibaleDeliverLater:completed advancePhase:RW_CB_PHASE_FINISHED];
+	}
 	[completed release];
 }
 
@@ -333,7 +365,7 @@ static void *rw_completion_main(void *unused);
 - (void)annibaleAddScheduled:(void (^)(id))handler
 {
 	pthread_mutex_lock(&rw_completion_lock);
-	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_SCHEDULED) {
+	if (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) < RW_CB_SCHEDULED) {
 		if (_scheduled == nil) {
 			_scheduled = [[NSMutableArray alloc] init];
 		}
@@ -350,7 +382,7 @@ static void *rw_completion_main(void *unused);
 - (void)annibaleAddCompleted:(void (^)(id))handler
 {
 	pthread_mutex_lock(&rw_completion_lock);
-	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_FINISHED) {
+	if (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) < RW_CB_COMPLETED) {
 		if (_completed == nil) {
 			_completed = [[NSMutableArray alloc] init];
 		}
@@ -363,9 +395,13 @@ static void *rw_completion_main(void *unused);
 	}
 }
 
-/* Blocks until the buffer reaches `phase`, which -commit and the completion thread publish. */
+/* Blocks until the buffer reaches `phase`, which -commit, the completion thread, and the
+ * serial handler queue publish once the matching handlers have run. */
 - (void)annibaleAwaitPhase:(unsigned)phase
 {
+	if (rw_delivering_cb == self) {
+		return;
+	}
 	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_COMMITTED) {
 		RW_ONCE("a thread waits for a command buffer that is not committed yet\n");
 	}

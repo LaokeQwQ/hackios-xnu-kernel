@@ -180,7 +180,7 @@ def main():
     binary, compilation = build(folder)
     scenarios = ['normal', 'error', 'error-timeout', 'timeout', 'legacy-error', 'legacy-timeout', 'legacy-gpu-timeout',
                  'oom', 'worker-failure', 'interleave', 'clear-timeout', 'uncommitted', 'resources', 'phase',
-                 'rotation-failure', 'enqueue-status']
+                 'rotation-failure', 'enqueue-status', 'handler-before-wait']
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda name: execute(folder, name, [str(binary), name]), scenarios))
     summary = {'compile': compilation, 'scenarios': dict(zip(scenarios, results))}
@@ -210,15 +210,21 @@ def main():
                                  '[self annibaleAwaitPhase:RW_CB_PHASE_FINISHED];')],
          'uncommitted', 'FAIL waits hold until the buffer is committed'),
         ('silent-schedule', [('completion-extract.inc',
-                              'RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);\n\tpthread_cond_broadcast(&rw_completion_done);',
-                              'RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);')],
+                              '__atomic_store_n(&_phase, phase, __ATOMIC_RELEASE);\n\t\t\t}\n\t\t\tpthread_cond_broadcast(&rw_completion_done);',
+                              '__atomic_store_n(&_phase, phase, __ATOMIC_RELEASE);\n\t\t\t}')],
          'uncommitted', 'FAIL scheduled wait returns while the GPU still works'),
+        ('wake-before-handler', [('completion-extract.inc',
+                                  'if (!defer_finish) {\n\t\t__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);\n\t}',
+                                  '__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);')],
+         'handler-before-wait', 'FAIL waitUntilCompleted waits for completed handlers'),
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         summary['mutations'] = list(pool.map(lambda args: mutation(folder, *args), mutations))
     tsan, compilation = build(folder, 'thread')
     summary['thread_sanitizer'] = {'compile': compilation,
-                                    'run': execute(folder, 'phase-tsan', [str(tsan), 'phase'])}
+                                    'run': execute(folder, 'phase-tsan', [str(tsan), 'phase']),
+                                    'handler_order': execute(folder, 'handler-before-wait-tsan',
+                                                             [str(tsan), 'handler-before-wait'])}
     nonatomic = OUT / 'phase-nonatomic'
     nonatomic.mkdir(exist_ok=True)
     for path in folder.iterdir():

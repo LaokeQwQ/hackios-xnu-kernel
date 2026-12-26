@@ -34,6 +34,7 @@
 
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -398,19 +399,6 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	return done;
 }
 
-/* The processor governor's tick (annibale_cpufreq.c): lower an idle GPU's speed vote, never waiting for the lock. */
-extern "C" void
-AnnibaleGPUIdleSpeed(void)
-{
-	if (gGPULock == NULL || !annibale_gpu_accepting() || !IOLockTryLock(gGPULock)) {
-		return;
-	}
-	if (!gGPUReported) {
-		annibale_gpu_speed_idle();
-	}
-	IOLockUnlock(gGPULock);
-}
-
 bool
 MiniIOSurfaceGPUStopped(void)
 {
@@ -747,18 +735,29 @@ AnnibaleGPUStart(void)
 		IOLog("AnnibaleGPU: the service did not register\n");
 		return false;
 	}
+	__atomic_store_n(&gGPUIdlePending, false, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE) == NULL) {
+		__atomic_store_n(&gGPUIdleCall, thread_call_allocate(gpuIdleSpeedRun, NULL), __ATOMIC_RELEASE);
+	}
 	gGPUService = gpu; /* Keep the actual registered service for repeated start checks. */
 	return true;
 }
 
-/* The run is ending (annibale_adreno.c): nobody is in the middle of anything when the GPU goes. */
+/* The run is ending (annibale_adreno.c): stop accepting under gGPULock first, then wait out
+ * any queued idle-speed work item while keeping gGPUIdleCall allocated for cpufreq-governor. */
 void
 AnnibaleGPUStop(void)
 {
+	thread_call_t idleCall;
+
 	if (gGPULock == NULL) return;
 	IOLockLock(gGPULock);
 	annibale_gpu_stop();
 	IOLockUnlock(gGPULock);
+	idleCall = __atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE);
+	if (idleCall != NULL) {
+		thread_call_cancel_wait(idleCall);
+	}
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
