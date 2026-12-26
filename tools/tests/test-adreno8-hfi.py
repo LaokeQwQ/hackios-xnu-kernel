@@ -324,6 +324,7 @@ STAGE_SOURCE = r'''
 static uint32_t adreno8_speed_now = 1, adreno8_speed_changes;
 static uint32_t adreno8_bus_rests;
 static bool adreno8_bus_resting;
+static bool adreno8_gpu8_ifpc = true;
 typedef uintptr_t vm_offset_t;
 struct block { vm_offset_t base; };
 struct adreno8_bcm_db { uint32_t unit; uint16_t width; uint8_t vcd, reserved; };
@@ -614,6 +615,12 @@ int main(void) {
     adreno8_hurry_speed = 0; adreno8_speed_hurry(); clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
     assert(send_count == 2);
     adreno8_touch_speed = 0; adreno8_target = 350;
+    /* With adreno8_ifpc=0 (OOB_GPU held), idle stays at speed 1 without dropping bandwidth or sleeping RSCC. */
+    adreno8_gpu8_ifpc = false;
+    adreno8_speed_now = 1; adreno8_speed_ticked = clock_now; touched_at = 0; send_count = 0;
+    clock_now += 1500000000; adreno8_speed_idle_tick(); adreno8_speed_idle_tick();
+    assert(send_count == 0 && !adreno8_bus_resting && unit_sleep_calls == 0);
+    adreno8_gpu8_ifpc = true;
     /* A second without a submission gives the memory's bandwidth back (row 0), the next idle tick puts the request
      * unit to sleep, and the next submission's tick asks for the bandwidth again first. */
     adreno8_speed_now = 1; adreno8_speed_ticked = clock_now; touched_at = 0; send_count = 0;

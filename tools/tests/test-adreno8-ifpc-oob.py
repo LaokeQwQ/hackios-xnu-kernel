@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan test for adreno8_ifpc=1 Phase 2 OOB_GPU release and re-acquire."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DEV = ROOT / "xnu/files/bsd/dev/adreno8"
+GMU_SRC = (DEV / "adreno8_gmu.c").read_text()
+UNIT_SLEEP_FN = re.search(
+    r"static bool adreno8_unit_asleep;\nuint32_t adreno8_unit_sleeps;\n\nbool\nadreno8_unit_sleep\(void\)\n\{.*?\n\}",
+    GMU_SRC,
+    re.S,
+).group(0)
 
 HARNESS = r'''
 #include <assert.h>
@@ -22,6 +29,10 @@ typedef uintptr_t vm_offset_t;
 #define GMU_HOST2GMU_SET 0x108u
 #define GMU_PWR_CLK_STATUS 0x10cu
 #define GMU_AHB_FENCE_STATUS 0x110u
+#define GMU_RSCC_CONTROL_REQ 0x114u
+#define RSCC_RSC_STATUS 0x10u
+#define RSCC_ASLEEP (1u << 16)
+#define ANNIBALE_BUSY_GPU 1u
 #define SMMU_SGFSR 0x048u
 #define GMU_PWR_GX_UP(v) (((v) & 1u) != 0)
 #define ADRENO8_MEM_READ 1u
@@ -36,12 +47,15 @@ struct adreno8_space { uint32_t context; bool is_on; };
 
 static uint32_t gmu_regs[0x30000];
 static uint32_t gx_regs[0x20000];
+static uint32_t rscc_regs[0x40];
 static bool gx_powered = true;
 static bool oob_ack_enabled = true;
-static unsigned gx_accesses, oob_set_writes, oob_clr_writes;
+static bool adreno8_gmu_runs = true;
+static unsigned gx_accesses, oob_set_writes, oob_clr_writes, rscc_req_writes;
 
 struct adreno8_block adreno8_gpu = { (vm_offset_t)gx_regs, 0x3d00000, sizeof(gx_regs) };
 struct adreno8_block adreno8_gmu = { (vm_offset_t)gmu_regs, 0x3d6a000, sizeof(gmu_regs) };
+struct adreno8_block adreno8_rscc = { (vm_offset_t)rscc_regs, 0x3d8c000, sizeof(rscc_regs) };
 struct adreno8_block adreno8_smmu;
 struct adreno8_space adreno8_gpu_space;
 
@@ -59,6 +73,8 @@ static void adreno8_settle(void) {}
 static bool unit_woken;
 static bool adreno8_unit_wake(void) { unit_woken = true; return true; }
 static void adreno8_sleep_us(unsigned us) { (void)us; }
+static void delay(unsigned us) { (void)us; }
+static void annibale_busy(unsigned who, bool busy) { (void)who; (void)busy; }
 static void adreno8_hold(bool x) { (void)x; }
 static bool PE_parse_boot_argn(const char *k, void *v, unsigned s) { (void)k; (void)v; (void)s; return false; }
 
@@ -67,6 +83,9 @@ static uint32_t adreno8_rd(vm_offset_t addr) {
         assert(gx_powered && "GX register read while GX is collapsed!");
         gx_accesses++;
         return gx_regs[(addr - (vm_offset_t)gx_regs) / 4];
+    }
+    if (addr >= (vm_offset_t)rscc_regs && addr < (vm_offset_t)(rscc_regs + 0x40)) {
+        return rscc_regs[(addr - (vm_offset_t)rscc_regs) / 4];
     }
     if (addr >= (vm_offset_t)gmu_regs && addr < (vm_offset_t)(gmu_regs + 0x30000)) {
         uint32_t off = (uint32_t)(addr - (vm_offset_t)gmu_regs);
@@ -87,7 +106,13 @@ static void adreno8_wr(vm_offset_t addr, uint32_t val) {
     if (addr >= (vm_offset_t)gmu_regs && addr < (vm_offset_t)(gmu_regs + 0x30000)) {
         uint32_t off = (uint32_t)(addr - (vm_offset_t)gmu_regs);
         gmu_regs[off / 4] = val;
-        if (off == GMU_HOST2GMU_SET && val == (1u << 30)) {
+        if (off == GMU_RSCC_CONTROL_REQ) {
+            rscc_req_writes++;
+            if (val == 1u) {
+                rscc_regs[RSCC_RSC_STATUS / 4] |= RSCC_ASLEEP;
+                gx_powered = false;
+            }
+        } else if (off == GMU_HOST2GMU_SET && val == (1u << 30)) {
             assert(unit_woken);
             unit_woken = false;
             oob_set_writes++;
@@ -133,15 +158,18 @@ static bool annibale_llcc_activate(uint32_t slice) { (void)slice; return true; }
 #define _DEV_ADRENO8_CONTEXT_PRIVATE_H
 #define _DEV_ADRENO8_BO_PRIVATE_H
 #include "adreno8_gpu.c"
+''' + "\n" + UNIT_SLEEP_FN + r'''
 
 int main(void) {
-    /* 1. Default adreno8_ifpc=0: release is a no-op, GX stays powered and checked. */
+    /* 1. adreno8_ifpc=0: release and adreno8_unit_sleep() are no-ops; GX stays powered and checked. */
     gpu_state = GPU_TESTED;
     oob_requested = oob_acked = oob_held = true;
     gx_powered = true;
     adreno8_gpu8_ifpc = false;
     adreno8_gpu_oob_release();
     assert(oob_clr_writes == 0 && oob_held == true && gx_powered == true);
+    assert(!adreno8_unit_sleep() && rscc_req_writes == 0 && !adreno8_unit_asleep && adreno8_unit_sleeps == 0);
+    assert(gx_powered == true);
     gx_accesses = 0;
     assert(adreno8_gpu_commands_ready());
     assert(gx_accesses > 0);
@@ -150,6 +178,7 @@ int main(void) {
     adreno8_gpu8_ifpc = true;
     adreno8_gpu_oob_release();
     assert(oob_clr_writes == 1 && oob_held == false && gx_powered == false);
+    assert(adreno8_unit_sleep() && rscc_req_writes == 2 && adreno8_unit_asleep && adreno8_unit_sleeps == 1);
     gx_accesses = 0;
     assert(adreno8_gpu_commands_ready());
     assert(adreno8_gpu_wait_idle("ifpc collapsed idle"));

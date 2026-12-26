@@ -416,6 +416,37 @@ publishImage4Properties(void)
 	OSSafeReleaseNULL(chosen);
 }
 
+/*
+ * AID8023's VirtualAudio DSP routing requires MobileGestalt's DeviceSupportsSiriBargeIn
+ * (IODeviceTree:/product/audio/supports-barge-in = <u32 1>) whenever /product/audio carries
+ * acoustic-id = 8023 (V57AP). Without it, VirtualAudio selects beam_mic_voice_recognition, whose
+ * AID8023 .dspg omits property 'fiid' and aborts the MultiRoute whenever Siri is enabled. New
+ * loader builds provide supports-barge-in in the device tree; populate it here so kernels booted
+ * under an existing resident loader match the V57AP audio identity.
+ */
+static void
+publishAudioProperties(void)
+{
+	IORegistryEntry * audio = IORegistryEntry::fromPath("/product/audio", gIODTPlane);
+	if (audio == NULL) {
+		return;
+	}
+	OSData * acoustic = OSDynamicCast(OSData, audio->getProperty("acoustic-id"));
+	uint32_t acoustic_id = 0;
+	if (acoustic != NULL && acoustic->getLength() == sizeof(acoustic_id)) {
+		memcpy(&acoustic_id, acoustic->getBytesNoCopy(), sizeof(acoustic_id));
+	}
+	if (acoustic_id == 8023 && audio->getProperty("supports-barge-in") == NULL) {
+		static const uint32_t kOne = 1;
+		OSData * data = OSData::withBytes(&kOne, sizeof(kOne));
+		if (data != NULL) {
+			audio->setProperty("supports-barge-in", data);
+			data->release();
+		}
+	}
+	OSSafeReleaseNULL(audio);
+}
+
 bool
 GenericARMPE::start(IOService * provider)
 {
@@ -511,6 +542,7 @@ GenericARMPE::start(IOService * provider)
 	publishMesaNode();
 	publishDefaultsNode(provider);
 	publishImage4Properties();
+	publishAudioProperties();
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
 

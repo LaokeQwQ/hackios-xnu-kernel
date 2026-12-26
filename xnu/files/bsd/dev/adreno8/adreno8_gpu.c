@@ -121,8 +121,14 @@ static bool
 gpu_status_ok(void)
 {
 	uint32_t interrupt, cp;
-	if (!gpu_accessible())
+	if (!gpu_accessible()) {
+		uint32_t pwr = adreno8_gmu.base ? gpu_gmu_read(GMU_PWR_CLK_STATUS) : 0xffffffffu;
+		printf("adreno8: GPU status inaccessible: state=%u oob=%u/%u/%u hfi=%u mem=%u fault=%u pwr=%#x\n",
+		    gpu_state, oob_requested, oob_acked, oob_held,
+		    adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready(),
+		    adreno8_gpu_memory_ready(), adreno8_gpu_faulted(), pwr);
 		return gpu_fail("power, HFI or translation check");
+	}
 	interrupt = gpu_read(GEN8_RBBM_INT_0_STATUS);
 	cp = gpu_read(GEN8_CP_INTERRUPT_STATUS_GLOBAL);
 	if (gpu_state == GPU_FAILED)

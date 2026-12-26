@@ -355,7 +355,7 @@ static int
 fb_pcc_control SYSCTL_HANDLER_ARGS
 {
 	IOMobileFramebuffer *owner = gFBInstance;
-	int value = (int)(gFBPcc <= 3u ? gFBPcc : 0u);
+	int value = (int)fb_pcc_mode_get();
 	int changed = 0;
 	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
 
@@ -369,9 +369,9 @@ fb_pcc_control SYSCTL_HANDLER_ARGS
 		return ENOTSUP;
 	}
 	IOLockLock(owner->fLock);
-	gFBPcc = (uint32_t)value;
 	fb_pcc_ensure_init();
-	fb_pcc_apply_tunable_locked(gFBPcc);
+	__atomic_store_n(&gFBPccMode, (uint32_t)value, __ATOMIC_RELEASE);
+	fb_pcc_apply_tunable_locked((uint32_t)value);
 	fb_pcc_apply_now_locked(owner->fPowerOffRequested);
 	IOLockUnlock(owner->fLock);
 	return 0;
@@ -410,7 +410,7 @@ fb_color_matrix_state SYSCTL_HANDLER_ARGS
 	if (owner != NULL) {
 		IOLockLock(owner->fLock);
 		fb_pcc_ensure_init();
-		mode = gFBPcc <= 3u ? gFBPcc : 0u;
+		mode = fb_pcc_mode_get();
 		hw_ready = gColorPCC.hw_ready;
 		hw_active = gColorPCC.hw_active;
 		eff_linear = fb_color_pcc_effective_linear(&gColorPCC);

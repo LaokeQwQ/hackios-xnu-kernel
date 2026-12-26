@@ -8,13 +8,15 @@
 #include "MiniFramebufferColorMatrix.h"
 
 /*
- * Boot-arg / runtime policy for hardware DPU PCC writes:
+ * Boot-arg default (read-only __DATA_CONST via TUNABLE) and writable runtime mode
+ * (in __DATA, mutated by kern.annibale.fb_pcc sysctl):
  *   0 = store/get matrices only (safe default until SM8750 CPU-MMIO PCC flush is confirmed on K90)
  *   1 = enabled, auto-detect linear (IGC+GC on) vs sRGB gamma-aware encoding
  *   2 = enabled, force sRGB gamma-aware encoding
  *   3 = enabled, force direct linear s3.15 encoding
  */
-static TUNABLE(uint32_t, gFBPcc, "fb_pcc", 0);
+static TUNABLE(uint32_t, gFBPccBoot, "fb_pcc", 0);
+static uint32_t gFBPccMode;
 
 static struct fb_color_pcc_state gColorPCC;
 static bool gColorPCCInitialized;
@@ -32,21 +34,34 @@ fb_pcc_mmio_wr(void *, uint32_t off, uint32_t val)
 }
 
 static void
-fb_pcc_ensure_init(void)
-{
-	if (!gColorPCCInitialized) {
-		fb_color_pcc_init(&gColorPCC);
-		gColorPCCInitialized = true;
-	}
-}
-
-static void
 fb_pcc_apply_tunable_locked(uint32_t mode)
 {
 	bool enable = (mode != 0u);
 	uint8_t space = (mode == 2u) ? FB_PCC_SPACE_SRGB :
 	    ((mode == 3u) ? FB_PCC_SPACE_LINEAR : FB_PCC_SPACE_AUTO);
 	fb_color_pcc_set_policy(&gColorPCC, enable, space);
+}
+
+static uint32_t
+fb_pcc_mode_get(void)
+{
+	if (!__atomic_load_n(&gColorPCCInitialized, __ATOMIC_ACQUIRE)) {
+		return gFBPccBoot <= 3u ? gFBPccBoot : 0u;
+	}
+	uint32_t mode = __atomic_load_n(&gFBPccMode, __ATOMIC_ACQUIRE);
+	return mode <= 3u ? mode : 0u;
+}
+
+static void
+fb_pcc_ensure_init(void)
+{
+	if (!gColorPCCInitialized) {
+		uint32_t boot_mode = gFBPccBoot <= 3u ? gFBPccBoot : 0u;
+		fb_color_pcc_init(&gColorPCC);
+		__atomic_store_n(&gFBPccMode, boot_mode, __ATOMIC_RELEASE);
+		fb_pcc_apply_tunable_locked(boot_mode);
+		__atomic_store_n(&gColorPCCInitialized, true, __ATOMIC_RELEASE);
+	}
 }
 
 static bool
@@ -67,7 +82,8 @@ static void
 fb_pcc_attach(uint32_t ctl)
 {
 	fb_pcc_ensure_init();
-	fb_pcc_apply_tunable_locked(gFBPcc <= 3u ? gFBPcc : 0u);
+	uint32_t mode = fb_pcc_mode_get();
+	fb_pcc_apply_tunable_locked(mode);
 	if (flip.mdss == 0 || ctl >= FB_DPU_CTL_COUNT) {
 		return;
 	}
@@ -75,7 +91,7 @@ fb_pcc_attach(uint32_t ctl)
 	if (fb_color_pcc_attach_hw(&gColorPCC, &ops, ctl)) {
 		IOLog("MiniIOMobileFramebuffer: pcc: ctl%u dspp=0x%x linear=%u mode=%u\n",
 		    gColorPCC.ctl, gColorPCC.dspp_mask, (unsigned)gColorPCC.hw_linear_detected,
-		    (unsigned)(gFBPcc <= 3u ? gFBPcc : 0u));
+		    (unsigned)mode);
 	}
 }
 

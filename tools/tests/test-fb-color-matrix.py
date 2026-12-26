@@ -3,13 +3,17 @@
 
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 KERNEL_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
-HEADER = os.path.join(KERNEL_ROOT, "xnu", "files", "iokit", "Kernel", "MiniFramebufferColorMatrix.h")
+IOKIT_DIR = os.path.join(KERNEL_ROOT, "xnu", "files", "iokit", "Kernel")
+HEADER = os.path.join(IOKIT_DIR, "MiniFramebufferColorMatrix.h")
+PCC_INC = os.path.join(IOKIT_DIR, "MiniFramebufferPCC.inc")
+SYSCTLS_INC = os.path.join(IOKIT_DIR, "MiniFramebufferSysctls.inc")
 
 HARNESS_SRC = r"""
 #include <assert.h>
@@ -406,6 +410,205 @@ MUTATIONS = [
 ]
 
 
+SYSCTL_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Enforce XNU __DATA_CONST read-only semantics on TUNABLE at compile time! */
+#ifndef TEST_BOOT_FB_PCC
+#define TEST_BOOT_FB_PCC 0u
+#endif
+#define TUNABLE(type, name, arg, def) const type name = (TEST_BOOT_FB_PCC)
+
+typedef uintptr_t vm_offset_t;
+typedef struct { int locked; } IOLock;
+static void IOLockLock(IOLock *l) { assert(l->locked == 0); l->locked = 1; }
+static void IOLockUnlock(IOLock *l) { assert(l->locked == 1); l->locked = 0; }
+static void IOLog(const char *fmt, ...) { (void)fmt; }
+static void delay(uint32_t us) { (void)us; }
+static uint64_t mach_absolute_time(void) { return 1000000ULL; }
+
+#define FLIP_MDP                0x1000u
+#define FLIP_CTL(n)             (FLIP_MDP + 0x15000u + 0x1000u * (n))
+#define FLIP_CTL_FLUSH          0x018u
+#define FLIP_CTL_START          0x01cu
+#define FLIP_CTL_FLUSH_CTL      (1u << 17)
+#define FLIP_DISP_GDSCR         0x0u
+#define FLIP_DISP_AHB_CBCR      0x4u
+#define FLIP_DISP_MDP_CBCR      0x8u
+
+static uint32_t gDispCC[4] = { 0x80000000u, 0u, 0u, 0u };
+static uint32_t gMdss[0x60000u / 4u];
+static uint32_t gLastCtlFlush;
+static uint32_t flip_rd(uint32_t off) { return gMdss[off / 4u]; }
+static void flip_wr(uint32_t off, uint32_t val) {
+    gMdss[off / 4u] = val;
+    if (off == FLIP_CTL(0) + FLIP_CTL_FLUSH) {
+        gLastCtlFlush = val;
+        gMdss[off / 4u] = 0;
+    }
+}
+static struct {
+    vm_offset_t mdss, dispcc;
+    uint32_t ctl;
+    bool ready, needStart, pending;
+    uint32_t probe_auto;
+    uint64_t probe_deadline;
+} flip;
+static struct { IOLock *lock; } dcs;
+static struct { bool asleep, dark; } panel;
+static struct { bool asleep; } linkSleep;
+static struct { bool paused; uint64_t busy; } still;
+static void panel_rate(bool slow) { (void)slow; }
+static bool flip_restore_autorefresh(void) { still.paused = false; flip.probe_auto = 0; return true; }
+
+#include "MiniFramebufferPCC.inc"
+
+struct IOMobileFramebuffer {
+    IOLock *fLock;
+    bool fPowerOffRequested;
+};
+static IOMobileFramebuffer *gFBInstance;
+
+struct sysctl_req {
+    bool is_write;
+    int new_val;
+    int old_val;
+    char out_str[256];
+};
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
+static int sysctl_io_number(struct sysctl_req *req, int val, size_t sz, int *out, int *changed) {
+    (void)sz;
+    req->old_val = val;
+    if (req->is_write) {
+        *out = req->new_val;
+        *changed = 1;
+    } else {
+        *changed = 0;
+    }
+    return 0;
+}
+static int SYSCTL_OUT(struct sysctl_req *req, const void *ptr, size_t len) {
+    assert(len <= sizeof(req->out_str));
+    memcpy(req->out_str, ptr, len);
+    return 0;
+}
+
+__SYSCTL_FUNCS__
+
+int main(void) {
+    IOLock fLock = { 0 }, dcsLock = { 0 };
+    IOMobileFramebuffer owner = { &fLock, false };
+    gFBInstance = &owner;
+    dcs.lock = &dcsLock;
+    flip.mdss = 1;
+    flip.dispcc = (vm_offset_t)gDispCC;
+    flip.ctl = 0;
+    flip.ready = true;
+    gMdss[(FB_DPU_CTL(0) + FB_DPU_CTL_LAYER_ACTIVE) / 4u] = 0x3u;
+
+    fb_pcc_attach(0u);
+
+    /* Read initial boot default without writing read-only TUNABLE. */
+    struct sysctl_req req;
+    memset(&req, 0, sizeof(req));
+    assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
+    assert(req.old_val == (int)(TEST_BOOT_FB_PCC <= 3u ? TEST_BOOT_FB_PCC : 0u));
+
+    /* Set a non-identity Night Shift matrix, then toggle sysctl fb_pcc=1, 2, 3, 0 live. */
+    int64_t warm[FB_MATRIX_ELEMENTS] = {
+        FB_MATRIX_S3132_ONE, 0, 0,
+        0, (FB_MATRIX_S3132_ONE * 3) / 4, 0,
+        0, 0, FB_MATRIX_S3132_ONE / 2,
+    };
+    assert(fb_pcc_set_matrix_locked(false, FB_MATRIX_TYPE_COLOR, warm));
+
+    for (int mode = 1; mode <= 3; mode++) {
+        memset(&req, 0, sizeof(req));
+        req.is_write = true;
+        req.new_val = mode;
+        assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
+        memset(&req, 0, sizeof(req));
+        assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
+        assert(req.old_val == mode);
+        assert(gColorPCC.hw_active);
+        assert((gLastCtlFlush & FB_DPU_CTL_FLUSH_DSPP_SUBBLK) != 0u);
+        assert(fb_color_matrix_state(NULL, NULL, 0, &req) == 0);
+        char want_prefix[16];
+        snprintf(want_prefix, sizeof(want_prefix), "mode=%d ", mode);
+        assert(strncmp(req.out_str, want_prefix, strlen(want_prefix)) == 0);
+    }
+
+    /* Out-of-range writes return EINVAL and preserve current mode (3). */
+    memset(&req, 0, sizeof(req));
+    req.is_write = true;
+    req.new_val = 4;
+    assert(fb_pcc_control(NULL, NULL, 0, &req) == EINVAL);
+    req.new_val = -1;
+    assert(fb_pcc_control(NULL, NULL, 0, &req) == EINVAL);
+    memset(&req, 0, sizeof(req));
+    assert(fb_pcc_control(NULL, NULL, 0, &req) == 0 && req.old_val == 3);
+
+    /* Write 0 disables hardware PCC cleanly. */
+    memset(&req, 0, sizeof(req));
+    req.is_write = true;
+    req.new_val = 0;
+    assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
+    assert(!gColorPCC.hw_active && fb_pcc_mode_get() == 0u);
+    assert(fLock.locked == 0 && dcsLock.locked == 0);
+    return 0;
+}
+"""
+
+
+def extract_func(text, marker):
+    start = text.index(marker)
+    brace = text.index("{", start)
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    raise ValueError(f"unterminated function {marker}")
+
+
+def check_readonly_tunables():
+    """Verify no read-only TUNABLE() in iokit/Kernel is ever mutated or passed by address."""
+    tunables = {}
+    files = sorted(
+        p for p in os.listdir(IOKIT_DIR)
+        if p.endswith((".c", ".cpp", ".h", ".inc"))
+    )
+    for name in files:
+        txt = open(os.path.join(IOKIT_DIR, name), encoding="utf-8", errors="replace").read()
+        for m in re.finditer(r"\bTUNABLE\s*\(\s*[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,", txt):
+            tunables[m.group(1)] = name
+    assert "gFBPccBoot" in tunables, "expected gFBPccBoot TUNABLE in MiniFramebufferPCC.inc"
+    violations = []
+    for name in files:
+        path = os.path.join(IOKIT_DIR, name)
+        for lineno, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
+            for var in tunables:
+                if var not in line:
+                    continue
+                if re.search(rf"\b{re.escape(var)}\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)", line):
+                    violations.append(f"{name}:{lineno}: write to read-only TUNABLE {var}: {line.strip()}")
+                if re.search(rf"(?<!&)&\s*{re.escape(var)}\b", line):
+                    violations.append(f"{name}:{lineno}: address taken of read-only TUNABLE {var}: {line.strip()}")
+    if violations:
+        sys.stderr.write("FAIL [read-only TUNABLE audit]:\n  " + "\n  ".join(violations) + "\n")
+        sys.exit(1)
+    print(f"TUNABLE read-only audit: {len(tunables)} vars across {len(files)} files clean")
+
+
 def run_cmd(cmd, desc):
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -505,6 +708,43 @@ def main():
                 sys.stderr.write(f"FAIL [mutation {name} survived!]\n")
                 sys.exit(1)
         print(f"mutations: {len(MUTATIONS)}/{len(MUTATIONS)} killed")
+
+        # 5. Whole-iokit/Kernel read-only TUNABLE audit + real const-TUNABLE fb_pcc_control test
+        check_readonly_tunables()
+        sysctls_txt = open(SYSCTLS_INC, encoding="utf-8").read()
+        sysctl_funcs = "\n\n".join([
+            extract_func(sysctls_txt, "static int\nfb_pcc_control SYSCTL_HANDLER_ARGS"),
+            extract_func(sysctls_txt, "static int32_t\nfb_s3132_to_permille("),
+            extract_func(sysctls_txt, "static int\nfb_color_matrix_state SYSCTL_HANDLER_ARGS"),
+        ])
+        sysctl_src = os.path.join(tmp, "test_pcc_sysctl.cpp")
+        with open(sysctl_src, "w", encoding="utf-8") as f:
+            f.write(SYSCTL_HARNESS.replace("__SYSCTL_FUNCS__", sysctl_funcs))
+        for boot_val in (0, 2):
+            bin_path = os.path.join(tmp, f"test_pcc_sysctl_{boot_val}")
+            run_cmd([
+                "clang++", "-std=c++17", "-O2", "-fsanitize=address,undefined",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
+                f"-DTEST_BOOT_FB_PCC={boot_val}u", f"-I{inc_dir}", sysctl_src, "-o", bin_path,
+            ], f"compile const-TUNABLE fb_pcc_control (boot={boot_val})")
+            run_cmd([bin_path], f"run const-TUNABLE fb_pcc_control (boot={boot_val})")
+        # Negative compile mutation: writing to read-only TUNABLE gFBPccBoot must fail to compile!
+        bad_src = os.path.join(tmp, "test_pcc_sysctl_mut.cpp")
+        bad_funcs = sysctl_funcs.replace(
+            "__atomic_store_n(&gFBPccMode, (uint32_t)value, __ATOMIC_RELEASE);",
+            "gFBPccBoot = (uint32_t)value;",
+            1,
+        )
+        assert bad_funcs != sysctl_funcs
+        with open(bad_src, "w", encoding="utf-8") as f:
+            f.write(SYSCTL_HARNESS.replace("__SYSCTL_FUNCS__", bad_funcs))
+        mut_res = subprocess.run([
+            "clang++", "-std=c++17", "-fsyntax-only", f"-I{inc_dir}", bad_src,
+        ], capture_output=True, text=True)
+        if mut_res.returncode == 0:
+            sys.stderr.write("FAIL [const-TUNABLE mutation compiled instead of failing!]\n")
+            sys.exit(1)
+        print("const-TUNABLE fb_pcc_control (boot=0,2 + write-mutation rejected): PASS")
 
 
 if __name__ == "__main__":

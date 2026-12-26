@@ -322,6 +322,7 @@ static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_aske
 static uint32_t adreno8_gx_count = 15, adreno8_gx_hz[17];
 static uint32_t adreno8_bus_rests;
 static bool adreno8_bus_resting;
+static bool adreno8_gpu8_ifpc = true;
 static uint64_t adreno8_retired_total, touched_ticks;
 static int32_t gpu_temp_tenths = 450;
 static bool gpu_temp_ok = true;
@@ -362,6 +363,7 @@ static void init_env(void) {
     adreno8_speed_asked = 14;
     adreno8_hfi_tables_sent = true;
     adreno8_gmu_talks = true;
+    adreno8_gpu8_ifpc = true;
     adreno8_speed_floor = 1;
     adreno8_touch_ms = 300;
     adreno8_touch_speed = 6;
@@ -372,6 +374,7 @@ static void init_env(void) {
     adreno8_hfi_reset_for_recovery();
     adreno8_hfi_tables_sent = true;
     adreno8_gmu_talks = true;
+    adreno8_gpu8_ifpc = true;
     adreno8_speed_changes = 0;
     adreno8_bus_rests = 0;
     clock_ticks = NS_TO_TICKS(1000000000ull);
@@ -777,6 +780,27 @@ static void test_hfi_prepare_lock_free_predrain(void) {
     assert(adreno8_speed_pending_want == 0u && !adreno8_speed_pending_urgent);
 }
 
+static void test_hfi_ifpc_off_skips_bus_rest_and_unit_sleep(void) {
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_gpu8_ifpc = false;
+    adreno8_speed_now = 6u;
+    adreno8_speed_tick();
+
+    /* 500 ms idle still drops frequency 6 -> 1 cleanly. */
+    clock_ticks += NS_TO_TICKS(500000000ull);
+    adreno8_speed_idle_tick();
+    assert(adreno8_speed_now == 1u && !adreno8_bus_resting && unit_sleeps == 0u);
+
+    /* Beyond SPEED_REST_NS, adreno8_ifpc=0 must never drop DDR bandwidth or sleep RSCC. */
+    unsigned votes_after_drop = vote_calls;
+    clock_ticks += NS_TO_TICKS(1500000000ull);
+    adreno8_speed_idle_tick();
+    adreno8_speed_idle_tick();
+    assert(!adreno8_bus_resting && adreno8_bus_rests == 0u && unit_sleeps == 0u &&
+           vote_calls == votes_after_drop);
+}
+
 int main(void) {
     test_hurry_ignored_when_governor_on();
     test_hfi_frame_120hz_9ms_and_drop();
@@ -786,6 +810,7 @@ int main(void) {
     test_hfi_voluntary_down_drain_and_backoff();
     test_hfi_touch_wake_from_mid_speed_and_bus_rest_combine();
     test_hfi_prepare_lock_free_predrain();
+    test_hfi_ifpc_off_skips_bus_rest_and_unit_sleep();
     puts("adreno8_hfi.c governor integration tests: PASS");
     return 0;
 }

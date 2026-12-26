@@ -46,10 +46,16 @@ kernel void tg_poison_static(device uint *out [[buffer(0)]],
 }
 
 kernel void tg_check_static(device uint *out [[buffer(0)]],
+                            constant uint &write_mask [[buffer(1)]],
                             uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint shared_buf[64];
-    uint v = shared_buf[tid & 63u];
-    out[tid & 63u] = v;
+    uint idx = tid & 63u;
+    /* Runtime-gated store prevents Apple's Metal LLVM frontend from folding reads of
+     * an unwritten internal addrspace(3) global to undef and eliminating shared_buf. */
+    if ((write_mask & 1u) != 0 && (idx & 1u) == 0)
+        shared_buf[idx] = 0x11111111u ^ idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[idx] = shared_buf[idx];
 }
 
 kernel void tg_poison_dynamic(device uint *out [[buffer(0)]],
@@ -158,37 +164,70 @@ test_threadgroup_zero(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> l
         printf("FAIL threadgroup-zero: pipeline build failed\n");
         return 1;
     }
+    if (cStatic.staticThreadgroupMemoryLength < 64 * sizeof(uint32_t)) {
+        printf("FAIL threadgroup-zero: staticThreadgroupMemoryLength=%lu (< 256)\n",
+               (unsigned long)cStatic.staticThreadgroupMemoryLength);
+        return 1;
+    }
 
-    id<MTLBuffer> buf = [dev newBufferWithLength:64 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    memset(buf.contents, 0xCC, 64 * sizeof(uint32_t));
+    id<MTLBuffer> poisonBuf = [dev newBufferWithLength:64 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> outBuf = [dev newBufferWithLength:64 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> modeBuf = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
     MTLSize grid = MTLSizeMake(1, 1, 1);
     MTLSize group = MTLSizeMake(64, 1, 1);
 
+    /* Static case 1: write_mask=0 after poison -> all 64 lanes must read 0. */
+    *(uint32_t *)modeBuf.contents = 0u;
+    memset(outBuf.contents, 0xCC, 64 * sizeof(uint32_t));
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pStatic];
-    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setBuffer:poisonBuf offset:0 atIndex:0];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
     [enc setComputePipelineState:cStatic];
-    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setBuffer:outBuf offset:0 atIndex:0];
+    [enc setBuffer:modeBuf offset:0 atIndex:1];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
 
-    const uint32_t *words = (const uint32_t *)buf.contents;
+    const uint32_t *words = (const uint32_t *)outBuf.contents;
     uint32_t static_or = 0;
     for (int i = 0; i < 64; i++) static_or |= words[i];
 
-    memset(buf.contents, 0xCC, 64 * sizeof(uint32_t));
+    /* Static case 2: write_mask=1 writes even lanes only -> odd lanes must read 0,
+     * even lanes must preserve kernel writes (zero-init prologue runs before body). */
+    *(uint32_t *)modeBuf.contents = 1u;
+    memset(outBuf.contents, 0xCC, 64 * sizeof(uint32_t));
+    cb = [q commandBuffer];
+    enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pStatic];
+    [enc setBuffer:poisonBuf offset:0 atIndex:0];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
+    [enc setComputePipelineState:cStatic];
+    [enc setBuffer:outBuf offset:0 atIndex:0];
+    [enc setBuffer:modeBuf offset:0 atIndex:1];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    uint32_t partial_bad = 0;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint32_t expect = (i & 1u) == 0 ? (0x11111111u ^ i) : 0u;
+        if (words[i] != expect) partial_bad++;
+    }
+
+    memset(outBuf.contents, 0xCC, 64 * sizeof(uint32_t));
     cb = [q commandBuffer];
     enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pDyn];
-    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setBuffer:poisonBuf offset:0 atIndex:0];
     [enc setThreadgroupMemoryLength:64 * sizeof(uint32_t) atIndex:0];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
     [enc setComputePipelineState:cDyn];
-    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setBuffer:outBuf offset:0 atIndex:0];
     [enc setThreadgroupMemoryLength:64 * sizeof(uint32_t) atIndex:0];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
     [enc endEncoding];
@@ -198,11 +237,14 @@ test_threadgroup_zero(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> l
     uint32_t dyn_or = 0;
     for (int i = 0; i < 64; i++) dyn_or |= words[i];
 
-    if (static_or != 0 || dyn_or != 0) {
-        printf("FAIL threadgroup-zero: static_or=0x%08x dyn_or=0x%08x\n", static_or, dyn_or);
+    if (static_or != 0 || partial_bad != 0 || dyn_or != 0) {
+        printf("FAIL threadgroup-zero: tg_len=%lu static_or=0x%08x partial_bad=%u dyn_or=0x%08x\n",
+               (unsigned long)cStatic.staticThreadgroupMemoryLength,
+               static_or, partial_bad, dyn_or);
         return 1;
     }
-    printf("PASS threadgroup-zero: static=0 dyn=0\n");
+    printf("PASS threadgroup-zero: tg_len=%lu static=0 partial=0 dyn=0\n",
+           (unsigned long)cStatic.staticThreadgroupMemoryLength);
     return 0;
 }
 

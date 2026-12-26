@@ -662,7 +662,8 @@ uint32_t adreno8_unit_sleeps;
 bool
 adreno8_unit_sleep(void)
 {
-	if (adreno8_unit_asleep || !adreno8_gmu_runs || adreno8_direct_ring) {
+	/* RSCC sleep drops GMU-held GX/MXC/DDR votes; never sleep it when IFPC is disabled (OOB_GPU held). */
+	if (adreno8_unit_asleep || !adreno8_gmu_runs || adreno8_direct_ring || !adreno8_gpu8_ifpc) {
 		return adreno8_unit_asleep;
 	}
 	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 1);

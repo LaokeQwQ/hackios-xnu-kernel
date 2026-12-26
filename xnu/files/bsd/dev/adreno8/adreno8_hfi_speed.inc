@@ -374,7 +374,9 @@ adreno8_speed_idle_tick(void)
 	bool gov_on = __atomic_load_n(&adreno8_governor, __ATOMIC_RELAXED) != 0;
 
 	if (adreno8_bus_resting) {              /* its votes are gone since a tick ago at least */
-		(void)adreno8_unit_sleep();
+		if (adreno8_gpu8_ifpc) {
+			(void)adreno8_unit_sleep();
+		}
 		return;
 	}
 	if (adreno8_speed_asked <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
@@ -386,7 +388,9 @@ adreno8_speed_idle_tick(void)
 			adreno8_governor_pause(&adreno8_gov);
 			adreno8_gov_paused = true;
 		}
-		if (idle >= SPEED_REST_NS && adreno8_hfi_tables_sent && adreno8_context_drained("GPU rest", 1) &&
+		/* Keep memory bandwidth and RSCC awake when adreno8_ifpc=0 holds OOB_GPU continuously. */
+		if (adreno8_gpu8_ifpc && idle >= SPEED_REST_NS && adreno8_hfi_tables_sent &&
+		    adreno8_context_drained("GPU rest", 1) &&
 		    adreno8_speed_vote(adreno8_speed_now, true, "GPU rest")) {
 			adreno8_bus_rests++;
 		}
