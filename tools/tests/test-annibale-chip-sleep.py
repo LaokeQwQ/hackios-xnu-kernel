@@ -155,6 +155,107 @@ int main(void)
 }
 """
 
+VOTES = COMMON + r"""
+#define KERNEL 1
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#include <sys/annibale_rpmh.h>
+#define RSC_PHYS            0x16520000UL
+#define RSC_SIZE            0x00010000UL
+#define RSC_TCS_BASE        0x0d00u
+#define RSC_IRQ_ENABLE      (RSC_TCS_BASE + 0x00u)
+#define RSC_IRQ_STATUS      (RSC_TCS_BASE + 0x04u)
+#define RSC_IRQ_CLEAR       (RSC_TCS_BASE + 0x08u)
+#define RSC_TCS(n)          (RSC_TCS_BASE + 0x2a0u * (n))
+#define TCS_ACTIVE_MODE     (1u << 16)
+#define TCS_TRIGGER         (1u << 24)
+#define RSC_ACTIVE_SLOTS    3u
+#define RSC_MAX_COMMANDS    8u
+#define MSGID_WRITE_WAITED  (8u | (1u << 8) | (1u << 16))
+#define RPMH_SENT           160u
+
+static uint8_t fake_rsc[0x4000];
+static vm_offset_t rsc_va = (vm_offset_t)fake_rsc;
+static int annibale_rpmh_lock;
+static void lck_mtx_lock(int *l) { (*l)++; }
+static void lck_mtx_unlock(int *l) { (*l)--; }
+static void delay(unsigned us) { (void)us; }
+static vm_offset_t ml_io_map(vm_offset_t a, vm_size_t s) { (void)a; (void)s; return (vm_offset_t)fake_rsc; }
+static inline uint32_t rpmh_rd(vm_offset_t a) { return *(volatile uint32_t *)a; }
+static inline void rpmh_wr(vm_offset_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
+
+struct rpmh_tcs_layout { uint32_t wait, control, status, enable, command, stride; };
+static struct { uint32_t addresses[RSC_MAX_COMMANDS]; unsigned count; } rpmh_inflight[RSC_ACTIVE_SLOTS];
+static struct { uint32_t address, value; } rpmh_sent[RPMH_SENT];
+static uint32_t rpmh_sent_changes;
+static bool have_phy_ldos = true;
+
+uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len_out)
+{
+    (void)data_out; (void)len_out;
+    if (strcmp(name, "ldof1") == 0) return have_phy_ldos ? 0x41000u : 0u;
+    if (strcmp(name, "ldog3") == 0) return have_phy_ldos ? 0x42000u : 0u;
+    uint32_t h = 0x50000u;
+    for (const char *p = name; *p; p++) h = h * 33u + (uint8_t)*p;
+    return 0x50000u | (h & 0xfffcu);
+}
+bool annibale_rpmh_bcm_vote(const char *name, uint64_t bw, uint32_t raw) { (void)name; (void)bw; (void)raw; return true; }
+bool annibale_rpmh_arc_vote(const char *name, uint32_t level) { (void)name; (void)level; return true; }
+
+#include "annibale_rpmh_sleep.inc"
+
+static uint32_t tcs_word(unsigned slot, unsigned idx, unsigned off)
+{
+    return rpmh_rd(rsc_va + RSC_TCS(slot) + rpmh_layout_v3.command + idx * rpmh_layout_v3.stride + off);
+}
+
+int main(void)
+{
+    uint32_t mc0_addr = annibale_cmd_db_lookup("MC0", NULL, NULL);
+    uint32_t sh0_addr = annibale_cmd_db_lookup("SH0", NULL, NULL);
+
+    assert(annibale_rpmh_sleep_start());
+    /* Mode 0 (safe default): 17 commands, MC0/SH0 stay BCM_LEAST, all WAKE waited. */
+    assert(annibale_rpmh_sleep_mode() == 0 && annibale_rpmh_sleep_ready());
+    assert(rpmh_rd(rsc_va + RSC_TCS(3) + rpmh_layout_v3.enable) == 0xffffu);
+    assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1u);
+    assert(tcs_word(3, 4, 4) == mc0_addr && tcs_word(3, 4, 8) == BCM_LEAST);
+    assert(tcs_word(3, 5, 4) == sh0_addr && tcs_word(3, 5, 8) == BCM_LEAST);
+    assert(tcs_word(5, 5, 0) == MSGID_WRITE_WAITED);
+
+    /* Invalid mode bits rejected without changing state. */
+    assert(!annibale_rpmh_set_sleep_mode(0x4u) && annibale_rpmh_sleep_mode() == 0);
+
+    /* Mode 1: stock MC0=BCM_GONE, SH0=0, SH0 WAKE unwaited (MSGID_WRITE). */
+    assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_MC_SH_DROP));
+    assert(annibale_rpmh_sleep_ready());
+    assert(tcs_word(3, 4, 8) == BCM_GONE && tcs_word(3, 5, 8) == 0u);
+    assert(tcs_word(5, 4, 0) == MSGID_WRITE_WAITED && tcs_word(5, 5, 0) == MSGID_WRITE);
+
+    /* Mode 3: adds stock ldof1/ldog3 SLEEP LPM/OFF -> WAKE HPM/ON (21 entries total). */
+    rpmh_sent[0].address = 0x41004u; rpmh_sent[0].value = 1u;
+    rpmh_sent[1].address = 0x42008u; rpmh_sent[1].value = ANNIBALE_RPMH_MODE_AUTO;
+    assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_MASK));
+    assert(annibale_rpmh_sleep_ready());
+    assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1fu);
+    assert(rpmh_rd(rsc_va + RSC_TCS(6) + rpmh_layout_v3.enable) == 0x1fu);
+    assert(tcs_word(4, 1, 4) == 0x41004u && tcs_word(4, 1, 8) == 0u && tcs_word(6, 1, 8) == 1u);
+    assert(tcs_word(4, 2, 4) == 0x41008u && tcs_word(4, 2, 8) == ANNIBALE_RPMH_MODE_LPM && tcs_word(6, 2, 8) == ANNIBALE_RPMH_MODE_HPM);
+    assert(tcs_word(4, 3, 4) == 0x42004u && tcs_word(4, 3, 8) == 0u && tcs_word(6, 3, 8) == 1u);
+    assert(tcs_word(4, 4, 4) == 0x42008u && tcs_word(4, 4, 8) == ANNIBALE_RPMH_MODE_LPM && tcs_word(6, 4, 8) == ANNIBALE_RPMH_MODE_AUTO);
+
+    /* Reverting to mode 0 restores exact 17-entry safe table and clears extra TCS4/6 enable bits. */
+    assert(annibale_rpmh_set_sleep_mode(0u) && annibale_rpmh_sleep_ready());
+    assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1u);
+    assert(tcs_word(3, 4, 8) == BCM_LEAST && tcs_word(3, 5, 8) == BCM_LEAST && tcs_word(5, 5, 0) == MSGID_WRITE_WAITED);
+
+    /* Missing PHY LDOs in CMD_DB rejects mode 2 cleanly. */
+    have_phy_ldos = false;
+    assert(annibale_rpmh_sleep_start());
+    assert(!annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_PHY_LDO));
+    return 0;
+}
+"""
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="chip-sleep-") as directory:
@@ -163,13 +264,13 @@ def main():
             (directory / name).parent.mkdir(exist_ok=True)
             (directory / name).write_text("")
         (directory / "sys/sysctl.h").write_text("")
-        for name, text in (("decision", DECISION), ("pin", PIN)):
+        for name, text in (("decision", DECISION), ("pin", PIN), ("votes", VOTES)):
             source, binary = directory / (name + ".c"), directory / name
             source.write_text(text)
             subprocess.run(["clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(directory),
                             "-I", str(DRIVERS), "-I", str(BSD), str(source), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30)
-    print("the chip's sleep: who keeps it awake, the order of the questions, the common beat, wake pins: PASS")
+    print("the chip's sleep: who keeps it awake, the order of the questions, the common beat, wake pins, sleep TCS votes: PASS")
 
 
 if __name__ == "__main__":

@@ -196,6 +196,7 @@ static const char *const ddr_rpmh_known_names[] = {
 	"cx.lvl", "mx.lvl", "mmcx.lvl", "mxc.lvl", "xo.lvl",
 	"MC0", "MC4", "SH0", "SH1", "SH5", "SN0", "SN2", "SN4",
 	"CN0", "CN1", "QUP0", "QUP1", "QUP2", "IP0", "ACV", "MM0", "MM1",
+	"ldof1", "ldog3",
 };
 static uint32_t ddr_rpmh_known_addrs[sizeof(ddr_rpmh_known_names) / sizeof(ddr_rpmh_known_names[0])];
 static bool ddr_rpmh_names_resolved;
@@ -214,14 +215,28 @@ ddr_rpmh_resolve_names_locked(void)
 }
 
 static const char *
-ddr_rpmh_resource_name(uint32_t addr, char fallback[12])
+ddr_rpmh_resource_name(uint32_t addr, char fallback[16])
 {
 	for (unsigned i = 0; i < sizeof(ddr_rpmh_known_names) / sizeof(ddr_rpmh_known_names[0]); i++) {
-		if (ddr_rpmh_known_addrs[i] != 0 && ddr_rpmh_known_addrs[i] == addr) {
+		uint32_t base = ddr_rpmh_known_addrs[i];
+		if (base == 0) {
+			continue;
+		}
+		if (base == addr) {
 			return ddr_rpmh_known_names[i];
 		}
+		if (((base >> 16) & 0xfu) == 4u && (addr & ~0xfu) == base) {
+			uint32_t off = addr - base;
+			const char *suffix = off == 4u ? "en" : (off == 8u ? "mode" : NULL);
+			if (suffix != NULL) {
+				snprintf(fallback, 16, "%s.%s", ddr_rpmh_known_names[i], suffix);
+			} else {
+				snprintf(fallback, 16, "%s+%#x", ddr_rpmh_known_names[i], off);
+			}
+			return fallback;
+		}
 	}
-	snprintf(fallback, 12, "%#x", addr);
+	snprintf(fallback, 16, "%#x", addr);
 	return fallback;
 }
 
@@ -274,7 +289,7 @@ rpmh_sleep_tcs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 			if ((enabled[idx] & (1u << c)) == 0) {
 				continue;
 			}
-			char fallback[12];
+			char fallback[16];
 			const char *name = ddr_rpmh_resource_name(cmd_addr[idx][c], fallback);
 			length += (size_t)scnprintf(text + length, sizeof(text) - length, " %s:%#x",
 			    name, cmd_val[idx][c]);
@@ -285,3 +300,21 @@ rpmh_sleep_tcs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, rpmh_sleep_tcs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     rpmh_sleep_tcs_sysctl, "A", "Read-only APPS DRV2 SLEEP and WAKE TCS commands for chip sleep diagnostics");
+
+static int
+ddr_sleep_mode_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint32_t mode = annibale_rpmh_sleep_mode();
+	int changed = 0;
+	int error = sysctl_io_number(req, mode, sizeof(mode), &mode, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	return annibale_rpmh_set_sleep_mode(mode) ? 0 : EINVAL;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, ddr_sleep_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    ddr_sleep_mode_sysctl, "IU",
+    "Opt-in DDR sleep TCS diagnostic bitmask: 0 safe MC0/SH0 awake, 1 stock MC0/SH0 drop, 2 stock ldof1/ldog3 LPM");

@@ -66,6 +66,7 @@ _Static_assert(sizeof(struct annibale_sensor_sample) == 32, "original ALS/prox s
 _Static_assert(sizeof(struct annibale_sensors_state) == 64, "original state ABI");
 _Static_assert(sizeof(struct annibale_accel_snapshot_v1) == 32, "accelerometer snapshot ABI");
 _Static_assert(sizeof(struct annibale_motion_snapshot_v2) == 48, "timed snapshot ABI");
+_Static_assert(sizeof(struct annibale_thermal_snapshot_v1) == 88, "thermal snapshot ABI");
 _Static_assert(ANNIBALE_SENSORS_GET_ACCEL_V2 != ANNIBALE_SENSORS_GET_ACCEL_V1, "distinct ioctl");
 static struct annibale_sensors_state sensor_state;
 
@@ -224,6 +225,14 @@ static int annibale_spu_set_virtual_id(uint64_t value) { (void)value; return 0; 
 static int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length)
 {
     (void)registry_id; (void)data; (void)length;
+    return 0;
+}
+static int mock_thermal_rc;
+static struct annibale_thermal_snapshot_v1 mock_thermal_snap;
+static int annibale_cpufreq_thermal_snapshot(struct annibale_thermal_snapshot_v1 *out)
+{
+    if (mock_thermal_rc != 0) return mock_thermal_rc;
+    *out = mock_thermal_snap;
     return 0;
 }
 
@@ -800,6 +809,22 @@ int main(void) {
     for (size_t n = 0; n <= sizeof(bad); n++) {
         ssc_qrtr_rx(NULL, 5u, 18u, bad, n);
     }
+
+    /* Thermal snapshot ioctl enforces root privilege and returns snapshot cleanly. */
+    struct annibale_thermal_snapshot_v1 tsnap = { 0 };
+    mock_thermal_snap.version = ANNIBALE_THERMAL_SNAPSHOT_VERSION;
+    mock_thermal_snap.size = sizeof(tsnap);
+    mock_thermal_snap.sequence = 7;
+    mock_thermal_snap.valid_groups = 7;
+    mock_thermal_snap.peak_deci_c[1] = 412;
+    mock_euid = 501;
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_THERMAL_V1, &tsnap) == EPERM);
+    mock_euid = 0;
+    mock_thermal_rc = EAGAIN;
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_THERMAL_V1, &tsnap) == EAGAIN);
+    mock_thermal_rc = 0;
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_THERMAL_V1, &tsnap) == 0);
+    assert(tsnap.sequence == 7 && tsnap.peak_deci_c[1] == 412);
 
     printf("PASS: annibale_adsp_ipcrtr + sensors XPU guard + SNS_CLIENT SSC (ASan+UBSan)\n");
     return 0;

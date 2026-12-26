@@ -183,6 +183,56 @@ perfctl_wi_notify(__unused perfcontrol_state_t state, perfcontrol_work_interval_
 	}
 }
 
+/*
+ * D0 lock-free, pointer-free per-CPU scheduling observability (csw + QoS class residency).
+ * Updated strictly from each CPU's own csw callback with interrupts disabled; sysctl reads
+ * relaxed snapshots without locking or touching scheduler state.
+ */
+struct annibale_cpu_sched_stat {
+	uint64_t last_ts;
+	uint64_t csw_count;
+	uint64_t idle_entries;
+	uint64_t class_ticks[PERFCONTROL_CLASS_MAX];
+	uint64_t same_pri_lat_max[PERFCONTROL_CLASS_MAX];
+};
+static struct annibale_cpu_sched_stat sched_cpu_stats[MAX_CORES];
+
+static void
+perfctl_csw(__unused perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp,
+    __unused uint32_t flags, struct perfcontrol_thread_data *offcore,
+    struct perfcontrol_thread_data *oncore,
+    __unused struct perfcontrol_cpu_counters *cpu_counters, __unused uint64_t *timeout_ticks)
+{
+	struct annibale_cpu_sched_stat *st;
+	uint64_t prev;
+
+	if (cpu_id >= MAX_CORES) {
+		return;
+	}
+	st = &sched_cpu_stats[cpu_id];
+	prev = st->last_ts;
+	st->last_ts = timestamp;
+	os_atomic_store(&st->csw_count, st->csw_count + 1ULL, relaxed);
+	if (offcore != NULL && prev != 0 && timestamp > prev) {
+		unsigned cls = (unsigned)offcore->perfctl_class;
+		if (cls < PERFCONTROL_CLASS_MAX) {
+			os_atomic_store(&st->class_ticks[cls],
+			    st->class_ticks[cls] + (timestamp - prev), relaxed);
+		}
+	}
+	if (oncore != NULL) {
+		unsigned cls = (unsigned)oncore->perfctl_class;
+		if (cls == PERFCONTROL_CLASS_IDLE) {
+			os_atomic_store(&st->idle_entries, st->idle_entries + 1ULL, relaxed);
+		}
+		if (cls < PERFCONTROL_CLASS_MAX &&
+		    oncore->scheduling_latency_at_same_basepri > st->same_pri_lat_max[cls]) {
+			os_atomic_store(&st->same_pri_lat_max[cls],
+			    oncore->scheduling_latency_at_same_basepri, relaxed);
+		}
+	}
+}
+
 /* Interrupts may be disabled and scheduler locks held here; atomic counters only. */
 static void
 perfctl_state_update(perfcontrol_event event, __unused uint32_t cpu_id, __unused uint64_t timestamp,
@@ -206,5 +256,6 @@ annibale_perfctl_gpu_interactive_active(uint64_t now)
 static struct sched_perfcontrol_callbacks annibale_perfctl_cbs = {
 	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7,
 	.work_interval_notify = perfctl_wi_notify,
+	.csw = perfctl_csw,
 	.state_update = perfctl_state_update,
 };

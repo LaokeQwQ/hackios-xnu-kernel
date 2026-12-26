@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Host unit tests covering all §11.1 charging policy, MCA transaction, thermal, antiburn, PDO and CP safety matrices."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+SOURCE = Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale"
+
+FIXTURE = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+
+#define KERNEL 1
+#define LCK_GRP_DECLARE(g, n) int g __attribute__((unused))
+#define LCK_MTX_DECLARE(m, g) int m
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_SEC 1000000000ULL
+#define os_atomic_load(p, o) (*(p))
+#define Z_WAITOK 0
+#define kalloc_data(n, f) malloc(n)
+#define kfree_data(p, n) free(p)
+#define scnprintf snprintf
+#define SYSCTL_DECL(...)
+#define SYSCTL_PROC(...)
+#define SYSCTL_OUT(r, p, n) (assert((n) <= sizeof((r)->text)), memcpy((r)->text, p, n), 0)
+
+struct sysctl_oid;
+struct sysctl_req { char text[4096]; };
+
+static uint64_t fake_now = 1000000ULL;
+static uint64_t mach_absolute_time(void) { return fake_now; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static void lck_mtx_lock(int *l) { assert((*l)++ == 0); }
+static void lck_mtx_unlock(int *l) { assert((*l)-- == 1); }
+typedef void *event_t;
+static unsigned wakeups;
+static void thread_wakeup(event_t e) { (void)e; wakeups++; }
+static int lck_mtx_sleep_deadline(int *l, int f, event_t e, int it, uint64_t deadline) {
+    (void)f; (void)e; (void)it;
+    assert(*l == 1);
+    if (fake_now < deadline) fake_now = deadline;
+    return 0;
+}
+
+static int battery_trace;
+static uint32_t trace_refused;
+static int battery_power_capture;
+static int battery_only;
+static int ext_flag;
+static int annibale_battery_external(void) { return ext_flag; }
+
+#include "annibale_charger_policy.inc"
+#include "annibale_charger_mca.inc"
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+/* ---- Row 1-3: JEITA staging, hot-stop, and VBAT OVP ---- */
+static void test_jeita_and_ovp(void) {
+    struct charge_latch latch = { .band = -1 };
+    struct charge_limits l = { 0 };
+    const int32_t mv1[] = { 4200, 4201, 4150, 4149 };
+    const uint32_t ma1[] = { 1376, 1032, 1032, 1376 };
+    for (unsigned i = 0; i < 4; i++) {
+        charge_limits_for(500, mv1[i], XM_DCP, 0, &latch, &l);
+        assert(l.enable && l.ichg_ma == ma1[i] && l.iterm_ma == 374 && l.fv_mv == 4500);
+    }
+
+    latch = (struct charge_latch){ .band = -1 };
+    const int32_t mv2[] = { 4049, 4050, 3920, 3919 };
+    const bool en2[] = { true, false, false, true };
+    for (unsigned i = 0; i < 4; i++) {
+        charge_limits_for(5000, mv2[i], XM_DCP, 0, &latch, &l);
+        assert(l.enable == en2[i] && l.fv_mv == 4070 && l.ichg_ma == 2000);
+    }
+
+    latch = (struct charge_latch){ .band = -1 };
+    const int32_t mv3[] = { 4545, 4546, 4481, 4480 };
+    const bool ovp3[] = { false, true, true, false };
+    for (unsigned i = 0; i < 4; i++) {
+        charge_limits_for(2500, mv3[i], XM_DCP, 0, &latch, &l);
+        assert(latch.ovp == ovp3[i] && l.enable == !ovp3[i]);
+    }
+}
+
+/* ---- Row 4: HVDCP3 5 V vs confirmed 9 V + external constraints ---- */
+static void test_hvdcp_5v_and_9v(void) {
+    struct charge_latch latch = { .band = -1 };
+    struct charge_limits l = { 0 };
+    struct charge_policy_constraints c = { 0 };
+
+    /* Unconfirmed or 5 V HVDCP3 stays at DCP 1500/2000 mA. */
+    charge_limits_for_ex(2500, 3900, XM_HVDCP3, 0, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1500 && l.ichg_ma == 2000);
+
+    c.confirmed_volt_mv = 5000;
+    charge_limits_for_ex(2500, 3900, XM_HVDCP3, 0, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1500 && l.ichg_ma == 2000);
+
+    /* Confirmed 9 V HVDCP3 uses 1600/3600 mA; HVDCP2 uses 1200/2600 mA. */
+    c.confirmed_volt_mv = 9000;
+    charge_limits_for_ex(2500, 3900, XM_HVDCP3, 0, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1600 && l.ichg_ma == 3600);
+    charge_limits_for_ex(2500, 3900, XM_HVDCP2, 0, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1200 && l.ichg_ma == 2600);
+
+    /* Still clamped by thermal table and port budget. */
+    c.thermal_level_valid = true;
+    c.thermal_level = 8;
+    charge_limits_for_ex(2500, 3900, XM_HVDCP3, 0, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 1150 && l.ichg_ma == 2310);
+
+    /* Verified port cap clamps SDP 2500/3000 down to standard 500 mA. */
+    c = (struct charge_policy_constraints){ .port_icl_cap_ma = 500, .port_ichg_cap_ma = 500 };
+    charge_limits_for_ex(2500, 3900, XM_SDP, 0, &c, &latch, &l);
+    assert(l.enable && l.icl_ma == 500 && l.ichg_ma == 500);
+}
+
+/* ---- Row 5: Wired thermal 15x10 table (levels 0, 1, 8, 15, 16 + mask 0x1980) ---- */
+static void test_thermal_table(void) {
+    struct charger_thermal_caps caps;
+
+    /* Level 0 clears input cap and uses external chg_curr if present. */
+    charger_thermal_limits(true, 0, XM_DCP, 5000, 2200, &caps);
+    assert(caps.valid && !caps.has_icl && caps.has_ichg && caps.ichg_ma == 2200 && !caps.has_cp);
+    charger_thermal_limits(true, 0, XM_DCP, 5000, 0, &caps);
+    assert(caps.valid && !caps.has_icl && !caps.has_ichg);
+
+    /* Level 1 (first row) and level 15 (last row). */
+    charger_thermal_limits(true, 1, XM_DCP, 5000, 0, &caps);
+    assert(caps.valid && caps.has_icl && caps.icl_ma == 1800 && caps.ichg_ma == 1800 && caps.cp_ma[0] == 13500);
+    charger_thermal_limits(true, 1, XM_HVDCP3, 9000, 0, &caps);
+    assert(caps.valid && caps.has_icl && caps.icl_ma == 1500 && caps.ichg_ma == 3000 && caps.cp_ma[5] == 13500);
+
+    /* Level 8: 1800/1150/1800/2310, all 6 CP columns = 4000. */
+    charger_thermal_limits(true, 8, XM_DCP, 5000, 0, &caps);
+    assert(caps.valid && caps.icl_ma == 1800 && caps.ichg_ma == 1800);
+    for (unsigned i = 0; i < 6; i++) assert(caps.cp_ma[i] == 4000);
+    charger_thermal_limits(true, 8, XM_HVDCP3, 9000, 0, &caps);
+    assert(caps.valid && caps.icl_ma == 1150 && caps.ichg_ma == 2310);
+
+    /* Level 15: 1100/600/500/500, all 6 CP columns = 500. */
+    charger_thermal_limits(true, 15, XM_DCP, 5000, 0, &caps);
+    assert(caps.valid && caps.icl_ma == 1100 && caps.ichg_ma == 500 && caps.cp_ma[0] == 500);
+    charger_thermal_limits(true, 15, XM_HVDCP3, 9000, 0, &caps);
+    assert(caps.valid && caps.icl_ma == 600 && caps.ichg_ma == 500 && caps.cp_ma[5] == 500);
+
+    /* Mask 0x1980 types (7, 8, 11, 12) clear input limit column while keeping ICHG/CP. */
+    const int32_t masked[] = { XM_HVDCP3_B, XM_HVDCP3P5, XM_PD_VERIFY, XM_PPS };
+    for (unsigned i = 0; i < 4; i++) {
+        charger_thermal_limits(true, 8, masked[i], 9000, 0, &caps);
+        assert(caps.valid && !caps.has_icl && caps.has_ichg && caps.ichg_ma == 2310 && caps.cp_ma[0] == 4000);
+    }
+
+    /* Level 16, negative, or invalid source: rejected and never relaxes. */
+    charger_thermal_limits(true, 16, XM_DCP, 5000, 0, &caps);
+    assert(!caps.valid && !caps.has_icl && !caps.has_ichg);
+    charger_thermal_limits(true, -1, XM_DCP, 5000, 0, &caps);
+    assert(!caps.valid);
+    charger_thermal_limits(false, 1, XM_DCP, 5000, 0, &caps);
+    assert(!caps.valid);
+}
+
+/* ---- Row 6-7: Dual-NTC connector antiburn trigger & recovery ---- */
+static void test_connector_antiburn(void) {
+    struct antiburn_state st = { 0 };
+    struct antiburn_input in = {
+        .enabled = true, .ntc0_valid = true, .ntc1_valid = true, .board_valid = true, .role_valid = true,
+        .ntc0_c = 60, .ntc1_c = 58, .board_c = 51, .usb_online = true, .now_ms = 1000,
+    };
+
+    /* T=60, B=51: must NOT trigger board combo (b.le 50). */
+    assert(!antiburn_evaluate(&st, &in));
+    in.now_ms = 2000;
+    in.board_c = 50;
+    /* T=60, B=50: MUST trigger board combo. */
+    assert(antiburn_evaluate(&st, &in) && st.reason == ANTIBURN_REASON_BOARD_COMB);
+
+    /* Recovery check (row 7): T=54, rate=3 C/s -> stays latched while CID or OTG active. */
+    in.now_ms = 3000; in.ntc0_c = 51; in.ntc1_c = 50; in.cid = true; in.otg = false;
+    assert(antiburn_evaluate(&st, &in));
+    in.now_ms = 4000; in.ntc0_c = 54; in.ntc1_c = 50; in.cid = true; in.otg = false; /* rate = +3 C/s */
+    assert(antiburn_evaluate(&st, &in) && st.last_rate_c_per_s == 3);
+    in.now_ms = 5000; in.ntc0_c = 51; in.ntc1_c = 50; in.cid = false; in.otg = true;
+    assert(antiburn_evaluate(&st, &in));
+    in.now_ms = 6000; in.ntc0_c = 54; in.ntc1_c = 50; in.cid = false; in.otg = true; /* rate = +3 C/s */
+    assert(antiburn_evaluate(&st, &in));
+    /* Missing NTC breaks trust and must NOT clear latch. */
+    in.now_ms = 7000; in.ntc1_valid = false; in.cid = false; in.otg = false;
+    assert(antiburn_evaluate(&st, &in) && !st.sensors_trusted);
+    /* Re-establishing baseline on first valid sample after gap must NOT clear with fake 0 rate. */
+    in.now_ms = 8000; in.ntc1_valid = true; in.ntc0_c = 51; in.ntc1_c = 50;
+    assert(antiburn_evaluate(&st, &in) && !st.rate_valid);
+    /* Second valid sample with T=54 < 55, rate=3 < 4, !cid, !otg clears and requests QUALIFY. */
+    in.now_ms = 9000; in.ntc0_c = 54; in.ntc1_c = 50;
+    assert(!antiburn_evaluate(&st, &in) && st.recovered_needs_qualify);
+
+    /* Absolute T=65 triggers even with high board temp. */
+    st = (struct antiburn_state){ 0 };
+    in = (struct antiburn_input){
+        .enabled = true, .ntc0_valid = true, .ntc1_valid = true, .board_valid = true, .role_valid = true,
+        .ntc0_c = 40, .ntc1_c = 65, .board_c = 55, .usb_online = true, .now_ms = 1000,
+    };
+    assert(antiburn_evaluate(&st, &in) && st.reason == ANTIBURN_REASON_OVER_TEMP);
+
+    /* Rate trigger: T=35 with +4 C/s triggers. */
+    st = (struct antiburn_state){ 0 };
+    in = (struct antiburn_input){
+        .enabled = true, .ntc0_valid = true, .ntc1_valid = true, .board_valid = true, .role_valid = true,
+        .ntc0_c = 31, .ntc1_c = 30, .board_c = 55, .usb_online = true, .now_ms = 1000,
+    };
+    assert(!antiburn_evaluate(&st, &in));
+    in.now_ms = 2000; in.ntc0_c = 35;
+    assert(antiburn_evaluate(&st, &in) && st.reason == ANTIBURN_REASON_RATE && st.last_rate_c_per_s == 4);
+}
+
+/* ---- 7-slot PDO parser & PPS/Fixed PD encoders (§5.5) ---- */
+static void test_pdo_and_encoders(void) {
+    uint8_t buf[256] = { 0 };
+    /* Slot 0: Fixed 5V 3A */
+    put_le32(buf + 0 * 12 + 0, 5000);
+    put_le32(buf + 0 * 12 + 4, 5000);
+    put_le32(buf + 0 * 12 + 8, 3000);
+    /* Slot 1: empty (all zero) - must NOT be compacted */
+    /* Slot 2: malformed (min > max) */
+    put_le32(buf + 2 * 12 + 0, 11000);
+    put_le32(buf + 2 * 12 + 4, 5000);
+    put_le32(buf + 2 * 12 + 8, 3000);
+    /* Slot 3: Fixed 9V 3A */
+    put_le32(buf + 3 * 12 + 0, 9000);
+    put_le32(buf + 3 * 12 + 4, 9000);
+    put_le32(buf + 3 * 12 + 8, 3000);
+    /* Slot 4: PPS 3300..11000 mV, 5000 mA */
+    put_le32(buf + 4 * 12 + 0, 3300);
+    put_le32(buf + 4 * 12 + 4, 11000);
+    put_le32(buf + 4 * 12 + 8, 5000);
+    /* Slot 5: malformed (zero current) */
+    put_le32(buf + 5 * 12 + 0, 5000);
+    put_le32(buf + 5 * 12 + 4, 5000);
+    put_le32(buf + 5 * 12 + 8, 0);
+
+    struct mca_pdo_table t;
+    mca_parse_pdos(buf, sizeof(buf), &t);
+    assert(t.valid_count == 3 && t.malformed_count == 2);
+    assert(t.slots[0].valid && !t.slots[0].is_pps && t.slots[0].max_ma == 3000);
+    assert(!t.slots[1].valid && !t.slots[2].valid && !t.slots[5].valid && !t.slots[6].valid);
+    assert(t.slots[3].valid && !t.slots[3].is_pps && t.slots[3].max_mv == 9000);
+    assert(t.slots[4].valid && t.slots[4].is_pps && t.slots[4].min_mv == 3300 && t.slots[4].max_mv == 11000);
+
+    uint32_t wire = 0;
+    /* PPS encoding: (mV/20)<<16 | (mA/50), strict step & bounds check */
+    assert(mca_encode_pps_pdo(&t.slots[4], 8200, 4000, &wire));
+    assert(wire == (((8200u / 20u) << 16) | (4000u / 50u)));
+    assert(!mca_encode_pps_pdo(&t.slots[4], 8210, 4000, &wire)); /* off 20 mV step */
+    assert(!mca_encode_pps_pdo(&t.slots[4], 8200, 4025, &wire)); /* off 50 mA step */
+    assert(!mca_encode_pps_pdo(&t.slots[4], 12000, 4000, &wire)); /* above max_mv */
+    assert(!mca_encode_pps_pdo(&t.slots[4], 8200, 5050, &wire));  /* above max_ma */
+    assert(!mca_encode_pps_pdo(&t.slots[3], 9000, 3000, &wire));  /* fixed, not PPS */
+
+    /* Fixed encoding */
+    assert(mca_encode_fixed_pd_volt(&t.slots[3], 9000, &wire) && wire == 9000);
+    assert(!mca_encode_fixed_pd_volt(&t.slots[3], 5000, &wire));
+    assert(!mca_encode_fixed_pd_volt(&t.slots[4], 9000, &wire));
+
+    /* Adapter contract selection & renegotiation clearing (§4.2) */
+    struct charger_contract ctr;
+    charger_select_contract(true, true, 5050000, true, XM_PD, &t, &ctr);
+    assert(ctr.confirmed && ctr.source == CHG_CONTRACT_PDO_5V && ctr.voltage_mv == 5000 && ctr.current_ma == 3000);
+    struct mca_pdo_table empty_pdos = { 0 };
+    charger_select_contract(true, true, 5050000, true, XM_PD, &empty_pdos, &ctr);
+    assert(!ctr.confirmed && ctr.voltage_mv == 0 && ctr.current_ma == 0);
+    charger_select_contract(true, true, 5050000, true, XM_UNKNOWN, &t, &ctr);
+    assert(!ctr.confirmed);
+}
+
+/* ---- Row 8: MCA 36 B short resp, bad seq, stale gen, tx refused, write fail, short notify after fault ---- */
+enum tx_behavior {
+    TX_OK_REPLY,
+    TX_SHORT_36B,
+    TX_BAD_SEQ,
+    TX_RECONNECT_STALE,
+    TX_REFUSE,
+    TX_FAIL_PROP,
+    TX_FAULT_MID_WRITE,
+};
+static enum tx_behavior g_tx_mode = TX_OK_REPLY;
+static uint32_t g_fail_prop;
+static uint32_t g_tx_calls;
+static uint32_t g_last_en_sent;
+static uint32_t g_last_susp_sent;
+
+static int mock_tx(const void *data, uint32_t len) {
+    assert(len == sizeof(struct pmic_mca_request));
+    const struct pmic_mca_request *req = (const struct pmic_mca_request *)data;
+    g_tx_calls++;
+    if (req->opcode == BATTMGR_OP_CHG_CTRL && req->property == MCA_PROP_CHG_ENABLE) {
+        g_last_en_sent = req->data[0];
+    }
+    if (req->opcode == BATTMGR_OP_CHG_CTRL && req->property == MCA_PROP_INPUT_SUSPEND) {
+        g_last_susp_sent = req->data[0];
+    }
+    if (g_tx_mode == TX_REFUSE) {
+        return -1;
+    }
+    if (g_tx_mode == TX_SHORT_36B) {
+        uint32_t bad[9] = { BATTMGR_OWNER, BATTMGR_TYPE_REQ, req->opcode, req->property, 0, req->seq, 5100000, 0, 0 };
+        annibale_pmic_glink_rx(bad, sizeof(bad));
+        return 0;
+    }
+    if (g_tx_mode == TX_BAD_SEQ) {
+        struct pmic_mca_response resp = {
+            .owner = BATTMGR_OWNER, .type = BATTMGR_TYPE_REQ, .opcode = req->opcode,
+            .property = req->property, .result = 0, .seq = req->seq + 99u,
+        };
+        put_le32(resp.value, 5100000u);
+        annibale_pmic_glink_rx(&resp, sizeof(resp));
+        return 0;
+    }
+    if (g_tx_mode == TX_RECONNECT_STALE) {
+        uint32_t old_seq = req->seq;
+        annibale_pmic_glink_set_tx(mock_tx);
+        struct pmic_mca_response late = {
+            .owner = BATTMGR_OWNER, .type = BATTMGR_TYPE_REQ, .opcode = req->opcode,
+            .property = req->property, .result = 0, .seq = old_seq,
+        };
+        put_le32(late.value, 5100000u);
+        annibale_pmic_glink_rx(&late, sizeof(late));
+        return 0;
+    }
+    if (g_tx_mode == TX_FAULT_MID_WRITE && req->property == MCA_PROP_ICHG) {
+        /* Inject CC_SHORT_VBUS fault mid-transaction before INPUT_SUSPEND=0 / CHG_ENABLE=1! */
+        uint32_t fault_notify[68] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, MCA_NOTIFY_CC_SHORT_VBUS, 1 };
+        annibale_pmic_glink_rx(fault_notify, sizeof(fault_notify));
+        /* Follow immediately with a 16 B short notification: must NOT clear fault latch. */
+        uint32_t short_notify[4] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 7, MCA_NOTIFY_CC_SHORT_VBUS };
+        annibale_pmic_glink_rx(short_notify, sizeof(short_notify));
+    }
+    struct pmic_mca_response resp = {
+        .owner = BATTMGR_OWNER, .type = BATTMGR_TYPE_REQ, .opcode = req->opcode,
+        .property = req->property, .result = 0, .seq = req->seq,
+    };
+    if (g_tx_mode == TX_FAIL_PROP && req->property == g_fail_prop) {
+        resp.result = 5u;
+    } else if (req->opcode == BATTMGR_OP_BAT_INFO && req->property == MCA_PROP_VBUS_UV) {
+        put_le32(resp.value, 5050000u);
+    }
+    annibale_pmic_glink_rx(&resp, sizeof(resp));
+    /* Duplicate reply with same seq must be counted as dup and ignored. */
+    annibale_pmic_glink_rx(&resp, sizeof(resp));
+    return 0;
+}
+
+static void test_mca_transactions_and_faults(void) {
+    int32_t v = 0;
+    annibale_pmic_glink_set_tx(mock_tx);
+
+    /* 36 B short response rejected */
+    g_tx_mode = TX_SHORT_36B;
+    assert(pmic_glink_mca_read(MCA_PROP_VBUS_UV) == MCA_TXN_TIMEOUT);
+    assert(pmic_glink_state.stats.short_resp >= 1 && !mca_recent(MCA_VBUS, &v));
+
+    /* Wrong seq rejected */
+    g_tx_mode = TX_BAD_SEQ;
+    assert(pmic_glink_mca_read(MCA_PROP_VBUS_UV) == MCA_TXN_TIMEOUT);
+    assert(pmic_glink_state.stats.bad_seq >= 1 && !mca_recent(MCA_VBUS, &v));
+
+    /* Stale generation reply after reconnect rejected; seq stays monotonic */
+    uint32_t seq_before = pmic_glink_state.seq;
+    g_tx_mode = TX_RECONNECT_STALE;
+    assert(pmic_glink_mca_read(MCA_PROP_VBUS_UV) == MCA_TXN_STALE_SESSION);
+    assert(pmic_glink_state.seq > seq_before && !mca_recent(MCA_VBUS, &v));
+
+    /* Refused TX counted and next valid txn succeeds */
+    g_tx_mode = TX_REFUSE;
+    assert(pmic_glink_mca_read(MCA_PROP_VBUS_UV) == MCA_TXN_TX_REFUSED);
+    assert(trace_refused >= 1);
+    g_tx_mode = TX_OK_REPLY;
+    assert(pmic_glink_mca_read(MCA_PROP_VBUS_UV) == MCA_TXN_OK);
+    assert(mca_recent(MCA_VBUS, &v) && v == 5050000 && pmic_glink_state.stats.dup_resp >= 1);
+
+    /* Write failure on VTERM aborts before CHG_ENABLE=1 and does NOT commit applied */
+    struct charge_limits lim = { .enable = true, .icl_ma = 1500, .ichg_ma = 2000, .fv_mv = 4480, .iterm_ma = 374 };
+    g_tx_mode = TX_FAIL_PROP;
+    g_fail_prop = MCA_PROP_VTERM;
+    g_last_en_sent = 99;
+    pmic_glink_poll_and_control(&lim);
+    assert(!pmic_glink_state.applied_set && g_last_en_sent == 0);
+
+    /* Next valid transaction succeeds and commits applied */
+    g_tx_mode = TX_OK_REPLY;
+    pmic_glink_poll_and_control(&lim);
+    assert(pmic_glink_state.applied_set && pmic_glink_state.applied.enable && g_last_en_sent == 1);
+
+    /* Stop failure latches stop_unconfirmed and blocks re-enable until stop succeeds */
+    g_tx_mode = TX_FAIL_PROP;
+    g_fail_prop = MCA_PROP_CHG_ENABLE;
+    pmic_glink_poll_and_control(NULL);
+    assert(pmic_glink_state.stop_unconfirmed && !pmic_glink_state.applied_set);
+    g_tx_mode = TX_OK_REPLY;
+    g_last_en_sent = 99;
+    /* First call after stop_unconfirmed MUST only confirm stop (CHG_ENABLE=0), never re-enable yet! */
+    pmic_glink_poll_and_control(&lim);
+    assert(!pmic_glink_state.stop_unconfirmed && g_last_en_sent == 0);
+    /* Subsequent clean sample re-enables */
+    pmic_glink_poll_and_control(&lim);
+    assert(pmic_glink_state.applied_set && g_last_en_sent == 1);
+
+    /* Mid-write fault notification + trailing 16 B short notification aborts enable & keeps fault latched */
+    struct charge_limits lim2 = { .enable = true, .icl_ma = 1600, .ichg_ma = 3000, .fv_mv = 4470, .iterm_ma = 374 };
+    g_tx_mode = TX_FAULT_MID_WRITE;
+    g_last_en_sent = 99;
+    pmic_glink_poll_and_control(&lim2);
+    assert((pmic_glink_state.fault_mask & CHG_FAULT_CC_SHORT_VBUS) != 0);
+    assert(pmic_glink_state.stats.short_notices >= 1);
+    assert(g_last_en_sent == 0);
+    assert(pmic_glink_state.applied.fv_mv == 4480);
+
+    /* Fail-closed stop path (limits == NULL) under isolated fault MUST assert INPUT_SUSPEND=1 */
+    g_tx_mode = TX_OK_REPLY;
+    g_last_en_sent = 99;
+    g_last_susp_sent = 99;
+    pmic_glink_poll_and_control(NULL);
+    assert(g_last_en_sent == 0 && g_last_susp_sent == 1);
+    assert(pmic_glink_state.applied.input_suspend);
+
+    /* If INPUT_SUSPEND=1 fails in fail-closed stop path, applied_set MUST stay false for 1 s retry */
+    pmic_glink_state.applied.input_suspend = false;
+    g_tx_mode = TX_FAIL_PROP;
+    g_fail_prop = MCA_PROP_INPUT_SUSPEND;
+    g_last_en_sent = 99;
+    g_last_susp_sent = 99;
+    pmic_glink_poll_and_control(NULL);
+    assert(g_last_en_sent == 0 && g_last_susp_sent == 1);
+    assert(!pmic_glink_state.applied_set);
+    g_tx_mode = TX_OK_REPLY;
+
+    /* Explicit 0 while attached does NOT clear isolate fault until detached + confirmed safe VBUS */
+    uint32_t clear_notify[68] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, MCA_NOTIFY_CC_SHORT_VBUS, 0 };
+    annibale_pmic_glink_rx(clear_notify, sizeof(clear_notify));
+    assert((pmic_glink_state.fault_mask & CHG_FAULT_CC_SHORT_VBUS) != 0);
+    mca_invalidate_supply(false);
+    assert((pmic_glink_state.fault_mask & CHG_FAULT_CC_SHORT_VBUS) != 0);
+    mca_note_detached_vbus_safe();
+    assert((pmic_glink_state.fault_mask & CHG_FAULT_CC_SHORT_VBUS) == 0);
+
+    /* Verify mca_copy_pdos and charger_xm_to_usb_type */
+    struct mca_pdo_table copied_pdos;
+    mca_copy_pdos(&copied_pdos);
+    assert(copied_pdos.valid_count == 0);
+    assert(charger_xm_to_usb_type(true, XM_PD, false) == 6);
+    assert(charger_xm_to_usb_type(true, XM_TYPEC, false) == 5);
+    assert(charger_xm_to_usb_type(true, XM_CDP, false) == 3);
+    assert(charger_xm_to_usb_type(true, XM_UNKNOWN, true) == 0);
+    assert(charger_xm_to_usb_type(false, XM_UNKNOWN, true) == 1);
+
+    /* Verify read-only kern.annibale.charger_state sysctl formatter */
+    struct sysctl_req req = { 0 };
+    assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "fsm=") != NULL && strstr(req.text, "stats ok=") != NULL &&
+           strstr(req.text, "pdos=") != NULL);
+}
+
+/* ---- Row 10: CP presence vs enabled, wrong mode, unknown shutdown blocks Buck ---- */
+static void test_cp_safety_guards(void) {
+    struct cp_hw_status cp = {
+        .present = true, .enabled = false, .mode_valid = true, .chip_id = CP_CHIP_ID_SC8585, .mode = CP_MODE_DIV2,
+    };
+    /* Present but not enabled -> never fast-charge */
+    assert(!cp_safety_allows_fastcharge(&cp) && !cp_safety_blocks_buck(&cp));
+
+    /* Enabled with invalid mode -> never fast-charge */
+    cp.enabled = true; cp.mode_valid = false;
+    assert(!cp_safety_allows_fastcharge(&cp));
+
+    /* Enabled with unknown chip ID -> never fast-charge */
+    cp.mode_valid = true; cp.chip_id = 0x00;
+    assert(!cp_safety_allows_fastcharge(&cp));
+
+    /* Valid SY6541 DIV2 enabled -> allowed */
+    cp.chip_id = CP_CHIP_ID_SY6541;
+    assert(cp_safety_allows_fastcharge(&cp));
+
+    /* Shutdown readback failed -> FAULT, forbids merging back into Buck */
+    cp.shutdown_requested = true; cp.shutdown_confirmed = false;
+    assert(!cp_safety_allows_fastcharge(&cp) && cp_safety_blocks_buck(&cp));
+    assert(charger_fsm_evaluate(true, true, true, XM_PD, true, 0, &cp) == CHG_STATE_FAULT);
+
+    /* Once shutdown is confirmed, Buck is no longer blocked */
+    cp.shutdown_confirmed = true;
+    assert(!cp_safety_blocks_buck(&cp));
+    assert(charger_fsm_evaluate(true, true, true, XM_PD, true, 0, &cp) == CHG_STATE_BUCK);
+}
+
+/* ---- Row 11: Lock-free annibale_battery_power_hud() seqlock getter ---- */
+static void test_power_hud_getter(void) {
+    struct annibale_power_hud h = { 0 };
+    /* Bad pointer or size rejected */
+    assert(!annibale_battery_power_hud(NULL, sizeof(h)));
+    assert(!annibale_battery_power_hud(&h, sizeof(h) - 1));
+    assert(!annibale_battery_power_hud(&h, sizeof(h) + 1));
+
+    /* Before first publish: seq==0, VALID==0, ibus_ma==-1, xm_type==-1; live battery_only sets SUSP_REQ */
+    battery_only = 0;
+    assert(annibale_battery_power_hud(&h, sizeof(h)));
+    assert(h.size == 64 && h.seq == 0 && h.flags == 0 && h.ibus_ma == -1 && h.xm_type == -1);
+    battery_only = 1;
+    assert(annibale_battery_power_hud(&h, sizeof(h)));
+    assert(h.seq == 0 && (h.flags & POWER_HUD_FLAG_SUSP_REQ) != 0 && (h.flags & POWER_HUD_FLAG_VALID) == 0);
+    battery_only = 0;
+
+    /* Normal publish increments seq and preserves exact fields */
+    struct annibale_power_hud src = {
+        .sample_at = 11111ULL, .bus_at = 11100ULL, .supply_gen = 3,
+        .soc_pct = 77, .vbat_mv = 4120, .ibat_ma = 1450, .temp_c = 31,
+        .vbus_mv = 5040, .ibus_ma = 1580,
+        .flags = POWER_HUD_FLAG_VALID | POWER_HUD_FLAG_PHYS_EXTERNAL | POWER_HUD_FLAG_CHG_ENABLED |
+                 POWER_HUD_FLAG_VBUS_VALID | POWER_HUD_FLAG_IBUS_VALID,
+        .status = 1, .fsm = CHG_STATE_BUCK, .xm_type = XM_PD,
+    };
+    power_hud_publish(&src);
+    assert(annibale_battery_power_hud(&h, sizeof(h)));
+    assert(h.size == 64 && h.seq == 1 && h.sample_at == 11111ULL && h.bus_at == 11100ULL &&
+           h.supply_gen == 3 && h.soc_pct == 77 && h.vbat_mv == 4120 && h.ibat_ma == 1450 &&
+           h.temp_c == 31 && h.vbus_mv == 5040 && h.ibus_ma == 1580 &&
+           h.status == 1 && h.fsm == CHG_STATE_BUCK && h.xm_type == XM_PD &&
+           (h.flags & POWER_HUD_FLAG_SUSP_REQ) == 0);
+
+    /* Live battery_only=1 ORs SUSP_REQ immediately without waiting for next sample */
+    battery_only = 1;
+    assert(annibale_battery_power_hud(&h, sizeof(h)));
+    assert((h.flags & POWER_HUD_FLAG_SUSP_REQ) != 0 && (h.flags & POWER_HUD_FLAG_SUSP_SETTLED) == 0);
+    battery_only = 0;
+
+    /* Odd seqlock (writer in progress) returns false after bounded retries without spinning forever */
+    power_hud_seqlock |= 1u;
+    assert(!annibale_battery_power_hud(&h, sizeof(h)));
+    power_hud_seqlock &= ~1u;
+    assert(annibale_battery_power_hud(&h, sizeof(h)) && h.seq == 1);
+}
+
+int main(void) {
+    test_jeita_and_ovp();
+    test_hvdcp_5v_and_9v();
+    test_thermal_table();
+    test_connector_antiburn();
+    test_pdo_and_encoders();
+    test_mca_transactions_and_faults();
+    test_cp_safety_guards();
+    test_power_hud_getter();
+    printf("annibale charger policy & MCA safety suite: all 8 groups passed\n");
+    return 0;
+}
+"""
+
+with tempfile.TemporaryDirectory(prefix="annibale-charger-policy-") as directory:
+    base = Path(directory)
+    fixture, binary = base / "policy.c", base / "policy"
+    fixture.write_text(FIXTURE)
+    subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-I", str(SOURCE), str(fixture), "-o", str(binary)],
+                   check=True)
+    subprocess.run([str(binary)], check=True)

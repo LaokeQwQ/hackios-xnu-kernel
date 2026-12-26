@@ -113,3 +113,4 @@
 111-osfmk%arm%cpuid_internal.h.patch
 112-osfmk%arm%machine_cpuid.c.patch
 113-osfmk%arm64%caches_asm.s.patch
+114-osfmk%kern%lock_ticket.c.patch

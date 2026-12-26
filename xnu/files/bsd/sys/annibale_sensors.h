@@ -135,6 +135,27 @@ struct annibale_spu_event {
 /* iOS's DetectionMode of the proximity sensor. With 0 nobody wants to know, and the sensor rests. */
 #define ANNIBALE_SENSORS_PROX_MODE     _IOW('S', 13, uint32_t)
 
+/* Read-only TSENS thermal snapshot shared by annibale_cpufreq and input26 (Tarc HID).
+ * Fixed 88-byte little-endian arm64 ABI; ioctl reads never touch MMIO or mutate cache. */
+#define ANNIBALE_THERMAL_SNAPSHOT_VERSION 1u
+#define ANNIBALE_THERMAL_GROUP_CPU0       0u
+#define ANNIBALE_THERMAL_GROUP_CPU1       1u
+#define ANNIBALE_THERMAL_GROUP_GPU        2u
+#define ANNIBALE_THERMAL_GROUPS           3u
+
+struct annibale_thermal_snapshot_v1 {
+	uint32_t version;               /* offset  0: ANNIBALE_THERMAL_SNAPSHOT_VERSION (1) */
+	uint32_t size;                  /* offset  4: sizeof(struct annibale_thermal_snapshot_v1) (88) */
+	uint64_t sequence;              /* offset  8: monotonic publication counter (reads do not increment) */
+	uint64_t captured_at;           /* offset 16: mach_absolute_time() when governor scan finished */
+	uint64_t peak_at[3];            /* offset 24: mach_absolute_time() of winning sample per group (0 if invalid) */
+	int32_t  peak_deci_c[3];        /* offset 48: peak temperature in 0.1 C per group */
+	uint32_t valid_groups;          /* offset 60: bit 0=CPU0, bit 1=CPU1, bit 2=GPU; upper bits zero */
+	uint32_t raw_mask[3];           /* offset 64: hardware VALID sensors on this scan (bit = sensor channel) */
+	uint32_t cached_mask[3];        /* offset 76: <=200 ms cached sensors not raw on this scan (disjoint) */
+};
+#define ANNIBALE_SENSORS_GET_THERMAL_V1 _IOR('S', 14, struct annibale_thermal_snapshot_v1)
+
 #ifdef KERNEL
 #ifdef __cplusplus
 extern "C" {
@@ -145,6 +166,7 @@ void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_r
 int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
 int annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at);
 int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
+int annibale_cpufreq_thermal_snapshot(struct annibale_thermal_snapshot_v1 *out);
 #ifdef __cplusplus
 }
 #endif

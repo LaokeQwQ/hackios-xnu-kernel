@@ -787,6 +787,9 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		if (event->length == 0 || event->length > sizeof(event->data)) return EINVAL;
 		return annibale_spu_post_event(event->registry_id, event->data, event->length);
 	}
+	case ANNIBALE_SENSORS_GET_THERMAL_V1:
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		return annibale_cpufreq_thermal_snapshot((struct annibale_thermal_snapshot_v1 *)(void *)data);
 	default:
 		return ENOTTY;
 	}

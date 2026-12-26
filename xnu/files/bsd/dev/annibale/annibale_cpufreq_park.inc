@@ -48,13 +48,13 @@ park_init(const ml_topology_info_t *topology)
 static bool
 park_parked(uint32_t d)
 {
-	return d == 1 && park.fast != 0 && (park.now & park.fast) == 0;
+	return d == 1 && park.fast != 0 && park.now != 0 && (park.now & park.fast) == 0;
 }
 
 /* The level for domain d in place of `want`: the slowest while parked; what the work needed that took the cores
- * out until they have been measured themselves. */
+ * out until they have been measured themselves, strictly bounded by `cap` (thermal + battery + external limits). */
 static uint32_t
-park_level(uint32_t d, uint32_t want, uint64_t now)
+park_level(uint32_t d, uint32_t want, uint32_t cap, uint64_t now)
 {
 	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
 
@@ -62,10 +62,10 @@ park_level(uint32_t d, uint32_t want, uint64_t now)
 		return 0;
 	}
 	while (d == 1 && park.out_at != 0 && now - park.out_at < 2 * TICK_MS * (park.back_abs / PARK_BACK_MS) &&
-	    want < pd->limit && pd->khz[want] < PARK_OUT_KHZ) {
+	    want < cap && pd->khz[want] < PARK_OUT_KHZ) {
 		want++;
 	}
-	return want;
+	return MIN(want, cap);
 }
 
 /* The medium cores without as many of the busiest as there are fast ones, with those. */
@@ -105,7 +105,9 @@ park_measure(const uint32_t busy[MAX_CORES], const uint32_t need_khz[PERF_DOMAIN
 		}
 		parked = (park.now & park.fast) == 0;
 		if (parked) {
-			park.heavy = need_khz[0] >= PARK_OUT_KHZ || all_busy ? park.heavy + 1 : 0;
+			bool fast_blocked = batt_thermal_state >= 2 ||
+			    (perf_domain[1].hot && perf_domain[1].limit == 0);
+			park.heavy = !fast_blocked && (need_khz[0] >= PARK_OUT_KHZ || all_busy) ? park.heavy + 1 : 0;
 			if (park.heavy >= PARK_OUT_WINDOWS) {
 				want = park_heavy_set(busy);
 				park.heavy = 0;

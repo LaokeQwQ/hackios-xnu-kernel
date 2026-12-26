@@ -45,9 +45,17 @@ annibale_rpmh_last(uint32_t address, uint32_t *value)
 
 static struct rpmh_sleep_vote {
 	uint32_t address, asleep, awake;
+	bool     wake_waited;
 } rpmh_lasting[RSC_SLEEP_COMMANDS];
+static unsigned rpmh_lasting_base_count;
 static unsigned rpmh_lasting_count;
 static uint32_t rpmh_lasting_at;                /* rpmh_sent_changes they were written at, + 1; 0: not yet */
+static uint32_t rpmh_sleep_mode;                /* opt-in DDR sleep diagnostic bitmask (0 = safe default) */
+static uint32_t rpmh_phy_ldo_addr[2];           /* optional VRM base addresses for ldof1, ldog3 */
+
+#define RPMH_VRM_ENABLE_OFF     4u
+#define RPMH_VRM_MODE_OFF       8u
+#define RPMH_VRM_SLAVE_ID       4u
 
 static bool
 rpmh_sleep_write(const struct rpmh_sleep_vote *votes, unsigned count)
@@ -65,8 +73,9 @@ rpmh_sleep_write(const struct rpmh_sleep_vote *votes, unsigned count)
 		for (unsigned i = 0; i < count; i++) {
 			uint32_t command = RSC_TCS(slots[s] + i / RSC_SLOT_COMMANDS) + layout->command +
 			    i % RSC_SLOT_COMMANDS * layout->stride;
+			uint32_t msgid = (s == 0 || !votes[i].wake_waited) ? MSGID_WRITE : MSGID_WRITE_WAITED;
 
-			rpmh_wr(rsc_va + command, s == 0 ? MSGID_WRITE : MSGID_WRITE_WAITED);
+			rpmh_wr(rsc_va + command, msgid);
 			rpmh_wr(rsc_va + command + 4u, votes[i].address);
 			rpmh_wr(rsc_va + command + 8u, s == 0 ? votes[i].asleep : votes[i].awake);
 			ok = ok && rpmh_rd(rsc_va + command + 4u) == votes[i].address;
@@ -105,7 +114,10 @@ static const struct {
 	{ "SN4", BCM_GONE, 0x60004001 },        /* (the PCIe devices' way to the memory) */
 	{ "IP0", BCM_GONE, BCM_GONE },          /* (a clock; the modem has a vote of its own) */
 };
-_Static_assert(sizeof(rpmh_lasting_names) / sizeof(rpmh_lasting_names[0]) <= RSC_SLEEP_COMMANDS, "the slots hold them");
+static unsigned rpmh_mc0_idx = RSC_SLEEP_COMMANDS;
+static unsigned rpmh_sh0_idx = RSC_SLEEP_COMMANDS;
+_Static_assert(sizeof(rpmh_lasting_names) / sizeof(rpmh_lasting_names[0]) + 4u <= RSC_SLEEP_COMMANDS,
+    "the slots hold base votes plus optional PHY LDO votes");
 
 /* Also ends votes of the boot firmware that nothing needs: Linux drops them once its drivers are there (sync_state). */
 bool
@@ -114,29 +126,78 @@ annibale_rpmh_sleep_start(void)
 	static const char *const leftovers[] = {
 		"CE0", "LP0", "UBW0", "ALC", "CO0", "SH2", "SH3", "SH4", "MC1", "MC2", "MC3", "MM1", "SN1", "SN3", "SN5",
 	};
+	static const char *const phy_ldos[2] = { "ldof1", "ldog3" };
 	unsigned count = sizeof(rpmh_lasting_names) / sizeof(rpmh_lasting_names[0]);
 
+	rpmh_mc0_idx = rpmh_sh0_idx = RSC_SLEEP_COMMANDS;
 	for (unsigned i = 0; i < count; i++) {
 		rpmh_lasting[i].address = annibale_cmd_db_lookup(rpmh_lasting_names[i].name, NULL, NULL);
 		rpmh_lasting[i].asleep = rpmh_lasting_names[i].asleep;
+		rpmh_lasting[i].wake_waited = true;
+		if (strcmp(rpmh_lasting_names[i].name, "MC0") == 0) {
+			rpmh_mc0_idx = i;
+		} else if (strcmp(rpmh_lasting_names[i].name, "SH0") == 0) {
+			rpmh_sh0_idx = i;
+		}
 		if (rpmh_lasting[i].address == 0) {
 			printf("rpmh: no resource %s: the chip does not sleep as a whole\n", rpmh_lasting_names[i].name);
 			return false;
 		}
 	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t addr = annibale_cmd_db_lookup(phy_ldos[i], NULL, NULL);
+		rpmh_phy_ldo_addr[i] = ((addr >> 16) & 0xfu) == RPMH_VRM_SLAVE_ID ? addr : 0u;
+	}
 	for (unsigned i = 0; i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
 		(void)annibale_rpmh_bcm_vote(leftovers[i], 0, 0);
 	}
 	(void)annibale_rpmh_arc_vote("xo.lvl", 0);
+	rpmh_lasting_base_count = count;
 	rpmh_lasting_count = count;
 	return true;
+}
+
+uint32_t
+annibale_rpmh_sleep_mode(void)
+{
+	return __atomic_load_n(&rpmh_sleep_mode, __ATOMIC_RELAXED);
+}
+
+bool
+annibale_rpmh_set_sleep_mode(uint32_t mode)
+{
+	if ((mode & ~ANNIBALE_DDR_SLEEP_MASK) != 0) {
+		return false;
+	}
+	lck_mtx_lock(&annibale_rpmh_lock);
+	if ((mode & ANNIBALE_DDR_SLEEP_PHY_LDO) != 0 &&
+	    (rpmh_phy_ldo_addr[0] == 0 || rpmh_phy_ldo_addr[1] == 0)) {
+		lck_mtx_unlock(&annibale_rpmh_lock);
+		return false;
+	}
+	__atomic_store_n(&rpmh_sleep_mode, mode, __ATOMIC_RELEASE);
+	rpmh_sent_changes++;
+	lck_mtx_unlock(&annibale_rpmh_lock);
+	return true;
+}
+
+/* Under interrupts-off sleep preparation: find the kernel's last active vote, or return fallback. */
+static uint32_t
+rpmh_sleep_last_or(uint32_t address, uint32_t fallback)
+{
+	for (unsigned j = 0; j < RPMH_SENT && rpmh_sent[j].address != 0; j++) {
+		if (rpmh_sent[j].address == address) {
+			return rpmh_sent[j].value;
+		}
+	}
+	return fallback;
 }
 
 /* The last processor to sleep, interrupts off. No other runs, so nothing here needs a lock; a request may be on its way. */
 bool
 annibale_rpmh_sleep_ready(void)
 {
-	if (rsc_va == 0 || rpmh_lasting_count == 0) {
+	if (rsc_va == 0 || rpmh_lasting_base_count == 0) {
 		return false;
 	}
 	for (unsigned slot = 0; slot < RSC_ACTIVE_SLOTS; slot++) {
@@ -147,15 +208,43 @@ annibale_rpmh_sleep_ready(void)
 	if (rpmh_lasting_at == rpmh_sent_changes + 1u) {
 		return true;
 	}
-	for (unsigned i = 0; i < rpmh_lasting_count; i++) {
-		rpmh_lasting[i].awake = rpmh_lasting_names[i].awake;
-		for (unsigned j = 0; j < RPMH_SENT && rpmh_sent[j].address != 0; j++) {
-			if (rpmh_sent[j].address == rpmh_lasting[i].address) {
-				rpmh_lasting[i].awake = rpmh_sent[j].value;
-				break;
-			}
+	uint32_t mode = __atomic_load_n(&rpmh_sleep_mode, __ATOMIC_ACQUIRE);
+	unsigned count = rpmh_lasting_base_count;
+	for (unsigned i = 0; i < rpmh_lasting_base_count; i++) {
+		rpmh_lasting[i].asleep = rpmh_lasting_names[i].asleep;
+		rpmh_lasting[i].awake = rpmh_sleep_last_or(rpmh_lasting[i].address, rpmh_lasting_names[i].awake);
+		rpmh_lasting[i].wake_waited = true;
+	}
+	if ((mode & ANNIBALE_DDR_SLEEP_MC_SH_DROP) != 0) {
+		if (rpmh_mc0_idx < rpmh_lasting_base_count) {
+			rpmh_lasting[rpmh_mc0_idx].asleep = BCM_GONE;
+		}
+		if (rpmh_sh0_idx < rpmh_lasting_base_count) {
+			rpmh_lasting[rpmh_sh0_idx].asleep = 0u;
+			rpmh_lasting[rpmh_sh0_idx].wake_waited = false;
 		}
 	}
+	if ((mode & ANNIBALE_DDR_SLEEP_PHY_LDO) != 0) {
+		for (unsigned i = 0; i < 2 && count + 2u <= RSC_SLEEP_COMMANDS; i++) {
+			uint32_t base = rpmh_phy_ldo_addr[i];
+			if (base == 0) {
+				continue;
+			}
+			rpmh_lasting[count++] = (struct rpmh_sleep_vote){
+				.address = base + RPMH_VRM_ENABLE_OFF,
+				.asleep = 0u,
+				.awake = rpmh_sleep_last_or(base + RPMH_VRM_ENABLE_OFF, 1u),
+				.wake_waited = true,
+			};
+			rpmh_lasting[count++] = (struct rpmh_sleep_vote){
+				.address = base + RPMH_VRM_MODE_OFF,
+				.asleep = ANNIBALE_RPMH_MODE_LPM,
+				.awake = rpmh_sleep_last_or(base + RPMH_VRM_MODE_OFF, ANNIBALE_RPMH_MODE_HPM),
+				.wake_waited = true,
+			};
+		}
+	}
+	rpmh_lasting_count = count;
 	if (!rpmh_sleep_write(rpmh_lasting, rpmh_lasting_count)) {
 		return false;
 	}

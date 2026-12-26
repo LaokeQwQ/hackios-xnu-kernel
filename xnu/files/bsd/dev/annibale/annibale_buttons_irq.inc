@@ -28,16 +28,30 @@
 #define OPC_EXT_WRITEL          0
 #define REG_INT_LATCHED_CLR     0x14
 #define KEY_REST_MS             1000u           /* a look in case an edge was missed */
+#define KEY_MASKED_DARK_MS      250u            /* common-beat poll while shared IRQ is in stray cooldown */
+#define KEY_UNMASK_MIN_MS       200u            /* initial cooldown before re-arming shared SPMI0 IRQ */
+#define KEY_UNMASK_MAX_MS       5000u           /* ceiling for backoff while another EE0 peripheral holds line */
+#define KEY_SYNTH_GUARD_MS      100u            /* ignore trailing release edge after a tracked release */
 #define KEY_STRAYS              64u
 
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
 
 enum { KEY_CHANNEL_PON, KEY_CHANNEL_PIN, KEY_CHANNELS };
+struct key_latched {
+	uint8_t pon;
+	uint8_t pin;
+};
 static vm_offset_t key_channel[KEY_CHANNELS];   /* the write channels of `pon' and `pin' */
 static uint32_t key_rung;               /* interrupts of ours so far; the event the thread waits for */
+static uint32_t key_probe_rung;         /* key_rung after boot self-test probe */
 static uint32_t key_strays;             /* interrupts in a row that were of neither channel */
 static bool key_trusted;                /* one has arrived: the line works */
+static bool key_irq_masked;             /* temporarily masked after KEY_STRAYS consecutive foreign IRQs */
+static uint64_t key_unmask_at;          /* thread-owned deadline to unmask KEY_INTID after cooldown */
+static uint32_t key_unmask_ms = KEY_UNMASK_MIN_MS;
+static uint32_t key_irq_ours, key_irq_strays_total, key_irq_masks, key_irq_rearms, key_latched_taps;
 
 /* Interrupt context. The arbiter's latch is cleared here, which lowers the line; the peripheral's by the thread. */
 static void
@@ -56,11 +70,17 @@ key_interrupt(__unused void *context, uint32_t intid)
 	__builtin_arm_dsb(0xf);
 	if (ours) {
 		key_strays = 0;
+		os_atomic_inc(&key_irq_ours, relaxed);
 		os_atomic_inc(&key_rung, release);
 		thread_wakeup((event_t)&key_rung);
-	} else if (++key_strays >= KEY_STRAYS) {
-		gic_v3_spi_mask(intid);         /* somebody else's, and nobody to quiet it: back to looking */
-		os_atomic_store(&key_trusted, false, release);
+	} else {
+		os_atomic_inc(&key_irq_strays_total, relaxed);
+		if (++key_strays >= KEY_STRAYS) {
+			gic_v3_spi_mask(intid);
+			os_atomic_inc(&key_irq_masks, relaxed);
+			os_atomic_store(&key_irq_masked, true, release);
+			thread_wakeup((event_t)&key_rung);
+		}
 	}
 }
 
@@ -142,6 +162,15 @@ key_line_on(void)
 	return true;
 }
 
+/* Lets the peripheral interrupt again. It does not if the write is lost, which happens (annibale_haptic.c). */
+static void
+key_latch_clear(unsigned channel, uint32_t bits)
+{
+	for (unsigned tries = 0; key_channel[channel] != 0 && tries < 4 &&
+	    spmi_write(key_channel[channel], REG_INT_LATCHED_CLR, bits, 1) != NULL; tries++) {
+	}
+}
+
 /*
  * Does the line work? The pad of the volume key is high at rest: made to count as a level for a moment, it
  * interrupts without anybody pressing a key.
@@ -159,6 +188,11 @@ key_line_prove(void)
 		delay(100);
 	}
 	(void)spmi_write(key_channel[KEY_CHANNEL_PIN], REG_INT_SET_TYPE, type, 1);
+	key_latch_clear(KEY_CHANNEL_PIN, GPIO_LEVEL);
+	key_probe_rung = os_atomic_load(&key_rung, acquire);
+	if (key_probe_rung != 0) {
+		os_atomic_store(&key_trusted, true, release);
+	}
 }
 
 static void
@@ -177,43 +211,72 @@ key_interrupts_on(void)
 	}
 }
 
-/* Lets the peripheral interrupt again. It does not if the write is lost, which happens (annibale_haptic.c). */
+/* Before a look: recover from stray cooldown if due, capture peripheral latches, and re-arm them. */
 static void
-key_latch_clear(unsigned channel, uint32_t bits)
+key_interrupts_rearm(uint32_t *answered, struct key_latched *latched)
 {
-	for (unsigned tries = 0; key_channel[channel] != 0 && tries < 4 &&
-	    spmi_write(key_channel[channel], REG_INT_LATCHED_CLR, bits, 1) != NULL; tries++) {
+	uint32_t rung;
+
+	latched->pon = 0;
+	latched->pin = 0;
+	if (os_atomic_load(&key_irq_masked, acquire)) {
+		uint64_t now = mach_absolute_time();
+
+		if (key_unmask_at == 0) {
+			uint64_t interval = 0;
+
+			nanoseconds_to_absolutetime((uint64_t)key_unmask_ms * NSEC_PER_MSEC, &interval);
+			key_unmask_at = now + interval;
+			key_unmask_ms = key_unmask_ms < KEY_UNMASK_MAX_MS / 2u ? key_unmask_ms * 2u : KEY_UNMASK_MAX_MS;
+		} else if (now >= key_unmask_at) {
+			key_strays = 0;
+			key_unmask_at = 0;
+			os_atomic_store(&key_irq_masked, false, release);
+			gic_v3_spi_unmask(KEY_INTID);
+			key_irq_rearms++;
+		}
 	}
-}
-
-/* Before a look: whoever interrupted may do so again. */
-static void
-key_interrupts_rearm(uint32_t *answered)
-{
-	uint32_t rung = os_atomic_load(&key_rung, acquire);
-
+	rung = os_atomic_load(&key_rung, acquire);
 	if (rung == *answered) {
 		return;
 	}
 	*answered = rung;
+	key_unmask_ms = KEY_UNMASK_MIN_MS;
 	os_atomic_store(&key_trusted, true, release);
-	key_latch_clear(KEY_CHANNEL_PON, PON_KPDPWR | PON_RESIN);
-	key_latch_clear(KEY_CHANNEL_PIN, GPIO_LEVEL);
+	if (key_channel[KEY_CHANNEL_PON] != 0) {
+		(void)spmi_read(&pon, REG_INT_LATCHED, &latched->pon, 1);
+		key_latch_clear(KEY_CHANNEL_PON, PON_KPDPWR | PON_RESIN);
+	}
+	if (key_channel[KEY_CHANNEL_PIN] != 0) {
+		(void)spmi_read(&pin, REG_INT_LATCHED, &latched->pin, 1);
+		key_latch_clear(KEY_CHANNEL_PIN, GPIO_LEVEL);
+	}
 }
 
 /* Until the next look. At rest that is an interrupt's to end; a key that moves or is held is watched. */
 static void
 key_wait(uint32_t answered, bool resting)
 {
-	uint64_t deadline = resting && os_atomic_load(&key_trusted, acquire) ?
-	    annibale_rest_deadline(KEY_REST_MS, KEY_REST_MS) : 0;
+	bool masked = os_atomic_load(&key_irq_masked, acquire);
+	uint64_t deadline = 0;
 
+	if (resting) {
+		if (masked) {
+			deadline = annibale_rest_deadline(POLL_MS, KEY_MASKED_DARK_MS);
+			if (key_unmask_at != 0 && (deadline == 0 || key_unmask_at < deadline)) {
+				deadline = key_unmask_at;
+			}
+		} else if (os_atomic_load(&key_trusted, acquire)) {
+			deadline = annibale_rest_deadline(KEY_REST_MS, KEY_REST_MS);
+		}
+	}
 	if (deadline == 0) {
 		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 		return;
 	}
 	assert_wait_deadline((event_t)&key_rung, THREAD_UNINT, deadline);
-	if (os_atomic_load(&key_rung, acquire) != answered) {
+	if (os_atomic_load(&key_rung, acquire) != answered ||
+	    (!masked && os_atomic_load(&key_irq_masked, acquire))) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {
 		thread_block(THREAD_CONTINUE_NULL);

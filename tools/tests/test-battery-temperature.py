@@ -8,6 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
+POLICY = "xnu/files/bsd/dev/annibale/annibale_charger_policy.inc"
+MCA = "xnu/files/bsd/dev/annibale/annibale_charger_mca.inc"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
 CASES = 40
@@ -30,29 +32,35 @@ def source(path, revision):
     return (ROOT / path).read_text()
 
 
-def build(revision):
+def build(revision, work_dir):
     battery = source(BATTERY, revision)
     state = source(STATE, revision)
     iokit = source(IOKIT, revision)
     header = (ROOT / "xnu/files/bsd/sys/annibale_input.h").read_text()
+    split_mode = '#include "annibale_charger_policy.inc"' in battery
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
     globals_ = re.findall(r"^static (?:int|uint64_t) battery_.*?;", state, re.M)
     defines = re.findall(r"^#define (?:MCA_PROP_|BATTMGR_|MCA_RECENT_NS|MCA_POLLED|VBUS_PRESENT_UV|SHOWN_|CHARGE_|"
                          r"GAUGE_MAH_MAX)\w*.*$", battery, re.M)
-    mca = [re.search(pattern, battery, re.S | re.M).group() for pattern in (
-        r"^struct pmic_mca_request \{.*?\};", r"^enum \{\n\tMCA_VBUS.*?\};",
-        r"^static const uint32_t mca_kept\[MCA_KEPT\] = \{.*?\};", r"^enum chgr_state \{.*?\};",
-        r"^struct mca_answer \{.*?\};", r"^struct charge_limits \{.*?\};",
-        r"^static struct \{\n\tbool     applied_set;.*?\} pmic_glink_state;",
-        r"^struct charge_band \{.*?\};", r"^static const struct charge_band charge_bands\[\] = \{.*?\};",
-        r"^enum xm_charger_type \{.*?\};", r"^struct charge_input \{.*?\};",
-        r"^static const struct charge_input charge_inputs\[XM_TYPES\] = \{.*?\n\};", r"^struct charge_latch \{.*?\};")]
+    if split_mode:
+        (work_dir / "annibale_charger_policy.inc").write_text(source(POLICY, revision))
+        (work_dir / "annibale_charger_mca.inc").write_text(source(MCA, revision))
+    else:
+        mca = [re.search(pattern, battery, re.S | re.M).group() for pattern in (
+            r"^struct pmic_mca_request \{.*?\};", r"^enum \{\n\tMCA_VBUS.*?\};",
+            r"^static const uint32_t mca_kept\[MCA_KEPT\] = \{.*?\};", r"^enum chgr_state \{.*?\};",
+            r"^struct mca_answer \{.*?\};", r"^struct charge_limits \{.*?\};",
+            r"^static struct \{\n\tbool     applied_set;.*?\} pmic_glink_state;",
+            r"^struct charge_band \{.*?\};", r"^static const struct charge_band charge_bands\[\] = \{.*?\};",
+            r"^enum xm_charger_type \{.*?\};", r"^struct charge_input \{.*?\};",
+            r"^static const struct charge_input charge_inputs\[XM_TYPES\] = \{.*?\n\};", r"^struct charge_latch \{.*?\};")]
     code = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <string>
 #include <map>
 #include <vector>
@@ -106,9 +114,9 @@ static OSObject false_object, true_object;
 #define kOSBooleanTrue (&true_object)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
 #define kIOPMPSAdapterDetailsWattsKey "Watts"
-#define kIOPMPSAdapterDetailsAmperageKey "Amperage"
-#define kIOPMPSAdapterDetailsVoltage "Voltage"
-#define kIOPMPSAdapterDetailsFamilyKey "Family"
+#define kIOPMPSAdapterDetailsAmperageKey "Current"
+#define kIOPMPSAdapterDetailsVoltage "AdapterVoltage"
+#define kIOPMPSAdapterDetailsFamilyKey "FamilyCode"
 #define kIOPMPSAdapterDetailsKey "AdapterDetails"
 class AnnibaleBattery {
 public:
@@ -150,25 +158,43 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
 }
 ''' + "\n".join(globals_)
     code += "\nint\n" + function(state, "annibale_battery_temperature")
+    if "annibale_battery_external(" in state:
+        code += "\nint\n" + function(state, "annibale_battery_external")
+    else:
+        code += "\nint annibale_battery_external(void) { return battery_charger_present; }\n"
     code += "\nvoid\n" + function(state, "annibale_battery_report")
     if '#include "annibale_battery_power.inc"' in battery:
         code += "\n#define HAS_POWER_CAPTURE 1\n"
+    if split_mode:
+        code += "\n#define SPLIT_CHARGER_STAGE1 1\n"
     code += r'''
 #define SDA 0
 #define SCL 1
 #define OUTPUT (1u << 9)
 #define TRACE_REGISTERS 4
 #define os_atomic_load(p, o) (*(p))
-''' + "\n".join(defines + mca) + r'''
+#define LCK_GRP_DECLARE(g, n) int g __attribute__((unused))
+#define LCK_MTX_DECLARE(m, g) int m
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
+#ifndef NSEC_PER_MSEC
+#define NSEC_PER_MSEC 1000000ULL
+#endif
+#ifndef NSEC_PER_SEC
+#define NSEC_PER_SEC 1000000000ULL
+#endif
 static uint64_t fake_now = 1;      /* one tick a nanosecond */
 static uint64_t mach_absolute_time() { return fake_now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns; }
 static void lck_mtx_lock(int *) {}
 static void lck_mtx_unlock(int *) {}
-static int pmic_glink_lock;
 typedef void *event_t;
-static unsigned wakeups;
-static void thread_wakeup(event_t) { wakeups++; }
+static unsigned wakeups, pending_wakeups;
+static void thread_wakeup(event_t ev);
+[[maybe_unused]] static int lck_mtx_sleep_deadline(int *, int, event_t, int, uint64_t deadline) {
+    if (fake_now < deadline) fake_now = deadline;
+    return 0;
+}
 static int battery_only;
 static bool battery_soon;
 static int battery_trace;
@@ -180,6 +206,16 @@ static uint32_t trace_refused;
 static const uint8_t trace_registers[TRACE_REGISTERS] = {0x0a, 0x14, 0x30, 0x32};
 static void battery_trace_sample(const uint16_t *, const uint16_t *, const annibale_battery_state *, int,
     uint32_t, uint32_t) {}
+''' + "\n".join(defines)
+    if split_mode:
+        code += '\n#include "annibale_charger_policy.inc"\n#include "annibale_charger_mca.inc"\n'
+    else:
+        code += "\nstatic int pmic_glink_lock;\n" + "\n".join(mca) + "\n"
+    code += r'''
+static void thread_wakeup(event_t ev) {
+    if (ev == (event_t)&pmic_glink_state.notified) wakeups++;
+    else pending_wakeups++;
+}
 static uint32_t saved_cfg[2], saved_io[2], input_cfg[2];
 static uint32_t dwc3[0x200];
 static uintptr_t dwc3_dev = (uintptr_t)dwc3;
@@ -223,16 +259,29 @@ static bool spmi_read_reg(QbgModule *, unsigned reg, uint8_t *byte) {
 }
 static charge_limits last_limits;
 static bool last_limits_given;
-/* what the DSP answers while a sample's requests go out: (property, value), of 0x21011 the first PDO's mA */
 static std::vector<std::pair<uint32_t, int32_t>> replies;
 void annibale_pmic_glink_rx(const void *data, uint32_t len);
+static void deliver_reply(uint32_t op, uint32_t property, uint32_t result, int32_t value, uint32_t owner = 32778u) {
+#ifdef SPLIT_CHARGER_STAGE1
+    uint32_t seq = ++pmic_glink_state.seq;
+    if (owner == 32778u) {
+        pmic_glink_state.pending = {true, false, pmic_glink_state.glink_gen, op, property, seq, 0, 0};
+    }
+    uint32_t message[70] = {owner, 1, op, property, result, seq, (uint32_t)value};
+    if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
+    annibale_pmic_glink_rx(message, sizeof(message));
+    pmic_glink_state.pending.active = false;
+#else
+    uint32_t message[70] = {owner, 1, op, property, result, 7, (uint32_t)value};
+    if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
+    annibale_pmic_glink_rx(message, sizeof(message));
+#endif
+}
 static void stub_poll_and_control(const charge_limits *limits) {
     charging_calls++; last_limits_given = limits != nullptr;
     if (limits) last_limits = *limits;
     for (const auto &[property, value] : replies) {
-        uint32_t message[70] = {32778u, 1, 1, property, 0, 7, (uint32_t)value};
-        if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
-        annibale_pmic_glink_rx(message, sizeof(message));
+        deliver_reply(1, property, 0, value);
     }
 }
 struct sent { uint32_t opcode, property, value; };
@@ -243,25 +292,33 @@ static int record_tx(const void *data, uint32_t len) {
     uint32_t value = 0;
     memcpy(&value, request->data, sizeof(value));
     sent_log.push_back({request->opcode, request->property, value});
+#ifdef SPLIT_CHARGER_STAGE1
+    uint32_t reply[70] = {32778u, 1, request->opcode, request->property, 0, request->seq, 0};
+    annibale_pmic_glink_rx(reply, sizeof(reply));
+#endif
     return 0;
 }
 '''
-    code += "\nvoid\n" + function(battery, "annibale_pmic_glink_set_tx")
-    code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send_buf")
-    code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send")
-    code += "\nstatic unsigned\n" + function(battery, "charge_band_for")
-    code += "\nstatic void\n" + function(battery, "charge_limits_for")
-    code += "\nstatic void\n" + function(battery, "pmic_glink_write_limits")
-    code += "\nstatic void\n" + function(battery, "pmic_glink_poll_and_control")
-    code += "\nvoid\n" + function(battery, "annibale_pmic_glink_rx")
-    code += "\nstatic bool\n" + function(battery, "mca_since")
-    code += "\nstatic bool\n" + function(battery, "mca_recent")
+    if not split_mode:
+        code += "\nvoid\n" + function(battery, "annibale_pmic_glink_set_tx")
+        code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send_buf")
+        code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send")
+        code += "\nstatic unsigned\n" + function(battery, "charge_band_for")
+        code += "\nstatic void\n" + function(battery, "charge_limits_for")
+        code += "\nstatic void\n" + function(battery, "pmic_glink_write_limits")
+        code += "\nstatic void\n" + function(battery, "pmic_glink_poll_and_control")
+        code += "\nvoid\n" + function(battery, "annibale_pmic_glink_rx")
+        code += "\nstatic bool\n" + function(battery, "mca_since")
+        code += "\nstatic bool\n" + function(battery, "mca_recent")
     code += "\nstatic bool\n" + function(battery, "qbg_read_fallback")
     code += "\nstatic int\n" + function(battery, "shown_percent")
     code += "\nstatic bool\n" + function(battery, "usb_host_link")
     code += "\nstatic bool\n" + function(battery, "external_power")
     code += "\nstatic int32_t\n" + function(battery, "charge_status")
     code += "\nstatic bool\n" + function(battery, "gauge_word")
+    if split_mode:
+        code += "\nstatic void\n" + function(battery, "sample_note_invalid").replace(
+            "pmic_glink_poll_and_control(", "stub_poll_and_control(")
     code += "\nstatic bool\n" + function(battery, "sample").replace("pmic_glink_poll_and_control(",
                                                                     "stub_poll_and_control(")
     torch = (ROOT / "xnu/files/bsd/dev/annibale/annibale_torch.c").read_text()
@@ -302,6 +359,9 @@ static void check_sample(int32_t expected, int degrees) {
     assert(lit == (degrees <= 45));
 }
 static void check_failure(unsigned expected_charging_calls = 0) {
+#ifdef SPLIT_CHARGER_STAGE1
+    expected_charging_calls = 1;    /* every failure exit triggers fail-closed protection (§7.7, §8.2) */
+#endif
     reads = restores = 0;
     const unsigned before = reports;
     const unsigned previous_charging_calls = charging_calls;
@@ -309,25 +369,24 @@ static void check_failure(unsigned expected_charging_calls = 0) {
     assert(!sample());
     assert(reports == before && restores == 8);
     assert(charging_calls == previous_charging_calls + expected_charging_calls);
+#ifdef SPLIT_CHARGER_STAGE1
+    assert(!last_limits_given);
+#endif
     assert(annibale_battery_temperature() == temperature);
 }
-/* an MCA answer from the DSP: owner, type, opcode, property, result, sequence, value */
 static void answer(uint32_t op, uint32_t property, uint32_t result, int32_t value, uint32_t owner = 32778u) {
-    uint32_t message[70] = {owner, 1, op, property, result, 7, (uint32_t)value};
-    annibale_pmic_glink_rx(message, sizeof(message));
+    deliver_reply(op, property, result, value, owner);
 }
-static void answer_pdo(int32_t ma) {    /* the PDOs read: the first, vSafe5V, with MA */
-    uint32_t message[70] = {32778u, 1, 1, 0x21011, 0, 7, 5000, 5000, (uint32_t)ma};
-    annibale_pmic_glink_rx(message, sizeof(message));
+static void answer_pdo(int32_t ma) {
+    deliver_reply(1, 0x21011, 0, ma);
 }
-static void usb_link(bool up) {     /* RUN_STOP with the link ON, or the link in suspend */
+static void usb_link(bool up) {
     dwc3[0x704 / 4] = up ? 0x80000000u : 0;
     dwc3[0x70c / 4] = up ? 0 : 3u << 18;
 }
 static void gauge(uint16_t rsoc, int16_t ma, uint16_t remaining, uint16_t full) {
     readings[0] = rsoc; readings[2] = (uint16_t)ma; readings[4] = remaining; readings[5] = full;
 }
-/* a sample at 25 C, 3900 mV; ICL and ICHG are what the charger is told, 100 mA until its type is known */
 static void check_charger(int external, int status, int percent, bool full, uint32_t icl = 100, uint32_t ichg = 100) {
     readings[3] = 2981; check_sample(2495, 25);
     assert(published.external == external && published.status == status);
@@ -339,7 +398,6 @@ static void check_charger(int external, int status, int percent, bool full, uint
     assert(last_limits_given && last_limits.enable && last_limits.fv_mv == 4480 && last_limits.iterm_ma == 374);
     assert(last_limits.icl_ma == icl && last_limits.ichg_ma == ichg);
 }
-/* what pmic_glink_poll_and_control() sent: (opcode, property, value) */
 static void check_sent(std::vector<sent> expected) {
     assert(sent_log.size() == expected.size());
     for (size_t i = 0; i < expected.size(); i++) {
@@ -407,8 +465,29 @@ int main(int argc, char **argv) {
     } else if (which == 16 || which == 17) {
         completed = which == 16 ? 0 : 3; qbg_ok = true;
         check_failure(1); assert(properties.count("Temperature") == 0);
+#ifdef SPLIT_CHARGER_STAGE1
+        {
+            annibale_power_hud hud = {};
+            assert(annibale_battery_power_hud(&hud, sizeof(hud)));
+            assert(hud.size == 64 && hud.seq >= 1 && (hud.flags & POWER_HUD_FLAG_VALID) == 0);
+        }
+#endif
         completed = 8; readings[3] = 3187; check_sample(4555, 46);
+#ifdef SPLIT_CHARGER_STAGE1
+        {
+            annibale_power_hud hud = {};
+            assert(annibale_battery_power_hud(&hud, sizeof(hud)));
+            assert((hud.flags & POWER_HUD_FLAG_VALID) != 0 && hud.temp_c == 46 && hud.vbat_mv == 3900);
+        }
+#endif
         completed = 0; check_failure(1); assert(iokit_temperature() == 4555);
+#ifdef SPLIT_CHARGER_STAGE1
+        {
+            annibale_power_hud hud = {};
+            assert(annibale_battery_power_hud(&hud, sizeof(hud)));
+            assert((hud.flags & POWER_HUD_FLAG_VALID) == 0 && (hud.flags & POWER_HUD_FLAG_SUSP_SETTLED) == 0);
+        }
+#endif
         completed = 8; readings[3] = 2981; check_sample(2495, 25);
     } else if (which == 18) {
         completed = 4; check_failure();
@@ -437,7 +516,7 @@ int main(int argc, char **argv) {
         assert(properties.count("Temperature") == 0);
         completed = 8; readings[3] = 3187; check_sample(4555, 46);
     } else if (which == 23) {
-        assert(shown_percent(6149, 6397, 96) == 99);        /* b5r83: 96.12% raw */
+        assert(shown_percent(6149, 6397, 96) == 99);
         assert(shown_percent(9699, 10000, 97) == 99 && shown_percent(9700, 10000, 97) == 100);
         assert(shown_percent(6397, 6397, 100) == 100 && shown_percent(7000, 6397, 100) == 100);
         assert(shown_percent(0, 6397, 0) == 0 && shown_percent(1, 10000, 0) == 1);
@@ -449,68 +528,97 @@ int main(int argc, char **argv) {
         assert(mca_recent(MCA_VBUS, &v) && v == 5144000);
         fake_now += MCA_RECENT_NS; assert(mca_recent(MCA_VBUS, &v));
         fake_now += 1; assert(!mca_recent(MCA_VBUS, &v) && v == 5144000);
-        answer(1, 0x20002, 3, 0);                           /* refused: VBUS unknown, not 0 */
+        uint64_t before_err __attribute__((unused)) = pmic_glink_state.mca[MCA_VBUS].at;
+        answer(1, 0x20002, 3, 0);
         assert(!mca_recent(MCA_VBUS, &v) && v == 5144000);
+#ifdef SPLIT_CHARGER_STAGE1
+        assert(pmic_glink_state.mca[MCA_VBUS].at == before_err); /* error must not refresh old timestamp */
+#endif
         answer(1, 0x20002, 0, 120000); assert(mca_recent(MCA_VBUS, &v) && v == 120000);
-        answer(2, 0x2008, 0, 0);                            /* a write's answer leaves reads alone */
+        answer(2, 0x2008, 0, 0);
         assert(pmic_glink_state.mca[MCA_INPUT_CURR].written_at == fake_now && pmic_glink_state.mca[MCA_INPUT_CURR].at == 0);
         answer(1, 0x2001, 0, 5); assert(mca_recent(MCA_CHG_STATUS, &v) && v == 5);
-        answer(1, 0x20002, 0, 4500000, 32777u);             /* another owner's */
+        answer(1, 0x20002, 0, 4500000, 32777u);
+#ifdef SPLIT_CHARGER_STAGE1
+        uint32_t short_message[9] = {32778u, 1, 1, 0x20002, 0, 9, 5000000, 0, 0};
+#else
         uint32_t short_message[6] = {32778u, 1, 1, 0x20002, 0, 9};
+#endif
         annibale_pmic_glink_rx(short_message, sizeof(short_message));
         answer(1, 0x9999, 0, 1);
         assert(mca_recent(MCA_VBUS, &v) && v == 120000);
     } else if (which == 25) {
-        for (bool now : {true, false}) {        /* VBUS answered to this sample or to an earlier one */
-            assert(external_power(now, true, 5144000, false, -139000, false));  /* a supply weaker than the phone */
-            assert(!external_power(now, true, 0, false, -400000, true));        /* VBUS decides over the link */
+        for (bool now : {true, false}) {
+            assert(external_power(now, true, 5144000, false, -139000, false));
+            assert(!external_power(now, true, 0, false, -400000, true));
             assert(!external_power(now, true, 120000, false, -30000, false));
-            assert(external_power(now, true, 0, false, 80000, false));          /* charge flows in */
+            assert(external_power(now, true, 0, false, 80000, false));
         }
         assert(external_power(false, false, 0, false, -300000, true) && !external_power(false, false, 0, false, -300000, false));
         assert(external_power(false, false, 0, false, 60000, false) && !external_power(false, false, 0, false, 49000, false));
-        /* the DSP's word that nothing is attached: over the gauge's current and an older VBUS, not over VBUS now */
         assert(!external_power(true, true, 6000, true, 548000, false));
         assert(!external_power(false, true, 5100000, true, -100000, true));
         assert(!external_power(false, false, 0, true, 80000, true));
         assert(external_power(true, true, 5000000, true, -100000, false));
-        /* without the charger's state the current decides */
         assert(charge_status(false, -1, 200000, 100) == 2 && charge_status(true, -1, 200000, 95) == 1);
         assert(charge_status(true, -1, -139000, 99) == 3 && charge_status(true, -1, -5000, 100) == 4);
         assert(charge_status(true, -1, 49000, 100) == 4 && charge_status(true, -1, 50000, 100) == 1);
-        assert(charge_status(true, 8, 200000, 95) == 1 && charge_status(true, 8, 0, 95) == 3);   /* not a state */
-        /* with it the charger decides: trickle to taper charge, the rest does not */
-        for (int32_t state = 1; state <= 4; state++) {
-            assert(charge_status(true, state, -719000, 96) == 1 && charge_status(true, state, 0, 100) == 1);
+        assert(charge_status(true, 8, 200000, 95) == 1 && charge_status(true, 8, 0, 95) == 3);
+        for (int32_t st = 1; st <= 4; st++) {
+            assert(charge_status(true, st, -719000, 96) == 1 && charge_status(true, st, 0, 100) == 1);
         }
         const int32_t stopped[] = {0, 5, 6, 7};
-        for (int32_t state : stopped) {
-            assert(charge_status(true, state, 200000, 99) == 3 && charge_status(true, state, 0, 100) == 4);
-            assert(charge_status(false, state, 0, 100) == 2);
+        for (int32_t st : stopped) {
+            assert(charge_status(true, st, 200000, 99) == 3 && charge_status(true, st, 0, 100) == 4);
+            assert(charge_status(false, st, 0, 100) == 2);
         }
         assert(usb_host_link(0x80000000u, 0) && usb_host_link(0x80000004u, 4));
         assert(!usb_host_link(0, 0) && !usb_host_link(0x80000000u, 3u << 18) && !usb_host_link(0x80000000u, 4u << 18));
     } else if (which == 26) {
-        /* on the computer's port, the cable pulled, plugged in again: VBUS answers each time */
         usb_link(true); fake_now = 1000; answer(1, 0x20002, 0, 5144000);
         gauge(96, -139, 6149, 6397); check_charger(1, 3, 99, false);
-        assert(dict_properties["AdapterDetails"].numbers["Family"] == 0xe0004000);
+        assert(dict_properties["AdapterDetails"].numbers["FamilyCode"] == 0xe0004000);
+#ifdef SPLIT_CHARGER_STAGE1
+        /* Unconfirmed contract (no XM type yet) omits unverified Voltage/Current/Watts (§4.2). */
+        assert(dict_properties["AdapterDetails"].numbers.count("Watts") == 0);
+#endif
         fake_now += 5 * NSEC_PER_SEC; usb_link(false); answer(1, 0x20002, 0, 300000);
         gauge(96, -400, 6140, 6397); check_charger(0, 2, 99, false);
-        assert(dict_properties["AdapterDetails"].numbers["Family"] == 0);
+        assert(dict_properties["AdapterDetails"].numbers["FamilyCode"] == 0);
         fake_now += 5 * NSEC_PER_SEC; usb_link(true); answer(1, 0x20002, 0, 5100000);
         gauge(96, 200, 6150, 6397); check_charger(1, 1, 99, false);
     } else if (which == 27) {
         /* the DSP goes quiet with the cable: its last VBUS counts for MCA_RECENT_NS, then nothing does */
         usb_link(true); fake_now = 1000; answer(1, 0x20002, 0, 5144000);
         gauge(96, -139, 6149, 6397); check_charger(1, 3, 99, false);
+#ifdef SPLIT_CHARGER_STAGE1
+        /* Unknown VBUS after detach must NOT clear an isolated fault latch even after explicit 0 notify. */
+        uint32_t f_set[68] = {32778u, 2, 18, MCA_NOTIFY_LPD_STATUS, 1};
+        uint32_t f_clr[68] = {32778u, 2, 18, MCA_NOTIFY_LPD_STATUS, 0};
+        annibale_pmic_glink_rx(f_set, sizeof(f_set));
+        annibale_pmic_glink_rx(f_clr, sizeof(f_clr));
+        assert((pmic_glink_state.fault_mask & CHG_FAULT_LPD) != 0);
+#endif
         usb_link(false); gauge(96, -400, 6140, 6397);
-        fake_now += MCA_RECENT_NS; check_charger(1, 3, 99, false);
+        fake_now += MCA_RECENT_NS;
+#ifdef SPLIT_CHARGER_STAGE1
+        readings[3] = 2981; check_sample(2495, 25);
+        assert(published.external == 1 && !last_limits.enable && last_limits.input_suspend);
+        fake_now += 1;
+        readings[3] = 2981; check_sample(2495, 25);
+        /* Detached with expired/unknown VBUS: LPD latch MUST remain set! */
+        assert(published.external == 0 && (pmic_glink_state.fault_mask & CHG_FAULT_LPD) != 0);
+        /* Confirmed low VBUS (<= 4 V) while detached clears the already-resolved LPD latch. */
+        answer(1, 0x20002, 0, 100000);
+        readings[3] = 2981; check_sample(2495, 25);
+        assert(published.external == 0 && (pmic_glink_state.fault_mask & CHG_FAULT_LPD) == 0);
+#else
+        check_charger(1, 3, 99, false);
         fake_now += 1; check_charger(0, 2, 99, false);
+#endif
     } else if (which == 28) {
-        /* no DSP: charge flowing in, then a host's link, then neither */
         usb_link(false); gauge(95, 76, 6080, 6397); check_charger(1, 1, 98, false);
-        assert(dict_properties["AdapterDetails"].numbers["Family"] == 0xe0004004);
+        assert(dict_properties["AdapterDetails"].numbers["FamilyCode"] == 0xe0004004);
         gauge(95, -50, 6080, 6397); usb_link(true); check_charger(1, 3, 98, false);
         usb_link(false); check_charger(0, 2, 98, false);
     } else if (which == 30) {
@@ -519,22 +627,28 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < 8; i++) {
             assert(charge_band_for(at[i], -1) == bands[i]);
         }
-        /* hysteresis only on the way back to 23..35 C */
         assert(charge_band_for(4700, 9) == 9 && charge_band_for(4599, 9) == 8);
         assert(charge_band_for(5400, 10) == 10 && charge_band_for(5299, 10) == 9);
         assert(charge_band_for(5500, 9) == 10 && charge_band_for(3500, 6) == 7);
         assert(charge_band_for(3400, 7) == 7 && charge_band_for(3299, 7) == 6);
         assert(charge_band_for(350, 1) == 1 && charge_band_for(500, 1) == 2 && charge_band_for(-50, 2) == 1);
     } else if (which == 31) {
-        const charge_limits cool = {true, 1500, 2000, 4480, 374}, warm = {true, 1500, 2000, 4470, 374};
-        const charge_limits hot = {false, 1500, 2000, 4070, 374}, sdp = {true, 500, 500, 4470, 374};
-        /* asked for on every sample: the first PDO, the charger's type and state, VBUS last */
+        const charge_limits cool = {true, 1500, 2000, 4480, 374};
+        const charge_limits warm = {true, 1500, 2000, 4470, 374};
+        const charge_limits hot = {false, 1500, 2000, 4070, 374};
+        const charge_limits sdp = {true, 500, 500, 4470, 374};
         const sent pdo = {1, 0x21011, 0}, type = {1, 0x2000c, 0}, chgr = {1, 0x2001, 0}, vbus = {1, 0x20002, 0};
-        pmic_glink_poll_and_control(&cool); assert(sent_log.empty());      /* no DSP yet */
+        pmic_glink_poll_and_control(&cool); assert(sent_log.empty());
         annibale_pmic_glink_set_tx(record_tx);
         pmic_glink_poll_and_control(&cool);
+#ifdef SPLIT_CHARGER_STAGE1
+        /* Stage 1 order (§6): pause -> VTERM -> ITERM -> ICL -> ICHG -> INPUT_SUSPEND=0 -> CHG_ENABLE=1 */
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2008, 1500},
+                    {2, 0x2005, 2000}, {2, 0x2019, 0}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+#else
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0},
                     {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+#endif
 #ifdef HAS_POWER_CAPTURE
         battery_power_capture = 1;
         pmic_glink_poll_and_control(&cool); check_sent({{1, 0x20004, 0}, pdo, type, chgr, vbus});
@@ -543,55 +657,77 @@ int main(int argc, char **argv) {
         pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
 #endif
         pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
-        pmic_glink_poll_and_control(&cool);                                 /* every third sample, no pause */
+        pmic_glink_poll_and_control(&cool);
+#ifdef SPLIT_CHARGER_STAGE1
+        check_sent({{2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2008, 1500}, {2, 0x2005, 2000},
+                    {2, 0x2019, 0}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&warm);
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2008, 1500},
+                    {2, 0x2005, 2000}, {2, 0x2019, 0}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&sdp);
+        check_sent({{2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2008, 500}, {2, 0x2005, 500},
+                    {2, 0x2019, 0}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+        assert(pmic_glink_state.mca[MCA_INPUT_CURR].sent == 500 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
+        assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 1 && pmic_glink_state.mca[MCA_VTERM].sent == 4470);
+        /* Missing temperature (NULL): actively stops charging (CHG_ENABLE=0) instead of keeping old limits */
+        pmic_glink_poll_and_control(nullptr);
+        check_sent({{2, 0x2003, 0}, pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&hot);
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4070}, {2, 0x2006, 374}, {2, 0x2008, 1500},
+                    {2, 0x2019, 0}, {2, 0x2003, 0}, pdo, type, chgr, vbus});
+        assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 0 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
+        battery_trace = 1; pmic_glink_poll_and_control(&hot);
+        assert(sent_log.size() == MCA_KEPT && sent_log.back().property == 0x20002);
+        for (const sent &request : sent_log) assert(request.opcode == 1);
+        sent_log.clear(); battery_trace = 0;
+        annibale_pmic_glink_set_tx(record_tx);
+        pmic_glink_poll_and_control(&warm);
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2008, 1500},
+                    {2, 0x2005, 2000}, {2, 0x2019, 0}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+#else
         check_sent({{2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500}, {2, 0x2005, 2000},
                     {2, 0x2003, 1}, pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&warm);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500},
                     {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
-        pmic_glink_poll_and_control(&sdp);                                  /* another type: at once, no pause */
+        pmic_glink_poll_and_control(&sdp);
         check_sent({{2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 500}, {2, 0x2005, 500},
                     {2, 0x2003, 1}, pdo, type, chgr, vbus});
-        assert(pmic_glink_state.mca[MCA_INPUT_CURR].sent == 500 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
-        assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 1 && pmic_glink_state.mca[MCA_VTERM].sent == 4470);
-        pmic_glink_poll_and_control(nullptr); check_sent({pdo, type, chgr, vbus});    /* no temperature */
+        pmic_glink_poll_and_control(nullptr); check_sent({pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&hot);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4070}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500},
                     {2, 0x2003, 0}, pdo, type, chgr, vbus});
-        assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 0 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
         battery_trace = 1; pmic_glink_poll_and_control(&hot);
         assert(sent_log.size() == MCA_KEPT && sent_log.back().property == 0x20002);
-        for (const sent &request : sent_log) assert(request.opcode == 1);   /* reads only, 0x2015 among them */
+        for (const sent &request : sent_log) assert(request.opcode == 1);
         sent_log.clear(); battery_trace = 0;
-        annibale_pmic_glink_set_tx(record_tx);                              /* the DSP's channel again */
+        annibale_pmic_glink_set_tx(record_tx);
         pmic_glink_poll_and_control(&warm);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0},
                     {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+#endif
     } else if (which == 29) {
-        /* full as the phone shows it: 98.48% raw on a charger, the DSP not answering for the charger */
         fake_now = 1000; answer(1, 0x20002, 0, 5050000);
         gauge(98, -5, 6300, 6397); check_charger(1, 4, 100, true);
         gauge(98, 60, 6300, 6397); check_charger(1, 1, 100, false);
         answer(1, 0x20002, 0, 0); gauge(98, -300, 6300, 6397); check_charger(0, 2, 100, false);
     } else if (which == 32) {
-        /* the charger's state from the DSP, as s1e answered it on a computer's port */
         usb_link(true); fake_now = 1000;
         answer(1, 0x20002, 0, 5119000); answer(1, 0x2001, 0, 3);
-        gauge(96, -719, 6114, 6397); check_charger(1, 1, 99, false);       /* fast charge, weaker than the draw */
-        answer(1, 0x2001, 0, 4); gauge(96, 204, 6114, 6397); check_charger(1, 1, 99, false);    /* taper */
-        answer(1, 0x2001, 0, 5); gauge(96, 0, 6092, 6397); check_charger(1, 3, 99, false);      /* terminated */
-        gauge(96, 30, 6206, 6397); check_charger(1, 4, 100, true);          /* 97.01% raw: full */
-        answer(1, 0x2001, 0, 4); check_charger(1, 1, 100, false);           /* recharging at 100% */
-        answer(1, 0x2001, 0, 6); gauge(96, 0, 6092, 6397); check_charger(1, 3, 99, false);      /* paused */
+        gauge(96, -719, 6114, 6397); check_charger(1, 1, 99, false);
+        answer(1, 0x2001, 0, 4); gauge(96, 204, 6114, 6397); check_charger(1, 1, 99, false);
+        answer(1, 0x2001, 0, 5); gauge(96, 0, 6092, 6397); check_charger(1, 3, 99, false);
+        gauge(96, 30, 6206, 6397); check_charger(1, 4, 100, true);
+        answer(1, 0x2001, 0, 4); check_charger(1, 1, 100, false);
+        answer(1, 0x2001, 0, 6); gauge(96, 0, 6092, 6397); check_charger(1, 3, 99, false);
         answer(1, 0x2001, 0, 5);
         fake_now += 5 * NSEC_PER_SEC; usb_link(false); answer(1, 0x20002, 0, 300000);
-        gauge(96, -400, 6090, 6397); check_charger(0, 2, 99, false);        /* the cable pulled */
+        gauge(96, -400, 6090, 6397); check_charger(0, 2, 99, false);
         fake_now += 5 * NSEC_PER_SEC; usb_link(true); answer(1, 0x20002, 0, 5100000);
-        gauge(96, 150, 6090, 6397); check_charger(1, 3, 99, false);         /* the charger's state still decides */
+        gauge(96, 150, 6090, 6397); check_charger(1, 3, 99, false);
         fake_now += MCA_RECENT_NS; answer(1, 0x20002, 0, 5100000);
-        check_charger(1, 1, 99, false);                                      /* its state too old: the current */
+        check_charger(1, 1, 99, false);
     } else if (which == 33) {
-        /* words of all ones: read again, and a sample the gauge cannot give is not published */
         fake_now = 1000; answer(1, 0x20002, 0, 5070000);
         glitch[4] = 1; word_reads = 0; gauge(96, 0, 6092, 6397); check_charger(1, 3, 99, false);
         assert(word_reads == 9 && gauge_ffff == 1 && properties["AppleRawCurrentCapacity"] == 6092);
@@ -605,11 +741,10 @@ int main(int argc, char **argv) {
             assert(properties["AppleRawCurrentCapacity"] == 6092 && properties["AppleRawMaxCapacity"] == 6397);
         }
         readings[4] = 32768; check_failure(); readings[4] = 6092;
-        glitch[7] = 2; readings[3] = 2981; check_sample(2495, 25);           /* CycleCount() can be 0xffff */
+        glitch[7] = 2; readings[3] = 2981; check_sample(2495, 25);
         assert(published.cycles == 0xffff);
-        glitch[2] = 2; check_sample(2495, 25); assert(published.current_ua == -1000);   /* and Current() */
+        glitch[2] = 2; check_sample(2495, 25); assert(published.current_ua == -1000);
     } else if (which == 35) {
-        /* the input and charge current limits by the charger's type, at 25 C below 4200 mV */
         const int32_t types[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, -1};
         const uint32_t icl[] = {100, 2500, 900, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 500, 500, 1000, 500, 500};
         const uint32_t ichg[] = {100, 3000, 900, 2000, 1000, 2000, 2000, 2000, 2000, 2000, 500, 500, 1000, 500, 500};
@@ -619,7 +754,6 @@ int main(int argc, char **argv) {
             charge_limits_for(2500, 3900, types[i], 3000, &latch, &l);
             assert(l.enable && l.icl_ma == icl[i] && l.ichg_ma == ichg[i] && l.fv_mv == 4480 && l.iterm_ma == 374);
         }
-        /* PD, PD_VERIFY, PPS: in_pd up to the first PDO's current, 500 mA without one */
         const int32_t pdo[] = {3000, 1500, 0};
         const uint32_t pd_icl[] = {1600, 1500, 500};
         for (int32_t type = 10; type <= 12; type++) {
@@ -630,22 +764,20 @@ int main(int argc, char **argv) {
                 assert(l.enable && l.icl_ma == pd_icl[i] && l.ichg_ma == 3000);
             }
         }
-        /* through sample(): the type answered to an earlier sample decides while it is recent */
         int32_t v = 0;
         fake_now = 1000; answer(1, 0x20002, 0, 5100000); usb_link(false);
         gauge(60, 500, 3600, 6000); check_charger(1, 1, 62, false);
-        answer(1, 0x2000c, 0, 1); check_charger(1, 1, 62, false, 2500, 3000);       /* a computer's port */
+        answer(1, 0x2000c, 0, 1); check_charger(1, 1, 62, false, 2500, 3000);
         answer(1, 0x2000c, 0, 2); check_charger(1, 1, 62, false, 900, 900);
-        answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);       /* a charger */
-        answer(1, 0x2000c, 0, 10); check_charger(1, 1, 62, false, 500, 3000);       /* PD, no PDO yet */
+        answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);
+        answer(1, 0x2000c, 0, 10); check_charger(1, 1, 62, false, 500, 3000);
         answer_pdo(3000); assert(mca_recent(MCA_PDOS, &v) && v == 3000);
         check_charger(1, 1, 62, false, 1600, 3000);
-        answer(1, 0x2000c, 3, 1); check_charger(1, 1, 62, false);                   /* refused: the type unknown */
+        answer(1, 0x2000c, 3, 1); check_charger(1, 1, 62, false);
         answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);
         fake_now += MCA_RECENT_NS + 1; answer(1, 0x20002, 0, 5100000);
-        check_charger(1, 1, 62, false);                                             /* the type too old */
+        check_charger(1, 1, 62, false);
     } else if (which == 36) {
-        /* the band's current, float voltage and termination at 3900 and 4300 mV, on a charger */
         const int32_t at[] = {-1000, -900, 0, 300, 800, 1300, 1800, 2300, 3500, 4000};
         const uint32_t fv[] = {4500, 4500, 4500, 4500, 4500, 4500, 4480, 4480, 4470, 4460};
         const uint32_t first[] = {0, 688, 688, 1376, 2000, 2000, 2000, 2000, 2000, 2000};
@@ -660,13 +792,11 @@ int main(int argc, char **argv) {
             charge_limits_for(at[i], 4300, 3, 0, &latch, &l);
             assert(l.enable == (second[i] != 0) && l.fv_mv == fv[i] && (!l.enable || l.ichg_ma == second[i]));
         }
-        /* 48..55 C below 3920 mV, 55 C and up */
         charge_latch latch = {-1, false, false, false};
         charge_limits l = {};
         charge_limits_for(4800, 3900, 3, 0, &latch, &l); assert(l.enable && l.ichg_ma == 2000 && l.fv_mv == 4070);
         latch = {-1, false, false, false};
         charge_limits_for(5500, 3900, 3, 0, &latch, &l); assert(!l.enable && l.fv_mv == 4070 && l.iterm_ma == 374);
-        /* the second current above 4200 mV, the first again below 4150 mV, in 3..8 C */
         latch = {-1, false, false, false};
         const int32_t mv[] = {4100, 4200, 4201, 4151, 4150, 4149, 4200, 4250};
         const uint32_t ma[] = {1376, 1376, 1032, 1032, 1032, 1376, 1376, 1032};
@@ -674,11 +804,9 @@ int main(int argc, char **argv) {
             charge_limits_for(500, mv[i], 3, 0, &latch, &l);
             assert(l.enable && l.ichg_ma == ma[i] && latch.band == 2);
         }
-        /* a new band starts by the voltage: 8..13 C from 10 C on the way up, at 4180 mV its first current */
         charge_limits_for(999, 4180, 3, 0, &latch, &l); assert(latch.band == 2 && l.ichg_ma == 1032);
         charge_limits_for(1000, 4180, 3, 0, &latch, &l); assert(latch.band == 3 && l.ichg_ma == 2000);
     } else if (which == 37) {
-        /* 48..55 C: stopped from 4050 mV until below 3920 mV, and no more once a cooler band takes over */
         charge_latch latch = {-1, false, false, false};
         charge_limits l = {};
         const int32_t mv[] = {4049, 4050, 3920, 3919, 4049, 4060};
@@ -689,7 +817,6 @@ int main(int argc, char **argv) {
         }
         charge_limits_for(4600, 4060, 3, 0, &latch, &l); assert(!l.enable && latch.band == 9);
         charge_limits_for(4599, 4060, 3, 0, &latch, &l); assert(l.enable && latch.band == 8 && l.fv_mv == 4460);
-        /* VBAT OVP: stopped above 4545 mV until 4480 mV */
         latch = {-1, false, false, false};
         const int32_t ovp_mv[] = {4545, 4546, 4481, 4480, 4530};
         const bool ovp_on[] = {true, false, false, true, true};
@@ -698,7 +825,6 @@ int main(int argc, char **argv) {
             assert(l.enable == ovp_on[i] && l.ichg_ma == 2000);
         }
     } else if (which == 38) {
-        /* notifications: Xiaomi's (272 bytes: the notification and its value) and Qualcomm's (16 bytes) */
         uint32_t xiaomi[68] = {32778u, 2, 0, 0, 1};
         annibale_pmic_glink_rx(xiaomi, sizeof(xiaomi));
         assert(pmic_glink_state.notified && pmic_glink_state.notices == 1 && wakeups == 1);
@@ -714,44 +840,64 @@ int main(int argc, char **argv) {
         assert(pmic_glink_state.notices == 2 && wakeups == 2);
         for (const mca_answer &kept : pmic_glink_state.mca) assert(kept.at == 0 && kept.written_at == 0);
         int32_t v = 0;
-        fake_now = 1000; answer(1, 0x20002, 0, 5144000);                    /* answers still kept, no wake */
+        fake_now = 1000; answer(1, 0x20002, 0, 5144000);
         assert(mca_recent(MCA_VBUS, &v) && v == 5144000 && pmic_glink_state.notices == 2 && wakeups == 2);
     } else if (which == 39) {
-        /* a PD charger plugged in and pulled out as in s2i, the DSP answering while the requests go out */
         const std::vector<std::pair<uint32_t, int32_t>> none = {{0x20002, 6000}, {0x2001, 7}, {0x2000c, 0}, {0x21011, 0}};
         const std::vector<std::pair<uint32_t, int32_t>> pd = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 3000}};
         fake_now = 1000; usb_link(false); replies = none;
-        gauge(60, -102, 3600, 6000); check_charger(0, 2, 62, false); assert(battery_soon);      /* the first */
+        gauge(60, -102, 3600, 6000); check_charger(0, 2, 62, false); assert(battery_soon);
         fake_now += 5 * NSEC_PER_SEC; check_charger(0, 2, 62, false); assert(!battery_soon);
-        /* plugged in: published at once, the limits for the type it answered once more a second later */
         fake_now += 5 * NSEC_PER_SEC; replies = pd;
         gauge(60, -541, 3600, 6000); check_charger(1, 1, 62, false); assert(battery_soon);
+#ifdef SPLIT_CHARGER_STAGE1
+        assert(dict_properties["AdapterDetails"].numbers["FamilyCode"] == 0xe000400a);
+        assert(dict_properties["AdapterDetails"].numbers["AdapterVoltage"] == 5000);
+        assert(dict_properties["AdapterDetails"].numbers["Current"] == 3000);
+        assert(dict_properties["AdapterDetails"].numbers["Watts"] == 15);
+#endif
         fake_now += NSEC_PER_SEC; gauge(60, 548, 3600, 6000);
         check_charger(1, 1, 62, false, 1600, 3000); assert(!battery_soon);
-        /* another PDO or type alone, the supply and charging the same: once more for its limits */
+#ifdef SPLIT_CHARGER_STAGE1
+        /* Verify SUSP_SETTLED requires applied.input_suspend BOTH before and after sample() */
+        {
+            annibale_power_hud hud = {};
+            battery_only = 1;
+            assert(annibale_battery_power_hud(&hud, sizeof(hud)));
+            assert((hud.flags & POWER_HUD_FLAG_SUSP_REQ) != 0 && (hud.flags & POWER_HUD_FLAG_SUSP_SETTLED) == 0);
+            pmic_glink_state.applied_set = true;
+            pmic_glink_state.applied_gen = pmic_glink_state.glink_gen;
+            pmic_glink_state.applied.input_suspend = false;
+            readings[3] = 2981; check_sample(2495, 25);
+            assert(annibale_battery_power_hud(&hud, sizeof(hud)));
+            assert((hud.flags & POWER_HUD_FLAG_SUSP_REQ) != 0 && (hud.flags & POWER_HUD_FLAG_SUSP_SETTLED) == 0);
+            pmic_glink_state.applied.input_suspend = true;
+            readings[3] = 2981; check_sample(2495, 25);
+            assert(annibale_battery_power_hud(&hud, sizeof(hud)));
+            assert((hud.flags & POWER_HUD_FLAG_SUSP_REQ) != 0 && (hud.flags & POWER_HUD_FLAG_SUSP_SETTLED) != 0);
+            battery_only = 0;
+            pmic_glink_state.applied.input_suspend = false;
+        }
+#endif
         fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 1500}};
         check_charger(1, 1, 62, false, 1600, 3000); assert(battery_soon);
         fake_now += NSEC_PER_SEC; check_charger(1, 1, 62, false, 1500, 3000); assert(!battery_soon);
         fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 10}, {0x21011, 1500}};
         check_charger(1, 1, 62, false, 1500, 3000); assert(battery_soon);
-        /* pulled out: the gauge's current from before does not keep the supply */
         fake_now += 5 * NSEC_PER_SEC; replies = none;
         check_charger(0, 2, 62, false, 1500, 3000); assert(battery_soon);
         fake_now += NSEC_PER_SEC; check_charger(0, 2, 62, false); assert(!battery_soon);
-        /* the type found again with VBUS there, and charging paused on a computer's port: still a supply */
         fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 5000000}, {0x2001, 3}, {0x2000c, 1}, {0x21011, 0}};
         gauge(60, 200, 3600, 6000); check_charger(1, 1, 62, false);
         fake_now += NSEC_PER_SEC; replies = {{0x20002, 5000000}, {0x2001, 7}, {0x2000c, 0}, {0x21011, 0}};
         check_charger(1, 3, 62, false, 2500, 3000); assert(battery_soon);
         fake_now += NSEC_PER_SEC; replies = {{0x20002, 5100000}, {0x2001, 7}, {0x2000c, 1}, {0x21011, 0}};
         gauge(60, -100, 3600, 6000); check_charger(1, 3, 62, false);
-        /* VBUS not answered: no type and the charger disabled decide without MCA_RECENT_NS of the last VBUS */
         fake_now += NSEC_PER_SEC; replies = {{0x2001, 7}, {0x2000c, 0}};
         check_charger(0, 2, 62, false, 2500, 3000);
-        fake_now += NSEC_PER_SEC; replies = {};                              /* nothing answered: the last VBUS */
+        fake_now += NSEC_PER_SEC; replies = {};
         check_charger(1, 3, 62, false);
     } else {
-        /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);
         assert(shown_percent(6206, 6397, 97) == 100 && shown_percent(6397, 6397, 100) == 100);
         assert(shown_percent(9216, 10000, 92) == 96 && shown_percent(9215, 10000, 92) == 95);
@@ -773,8 +919,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="battery-temperature-") as directory:
         path = Path(directory)
         cpp, exe = path / "check.cpp", path / "check"
-        cpp.write_text(build(args.revision))
-        subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", str(cpp),
+        cpp.write_text(build(args.revision, path))
+        subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
+                        "-I", str(path), str(cpp),
                         "-framework", "CoreFoundation", "-framework", "IOKit", "-o", str(exe)], check=True)
         for case in range(CASES):
             result = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
