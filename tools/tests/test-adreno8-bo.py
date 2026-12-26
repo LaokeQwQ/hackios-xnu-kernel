@@ -53,7 +53,7 @@ enum { NORMAL, BAD_SIZE_0, BAD_SIZE_1, BAD_SIZE_4095, BAD_SIZE_MAX, BAD_SIZE_4G,
        TWO_LEAVES, PA_ZERO, PA_UNALIGNED, PA_LIMIT, PA_MAX, UNMAP_FOREIGN, RELEASE_FOREIGN, DOUBLE_MAP,
        COMMIT_SYNC, RELEASE_MAPPED, HEALTH, UNMAP_SYNC, CORRUPT_PTE, GMU_TAG, SECURE_TAG,
        REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, FRAGMENTED_40M,
-       HIGH_WINDOW, LINE_CROSS, WIDE_60G, MODES };
+       HIGH_WINDOW, LINE_CROSS, WIDE_60G, RELEASE_SYNC, RELEASE_UNCOMMITTED, RECOVERY_DIRTY_RESET, MODES };
 static uint32_t fit_seed = 12345;
 static uint32_t fit_next(void) { fit_seed = fit_seed * 1103515245u + 12345u; return fit_seed >> 8; }
 static vm_offset_t startup_memory;
@@ -346,6 +346,50 @@ int main(int argc, char **argv) {
             *adreno8_space_entry(&adreno8_gpu_space, at) = 0;
         release_all(); return 0;
     }
+    if (mode == RELEASE_UNCOMMITTED) {
+        /* Uncommitted reserve+unmap+release (e.g. handle exhaustion in newBuffer()) must clear
+         * bo_mapped_low/bo_mapped_high so a subsequent distant commit across an unallocated 2 MiB
+         * leaf does not fail adreno8_space_publish_range() and permanently kill the GPU. */
+        uint64_t a1 = bo_reserve(4096);
+        assert(a1 == ADRENO8_GPU_BO_START);
+        assert(adreno8_bo_unmap(a1, 4096));
+        unsigned before_rel = clean_count;
+        tlbiva_count = tlb_all_count = 0;
+        uint64_t *g1 = adreno8_space_entry(&adreno8_gpu_space, a1 + 4096);
+        assert(adreno8_bo_release(a1, 4096) && *g1 == 0);
+        bool rel_seen = false;
+        assert(cleaned_since(before_rel, g1, 0, &rel_seen) == sizeof(uint64_t) && rel_seen);
+        assert(tlb_invalidated(a1 + 4096));
+        /* Jump past an unallocated 2 MiB leaf (ADRENO8_GPU_BO_START + 2 MiB has no L2 table). */
+        bo_free_from = ADRENO8_GPU_BO_START + (4u << 20);
+        assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START + (2u << 20)) == NULL);
+        uint64_t a2 = bo_reserve(4096);
+        assert(a2 == ADRENO8_GPU_BO_START + (4u << 20));
+        assert(adreno8_bo_map(a2, 0x50000000, false));
+        assert(adreno8_bo_commit() && adreno8_bo_ready() && !closed);
+        assert(adreno8_bo_unmap(a2, 4096) && adreno8_bo_release(a2, 4096));
+        release_all(); return 0;
+    }
+    if (mode == RECOVERY_DIRTY_RESET) {
+        /* adreno8_bo_reset_for_recovery() must reset bo_mapped_low/bo_mapped_high so an
+         * uncommitted pre-recovery reserve cannot bridge an unallocated leaf on post-recovery commit. */
+        uint64_t a1 = bo_reserve(4096);
+        assert(a1 == ADRENO8_GPU_BO_START);
+        hfi_healthy = false;
+        assert(!adreno8_bo_ready() && closed);
+        hfi_healthy = memory_healthy = true;
+        closed = 0;
+        assert(adreno8_bo_reset_for_recovery());
+        bo_free_from = ADRENO8_GPU_BO_START + (4u << 20);
+        assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START + (2u << 20)) == NULL);
+        uint64_t a2 = bo_reserve(4096);
+        assert(a2 == ADRENO8_GPU_BO_START + (4u << 20));
+        assert(adreno8_bo_map(a2, 0x50000000, false));
+        assert(adreno8_bo_commit() && adreno8_bo_ready() && !closed);
+        assert(adreno8_bo_unmap(a2, 4096) && adreno8_bo_release(a2, 4096));
+        assert(adreno8_bo_release(a1, 4096));
+        release_all(); return 0;
+    }
     if (mode == FIRST_FIT) {
         /* 160 reservations with every third given back: the search that passes a run in use in one
          * walk answers what a page-by-page first fit answers, for each size, alignment and start */
@@ -507,7 +551,18 @@ int main(int argc, char **argv) {
         assert(!adreno8_bo_release(address, size) && *first == ADRENO8_PTE_EXTERNAL);
         stays_closed(address, size); release_all(); return 0;
     }
+    if (mode == RELEASE_SYNC) {
+        sync_ok = false;
+        assert(!adreno8_bo_release(address, size) && *guard == 0);
+        assert(adreno8_gpu_space.is_on);
+        stays_closed(address, size); release_all(); return 0;
+    }
+    old_clean = clean_count;
+    tlbiva_count = tlb_all_count = 0;
     assert(adreno8_bo_release(address, size) && *first == 0 && *guard == 0);
+    /* release cleans *guard = 0 to DRAM and TLB-invalidates the guard page (G43 residual) */
+    assert(cleaned_since(old_clean, guard, 0, &seen) == sizeof(uint64_t) && seen);
+    assert(tlb_invalidated(address + size));
     /* the next search starts after the last reservation, not in the room just given back */
     assert(bo_reserve(4096) == next + 8192);
     assert(*adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START) == startup_pte);
@@ -529,6 +584,21 @@ MUTATIONS = (
      "if (address < bo_mapped_low) bo_mapped_low = address;\n"
      "\tif (address + size > bo_mapped_high) bo_mapped_high = address + size;"),
     ("release keeps the guard", "\t*guard = 0;\n", ""),
+    ("release skips guard TLB invalidation",
+     "\tif (!adreno8_space_publish_range(&adreno8_gpu_space, address + size, SMMU_GRANULE))\n"
+     "\t\treturn bo_fail(\"release TLB synchronization\");\n", ""),
+    ("release leaves uncommitted dirty range",
+     "\tif (bo_mapped_low < bo_mapped_high) {\n"
+     "\t\tif (bo_mapped_low >= address && bo_mapped_high <= end) {\n"
+     "\t\t\tbo_mapped_low = UINT64_MAX;\n"
+     "\t\t\tbo_mapped_high = 0;\n",
+     "\tif (false && bo_mapped_low < bo_mapped_high) {\n"
+     "\t\tif (bo_mapped_low >= address && bo_mapped_high <= end) {\n"
+     "\t\t\tbo_mapped_low = UINT64_MAX;\n"
+     "\t\t\tbo_mapped_high = 0;\n"),
+    ("recovery leaves stale dirty range",
+     "\tbo_mapped_low = UINT64_MAX;\n\tbo_mapped_high = 0;\n\tbo_state = BO_ENABLED;",
+     "\tbo_state = BO_ENABLED;"),
     ("search from the lowest page", "uint64_t address, from = bo_free_from;",
      "uint64_t address, from = ADRENO8_GPU_BO_START;"),
     ("cursor never wraps", "address + span < ADRENO8_GPU_BO_START + BO_WINDOW ?", "true ?"),

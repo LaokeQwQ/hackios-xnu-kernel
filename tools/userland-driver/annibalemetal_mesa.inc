@@ -12,6 +12,7 @@ static struct {
 	__typeof__(&rwa_texture_rgb2p_pass) texture_rgb2p_pass;
 	__typeof__(&rwa_buffer_copy) buffer_copy;
 	__typeof__(&rwa_buffer_copy_nowait) buffer_copy_nowait;
+	__typeof__(&rwa_buffer_copy_to_texture) buffer_copy_to_texture;
 	__typeof__(&rwa_buffer_fill) buffer_fill;
 	__typeof__(&rwa_buffer_fill_nowait) buffer_fill_nowait;
 	__typeof__(&rwa_texture_copy) texture_copy;
@@ -131,6 +132,7 @@ mesa_available(void)
 	}
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
 	*(void **)&mesa.buffer_copy_nowait = dlsym(mesa.handle, "rwa_buffer_copy_nowait");
+	*(void **)&mesa.buffer_copy_to_texture = dlsym(mesa.handle, "rwa_buffer_copy_to_texture");
 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
 	*(void **)&mesa.buffer_fill_nowait = dlsym(mesa.handle, "rwa_buffer_fill_nowait");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");

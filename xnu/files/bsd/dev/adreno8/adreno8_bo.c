@@ -17,6 +17,8 @@ static enum { BO_COLD, BO_ENABLED, BO_FAILED } bo_state;
  */
 static vm_offset_t bo_guard;
 static uint64_t bo_guard_pte;
+/* The pages entered since the last commit, which cleans just their entries out of the cache. */
+static uint64_t bo_mapped_low = UINT64_MAX, bo_mapped_high;
 
 void
 adreno8_bo_stop(void)
@@ -94,6 +96,8 @@ adreno8_bo_reset_for_recovery(void)
 	if (bo_guard == 0)
 		return false;
 	bo_checked = 0;
+	bo_mapped_low = UINT64_MAX;
+	bo_mapped_high = 0;
 	bo_state = BO_ENABLED;
 	return adreno8_bo_ready();
 }
@@ -337,9 +341,6 @@ adreno8_bo_describe_owner(const char *what, uint64_t address)
 	if (matches == 0)
 		printf("adreno8: %s %#llx: no matching BO in last %u reservations\n", what, address, BO_HISTORY);
 }
-
-/* The pages entered since the last commit, which cleans just their entries out of the cache. */
-static uint64_t bo_mapped_low = UINT64_MAX, bo_mapped_high;
 
 uint64_t
 adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
@@ -767,11 +768,28 @@ adreno8_bo_release(uint64_t address, uint64_t size)
 	}
 	uint64_t *guard = adreno8_space_entry(&adreno8_gpu_space, address + size);
 	if (!guard || *guard != bo_guard_pte) return bo_fail("release guard page");
-	/* The guard's TLB entry may outlive this: it names the zero page, read-only, and the next
-	 * BO placed here is published before the GPU is given it. */
+	/* Clean and invalidate the read-only guard PTE before VA reuse so a stale TLB or DRAM
+	 * entry cannot trigger a write permission fault on a subsequent writable BO here. */
 	*guard = 0;
+	if (!adreno8_space_publish_range(&adreno8_gpu_space, address + size, SMMU_GRANULE))
+		return bo_fail("release TLB synchronization");
 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
 		*adreno8_space_entry(&adreno8_gpu_space, address + at) = 0;
+	uint64_t end = address + size + SMMU_GRANULE;
+	if (bo_mapped_low < bo_mapped_high) {
+		if (bo_mapped_low >= address && bo_mapped_high <= end) {
+			bo_mapped_low = UINT64_MAX;
+			bo_mapped_high = 0;
+		} else if (bo_mapped_low >= address && bo_mapped_low < end) {
+			bo_mapped_low = end;
+		} else if (bo_mapped_high > address && bo_mapped_high <= end) {
+			bo_mapped_high = address;
+		}
+		if (bo_mapped_low >= bo_mapped_high) {
+			bo_mapped_low = UINT64_MAX;
+			bo_mapped_high = 0;
+		}
+	}
 	bo_note_release(address, size);
 	bo_held_bytes -= size + SMMU_GRANULE;
 	bo_held_count--;

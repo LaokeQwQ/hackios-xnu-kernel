@@ -76,12 +76,14 @@ AnnibaleGPUUserClient::submitQueueClose(uint32_t id)
 			break;
 		}
 	}
-	if (found && slot >= 2 && annibale_gpu_ready()) {
+	if (found && slot >= 0 && annibale_gpu_ready()) {
 		uint32_t tail = annibale_gpu_last_for(slot);
 		if (tail != 0) {
 			gpuWait(tail, 1000);
 		}
-		annibale_gpu_context_release(slot);
+		if (slot >= 2) {
+			annibale_gpu_context_release(slot);
+		}
 	}
 	IOLockUnlock(gGPULock);
 	return found ? kIOReturnSuccess : kIOReturnBadArgument;

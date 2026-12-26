@@ -28,8 +28,8 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_BLIT_TEXTURE
 	BOOL _ownsResources;
 @public
 	/* Copies use buffers[0..1] or textures[0..1], owned like shader bindings. A buffer-to-texture
-	 * copy uses buffers[0], textures[0] and the destination's [1] fields, and copyLength holds
-	 * the source's bytes per row. */
+	 * copy uses buffers[0], textures[0] and the destination's [1] fields; copyOffsets[0] holds
+	 * sourceOffset, copyOffsets[1] holds sourceBytesPerImage, and copyLength holds sourceBytesPerRow. */
 	enum RWCopyKind copyKind;
 	size_t copyOffsets[2], copyLength;
 	unsigned copyLevels[2], copySlices[2], copyOrigins[2][3], copySize[3];

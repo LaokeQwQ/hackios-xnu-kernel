@@ -745,6 +745,9 @@ __BO_CONSTS__
 
 static void bo_note_reserve(uint64_t address, uint64_t size) { (void)address; (void)size; }
 static void bo_note_release(uint64_t address, uint64_t size) { (void)address; (void)size; }
+static bool adreno8_space_publish_range(struct adreno8_gpu_space *space, uint64_t address, uint64_t size) {
+    (void)space; (void)address; (void)size; return true;
+}
 
 __BO_FUNCS__
 
