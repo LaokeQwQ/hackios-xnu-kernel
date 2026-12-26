@@ -12,10 +12,12 @@ static TUNABLE(uint32_t, gFBOverlay, "fb_overlay", 0);
 
 extern "C" bool ml_cpu_idle_time(int cpu_id, uint64_t * idle);
 extern "C" void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]);
+extern "C" void annibale_cpufreq_hud_state(uint32_t * cap_mask, bool * fast_parked);
 extern "C" void annibale_gpu_busy_total(uint64_t * microseconds);
 extern "C" void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
 extern "C" bool annibale_gpu_temperature(int32_t * tenths);
 extern "C" int annibale_battery_temperature(void);
+extern "C" bool annibale_battery_power_hud(void * out, uint32_t out_size);
 extern "C" int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
 extern uint64_t max_mem;
 extern unsigned int vm_page_free_count, vm_page_pageable_external_count;
@@ -308,6 +310,7 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 			metrics->cpu_c = cpu_tenths[domain] / 10;
 		}
 	}
+	annibale_cpufreq_hud_state(&metrics->cpu_cap_mask, &metrics->cpu1_parked);
 	annibale_gpu_speed(&metrics->gpu_mhz, &changes);
 	metrics->gpu_c = annibale_gpu_temperature(&gpu_tenths) ? gpu_tenths / 10 : -1000;
 	metrics->battery_c = annibale_battery_temperature();
@@ -315,11 +318,24 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 		metrics->battery_c = -1000;
 	}
 
+	struct fb_overlay_power_raw pwr_raw;
+	if (annibale_battery_power_hud(&pwr_raw, sizeof(pwr_raw))) {
+		uint64_t sample_age_us = pwr_raw.sample_at == 0 ? UINT64_MAX :
+		    (now > pwr_raw.sample_at ? micros(now - pwr_raw.sample_at) : 0);
+		uint64_t bus_age_us = pwr_raw.bus_at == 0 ? UINT64_MAX :
+		    (now > pwr_raw.bus_at ? micros(now - pwr_raw.bus_at) : 0);
+		uint64_t sample_us = pwr_raw.sample_at != 0 ? micros(pwr_raw.sample_at) : 0;
+
+		fb_overlay_power_eval(&fOverlay.power_filter, &pwr_raw,
+		    sample_age_us, bus_age_us, sample_us, &metrics->power);
+	}
+
 	/* memorystatus_available_pages starts at UINT32_MAX and ml_get_machine_mem() truncates K90's 12 GiB window. */
 	uint64_t memory_total = max_mem;
 	uint64_t memory_reusable = ((uint64_t)vm_page_free_count + vm_page_pageable_external_count) * PAGE_SIZE;
 	uint64_t memory_used = memory_total > memory_reusable ? memory_total - memory_reusable : 0;
 	metrics->mem_used_mb = (uint32_t)(memory_used >> 20);
+	metrics->mem_total_mb = (uint32_t)(memory_total >> 20);
 	metrics->mem_pct = memory_total != 0 ? (uint32_t)(memory_used * 100 / memory_total) : 0;
 
 	metrics->refresh_hz = refreshHz();
@@ -360,9 +376,13 @@ fb_overlay_make_input(IOMobileFramebuffer * fb, struct fb_overlay_render_input *
 	input->cpu1_mhz = overlay->metrics.cpu1_mhz;
 	input->gpu_mhz = overlay->metrics.gpu_mhz;
 	input->mem_used_mb = overlay->metrics.mem_used_mb;
+	input->mem_total_mb = overlay->metrics.mem_total_mb;
 	input->cpu_c = overlay->metrics.cpu_c;
 	input->gpu_c = overlay->metrics.gpu_c;
 	input->battery_c = overlay->metrics.battery_c;
+	input->cpu_cap_mask = overlay->metrics.cpu_cap_mask;
+	input->cpu1_parked = overlay->metrics.cpu1_parked;
+	input->power = overlay->metrics.power;
 	input->chart_count = count;
 	for (uint32_t index = 0; index < count; index++) {
 		input->chart_fps_x100[index] = overlay->chart_history[(start + index) % FB_OVERLAY_FRAMES];

@@ -689,8 +689,16 @@ static void test_mapping(void)
     fbd_unmap_entry(&fbd.maps[1]);
     assert(walk(fbs.cb_off, iova_b + 0x5000u, NULL) == 0);
     assert(b->holders == 1);
+    /* A 2 MB-aligned continuous surface reusing a slot whose L2 entry already holds an L3 table
+     * must fall back to 4 KB pages cleanly instead of failing fbs_map_block(). */
+    MiniIOSurface *c = make_surface(2, 3, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x400000000ull, 0);
+    uint32_t iova_c = fbd_surface_iova(c, gNow);
+    assert(iova_c == FBD_IOVA_BASE + FBD_IOVA_SLOT);
+    assert(walk(fbs.cb_off, iova_c, NULL) == 0x400000000ull);
+    assert(walk(fbs.cb_off, iova_c + 0x200000u - 0x1000u, NULL) == 0x400000000ull + 0x200000u - 0x1000u);
+    fbd_unmap_entry(&fbd.maps[1]);
     assert(fbd_surface_iova(b, gNow) == FBD_IOVA_BASE + FBD_IOVA_SLOT);
-    printf("  [PASS] continuous and scattered surfaces mapped, translated and unmapped\n");
+    printf("  [PASS] continuous, scattered and L3-fallback surfaces mapped, translated and unmapped\n");
 }
 
 /* ---- 4, 5 and 6: flips, lifetime and fallbacks ------------------------------------------- */

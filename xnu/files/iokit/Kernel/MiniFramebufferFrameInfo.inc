@@ -33,9 +33,19 @@ static const char * const gFrameInfoNames[kFBFrameInfoTags] = {
  * fb_frameinfo=0 offers no fields; at run time kern.annibale.fb_frameinfo=0 only stops the
  * notifications. fb_frameinfo_lead_us: how long before the panel takes a frame the heartbeat falls.
  * A frame that needs longer than a refresh from heartbeat to flush then still makes its refresh.
+ * fb_relbuf=1 (default 0 until on-device phase verification) publishes SupportRelbufInfoCb so
+ * 23G90 QuartzCore subscribes to notification type 7 (5 scalars: swap_id, t1 lo/hi, t2 lo/hi).
  */
 static uint32_t gFrameInfo = 1, gFrameInfoLeadUs = 5000, gFrameInfoHold = 1;
+static uint32_t gFBRelbuf = 0, gRelbufPhase = 0;
 static uint64_t gFrameInfoSent, gFrameInfoUnsent;
+static uint64_t gRelbufSent, gRelbufDropped;
+
+static inline bool
+fb_port_valid(mach_port_t port)
+{
+	return port != MACH_PORT_NULL && port != (mach_port_t) ~(uintptr_t) 0;
+}
 
 /* The panel's clock: its last TE pulse and mean period, in timebase ticks; under fFrameInfoLock. */
 static struct {
@@ -103,14 +113,21 @@ IOMobileFramebuffer::frameInfoStart(void)
 	fFrameInfoLock = IOLockAlloc();
 	PE_parse_boot_argn("fb_frameinfo", &gFrameInfo, sizeof(gFrameInfo));
 	PE_parse_boot_argn("fb_frameinfo_lead_us", &gFrameInfoLeadUs, sizeof(gFrameInfoLeadUs));
+	PE_parse_boot_argn("fb_relbuf", &gFBRelbuf, sizeof(gFBRelbuf));
+	PE_parse_boot_argn("fb_relbuf_phase", &gRelbufPhase, sizeof(gRelbufPhase));
 	gFrameInfoLeadUs = MIN(gFrameInfoLeadUs, FRAME_INFO_LEAD_MAX_US);
 	fFrameInfoOffered = gFrameInfo != 0 && flip.ready && fFrameInfoLock != NULL;
+	fRelbufOffered = gFBRelbuf != 0 && flip.ready && fFrameInfoLock != NULL;
 	if (fFrameInfoOffered) {
 		uint32_t base = FLIP_INTF(flip.intf);
 
 		IOLog("MiniIOMobileFramebuffer: frame info: lead %u us; tear check: vsync %08x init %u start %u threshold %08x\n",
 		    gFrameInfoLeadUs, flip_rd(base + FLIP_INTF_TEAR_VSYNC), flip_rd(base + FLIP_INTF_TEAR_INIT),
 		    flip_rd(base + FLIP_INTF_TEAR_START), flip_rd(base + FLIP_INTF_TEAR_THRESH));
+	}
+	if (fRelbufOffered) {
+		setProperty("SupportRelbufInfoCb", 1, 32);
+		IOLog("MiniIOMobileFramebuffer: relbuf info: offered (phase %u)\n", gRelbufPhase);
 	}
 }
 
@@ -137,11 +154,33 @@ IOMobileFramebuffer::frameInfoClient(IOMobileFramebufferUserClient * client, boo
 	return result;
 }
 
+IOReturn
+IOMobileFramebuffer::relbufInfoClient(IOMobileFramebufferUserClient * client, bool wanted)
+{
+	IOReturn result = wanted ? kIOReturnNoResources : kIOReturnSuccess;
+
+	if (!fRelbufOffered) {
+		return kIOReturnSuccess;
+	}
+	IOLockLock(fFrameInfoLock);
+	for (unsigned i = 0; i < FRAME_INFO_CLIENTS; i++) {
+		if (fRelbufClients[i] == client) {
+			fRelbufClients[i] = NULL;
+		}
+		if (wanted && result != kIOReturnSuccess && fRelbufClients[i] == NULL) {
+			fRelbufClients[i] = client;
+			result = kIOReturnSuccess;
+		}
+	}
+	IOLockUnlock(fFrameInfoLock);
+	return result;
+}
+
 /* SwapEnd: when the client meant SWAP to be seen (IOMobileFramebufferSwapSetTimestamp type 1; 0: it did not say). */
 void
 IOMobileFramebuffer::frameInfoRequested(uint32_t swap, uint64_t requested)
 {
-	if (!fFrameInfoOffered) {
+	if (!fFrameInfoOffered && !fRelbufOffered) {
 		return;
 	}
 	struct FrameInfo * info = &fFrameInfo[swap % FRAME_INFO_SWAPS];
@@ -248,43 +287,70 @@ IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t si
 /*
  * SWAP has been taken by the panel, or never will be: it changed nothing or was given up. The window
  * server keeps a record of every swap until it hears of it, so one that is not shown is reported as
- * well, at the refresh that is on the panel now.
+ * well, at the refresh that is on the panel now. Type 7 (RelbufInfo) shares the same swap completion
+ * boundary so each swap fires at most once across both notification types.
  */
 void
-IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready)
+IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latched)
 {
 	struct FrameInfo * info = &fFrameInfo[swap % FRAME_INFO_SWAPS];
-	uint64_t now, lead, shown, values[kFBFrameInfoTags];
+	uint64_t now, lead, shown = 0, values[kFBFrameInfoTags];
 
-	if (!fFrameInfoOffered) {
+	if (!fFrameInfoOffered && !fRelbufOffered) {
 		return;
 	}
 	IOLockLock(fFrameInfoLock);
-	if (info->swap != swap || gFrameInfo == 0) {
+	if (info->swap != swap) {
 		IOLockUnlock(fFrameInfoLock);
 		return;
 	}
-	if (info->taken == 0) {
-		info->ready = ready;
-		info->taken = panel_next_start();
+	bool want_fi = fFrameInfoOffered && __atomic_load_n(&gFrameInfo, __ATOMIC_RELAXED) != 0;
+	bool want_rb = fRelbufOffered && __atomic_load_n(&gFBRelbuf, __ATOMIC_RELAXED) != 0;
+	uint32_t rb_phase = __atomic_load_n(&gRelbufPhase, __ATOMIC_RELAXED);
+	if (!want_fi && !want_rb) {
+		info->swap = 0;
+		IOLockUnlock(fFrameInfoLock);
+		return;
 	}
-	nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
 	now = mach_absolute_time();
-	/* (without the panel's clock there is only the time at which the flush was seen to be taken) */
-	for (shown = info->taken != 0 ? info->taken - lead : now; shown > now; shown -= fbPanel.period) {
-	}
-	values[kFBFrameInfoPresented] = absolutetime_to_continuoustime(shown);
-	values[kFBFrameInfoRequested] = info->requested != 0 ? info->requested : values[kFBFrameInfoPresented];
-	values[kFBFrameInfoFence] = info->ready != 0 ? absolutetime_to_continuoustime(info->ready) : values[kFBFrameInfoPresented];
-	for (unsigned i = 0; i < FRAME_INFO_CLIENTS; i++) {
-		if (fFrameInfoClients[i] != NULL) {
-			fFrameInfoClients[i]->frameInfo(swap, values);
+	if (want_fi || (want_rb && rb_phase != 0)) {
+		if (info->taken == 0) {
+			info->ready = ready;
+			info->taken = panel_next_start();
+		}
+		nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
+		/* (without the panel's clock there is only the time at which the flush was seen to be taken) */
+		for (shown = info->taken != 0 ? info->taken - lead : now; shown > now; shown -= fbPanel.period) {
 		}
 	}
-	if (gTouchLat) {
-		annibale_tl("tl: fi %u taken %llu shown %llu requested %llu pulse %llu period %llu at %llu\n", swap,
-		    micros(info->taken), micros(shown), micros(info->requested), micros(fbPanel.edge),
-		    micros(fbPanel.period * 1000), micros(now));
+	if (want_fi) {
+		values[kFBFrameInfoPresented] = absolutetime_to_continuoustime(shown);
+		values[kFBFrameInfoRequested] = info->requested != 0 ? info->requested : values[kFBFrameInfoPresented];
+		values[kFBFrameInfoFence] = info->ready != 0 ? absolutetime_to_continuoustime(info->ready) : values[kFBFrameInfoPresented];
+		for (unsigned i = 0; i < FRAME_INFO_CLIENTS; i++) {
+			if (fFrameInfoClients[i] != NULL) {
+				fFrameInfoClients[i]->frameInfo(swap, values);
+			}
+		}
+		if (gTouchLat) {
+			annibale_tl("tl: fi %u taken %llu shown %llu requested %llu pulse %llu period %llu at %llu\n", swap,
+			    micros(info->taken), micros(shown), micros(info->requested), micros(fbPanel.edge),
+			    micros(fbPanel.period * 1000), micros(now));
+		}
+	}
+	if (want_rb) {
+		uint64_t t2_abs = now;
+		uint64_t t1_abs = (rb_phase != 0 && shown != 0) ? shown : (latched != 0 ? latched : t2_abs);
+		if (t1_abs > t2_abs) {
+			t1_abs = t2_abs;
+		}
+		uint64_t t1_cont = absolutetime_to_continuoustime(t1_abs);
+		uint64_t t2_cont = absolutetime_to_continuoustime(t2_abs);
+		for (unsigned i = 0; i < FRAME_INFO_CLIENTS; i++) {
+			if (fRelbufClients[i] != NULL) {
+				fRelbufClients[i]->relbufInfo(swap, t1_cont, t2_cont);
+			}
+		}
 	}
 	info->swap = 0;
 	IOLockUnlock(fFrameInfoLock);
@@ -319,4 +385,40 @@ IOMobileFramebufferUserClient::frameInfo(uint32_t swap, const uint64_t values[kF
 	bool sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, count,
 	    kIOUserNotifyOptionCanDrop) == kIOReturnSuccess;
 	__atomic_fetch_add(sent ? &gFrameInfoSent : &gFrameInfoUnsent, 1, __ATOMIC_RELAXED);
+}
+
+/*
+ * Notification type 7 (_IOMobileFramebufferRelbufInfo, 23G90 0x229494aec): strictly 5 scalars,
+ * with upper 32 bits of args[1..4] cleared because the user-space trampoline merges halves via
+ * `orr x21, x8, x9, lsl #32` and `orr x22, x10, x8, lsl #32`. Holds a copied mqueue send right
+ * across the unlocked send so a concurrent registerNotificationPort() cannot free the port.
+ */
+void
+IOMobileFramebufferUserClient::relbufInfo(uint32_t swap, uint64_t t1, uint64_t t2)
+{
+	OSAsyncReference64 ref;
+	io_user_reference_t args[5];
+	mach_port_t port = MACH_PORT_NULL;
+
+	IOLockLock(fLock);
+	if (!fClosed && fCallbacks[kFBNotifyRelbufInfo] != 0 && fb_port_valid(fPorts[kFBNotifyRelbufInfo])) {
+		port = ipc_port_copy_send_mqueue(fPorts[kFBNotifyRelbufInfo]);
+		if (fb_port_valid(port)) {
+			setAsyncReference64(ref, port, fCallbacks[kFBNotifyRelbufInfo],
+			    fRefcons[kFBNotifyRelbufInfo], fTask);
+		}
+	}
+	IOLockUnlock(fLock);
+	if (!fb_port_valid(port)) {
+		return;
+	}
+	args[0] = (uint32_t) swap;
+	args[1] = (uint32_t) t1;
+	args[2] = (uint32_t) (t1 >> 32);
+	args[3] = (uint32_t) t2;
+	args[4] = (uint32_t) (t2 >> 32);
+	bool sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 5,
+	    kIOUserNotifyOptionCanDrop) == kIOReturnSuccess;
+	ipc_port_release_send(port);
+	__atomic_fetch_add(sent ? &gRelbufSent : &gRelbufDropped, 1, __ATOMIC_RELAXED);
 }

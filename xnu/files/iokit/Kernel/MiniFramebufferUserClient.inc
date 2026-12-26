@@ -31,6 +31,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 		IOLockUnlock(fLock);
 	}
 	fOwner->frameInfoClient(this, false);
+	fOwner->relbufInfoClient(this, false);
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
@@ -326,6 +327,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		IOLockUnlock(fLock);
 		if (in[2] == kFBNotifyFrameInfo) {
 			return fOwner->frameInfoClient(this, in[0] != 0);
+		}
+		if (in[2] == kFBNotifyRelbufInfo) {
+			return fOwner->relbufInfoClient(this, in[0] != 0);
 		}
 		return kIOReturnSuccess;
 

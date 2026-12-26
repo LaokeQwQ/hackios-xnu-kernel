@@ -70,17 +70,40 @@ static uint32_t refreshHz() { return 120; }
 static uint32_t gTouchLat = 1;
 static void annibale_tl(const char *, ...) {}
 #define kFBNotifyFrameInfo 3
+#define kFBNotifyRelbufInfo 7
 #define kFBNotifyTypes 8
+typedef void *fb_host_mach_port_t;
+#define mach_port_t fb_host_mach_port_t
+#undef MACH_PORT_NULL
+#define MACH_PORT_NULL ((mach_port_t)nullptr)
+static int port_refs = 0;
+static mach_port_t dead_port = (mach_port_t)~(uintptr_t)0;
+static mach_port_t non_mqueue_port = (mach_port_t)0xdead0001ul;
+static mach_port_t ipc_port_copy_send_mqueue(mach_port_t p) {
+    if (p == MACH_PORT_NULL || p == non_mqueue_port) return MACH_PORT_NULL;
+    if (p == dead_port) return dead_port;
+    port_refs++;
+    return p;
+}
+static void ipc_port_release_send(mach_port_t p) {
+    assert(p != MACH_PORT_NULL && p != dead_port && port_refs > 0);
+    port_refs--;
+}
 @DEFS@
 @STRUCT@
 class IOMobileFramebuffer { public:
-    bool fFrameInfoOffered = false; IOLock *fFrameInfoLock = nullptr;
+    bool fFrameInfoOffered = false; bool fRelbufOffered = false; IOLock *fFrameInfoLock = nullptr;
     struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS] = {};
     IOMobileFramebufferUserClient *fFrameInfoClients[FRAME_INFO_CLIENTS] = {};
+    IOMobileFramebufferUserClient *fRelbufClients[FRAME_INFO_CLIENTS] = {};
+    std::map<std::string, std::pair<uint64_t, unsigned>> props;
+    void setProperty(const char *k, uint64_t v, unsigned bits) { props[k] = {v, bits}; }
     void frameInfoStart(void); IOReturn frameInfoClient(IOMobileFramebufferUserClient *, bool);
-    void frameInfoRequested(uint32_t, uint64_t); void frameInfoFlushed(uint32_t, uint64_t, uint64_t = 0); void frameInfoDone(uint32_t, uint64_t); void frameInfoHold(uint32_t);
+    IOReturn relbufInfoClient(IOMobileFramebufferUserClient *, bool);
+    void frameInfoRequested(uint32_t, uint64_t); void frameInfoFlushed(uint32_t, uint64_t, uint64_t = 0);
+    void frameInfoDone(uint32_t, uint64_t, uint64_t = 0); void frameInfoHold(uint32_t);
 };
-struct Message { std::vector<uint64_t> args; };
+struct Message { uint64_t cb; std::vector<uint64_t> args; };
 class IOMobileFramebufferUserClient { public:
     IOMobileFramebuffer *fOwner; IOLock *fLock = IOLockAlloc(); int fTask = 0; bool fClosed = false;
     void *fPorts[kFBNotifyTypes] = {}; uint64_t fCallbacks[kFBNotifyTypes] = {}, fRefcons[kFBNotifyTypes] = {};
@@ -89,11 +112,14 @@ class IOMobileFramebufferUserClient { public:
         ref[0] = (uint64_t)port; ref[1] = cb; ref[2] = refcon;
     }
     IOReturn sendAsyncResult64WithOptions(OSAsyncReference64 ref, IOReturn, io_user_reference_t *a, uint32_t n, uint32_t options) {
-        assert(fLock->held == 0 && fOwner->fFrameInfoLock->held == 1 && options == kIOUserNotifyOptionCanDrop && ref[1] == 0x1234 && n <= 16);
+        assert(fLock->held == 0 && fOwner->fFrameInfoLock->held == 1 && options == kIOUserNotifyOptionCanDrop &&
+               (ref[1] == 0x1234 || ref[1] == 0x5678) && n <= 16);
+        if (ref[1] == 0x5678) assert(port_refs > 0);
         if (full) return 1;
-        got.push_back({std::vector<uint64_t>(a, a + n)}); return kIOReturnSuccess;
+        got.push_back({ref[1], std::vector<uint64_t>(a, a + n)}); return kIOReturnSuccess;
     }
     void frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags]);
+    void relbufInfo(uint32_t swap, uint64_t t1, uint64_t t2);
     struct Arguments { const uint64_t *scalarInput; uint32_t scalarInputCount; uint64_t *scalarOutput; uint32_t scalarOutputCount;
         void *structureOutput; uint32_t structureOutputSize; };
     IOReturn dispatch(uint32_t selector, Arguments *args);
@@ -144,6 +170,16 @@ static std::map<std::string, uint64_t> decode(const Message &m, uint32_t *swap) 
         out[gFrameInfoNames[bit]] = m.args[at] | m.args[at + 1] << 32; at += 2;
     }
     assert(at == m.args.size()); return out;
+}
+
+/* As 23G90's IOMobileFramebuffer 0x229494aec does: strictly 5 scalars, orr x21 = args[1] | (args[2] << 32). */
+static void decode_relbuf(const Message &m, uint32_t *swap, uint64_t *t1, uint64_t *t2) {
+    assert(m.cb == 0x5678 && m.args.size() == 5);
+    assert(m.args[0] <= UINT32_MAX && m.args[1] <= UINT32_MAX && m.args[2] <= UINT32_MAX &&
+           m.args[3] <= UINT32_MAX && m.args[4] <= UINT32_MAX);
+    *swap = (uint32_t)m.args[0];
+    *t1 = m.args[1] | (m.args[2] << 32);
+    *t2 = m.args[3] | (m.args[4] << 32);
 }
 
 static uint64_t next_start(uint64_t t, uint64_t line) { uint64_t e = 1000 + line; return t < e ? e : e + ((t - e) / PERIOD + 1) * PERIOD; }
@@ -280,7 +316,77 @@ int main() {
     Client more[FRAME_INFO_CLIENTS + 1];
     for (unsigned i = 0; i <= FRAME_INFO_CLIENTS; i++)
         assert(fb.frameInfoClient(&more[i], true) == (i < FRAME_INFO_CLIENTS ? kIOReturnSuccess : kIOReturnNoResources));
-    printf("frame info: %u selector 74 scenarios, 4000 swaps on a simulated panel passed\n", scenarios);
+
+    /* Type 7 RelbufInfo: default off does not publish SupportRelbufInfoCb or deliver notifications. */
+    assert(!off.fRelbufOffered && off.props.count("SupportRelbufInfoCb") == 0);
+    assert(!fb.fRelbufOffered && fb.props.count("SupportRelbufInfoCb") == 0);
+    assert(fb.relbufInfoClient(&c, true) == kIOReturnSuccess && fb.fRelbufClients[0] == nullptr);
+
+    /* Type 7 RelbufInfo enabled (with high-32-bit timestamps > 2^32 to verify 32-bit half masking). */
+    bootargs["fb_frameinfo"] = 1; bootargs["fb_relbuf"] = 1; bootargs["fb_relbuf_phase"] = 0;
+    IOMobileFramebuffer fb7; Client c7; c7.fOwner = &fb7; fb7.frameInfoStart();
+    assert(fb7.fRelbufOffered && fb7.props.count("SupportRelbufInfoCb") == 1 &&
+           fb7.props["SupportRelbufInfoCb"].first == 1 && fb7.props["SupportRelbufInfoCb"].second == 32);
+    c7.fPorts[7] = &c7; c7.fCallbacks[7] = 0x5678;
+    assert(fb7.relbufInfoClient(&c7, true) == kIOReturnSuccess && fb7.relbufInfoClient(&c7, true) == kIOReturnSuccess);
+    assert(fb7.fRelbufClients[0] == &c7 && fb7.fRelbufClients[1] == nullptr);
+    now_ticks = (1ull << 33) + 500000;
+    uint64_t latched = now_ticks - 12345;
+    swap = 9001; gRelbufSent = gRelbufDropped = 0;
+    fb7.frameInfoRequested(swap, 0);
+    fb7.frameInfoDone(swap, 0, latched);
+    fb7.frameInfoDone(swap, 0, latched);  /* duplicate completion must not fire twice */
+    assert(c7.got.size() == 1 && gRelbufSent == 1 && gRelbufDropped == 0 && port_refs == 0);
+    uint32_t rswap = 0; uint64_t rt1 = 0, rt2 = 0;
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == latched + ASLEEP && rt2 == now_ticks + ASLEEP && rt1 <= rt2);
+
+    /* Clamping when latched > now and fallback when latched == 0; phase=1 uses FrameInfo shown. */
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks + 999);
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == now_ticks + ASLEEP && rt2 == now_ticks + ASLEEP);
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, 0);
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == rt2 && rt2 == now_ticks + ASLEEP);
+    gRelbufPhase = 1; gFrameInfoLeadUs = 2500;
+    now_ticks = next_start(now_ticks, 0) + 1000;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoFlushed(swap, now_ticks);
+    fb7.frameInfoDone(swap, 0, now_ticks);
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 < rt2 && rt2 == now_ticks + ASLEEP);
+    gRelbufPhase = 0;
+
+    /* Dead port, non-mqueue port, full queue drop, runtime toggle, fb_frameinfo=0 independence, client capacity. */
+    size_t prev_got = c7.got.size();
+    c7.fPorts[7] = dead_port;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(c7.got.size() == prev_got && port_refs == 0);
+    c7.fPorts[7] = non_mqueue_port;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(c7.got.size() == prev_got && port_refs == 0);
+    c7.fPorts[7] = &c7; c7.full = true;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(gRelbufDropped == 1 && port_refs == 0);
+    c7.full = false; gFBRelbuf = 0;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(c7.got.size() == prev_got);
+    gFBRelbuf = 1;
+    assert(fb7.relbufInfoClient(&c7, false) == kIOReturnSuccess && fb7.fRelbufClients[0] == nullptr);
+    Client more7[FRAME_INFO_CLIENTS + 1];
+    for (unsigned i = 0; i <= FRAME_INFO_CLIENTS; i++)
+        assert(fb7.relbufInfoClient(&more7[i], true) == (i < FRAME_INFO_CLIENTS ? kIOReturnSuccess : kIOReturnNoResources));
+
+    /* fb_frameinfo=0 with fb_relbuf=1 still delivers Type 7 independently. */
+    bootargs["fb_frameinfo"] = 0; bootargs["fb_relbuf"] = 1;
+    IOMobileFramebuffer fb7_only; Client c7o; c7o.fOwner = &fb7_only; fb7_only.frameInfoStart();
+    assert(!fb7_only.fFrameInfoOffered && fb7_only.fRelbufOffered);
+    c7o.fPorts[7] = &c7o; c7o.fCallbacks[7] = 0x5678;
+    assert(fb7_only.relbufInfoClient(&c7o, true) == kIOReturnSuccess);
+    swap++; fb7_only.frameInfoRequested(swap, 0); fb7_only.frameInfoDone(swap, 0, now_ticks - 500);
+    assert(c7o.got.size() == 1 && port_refs == 0);
+    decode_relbuf(c7o.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == now_ticks - 500 + ASLEEP && rt2 == now_ticks + ASLEEP);
+    printf("frame info: %u selector 74 scenarios, 4000 swaps + type-7 RelbufInfo suite passed\n", scenarios);
 }
 '''
 

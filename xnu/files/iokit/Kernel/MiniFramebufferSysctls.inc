@@ -2,6 +2,10 @@
 
 SYSCTL_DECL(_kern_annibale);
 
+extern "C" int annibale_backlight_format_cap(char * buf, size_t size);
+extern "C" int annibale_backlight_thermal_test_get(void);
+extern "C" int annibale_backlight_thermal_test_set(int temp_c);
+
 static int
 fb_overlay_control SYSCTL_HANDLER_ARGS
 {
@@ -55,11 +59,16 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_orientation, CTLTYPE_INT | CTLFLAG_RW |
 static int
 fb_display_activity SYSCTL_HANDLER_ARGS
 {
-	char text[384];
+	char text[512];
 	uint32_t gdsc = 0, ahb = 0, mdp = 0, frames = 0, tear = 0, autorefresh = 0;
 	bool readable = false;
 	uint32_t intf = __atomic_load_n(&gFBIdleProbeIntf, __ATOMIC_ACQUIRE);
+	IOMobileFramebuffer *owner = gFBInstance;
+	unsigned relbuf_clients = 0;
 
+	for (unsigned i = 0; owner != NULL && i < FRAME_INFO_CLIENTS; i++) {
+		relbuf_clients += __atomic_load_n(&owner->fRelbufClients[i], __ATOMIC_RELAXED) != NULL;
+	}
 	if (intf != 0) {
 		gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
 		ahb = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_AHB_CBCR);
@@ -74,6 +83,7 @@ fb_display_activity SYSCTL_HANDLER_ARGS
 			readable = true;
 		}
 	}
+	int32_t ctrl = MiniIOMobileFramebufferDCSCtrlDisplay();
 	int n = snprintf(text, sizeof(text), "vsync_ticks=%llu vsync_sent=%llu dcs_mode=%u brightness_requested=%u brightness_sent=%u",
 	    (unsigned long long)__atomic_load_n(&gFBVSyncTicks, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gFBVSyncNotifications, __ATOMIC_RELAXED), gDcs,
@@ -82,8 +92,12 @@ fb_display_activity SYSCTL_HANDLER_ARGS
 		return EOVERFLOW;
 	}
 	int m = snprintf(text + n, sizeof(text) - (size_t)n,
-	    " mdss_readable=%u intf=%u gdsc=%u ahb=%u mdp=%u frames=%u tear=%u autorefresh=%u paused=%u/%u slow=%u/%u",
-	    (unsigned)readable, intf, gdsc, ahb, mdp, frames, tear, autorefresh, still.paused, still.pauses, still.slow, still.slows);
+	    " ctrl=%d mdss_readable=%u intf=%u gdsc=%u ahb=%u mdp=%u frames=%u tear=%u autorefresh=%u paused=%u/%u slow=%u/%u"
+	    " relbuf_clients=%u relbuf_sent=%llu relbuf_dropped=%llu",
+	    ctrl, (unsigned)readable, intf, gdsc, ahb, mdp, frames, tear, autorefresh,
+	    still.paused, still.pauses, still.slow, still.slows, relbuf_clients,
+	    (unsigned long long)__atomic_load_n(&gRelbufSent, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gRelbufDropped, __ATOMIC_RELAXED));
 	if (m < 0 || (size_t)m >= sizeof(text) - (size_t)n) {
 		return EOVERFLOW;
 	}
@@ -198,6 +212,61 @@ fb_frameinfo_state SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_frameinfo_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, fb_frameinfo_state, "A", "Frame-info notifications and the panel's refresh period");
+
+static int
+fb_relbuf_control SYSCTL_HANDLER_ARGS
+{
+	uint32_t *at = (uint32_t *)arg1;
+	int value = (int)__atomic_load_n(at, __ATOMIC_RELAXED), changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (gFBInstance == NULL || !gFBInstance->fRelbufOffered) {
+		return ENOTSUP;
+	}
+	if (value < 0 || value > arg2) {
+		return EINVAL;
+	}
+	__atomic_store_n(at, (uint32_t)value, __ATOMIC_RELAXED);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_relbuf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gFBRelbuf, 1, fb_relbuf_control, "I", "Deliver type-7 RelbufInfo notifications when offered at boot");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_relbuf_phase, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gRelbufPhase, 1, fb_relbuf_control, "I", "RelbufInfo t1 phase: 0 hardware latch, 1 FrameInfo shown");
+
+static int
+bl_nits_cap_state SYSCTL_HANDLER_ARGS
+{
+	char text[192];
+	int n = annibale_backlight_format_cap(text, sizeof(text));
+
+	return n < 0 || (size_t)n >= sizeof(text) ? EOVERFLOW : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bl_nits_cap, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, bl_nits_cap_state, "A", "Backlight thermal and userland nits caps");
+
+static int
+bl_thermal_test_control SYSCTL_HANDLER_ARGS
+{
+	int value = annibale_backlight_thermal_test_get(), changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != -273 && (value < -40 || value > 100)) {
+		return EINVAL;
+	}
+	return annibale_backlight_thermal_test_set(value);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bl_thermal_test_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, bl_thermal_test_control, "I", "Diagnostic board temperature override in C (-273 disables)");
 
 static int
 fb_autorefresh_probe SYSCTL_HANDLER_ARGS

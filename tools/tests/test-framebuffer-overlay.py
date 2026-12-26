@@ -171,13 +171,13 @@ static void test_layout_rotation(void) {
     uint32_t sx = 0, sy = 0;
 
     assert(portrait.x0 == 692 && portrait.y0 == 166);
-    assert(portrait.width == 440 && portrait.height == 150);
+    assert(portrait.width == 440 && portrait.height == 180);
     assert(portrait.rotation == FB_OVERLAY_ROTATE_NONE);
-    assert(right.x0 == 982 && right.y0 == 2046);
-    assert(right.width == 150 && right.height == 440);
+    assert(right.x0 == 952 && right.y0 == 2046);
+    assert(right.width == 180 && right.height == 440);
     assert(right.rotation == FB_OVERLAY_ROTATE_CW);
     assert(left.x0 == 24 && left.y0 == 24);
-    assert(left.width == 150 && left.height == 440);
+    assert(left.width == 180 && left.height == 440);
     assert(left.rotation == FB_OVERLAY_ROTATE_CCW);
     assert(!fb_overlay_layout_same(&portrait, &right));
 
@@ -186,9 +186,271 @@ static void test_layout_rotation(void) {
     fb_overlay_source_coords(FB_OVERLAY_ROTATE_CCW, 0, 439, &sx, &sy);
     assert(sx == 0 && sy == 0);
     fb_overlay_source_coords(FB_OVERLAY_ROTATE_CW, 0, 0, &sx, &sy);
-    assert(sx == 0 && sy == 149);
-    fb_overlay_source_coords(FB_OVERLAY_ROTATE_CW, 149, 439, &sx, &sy);
+    assert(sx == 0 && sy == 179);
+    fb_overlay_source_coords(FB_OVERLAY_ROTATE_CW, 179, 439, &sx, &sy);
     assert(sx == 439 && sy == 0);
+}
+
+static struct fb_overlay_power_raw make_raw(uint32_t seq, uint32_t flags, int32_t soc,
+    int32_t vbat_mv, int32_t ibat_ma, int32_t vbus_mv, int32_t ibus_ma,
+    uint8_t status, uint8_t fsm, int8_t xm_type) {
+    struct fb_overlay_power_raw r = {};
+    r.size = sizeof(r);
+    r.seq = seq;
+    r.sample_at = 1000000ull;
+    r.bus_at = 1000000ull;
+    r.supply_gen = 1;
+    r.soc_pct = soc;
+    r.vbat_mv = vbat_mv;
+    r.ibat_ma = ibat_ma;
+    r.temp_c = 32;
+    r.vbus_mv = vbus_mv;
+    r.ibus_ma = ibus_ma;
+    r.flags = flags;
+    r.status = status;
+    r.fsm = fsm;
+    r.xm_type = xm_type;
+    return r;
+}
+
+static void assert_all_glyphs_present(const char *s) {
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] != ' ') {
+            assert(fb_overlay_glyph(s[i]) != NULL);
+        }
+    }
+}
+
+static void test_power_policy_and_gating(void) {
+    struct fb_overlay_power_filter filt = {};
+    struct fb_overlay_power_view v = {};
+
+    /* Invalid / pre-publish / bad size / stale */
+    fb_overlay_power_eval(&filt, NULL, 0, 0, 0, &v);
+    assert(v.mode == FB_OVERLAY_PWR_UNAVAIL && !v.show_batt_w && !filt.have);
+
+    struct fb_overlay_power_raw bad = make_raw(0, 0, 0, 0, 0, 0, -1, 0, 0, -1);
+    fb_overlay_power_eval(&filt, &bad, 0, 0, 1000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_UNAVAIL && !v.show_batt_w);
+
+    bad.size = 60;
+    fb_overlay_power_eval(&filt, &bad, 0, 0, 1000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_UNAVAIL);
+
+    /* Fault with invalid gauge sample still alerts FAULT instead of silent UNAVAIL */
+    struct fb_overlay_power_raw flt_inv = make_raw(2, FB_OVERLAY_PWR_FLAG_FAULT, 82, 0, 0, 0, -1, 3,
+        FB_OVERLAY_CHG_FSM_FAULT, -1);
+    fb_overlay_power_eval(&filt, &flt_inv, 0, 0, 1000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_FAULT && !v.show_batt_w && v.soc_pct == 82);
+
+    /* 1. Pure battery discharging: accurate whole-device -W */
+    struct fb_overlay_power_raw bat = make_raw(3, FB_OVERLAY_PWR_FLAG_VALID, 82, 3840, -730,
+        0, -1, FB_OVERLAY_BAT_STATUS_DISCHARGING, 0, -1);
+    fb_overlay_power_eval(&filt, &bat, 2000000ull, UINT64_MAX, 5000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_BAT && v.show_batt_w && v.batt_mw == -2803 && !v.in_valid);
+
+    /* Battery sample aged 30s (waking from panel-off rest) stays valid; >35s expires */
+    fb_overlay_power_eval(&filt, &bat, 30000000ull, UINT64_MAX, 5000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_BAT && v.show_batt_w);
+    fb_overlay_power_eval(&filt, &bat, 36000000ull, UINT64_MAX, 5000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_UNAVAIL && !v.show_batt_w && !filt.have);
+
+    /* Unplugged tiny positive noise (+30 mA) clamps to 0 mW; unplug race (+200 mA) suppresses */
+    struct fb_overlay_power_raw bat_noise = make_raw(4, FB_OVERLAY_PWR_FLAG_VALID, 82, 3840, 30,
+        0, -1, FB_OVERLAY_BAT_STATUS_DISCHARGING, 0, -1);
+    fb_overlay_power_eval(&filt, &bat_noise, 1000000ull, UINT64_MAX, 10000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_BAT && v.show_batt_w && v.batt_mw == 0);
+    bat_noise.ibat_ma = 200;
+    fb_overlay_power_eval(&filt, &bat_noise, 1000000ull, UINT64_MAX, 11000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_BAT && !v.show_batt_w);
+
+    /* 2. battery_only=1 transition: SUSP_REQ without SUSP_SETTLED -> NOCHG_WAIT (no bogus discharge!) */
+    struct fb_overlay_power_raw susp_wait = make_raw(5,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_SUSP_REQ |
+        FB_OVERLAY_PWR_FLAG_VBUS_VALID | FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        82, 3900, 1500, 5000, 2000, FB_OVERLAY_BAT_STATUS_CHARGING, 2, 1);
+    fb_overlay_power_eval(&filt, &susp_wait, 1000000ull, 1000000ull, 15000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_NOCHG_WAIT && !v.show_batt_w);
+
+    /* SUSP_SETTLED but IBUS still > 100 mA -> stays NOCHG_WAIT (hardware isolation guard) */
+    susp_wait.seq = 6;
+    susp_wait.flags |= FB_OVERLAY_PWR_FLAG_SUSP_SETTLED;
+    susp_wait.ibat_ma = -400;
+    susp_wait.ibus_ma = 250;
+    fb_overlay_power_eval(&filt, &susp_wait, 1000000ull, 1000000ull, 16000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_NOCHG_WAIT && !v.show_batt_w);
+
+    /* Settled battery_only (SUSP_SETTLED + IBUS <= 100 mA + negative IBAT) -> NOCHG with exact -W */
+    susp_wait.seq = 7;
+    susp_wait.ibus_ma = 12;
+    susp_wait.ibat_ma = -810;
+    fb_overlay_power_eval(&filt, &susp_wait, 1000000ull, 1000000ull, 17000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_NOCHG && v.show_batt_w && v.batt_mw == -3159);
+
+    /* 3. Active charging (real K90 SDP trace point: 3617mV * +1883mA = +6.81W, 4612mV * 2287mA = 10.55W) */
+    struct fb_overlay_power_raw chg = make_raw(8,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_CHG_ENABLED |
+        FB_OVERLAY_PWR_FLAG_VBUS_VALID | FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        16, 3617, 1883, 4612, 2287, FB_OVERLAY_BAT_STATUS_CHARGING, 2, 1);
+    fb_overlay_power_eval(&filt, &chg, 1000000ull, 1000000ull, 22000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_CHG && v.show_batt_w && !v.cp_active);
+    assert(v.batt_mw == 6811 && v.in_valid && v.in_mw == 10548);
+
+    /* External sample > 15s expires */
+    fb_overlay_power_eval(&filt, &chg, 16000000ull, 1000000ull, 22000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_UNAVAIL && !v.show_batt_w);
+
+    /* Brief near-zero dip (-20 mA) during active charging stays CHG and clamps to 0 mW */
+    chg.seq = 9;
+    chg.ibat_ma = -20;
+    fb_overlay_power_eval(&filt, &chg, 1000000ull, 1000000ull, 27000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_CHG && v.show_batt_w && v.batt_mw == 0 && v.in_valid);
+
+    /* CP active fast charging */
+    struct fb_overlay_power_raw cp = make_raw(10,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_CHG_ENABLED |
+        FB_OVERLAY_PWR_FLAG_VBUS_VALID | FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        40, 4200, 11500, 11000, 5000, FB_OVERLAY_BAT_STATUS_CHARGING, FB_OVERLAY_CHG_FSM_CP_ACTIVE, 12);
+    fb_overlay_power_eval(&filt, &cp, 1000000ull, 1000000ull, 32000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_CHG && v.show_batt_w && v.cp_active);
+    assert(v.batt_mw == 48300 && v.in_valid && v.in_mw == 55000);
+
+    /* 4. Weak adapter net drain (plugged in, !SUSP_SETTLED, ibat < -50 mA): MUST hide discharge W */
+    struct fb_overlay_power_raw low = make_raw(11,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_CHG_ENABLED |
+        FB_OVERLAY_PWR_FLAG_VBUS_VALID | FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        16, 3800, -1056, 4871, 241, FB_OVERLAY_BAT_STATUS_CHARGING, 2, 1);
+    fb_overlay_power_eval(&filt, &low, 1000000ull, 1000000ull, 37000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_LOW && !v.show_batt_w && v.in_valid && v.in_mw == 1174);
+
+    /* 5. FULL on USB: hide discharge W, show IN W */
+    struct fb_overlay_power_raw full = make_raw(12,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_VBUS_VALID |
+        FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        100, 4450, -15, 5020, 280, FB_OVERLAY_BAT_STATUS_FULL, 2, 10);
+    fb_overlay_power_eval(&filt, &full, 1000000ull, 1000000ull, 42000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_FULL && !v.show_batt_w && v.in_valid && v.in_mw == 1406);
+
+    /* 6. HOLD (CHG_ENABLE=0 without INPUT_SUSPEND=1): USB still feeds VSYS -> MUST hide discharge W */
+    struct fb_overlay_power_raw hold = make_raw(13,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_VBUS_VALID |
+        FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        80, 4200, -25, 5000, 320, FB_OVERLAY_BAT_STATUS_NOT_CHG, FB_OVERLAY_CHG_FSM_HOLD, 10);
+    fb_overlay_power_eval(&filt, &hold, 1000000ull, 1000000ull, 47000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_HOLD && !v.show_batt_w && v.in_valid && v.in_mw == 1600);
+
+    /* 7. Fault without isolation vs fault WITH confirmed isolation */
+    struct fb_overlay_power_raw flt_no = make_raw(14,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_FAULT,
+        75, 3900, -500, 5000, 300, FB_OVERLAY_BAT_STATUS_NOT_CHG, FB_OVERLAY_CHG_FSM_FAULT, 1);
+    fb_overlay_power_eval(&filt, &flt_no, 1000000ull, 1000000ull, 52000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_FAULT && !v.show_batt_w);
+
+    struct fb_overlay_power_raw flt_iso = make_raw(15,
+        FB_OVERLAY_PWR_FLAG_VALID | FB_OVERLAY_PWR_FLAG_EXTERNAL | FB_OVERLAY_PWR_FLAG_SUSP_REQ |
+        FB_OVERLAY_PWR_FLAG_SUSP_SETTLED | FB_OVERLAY_PWR_FLAG_FAULT | FB_OVERLAY_PWR_FLAG_IBUS_VALID,
+        75, 3900, -700, 5000, 0, FB_OVERLAY_BAT_STATUS_NOT_CHG, FB_OVERLAY_CHG_FSM_FAULT, 1);
+    fb_overlay_power_eval(&filt, &flt_iso, 1000000ull, 1000000ull, 57000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_FAULT_ISOL && v.show_batt_w && v.batt_mw == -2730);
+
+    /* Stale bus (> 15s) suppresses in_valid / vbus_valid without dropping valid battery sample */
+    fb_overlay_power_eval(&filt, &chg, 1000000ull, 16000000ull, 62000000ull, &v);
+    assert(v.mode == FB_OVERLAY_PWR_CHG && v.show_batt_w && !v.in_valid && !v.vbus_valid);
+}
+
+static void test_power_smoothing_and_formatting(void) {
+    struct fb_overlay_power_filter filt = {};
+    struct fb_overlay_power_view v = {};
+
+    /* Smoothing: same seq at 8 Hz stays identical; small delta blends (prev+2*cur)/3; >1.5W snaps */
+    struct fb_overlay_power_raw r = make_raw(100, FB_OVERLAY_PWR_FLAG_VALID, 70, 4000, -625,
+        0, -1, FB_OVERLAY_BAT_STATUS_DISCHARGING, 0, -1); /* -2500 mW */
+    fb_overlay_power_eval(&filt, &r, 100000ull, UINT64_MAX, 100000000ull, &v);
+    assert(v.batt_mw == -2500);
+    /* Repeated poll with same seq does not re-filter */
+    fb_overlay_power_eval(&filt, &r, 225000ull, UINT64_MAX, 100000000ull, &v);
+    assert(v.batt_mw == -2500);
+    /* Small 300 mW ripple on next sample blends: (-2500 + 2*-2800 - 1) / 3 = -2700 */
+    r.seq = 101;
+    r.ibat_ma = -700; /* -2800 mW */
+    fb_overlay_power_eval(&filt, &r, 100000ull, UINT64_MAX, 105000000ull, &v);
+    assert(v.batt_mw == -2700);
+    /* Large step (> 1500 mW) snaps immediately on sample 1 */
+    r.seq = 102;
+    r.ibat_ma = -1500; /* -6000 mW */
+    fb_overlay_power_eval(&filt, &r, 100000ull, UINT64_MAX, 110000000ull, &v);
+    assert(v.batt_mw == -6000);
+    /* Supply generation change snaps even for small delta */
+    r.seq = 103;
+    r.supply_gen = 2;
+    r.ibat_ma = -1400; /* -5600 mW (400 mW delta) */
+    fb_overlay_power_eval(&filt, &r, 100000ull, UINT64_MAX, 115000000ull, &v);
+    assert(v.batt_mw == -5600);
+    /* Gap > 12s snaps even for small delta */
+    r.seq = 104;
+    r.ibat_ma = -1300; /* -5200 mW */
+    fb_overlay_power_eval(&filt, &r, 100000ull, UINT64_MAX, 130000000ull, &v);
+    assert(v.batt_mw == -5200);
+
+    /* Watts formatting & no -0.0W/+0.0W flicker */
+    char buf[24];
+    fb_overlay_format_watts(buf, sizeof(buf), 0, true);
+    assert(strcmp(buf, "0.0W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), -49, false);
+    assert(strcmp(buf, "0.0W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), 49, true);
+    assert(strcmp(buf, "0.0W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), -50, false);
+    assert(strcmp(buf, "-0.1W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), 6811, true);
+    assert(strcmp(buf, "+6.8W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), 99949, true);
+    assert(strcmp(buf, "+99.9W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), 99950, true);
+    assert(strcmp(buf, "+100W") == 0);
+    fb_overlay_format_watts(buf, sizeof(buf), 120400, false);
+    assert(strcmp(buf, "120W") == 0);
+
+    /* Memory detail formatting stays <= 9 chars (108 px) */
+    fb_overlay_format_mem(buf, sizeof(buf), 4600, 0);
+    assert(strcmp(buf, "4.5G") == 0 && strlen(buf) <= 9);
+    fb_overlay_format_mem(buf, sizeof(buf), 4710, 11776);
+    assert(strcmp(buf, "4.6/11.5G") == 0 && strlen(buf) <= 9);
+    fb_overlay_format_mem(buf, sizeof(buf), 10445, 11776);
+    assert(strcmp(buf, "10.2/12G") == 0 && strlen(buf) <= 9);
+    fb_overlay_format_mem(buf, sizeof(buf), 10445, 16384);
+    assert(strcmp(buf, "10.2/16G") == 0 && strlen(buf) <= 9);
+
+    /* Exhaustive power strip width & glyph bounds across all modes and xm_types */
+    char left[16], mid[16], right[24];
+    uint32_t lc, mc, rc;
+    for (uint8_t mode = 0; mode <= FB_OVERLAY_PWR_FAULT_ISOL; mode++) {
+        for (int8_t xt = -1; xt <= 16; xt++) {
+            struct fb_overlay_power_view pv = {};
+            pv.mode = mode;
+            pv.show_batt_w = (mode == FB_OVERLAY_PWR_BAT || mode == FB_OVERLAY_PWR_NOCHG ||
+                mode == FB_OVERLAY_PWR_CHG || mode == FB_OVERLAY_PWR_FAULT_ISOL);
+            pv.in_valid = (xt % 2 == 0);
+            pv.vbus_valid = (xt % 3 != 0);
+            pv.cp_active = (mode == FB_OVERLAY_PWR_CHG && xt == 12);
+            pv.soc_pct = 100;
+            pv.batt_mw = (mode == FB_OVERLAY_PWR_CHG) ? 98500 : -98500;
+            pv.in_mw = (xt == 12) ? 100000u : 55200u;
+            pv.vbat_mv = 4450;
+            pv.ibat_ma = (mode == FB_OVERLAY_PWR_CHG) ? 15000 : -9999;
+            pv.vbus_mv = (xt == 12) ? 20000 : 11000;
+            pv.xm_type = xt;
+
+            fb_overlay_format_power_strip(&pv, left, sizeof(left), &lc,
+                mid, sizeof(mid), &mc, right, sizeof(right), &rc);
+            assert(strlen(left) <= 9);   /* 18 + 9*12 = 126 < 136 */
+            assert(strlen(mid) <= 6);    /* 136 + 6*12 = 208 < 238 */
+            assert(strlen(right) <= 15); /* 238 + 15*12 = 418 <= 422 */
+            assert_all_glyphs_present(left);
+            assert_all_glyphs_present(mid);
+            assert_all_glyphs_present(right);
+        }
+    }
 }
 
 static void fill_input(struct fb_overlay_render_input *input, uint32_t chart_fps) {
@@ -205,10 +467,24 @@ static void fill_input(struct fb_overlay_render_input *input, uint32_t chart_fps
     input->cpu0_mhz = 3500;
     input->cpu1_mhz = 4300;
     input->gpu_mhz = 680;
-    input->mem_used_mb = 9300;
+    input->mem_used_mb = 4710;
+    input->mem_total_mb = 11776;
     input->cpu_c = 58;
     input->gpu_c = 52;
     input->battery_c = 35;
+    input->cpu_cap_mask = 0;
+    input->cpu1_parked = false;
+    input->power.mode = FB_OVERLAY_PWR_CHG;
+    input->power.show_batt_w = true;
+    input->power.in_valid = true;
+    input->power.vbus_valid = true;
+    input->power.soc_pct = 55;
+    input->power.batt_mw = 14200;
+    input->power.in_mw = 18000;
+    input->power.vbat_mv = 4050;
+    input->power.ibat_ma = 3500;
+    input->power.vbus_mv = 9000;
+    input->power.xm_type = 10;
     input->chart_count = FB_OVERLAY_RENDER_FRAMES;
     for (uint32_t i = 0; i < FB_OVERLAY_RENDER_FRAMES; i++) {
         input->chart_fps_x100[i] = chart_fps;
@@ -240,6 +516,22 @@ static void test_render(void) {
     assert(count_where(pixels, 18, 25, 135, 64, false, false, true) > 80);
     unsigned green_120 = count_where(pixels, 244, 16, 416, 56, true, false, false);
     assert(green_120 > 120);
+    /* Charging power strip renders green "+14.2W" in middle column and pixels in left/right columns */
+    assert(count_where(pixels, 18, 152, 126, 166, true, false, false) > 30);
+    assert(count_where(pixels, 136, 152, 220, 166, true, false, false) > 30);
+
+    /* Thermal cap turns TEMP prefix into red CAP and hot battery/CPU render red */
+    input.cpu_cap_mask = 1u;
+    input.cpu_c = 92;
+    input.battery_c = 43;
+    input.cpu1_parked = true;
+    input.power.mode = FB_OVERLAY_PWR_BAT;
+    input.power.batt_mw = -6800; /* > 5.5W heavy draw -> coral-red */
+    input.power.ibat_ma = -1750;
+    input.power.vbat_mv = 3880;
+    fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
+    assert(count_where(pixels, 238, 65, 320, 79, false, true, false) > 40);
+    assert(count_where(pixels, 136, 152, 220, 166, false, true, false) > 30);
 
     fill_input(&input, 6000);
     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
@@ -265,8 +557,10 @@ int main(void) {
     test_opaque_blend();
     test_mirror_clipping();
     test_layout_rotation();
+    test_power_policy_and_gating();
+    test_power_smoothing_and_formatting();
     test_render();
-    puts("MiniFramebufferOverlay host test: frame statistics, mirror clipping, rotation layout, and renderer passed");
+    puts("MiniFramebufferOverlay host test: frame statistics, mirror clipping, rotation layout, power policy, and renderer passed");
     return 0;
 }
 '''

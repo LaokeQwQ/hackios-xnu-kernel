@@ -57,6 +57,13 @@ struct OSCollectionIterator : OSObject {
     OSObject *getNextObject() { return next < keys.size() ? keys[next++] : nullptr; }
 };
 struct OSBoolean : OSObject {};
+struct OSData : OSObject {
+    std::vector<uint8_t> bytes;
+    OSData(const void *p, unsigned len) : bytes((const uint8_t *)p, (const uint8_t *)p + len) {}
+    static OSData *withBytes(const void *p, unsigned len) { return make<OSData>(p, len); }
+    unsigned getLength() const { return (unsigned)bytes.size(); }
+    const void *getBytesNoCopy() const { return bytes.empty() ? nullptr : bytes.data(); }
+};
 static OSBoolean host_true;
 static OSBoolean *kOSBooleanTrue = &host_true;
 #define OSDynamicCast(type, value) dynamic_cast<type *>(value)
@@ -79,6 +86,10 @@ struct IOLock {};
 using thread_call_t = void *;
 using thread_call_param_t = void *;
 static uint32_t gBLArb, gBLDedup, annibale_bl_trace;
+static uint32_t gBLThermalCap = 1;
+static int gBLThermalTestC = -273;
+static int host_batt_temp_c = 25;
+extern "C" int annibale_battery_temperature(void) { return host_batt_temp_c; }
 static constexpr uint64_t NSEC_PER_USEC = 1000;
 static void thread_call_cancel(thread_call_t) {}
 static int lock_depth;
@@ -170,6 +181,9 @@ static void reset()
 {
     gBLArb = 0;
     gBLDedup = 0;
+    gBLThermalCap = 1;
+    gBLThermalTestC = -273;
+    host_batt_temp_c = 25;
     service.properties.clear();
     arena.clear();
     bl = {};
@@ -177,6 +191,10 @@ static void reset()
     bl.service = &service;
     bl.last_v = kBLValueMax;
     bl.last_millinits = kBLMilliNitsMax;
+#ifdef BL_HAS_CAPS_AND_THERMAL
+    bl.user_target_mn = kBLMilliNitsMax;
+    bl.thermal_last_temp_c = -273;
+#endif
     bl.initialized = true;
     bl.nvram_seeded = true;
     service.publish(bl.last_v, bl.last_millinits);
@@ -618,7 +636,134 @@ static std::vector<Case> cases()
             check(service.setProperties(object) == kIOReturnBadArgument, "backlight accepted non-dictionary");
             check(MiniAppleARMBacklightFramebufferProperties(object) == kIOReturnUnsupported, "framebuffer accepted non-dictionary");
             check(dcs_values.empty(), "invalid request reached DCS");
-        }}
+        }},
+#ifdef BL_HAS_CAPS_AND_THERMAL
+        {"publish_fixed16_and_calibration_osdata", [] {
+            publish_calibration(&service);
+            for (const char *key : {"user-accessible-max-nits", "edr-max-nits"}) {
+                auto data = OSDynamicCast(OSData, service.properties[key]);
+                check(data != nullptr && data->getLength() == 4, "EDR capability must be 4-byte OSData");
+                int32_t raw = 0;
+                memcpy(&raw, data->getBytesNoCopy(), 4);
+                check(raw == (int32_t)fixed_nits(kBLMilliNitsMax), "16.16 OSData value mismatch");
+            }
+            publish_fixed16(&service, "EDRPotentialHeadroom", 2500);
+            auto hr = OSDynamicCast(OSData, service.properties["EDRPotentialHeadroom"]);
+            check(hr != nullptr && hr->getLength() == 4, "headroom must be 4-byte OSData");
+            int32_t hr_raw = 0;
+            memcpy(&hr_raw, hr->getBytesNoCopy(), 4);
+            check(hr_raw == (int32_t)fixed_nits(2500), "headroom 16.16 mismatch");
+        }},
+        {"userland_brightness_nits_cap_and_blnitscap", [] {
+            backlight(fixed("brightness-nits", fixed_nits(700000)));
+            applied(700000, panel_value(700000));
+            /* CoreBrightness writes CFNumber(kCFNumberSInt32Type, 16.16) to brightness-nits-cap */
+            backlight(fixed("brightness-nits-cap", fixed_nits(300000)));
+            applied(300000, panel_value(300000));
+            check(bl.user_target_mn == 700000 && bl.user_cap_mn == 300000, "user target lost under cap");
+            /* Clearing via 0 or negative 32-bit restores 700 nits */
+            backlight(fixed("brightness-nits-cap", 0xffff0000ULL));
+            applied(700000, panel_value(700000));
+            check(bl.user_cap_mn == 0, "negative 32-bit cap did not clear");
+            /* Standalone BLNitsCap without IOMFBBrightnessLevel must succeed */
+            framebuffer(fixed("BLNitsCap", fixed_nits(250000)));
+            applied(250000, panel_value(250000));
+            /* Combined BLNitsCap + IOMFBBrightnessLevel applies cap to new request */
+            auto both = fixed("IOMFBBrightnessLevel", fixed_nits(500000));
+            number(both, "BLNitsCap", fixed_nits(200000));
+            framebuffer(both);
+            applied(200000, panel_value(200000));
+            check(bl.user_target_mn == 500000 && bl.user_cap_mn == 200000, "combined BLNitsCap failed");
+            /* Combined brightness-nits-cap + DisplayBrightnessNitsNVRAM applies cap immediately */
+            auto cap_nvram = fixed("DisplayBrightnessNitsNVRAM", fixed_nits(140000));
+            number(cap_nvram, "brightness-nits-cap", fixed_nits(220000));
+            backlight(cap_nvram);
+            applied(220000, panel_value(220000));
+            check(bl.user_cap_mn == 220000 && bl.user_target_mn == 500000, "cap+NVRAM did not reapply cap");
+            /* 4-byte LE OSData cap also accepted; 8-byte OSData refused */
+            int32_t cap400 = (int32_t)fixed_nits(400000);
+            auto dreq = dict();
+            dreq->setObject("BLNitsCap", OSData::withBytes(&cap400, 4));
+            framebuffer(dreq);
+            applied(400000, panel_value(400000));
+            uint64_t bad8 = 0;
+            auto breq = dict();
+            breq->setObject("BLNitsCap", OSData::withBytes(&bad8, 8));
+            check(MiniAppleARMBacklightFramebufferProperties(breq) == kIOReturnUnsupported, "8-byte BLNitsCap accepted");
+        }},
+        {"thermal_tiers_hysteresis_debounce_and_restore", [] {
+            host_touch = host_now;
+            backlight(fixed("brightness-nits", fixed_nits(700000)));
+            applied(700000, panel_value(700000));
+            /* Unknown temp (-273) stays uncapped */
+            host_batt_temp_c = -273;
+            bl_thermal_sample_locked(host_now, false);
+            check(bl.thermal_tier == 0 && bl.thermal_cap_mn == 0, "unknown temp capped backlight");
+            /* 36 C trips tier 1 (600 nits) only after 1000 ms debounce */
+            host_batt_temp_c = 36;
+            bl_thermal_sample_locked(host_now, false);
+            check(bl.thermal_tier == 0 && bl.thermal_pending, "debounce skipped");
+            bl_thermal_sample_locked(host_now + 999 * NSEC_PER_MSEC, false);
+            check(bl.thermal_tier == 0, "debounce fired early");
+            bl_thermal_sample_locked(host_now + 1000 * NSEC_PER_MSEC, false);
+            check(bl.thermal_tier == 1 && bl.thermal_cap_mn == 600000, "tier 1 did not engage");
+            applied(600000, panel_value(600000));
+            /* Step to 45 C (tier 5 = 160 nits) via diagnostic test override */
+            check(annibale_backlight_thermal_test_set(45) == 0 && annibale_backlight_thermal_test_get() == 45, "test_set failed");
+            check(bl.thermal_tier == 5 && bl.thermal_cap_mn == 160000, "tier 5 did not engage");
+            applied(160000, panel_value(160000));
+            /* Touch save while capped preserves uncapped user target in NVRAM */
+            saves.clear();
+            backlight(fixed("brightness-nits", fixed_nits(650000)));
+            applied(160000, panel_value(160000));
+            check(bl.user_target_mn == 650000 && saves.size() == 1 && saves.back().second == 650000u,
+                  "NVRAM saved throttled value instead of user target");
+            /* 2 C falling hysteresis: 44 C holds tier 5; 43 C drops to tier 4 (250 nits) */
+            annibale_backlight_thermal_test_set(44);
+            check(bl.thermal_tier == 5 && bl.thermal_cap_mn == 160000, "hysteresis broke at 44 C");
+            annibale_backlight_thermal_test_set(43);
+            check(bl.thermal_tier == 4 && bl.thermal_cap_mn == 250000, "tier 4 drop failed at 43 C");
+            applied(250000, panel_value(250000));
+            /* Combined min(user_cap, thermal_cap) */
+            backlight(fixed("brightness-nits-cap", fixed_nits(200000)));
+            applied(200000, panel_value(200000));
+            backlight(fixed("brightness-nits-cap", 0));
+            applied(250000, panel_value(250000));
+            /* 35 C holds tier 1 (600 nits); 34 C clears to tier 0 and restores 650 nits */
+            annibale_backlight_thermal_test_set(35);
+            check(bl.thermal_tier == 1 && bl.thermal_cap_mn == 600000, "tier 1 hysteresis broke at 35 C");
+            annibale_backlight_thermal_test_set(34);
+            check(bl.thermal_tier == 0 && bl.thermal_cap_mn == 0, "tier 0 recovery failed at 34 C");
+            applied(650000, panel_value(650000));
+            /* Sysctl formatting */
+            char buf[192];
+            int len = annibale_backlight_format_cap(buf, sizeof(buf));
+            check(len > 0 && strstr(buf, "temp_c=34 tier=0 thermal_cap_mn=0 user_cap_mn=0 user_target_mn=650000 effective_mn=650000") != nullptr,
+                  "bl_nits_cap format mismatch");
+            /* Dark screen must not be relit when thermal cap changes (service off or framebuffer off) */
+            dcs_values.clear();
+            backlight(fixed("brightness-nits", 0));
+            check(bl.service_off && bl.panel_off && dcs_values == std::vector<uint32_t>({0}), "screen off failed");
+            annibale_backlight_thermal_test_set(45);
+            annibale_backlight_thermal_test_set(30);
+            check(dcs_values == std::vector<uint32_t>({0}), "thermal change relit dark screen");
+            /* Non-service IOMFBBrightnessLevel=0 off must also prevent relight on thermal cap or BLNitsCap */
+            reset();
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(600000)));
+            applied(600000, panel_value(600000));
+            dcs_values.clear();
+            framebuffer(fixed("IOMFBBrightnessLevel", 0));
+            check(!bl.service_off && bl.panel_off && dcs_values == std::vector<uint32_t>({0}), "mfb off did not mark panel_off");
+            annibale_backlight_thermal_test_set(45);
+            framebuffer(fixed("BLNitsCap", fixed_nits(300000)));
+            annibale_backlight_thermal_test_set(30);
+            check(dcs_values == std::vector<uint32_t>({0}), "cap or thermal change relit framebuffer-darkened panel");
+            /* Positive brightness clears panel_off and applies active cap */
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(600000)));
+            check(!bl.panel_off, "positive brightness did not clear panel_off");
+            applied(300000, panel_value(300000));
+        }},
+#endif
     };
 }
 int main(int argc, char **argv)

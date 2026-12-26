@@ -45,6 +45,8 @@
 #define DCS_DEFAULT             4u              /* fb_dcs without the boot-arg */
 
 static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
+/* Opt-in DDIC hardware dimming (53 28, DD=1); default 0 keeps UEFI 53 20 (DD=0) to avoid fighting software fades. */
+static TUNABLE(uint32_t, gFBDimDcs, "fb_dim_dcs", 0);
 
 /* MiniAppleARMBacklight.cpp's: bl_trace=1 traces every request there and every write the panel gets here. */
 extern "C" {
@@ -120,6 +122,7 @@ static struct {
 	uint32_t        want;           /* the last value asked for, 0 none (atomic) */
 	uint64_t        sentAt;         /* (atomic) */
 	uint32_t        writes, checks;
+	int32_t         ctrl_display;   /* last DCS 0x54 (Get CTRL Display) readback, -1 if unread (atomic) */
 } dcs;
 
 struct dcs_regs {
@@ -432,6 +435,14 @@ dcs_test(void)
 	(void) dcs_read(0x0a);
 	level = dcs.state != DCS_FAILED && dcs.canRead ? dcs_read(0x52) : -1;
 	boot = level > 0 ? (uint32_t) level : 0;
+	if (dcs.state != DCS_FAILED && dcs.canRead) {
+		int32_t ctrl = dcs_read(0x54);
+		__atomic_store_n(&dcs.ctrl_display, ctrl, __ATOMIC_RELEASE);
+		if (ctrl >= 0) {
+			IOLog("MiniIOMobileFramebuffer: dcs: ctrl display (0x54) %#x (BCTRL=%u DD=%u BL=%u)\n",
+			    ctrl, (ctrl >> 5) & 1, (ctrl >> 3) & 1, (ctrl >> 2) & 1);
+		}
+	}
 	if (dcs.state == DCS_FAILED) {
 		return;
 	}
@@ -443,6 +454,20 @@ dcs_test(void)
 	}
 	if (dcs.state == DCS_FAILED) {
 		return;
+	}
+	if (gFBDimDcs != 0 && gDcs >= 4) {
+		uint32_t dim_on = 0x80152853u;  /* last packet; 0x15, one parameter: 53 28 (BCTRL=1, DD=1) */
+		const char * dim_why = dcs_send(&dim_on, 1, 4);
+		if (dim_why != NULL) {
+			dcs_fail(dim_why);
+			return;
+		}
+		if (dcs.canRead) {
+			int32_t ctrl = dcs_read(0x54);
+			__atomic_store_n(&dcs.ctrl_display, ctrl, __ATOMIC_RELEASE);
+			IOLog("MiniIOMobileFramebuffer: dcs: after 53 28: ctrl display (0x54) %#x (DD=%u)\n",
+			    ctrl, ctrl >= 0 ? ((ctrl >> 3) & 1) : 0);
+		}
 	}
 	dcs.state = gDcs >= 4 ? DCS_READY : DCS_OFF;
 	if (gDcs >= 4) {
@@ -551,10 +576,18 @@ MiniIOMobileFramebufferDCSWanted(void)
 	return __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 }
 
+/* Last DCS 0x54 (Get CTRL Display) value read during boot/probe, or -1 if unread. */
+static int32_t
+MiniIOMobileFramebufferDCSCtrlDisplay(void)
+{
+	return __atomic_load_n(&dcs.ctrl_display, __ATOMIC_ACQUIRE);
+}
+
 /* From flip_start, MDSS mapped and its register clocks on. The checks run on a thread call: boot goes on. */
 static void
 dcs_start(void)
 {
+	__atomic_store_n(&dcs.ctrl_display, -1, __ATOMIC_RELAXED);
 	if (gDcs == 0) {
 		return;
 	}

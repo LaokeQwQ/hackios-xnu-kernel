@@ -12,6 +12,7 @@ import tempfile
 
 
 SOURCE = Path("xnu/files/iokit/Kernel/MiniAppleARMBacklight.cpp")
+CAP_SOURCE = Path("xnu/files/iokit/Kernel/MiniAppleARMBacklightCap.inc")
 FIXTURE = Path(__file__).with_name("backlight_fixture.cpp")
 
 
@@ -55,16 +56,31 @@ def function(source, name):
     return source[start:block_end(source, body)] + "\n"
 
 
-def extract(source):
+def extract(source, cap_source=""):
     definitions = "\n".join(re.findall(r"(?m)^#define kBL[^\n]+", source)) + "\n"
     table_start = source.index("static const uint32_t kBLMarketingMilliNits[]")
     definitions += source[table_start:source.index(";", table_start) + 1] + "\n"
     state_start = source.index("static struct {")
     state_end = block_end(source, source.index("{", state_start))
     state_end = source.index(";", state_end) + 1
+    combined = source
+    cap_names = ()
+    if '#include "MiniAppleARMBacklightCap.inc"' in source and cap_source:
+        combined = source + "\n" + cap_source
+        definitions += "#define BL_HAS_CAPS_AND_THERMAL 1\n"
+        tier_start = cap_source.index("static const struct {\n\tint             trip_c;")
+        definitions += cap_source[tier_start:cap_source.index("\n};", tier_start) + 3] + "\n"
+        definitions += "\n".join(re.findall(r"(?m)^#define kBLThermalTierCount[^\n]+", cap_source)) + "\n"
+        cap_names = (
+            "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
+            "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked", "bl_thermal_disarm_locked",
+            "bl_reapply_locked", "bl_thermal_sample_locked", "bl_thermal_tick",
+            "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
+            "annibale_backlight_thermal_test_set",
+        )
     policy = ()
     if "bl_may_write(bool" in source:
-        policy = ("bl_micros", "bl_may_write", "bl_commit", "bl_def_drop", "bl_def_fire")
+        policy = ("bl_micros", "bl_may_write", *cap_names, "bl_commit", "bl_def_drop", "bl_def_fire")
         definitions += "#define BL_HAS_ARBITRATION 1\n"
     scale = ("fixed_nits",)
     if "kBLPanel[]" in source:
@@ -78,8 +94,8 @@ def extract(source):
         "bl_log", *policy, "bl_take", "AppleARMBacklight::setProperties",
         "MiniAppleARMBacklightFramebufferProperties",
     )
-    return definitions + "".join(function(source, name) for name in scale) + source[state_start:state_end] + "\n" + \
-        "\n".join(function(source, name) for name in names)
+    return definitions + "".join(function(combined, name) for name in scale) + source[state_start:state_end] + "\n" + \
+        "\n".join(function(combined, name) for name in names)
 
 
 def replace(source, before, after):
@@ -136,10 +152,10 @@ def mutations(source):
     }
 
 
-def run(name, source, output, compiler):
+def run(name, source, output, compiler, cap_source=""):
     directory = output / name
     directory.mkdir(parents=True, exist_ok=True)
-    included = extract(source)
+    included = extract(source, cap_source)
     (directory / "compiled-backlight.inc").write_text(included)
     executable = directory / "fixture"
     command = [
@@ -182,7 +198,8 @@ def main():
     output = args.output_dir.resolve() if args.output_dir else Path(tempfile.mkdtemp(prefix="backlight-host-"))
     output.mkdir(parents=True, exist_ok=True)
     source = (root / SOURCE).read_text()
-    results = {"source": run("source", source, output, compiler)}
+    cap_source = (root / CAP_SOURCE).read_text() if (root / CAP_SOURCE).exists() else ""
+    results = {"source": run("source", source, output, compiler, cap_source)}
     if args.baseline_ref:
         baseline = subprocess.run(
             ["git", "-C", str(root), "cat-file", "blob", f"{args.baseline_ref}:{SOURCE.as_posix()}"],
@@ -191,7 +208,7 @@ def main():
         results["baseline"] = run("baseline", baseline, output, compiler)
     if args.mutations and results["source"]["exit_code"] == 0:
         for name, variant in mutations(source).items():
-            results[name] = run(name, variant, output, compiler)
+            results[name] = run(name, variant, output, compiler, cap_source)
     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"outputs: {output}")
     if results["source"]["exit_code"] != 0:

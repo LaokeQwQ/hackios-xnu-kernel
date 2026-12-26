@@ -9,6 +9,7 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitServer.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -85,6 +86,7 @@ enum {
 
 #define kFBNotifyFrameInfo      3
 #define kFBNotifyVSync          5
+#define kFBNotifyRelbufInfo     7
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* unless boot-arg fb_hz says otherwise */
 
@@ -394,15 +396,18 @@ public:
 	struct fb_overlay_state fOverlay;       /* fb_overlay=1: the performance monitor */
 	/* when each swap reached the panel, for the window server (MiniFramebufferFrameInfo.inc) */
 	bool            fFrameInfoOffered;
+	bool            fRelbufOffered;
 	IOLock *        fFrameInfoLock;         /* around the next two and the sending; taken after fLock, before a client's */
 	struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS];
 	IOMobileFramebufferUserClient * fFrameInfoClients[FRAME_INFO_CLIENTS];
+	IOMobileFramebufferUserClient * fRelbufClients[FRAME_INFO_CLIENTS];
 	void frameInfoStart(void);
 	IOReturn frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
+	IOReturn relbufInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
 	void frameInfoRequested(uint32_t swap, uint64_t requested);
 	void frameInfoHold(uint32_t swap);
 	void frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t since = 0);
-	void frameInfoDone(uint32_t swap, uint64_t ready);
+	void frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latched = 0);
 	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
 	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void islandPanel(void);
@@ -782,7 +787,7 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 	}
 	if (has_latch) {
 		swapEnded(latch_swap, true);
-		frameInfoDone(latch_swap, 0);
+		frameInfoDone(latch_swap, 0, latched);
 	}
 	if (gTouchLat && has_latch) {
 		annibale_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
@@ -1170,6 +1175,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 
 public:
 	void frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags]);
+	void relbufInfo(uint32_t swap, uint64_t t1, uint64_t t2);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
