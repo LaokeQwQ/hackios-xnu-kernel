@@ -41,6 +41,7 @@ extern bool annibale_adsp_gpr_send(const void *pkt, uint32_t len, uint32_t wait_
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 extern bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
+extern bool annibale_audio_reach_init_pending(void);
 extern bool annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char *descr,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 
@@ -654,6 +655,22 @@ mic_capture_active(void)
 	return now_ns >= last && now_ns - last < 3u * NSEC_PER_SEC;
 }
 
+/* True while AudioReach is still bringing up ADSP GPR and OP_MEM_MAP_DONE. */
+static bool
+mic_reach_waiting(void)
+{
+	volatile uint8_t *dma_va = NULL;
+	uint64_t dma_pa = 0, dsp_addr = 0;
+	uint32_t handle = 0;
+
+	if (!annibale_audio_reach_init_pending()) {
+		return false;
+	}
+	return !annibale_adsp_is_hw_up() ||
+	    !annibale_audio_reach_dma_info(&dma_va, &dma_pa, &dsp_addr, &handle) ||
+	    handle == 0;
+}
+
 __dead2
 static void
 mic_capture_thread(void *arg __unused, wait_result_t w __unused)
@@ -665,6 +682,11 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 		/* A last close must not race the decision to start the graphs. */
 		lck_mtx_lock(&amic_lock);
 		if (mic_capture_active()) {
+			if (mic_capture_error == 0 && !mic_graphs_started && mic_reach_waiting()) {
+				lck_mtx_unlock(&amic_lock);
+				delay_for_interval(20, NSEC_PER_MSEC);
+				continue;
+			}
 			if (mic_capture_error != 0 || (!mic_graphs_started && !start_capture_graphs())) {
 				/* A combo the DSP refuses to start gets three attempts
 				 * before the sweep moves on. */
@@ -682,6 +704,10 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 					close_capture_graphs();
 					lck_mtx_unlock(&amic_lock);
 					continue;
+				}
+				if (!mic_sweep && mic_capture_error == 0 && !mic_graphs_started) {
+					mic_capture_error = EIO;
+					say("deferred mic capture start failed; capture stopped\n");
 				}
 				lck_mtx_unlock(&amic_lock);
 				delay_for_interval(20, NSEC_PER_MSEC);
@@ -846,7 +872,8 @@ mic_read_samples(struct uio *uio, int ioflag, bool via_audio)
 
 	lck_mtx_lock(&amic_lock);
 	bool starting = !mic_graphs_started;
-	if (mic_capture_error != 0 || (starting && !start_capture_graphs())) {
+	bool waiting = starting && mic_capture_error == 0 && mic_reach_waiting();
+	if (mic_capture_error != 0 || (starting && !waiting && !start_capture_graphs())) {
 		lck_mtx_unlock(&amic_lock);
 		return EIO;
 	}
@@ -956,7 +983,8 @@ mic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, stru
 		stop_capture_graphs();
 		mic_capture_error = 0;
 	}
-	if (mic_capture_error != 0 || (!mic_graphs_started && !start_capture_graphs())) {
+	bool deferred = false;
+	if (mic_capture_error != 0) {
 		if (open_logged < 12) {
 			open_logged++;
 			say("mic open refused: pid %d (%s) err %d\n",
@@ -965,10 +993,24 @@ mic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, stru
 		lck_mtx_unlock(&amic_lock);
 		return EIO;
 	}
+	if (!mic_graphs_started) {
+		if (mic_reach_waiting()) {
+			deferred = true;
+		} else if (!start_capture_graphs()) {
+			if (open_logged < 12) {
+				open_logged++;
+				say("mic open refused: pid %d (%s) err %d\n",
+				    proc_selfpid(), who, mic_capture_error);
+			}
+			lck_mtx_unlock(&amic_lock);
+			return EIO;
+		}
+	}
 	__atomic_add_fetch(&mic_open_clients, 1u, __ATOMIC_RELEASE);
 	if (open_logged < 12) {
 		open_logged++;
-		say("mic open: pid %d (%s) clients %u\n",
+		say("mic open%s: pid %d (%s) clients %u\n",
+		    deferred ? " deferred (AudioReach init pending)" : "",
 		    proc_selfpid(), who, mic_open_clients);
 	}
 	lck_mtx_unlock(&amic_lock);

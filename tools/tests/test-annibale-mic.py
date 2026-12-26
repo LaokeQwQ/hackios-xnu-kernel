@@ -95,12 +95,13 @@ static uint64_t mock_time_ns = 1000000000ULL;
 static uint64_t mach_absolute_time(void) { return mock_time_ns; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 
+static int locked, spin_locked;
 static bool thread_test;
 static int thread_stop_mode;
 static jmp_buf thread_exit;
 static void delay_for_interval(uint32_t n, uint32_t unit) {
-    (void)n; (void)unit;
-    if (thread_test) longjmp(thread_exit, 1);
+    (void)unit;
+    if (thread_test && locked == 0 && n == 20u) longjmp(thread_exit, 1);
 }
 static unsigned idle_waits, wakeups;
 uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { return ms + off_ms; }
@@ -123,7 +124,6 @@ static void thread_wakeup(event_t e) { (void)e; wakeups++; }
 
 static int amic_lock, cmd_lock, spin, audio_spin;
 static int *amic_ring_lock = &spin, *cmd_oob_lock = &cmd_lock, *audio_spin_lock = &audio_spin;
-static int locked, spin_locked;
 static void lck_mtx_lock(void *p) { (void)p; locked++; }
 static void lck_mtx_unlock(void *p) { (void)p; assert(locked > 0); locked--; }
 static void lck_spin_lock(void *p) { (void)p; spin_locked++; }
@@ -141,6 +141,7 @@ static uint32_t queued_slots[16];
 static uint32_t queued_slot_count;
 static uint32_t in_flight_mask, reach_done_count, reach_sent_count;
 static bool reach_write_failed;
+static volatile bool reach_init_pending;
 
 static bool annibale_adsp_is_hw_up(void) { return hw_up; }
 static vm_offset_t ml_io_map(uintptr_t at, uintptr_t size) {
@@ -277,6 +278,7 @@ static void reset_state(void) {
     queued_slot_count = 0;
     in_flight_mask = reach_done_count = reach_sent_count = 0;
     reach_write_failed = false;
+    reach_init_pending = false;
     mic_hw_prepared = mic_graphs_started = mic_busy = false;
     mic_prm_held = 0;
     mic_graphs_opened = 0;
@@ -331,6 +333,49 @@ int main(void) {
     reset_state();
     map_handle = 0;
     assert(!mic_hw_prepare() && !mic_hw_prepared && commands == 0);
+    /* Without init pending, open refuses immediately with EIO */
+    assert(mic_cdev_open(0, 0, 0, NULL) == EIO && mic_open_clients == 0 && commands == 0);
+
+    /* M20 §6 deferred open while AudioReach init is pending (before OP_MEM_MAP_DONE) */
+    reset_state();
+    reach_init_pending = true;
+    hw_up = false;
+    map_handle = 0;
+    assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && !mic_graphs_started &&
+           mic_capture_error == 0 && commands == 0 && wakeups == 1);
+    struct uio early_u = { .remaining = 16 };
+    assert(mic_cdev_read(0, &early_u, IO_NDELAY) == EAGAIN && moves == 0 &&
+           mic_capture_error == 0 && commands == 0);
+    assert(run_thread_once(1) == 1 && !mic_graphs_started && mic_capture_error == 0 &&
+           mic_combo_fails == 0 && commands == 0);
+    hw_up = true; /* ADSP up, still waiting on OP_MEM_MAP_DONE */
+    assert(run_thread_once(1) == 1 && !mic_graphs_started && mic_capture_error == 0 && commands == 0);
+    /* OP_MEM_MAP_DONE arrives: feeder auto-starts capture graphs and queues 4 DMA slots */
+    map_handle = 0x4321u;
+    reach_init_pending = false;
+    assert(run_thread_once(2) == 2 && mic_graphs_started && mic_busy &&
+           async_sends == 4 && mic_inflight_mask == 0x0fu && mic_capture_error == 0);
+    assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 &&
+           !mic_graphs_started && mic_prm_held == 0);
+
+    /* Close before OP_MEM_MAP_DONE cleans up with zero PRM/APM commands */
+    reset_state();
+    reach_init_pending = true;
+    map_handle = 0;
+    assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && !mic_graphs_started);
+    assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 &&
+           !mic_graphs_started && commands == 0 && released == 0);
+
+    /* Deferred open latches EIO cleanly if AudioReach init later fails permanently */
+    reset_state();
+    reach_init_pending = true;
+    map_handle = 0;
+    assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && !mic_graphs_started);
+    reach_init_pending = false; /* GPR timeout / OP_MEM_MAP failed */
+    assert(run_thread_once(1) == 1 && !mic_graphs_started && mic_capture_error == EIO && commands == 0);
+    early_u = (struct uio){ .remaining = 16 };
+    assert(mic_cdev_read(0, &early_u, IO_NDELAY) == EIO && moves == 0);
+    assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 && mic_capture_error == 0);
 
     /* 1. 4-slot async queuing + reach_gpr_event demux */
     reset_state();
@@ -479,6 +524,7 @@ def main():
     builders = MIC[MIC.index("struct mic_pkt {"):MIC.index("/* ---- LPASS PRM")]
     config = MIC[MIC.index("static uint32_t mic_intf_index"):MIC.index("static uint64_t last_blocking_read_ns")]
     source = HEADER.replace('#include <sys/types.h>\n', '#include <sys/types.h>\n' + MIC_BUSY) + constants + config
+    source += extract_function(REACH, "annibale_audio_reach_init_pending")
     source += extract_function(REACH, "gpr_set32") + extract_function(REACH, "gpr_finish")
     source += extract_function(REACH, "annibale_audio_reach_send_cmd") + builders
     for name in ("mic_prm_vote_hw_core", "mic_prm_set_clk", "mic_configure_dmic_pins",
@@ -486,7 +532,7 @@ def main():
                  "mic_configure_va_macro", "mic_hw_release", "mic_hw_prepare", "open_capture_graphs",
                  "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_graphs",
                  "start_capture_graphs", "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
-                 "annibale_mic_gpr_event", "mic_capture_active", "mic_capture_thread", "mic_read_samples", "annibale_mic_read",
+                 "annibale_mic_gpr_event", "mic_capture_active", "mic_reach_waiting", "mic_capture_thread", "mic_read_samples", "annibale_mic_read",
                  "mic_cdev_open", "mic_cdev_close", "mic_cdev_read"):
         source += extract_function(MIC, name)
     source += extract_function(REACH, "reach_gpr_event")
@@ -517,6 +563,12 @@ def main():
         ("leak PRM votes on partial prepare failure",
          "if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, VA_MACRO_MCLK_HZ, \"REQ VA 2X MCLK\")) {\n\t\tsay(\"LPASS VA 2X MCLK request failed\\n\");\n\t\tmic_hw_release();\n\t\treturn false;\n\t}",
          "if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, VA_MACRO_MCLK_HZ, \"REQ VA 2X MCLK\")) {\n\t\tsay(\"LPASS VA 2X MCLK request failed\\n\");\n\t\treturn false;\n\t}"),
+        ("skip deferred open during AudioReach init",
+         "if (mic_reach_waiting()) {\n\t\t\tdeferred = true;",
+         "if (false && mic_reach_waiting()) {\n\t\t\tdeferred = true;"),
+        ("never latch EIO after permanent deferred start failure",
+         "if (!mic_sweep && mic_capture_error == 0 && !mic_graphs_started) {\n\t\t\t\t\tmic_capture_error = EIO;",
+         "if (false && !mic_sweep && mic_capture_error == 0 && !mic_graphs_started) {\n\t\t\t\t\tmic_capture_error = EIO;"),
     )
 
     with tempfile.TemporaryDirectory(prefix="mic-async-") as directory:

@@ -96,6 +96,7 @@ bool annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const 
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
+bool annibale_audio_reach_init_pending(void);
 bool annibale_audio_reach_is_active(void);
 void annibale_audio_reach_init(void);
 
@@ -124,6 +125,7 @@ static volatile uint32_t reach_sent_count;
 static volatile uint32_t reach_done_count;
 static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
+static volatile bool reach_init_pending;
 static volatile bool reach_stream_active;
 static uint32_t reach_sync_mode;
 
@@ -416,9 +418,15 @@ annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
 		*dsp_addr_out = dsp_address;
 	}
 	if (map_handle_out != NULL) {
-		*map_handle_out = map_handle;
+		*map_handle_out = __atomic_load_n(&map_handle, __ATOMIC_ACQUIRE);
 	}
 	return true;
+}
+
+bool
+annibale_audio_reach_init_pending(void)
+{
+	return __atomic_load_n(&reach_init_pending, __ATOMIC_ACQUIRE);
 }
 
 /* GPR channel publication can precede APM port registration. Graph setup requires SPF Ready. */
@@ -526,9 +534,10 @@ build_audioreach_graphs(void)
 	rwords[0] = 0;
 	if (!annibale_audio_reach_send_cmd(p.buf, p.len, "MEM_MAP", &rop, rwords, 4) ||
 	    rop != OP_MEM_MAP_DONE || rwords[0] == 0) return false;
-	map_handle = rwords[0];
+	__atomic_store_n(&map_handle, rwords[0], __ATOMIC_RELEASE);
+	__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	say("OP_MEM_MAP_DONE: dsp_address=%#llx size=%#x map_handle=%#x\n",
-	    dsp_address, BUFFER_BYTES, map_handle);
+	    dsp_address, BUFFER_BYTES, rwords[0]);
 
 	/* 2. Open SG_SPEAKER */
 	gpr_graph_open(&p, SG_SPEAKER, 1, speaker_mods, 1, NULL, 0);
@@ -817,6 +826,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		annibale_busy(ANNIBALE_BUSY_SPEAKER, true);     /* (they run once built) */
 		graphs_built_on_hw = build_audioreach_graphs();
 	}
+	__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	if (!graphs_built_on_hw) {
 		annibale_busy(ANNIBALE_BUSY_SPEAKER, false);
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
@@ -1109,9 +1119,12 @@ annibale_audio_reach_init(void)
 
 	/* 8. Launch feeder thread */
 	thread_t th;
+	__atomic_store_n(&reach_init_pending, true, __ATOMIC_RELEASE);
 	if (kernel_thread_start(reach_feeder_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_set_thread_name(th, "reach-audio-feeder");
 		thread_deallocate(th);
+	} else {
+		__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	}
 	say("ADSP AudioReach initialization completed\n");
 }

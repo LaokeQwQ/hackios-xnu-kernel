@@ -163,11 +163,13 @@ static uint8_t dma_buffer[65536];
 static volatile uint8_t *reach_buffer=dma_buffer;
 static uint32_t map_handle=0x4321;
 static uint64_t dsp_address=0x1cf66f000ULL;
+static bool reach_init_pending;
 static unsigned fault,read_requests;
 static uint32_t reply_bytes=1920;
 static bool annibale_audio_reach_dma_info(volatile uint8_t **va,uint64_t *pa,uint64_t *dsp,uint32_t *handle) {
     *va=dma_buffer;*pa=0xcf66f000;*dsp=dsp_address;*handle=map_handle;return dma_available;
 }
+static bool annibale_audio_reach_init_pending(void) { return reach_init_pending; }
 bool annibale_mic_gpr_event(uint32_t src_port,uint32_t dst_port,uint32_t opcode,
     const void *payload,uint32_t len);
 static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
@@ -213,7 +215,7 @@ MAIN = r'''
 static void reset(void) {
     assert(locked==0);thread_test=false;
     tlmm_base=lpi_tlmm_base=va_swrm_base=va_macro_base=tx_macro_base=0;
-    hw_up=true;map_handle=0x4321;released=held_sp=0;
+    hw_up=true;map_handle=0x4321;reach_init_pending=false;released=held_sp=0;
     map_calls=fail_map=commands=fail_command=read_requests=0;
     mic_hw_prepared=mic_graphs_started=mic_busy=false;mic_prm_held=0;mic_graphs_opened=0;mic_capture_error=0;mic_open_clients=0;
     memset(tlmm_memory,0,sizeof(tlmm_memory));memset(lpi_memory,0,sizeof(lpi_memory));memset(va_memory,0,sizeof(va_memory));
@@ -336,7 +338,7 @@ def main():
         'mic_hw_release', 'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
         'mic_apply_combo', 'mic_dump_regs', 'start_graphs', 'start_capture_graphs', 'stop_capture_graphs',
         'queue_capture_slot_async', 'harvest_capture_period', 'annibale_mic_gpr_event',
-        'mic_capture_active', 'mic_capture_thread', 'mic_read_samples', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
+        'mic_capture_active', 'mic_reach_waiting', 'mic_capture_thread', 'mic_read_samples', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
     source += MAIN
     mutations = (
         ('validate frame count in place of word 13', 'words[13] != 0', 'words[9] != 0'),
