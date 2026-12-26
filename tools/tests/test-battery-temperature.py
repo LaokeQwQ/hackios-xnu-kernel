@@ -12,9 +12,11 @@ POLICY = "xnu/files/bsd/dev/annibale/annibale_charger_policy.inc"
 MCA = "xnu/files/bsd/dev/annibale/annibale_charger_mca.inc"
 SMC_HDR = "xnu/files/bsd/dev/annibale/annibale_smc.h"
 PROBE_HDR = "xnu/files/bsd/dev/annibale/annibale_charger_probe.h"
+ADC5_SYS_HDR = "xnu/files/bsd/sys/annibale_spmi_adc5.h"
+ADC5_PMIC_HDR = "xnu/files/bsd/dev/annibale/annibale_pmic_adc5.h"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 41
+CASES = 42
 
 
 def function(source, name):
@@ -41,6 +43,7 @@ def build(revision, work_dir):
     header = (ROOT / "xnu/files/bsd/sys/annibale_input.h").read_text()
     split_mode = '#include "annibale_charger_policy.inc"' in battery
     has_chls = '#include "annibale_smc.h"' in battery
+    has_adc5 = '#include <sys/annibale_spmi_adc5.h>' in battery
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
     globals_ = re.findall(r"^static (?:int|uint64_t) battery_.*?;", state, re.M)
     defines = re.findall(r"^#define (?:MCA_PROP_|BATTMGR_|MCA_RECENT_NS|MCA_POLLED|VBUS_PRESENT_UV|SHOWN_|CHARGE_|"
@@ -51,6 +54,11 @@ def build(revision, work_dir):
         if has_chls:
             (work_dir / "annibale_smc.h").write_text(source(SMC_HDR, revision))
             (work_dir / "annibale_charger_probe.h").write_text(source(PROBE_HDR, revision))
+        if has_adc5:
+            (work_dir / "sys").mkdir(exist_ok=True)
+            (work_dir / "dev" / "annibale").mkdir(parents=True, exist_ok=True)
+            (work_dir / "sys" / "annibale_spmi_adc5.h").write_text(source(ADC5_SYS_HDR, revision))
+            (work_dir / "dev" / "annibale" / "annibale_pmic_adc5.h").write_text(source(ADC5_PMIC_HDR, revision))
     else:
         mca = [re.search(pattern, battery, re.S | re.M).group() for pattern in (
             r"^struct pmic_mca_request \{.*?\};", r"^enum \{\n\tMCA_VBUS.*?\};",
@@ -175,6 +183,8 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
         code += "\n#define SPLIT_CHARGER_STAGE1 1\n"
     if has_chls:
         code += "\n#define HAS_CHLS_STAGE4 1\n"
+    if has_adc5:
+        code += "\n#define HAS_ADC5_STAGE2 1\n"
     code += r'''
 #define SDA 0
 #define SCL 1
@@ -194,8 +204,14 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
 static uint64_t fake_now = 1;      /* one tick a nanosecond */
 static uint64_t mach_absolute_time() { return fake_now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns; }
-static void lck_mtx_lock(int *) {}
-static void lck_mtx_unlock(int *) {}
+[[maybe_unused]] static void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns = abs; }
+static int glink_lock_depth;
+static void lck_mtx_lock(int *m) { if (m) (*m)++; glink_lock_depth++; }
+static void lck_mtx_unlock(int *m) {
+    assert(glink_lock_depth > 0);
+    glink_lock_depth--;
+    if (m) { assert(*m > 0); (*m)--; }
+}
 typedef void *event_t;
 static unsigned wakeups, pending_wakeups;
 static void thread_wakeup(event_t ev);
@@ -221,6 +237,34 @@ static void battery_trace_sample(const uint16_t *, const uint16_t *, const annib
             code += '#include "annibale_smc.h"\n#include "annibale_charger_probe.h"\n'
             code += 'static struct annibale_smc_charge_limit fake_chls;\n'
             code += 'extern "C" void annibale_smc_get_charge_limit(struct annibale_smc_charge_limit *out) { if (out) *out = fake_chls; }\n'
+        if has_adc5:
+            code += '#include "sys/annibale_spmi_adc5.h"\n'
+            code += r'''
+struct fake_adc5_slot {
+    enum annibale_adc5_err err = ANN_ADC5_ERR_INVAL;
+    int32_t temp_mc = 0;
+    uint16_t raw_code = 0;
+    bool valid = false;
+};
+static fake_adc5_slot fake_adc5[ANN_ADC5_CHAN_COUNT];
+static unsigned fake_adc5_calls;
+extern "C" enum annibale_adc5_err annibale_adc5_read(enum annibale_adc5_chan_id id, struct annibale_adc5_reading *out) {
+    assert(glink_lock_depth == 0);
+    fake_adc5_calls++;
+    assert(out != nullptr && (unsigned)id < ANN_ADC5_CHAN_COUNT);
+    bzero(out, sizeof(*out));
+    out->id = id;
+    out->vchan = annibale_adc5_k90_channels[id].vchan;
+    out->err = fake_adc5[id].err;
+    if (fake_adc5[id].err == ANN_ADC5_OK && fake_adc5[id].valid) {
+        out->valid = true;
+        out->temp_mc = fake_adc5[id].temp_mc;
+        out->raw_code = fake_adc5[id].raw_code;
+        out->completed_at = fake_now;
+    }
+    return fake_adc5[id].err;
+}
+'''
         code += '#include "annibale_charger_mca.inc"\n'
     else:
         code += "\nstatic int pmic_glink_lock;\n" + "\n".join(mca) + "\n"
@@ -332,6 +376,9 @@ static int record_tx(const void *data, uint32_t len) {
     if split_mode:
         code += "\nstatic void\n" + function(battery, "sample_note_invalid").replace(
             "pmic_glink_poll_and_control(", "stub_poll_and_control(")
+    if has_adc5:
+        code += "\nstatic uint64_t\n" + function(battery, "adc5_abs_to_ms")
+        code += "\nstatic void\n" + function(battery, "stage2_adc5_observe_unlocked")
     code += "\nstatic bool\n" + function(battery, "sample").replace("pmic_glink_poll_and_control(",
                                                                     "stub_poll_and_control(")
     torch = (ROOT / "xnu/files/bsd/dev/annibale/annibale_torch.c").read_text()
@@ -948,6 +995,60 @@ int main(int argc, char **argv) {
         readings[3] = 2981; check_sample(2495, 25);
         assert(published.external == 1 && published.status == 3);
         assert(last_limits_given && !last_limits.enable && !pmic_glink_state.diag_chls_hold);
+#endif
+    } else if (which == 41) {
+        /* End-to-end Stage 2 observe-only SPMI ADC5 telemetry & shadow antiburn through sample(). */
+#ifdef HAS_ADC5_STAGE2
+        const std::vector<std::pair<uint32_t, int32_t>> pd_chg = {{0x20002, 5000000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 3000}};
+        fake_now = 1000ULL * NSEC_PER_MSEC; usb_link(false); replies = pd_chg;
+        gauge(60, 1000, 3600, 6000);
+
+        /* 1. Disabled (pmic_adc5=0/1): single probe short-circuit, zero lock nesting, normal charging intact. */
+        fake_adc5_calls = 0;
+        fake_adc5[ANN_ADC5_USB_THERM] = {ANN_ADC5_ERR_INVAL, 0, 0, false};
+        check_charger(1, 1, 62, false);
+        assert(fake_adc5_calls == 1u && !pmic_glink_state.diag_adc5_active);
+        assert(pmic_glink_state.diag_adc5_err == ANN_ADC5_ERR_INVAL && !pmic_glink_state.diag_ab_active);
+        assert(!pmic_glink_state.diag_ab_hv_allowed);
+
+        /* 2. Active (pmic_adc5=2): two 1 s samples establish rate baseline and allow HV in shadow state. */
+        auto set_all = [](int32_t usb, int32_t conn2, int32_t quiet, int32_t chg0, int32_t pmih) {
+            fake_adc5[ANN_ADC5_USB_THERM] = {ANN_ADC5_OK, usb, 0x4123u, true};
+            fake_adc5[ANN_ADC5_CONN_THERM2] = {ANN_ADC5_OK, conn2, 0x2234u, true};
+            fake_adc5[ANN_ADC5_QUIET_THERM] = {ANN_ADC5_OK, quiet, 0x4300u, true};
+            fake_adc5[ANN_ADC5_CHARGER_THERM0] = {ANN_ADC5_OK, chg0, 0x2400u, true};
+            fake_adc5[ANN_ADC5_CHG_TEMP] = {ANN_ADC5_OK, pmih, 0x3500u, true};
+        };
+        fake_adc5_calls = 0;
+        fake_now += NSEC_PER_SEC;
+        set_all(30000, 29500, 31000, 32000, 34000);
+        check_charger(1, 1, 62, false, 1600, 3000);
+        assert(fake_adc5_calls == 5u && pmic_glink_state.diag_adc5_active && pmic_glink_state.diag_adc5_valid_mask == 0x1fu);
+        assert(pmic_glink_state.diag_adc5_mc[0] == 30000 && pmic_glink_state.diag_adc5_raw[0] == 0x4123u);
+        assert(!pmic_glink_state.diag_ab_active && !pmic_glink_state.diag_ab_hv_allowed); /* first sample lacks rate */
+
+        fake_now += NSEC_PER_SEC;
+        set_all(31000, 30000, 31500, 32500, 34500);
+        check_charger(1, 1, 62, false, 1600, 3000);
+        assert(pmic_glink_state.diag_adc5_active && !pmic_glink_state.diag_ab_active && pmic_glink_state.diag_ab_hv_allowed);
+        assert(pmic_glink_state.diag_ab_hot_c == 31 && pmic_glink_state.diag_ab_rate_cs == 1);
+
+        /* 3. Shadow overheat (>= 65 C): latches shadow antiburn ONLY, never sets CHG_FAULT_ANTIBURN or suspends input. */
+        fake_now += NSEC_PER_SEC;
+        set_all(66000, 32000, 32000, 33000, 35000);
+        check_charger(1, 1, 62, false, 1600, 3000);
+        assert(pmic_glink_state.diag_ab_active && pmic_glink_state.diag_ab_reason == CHARGER_ANTIBURN_TEMP_HIGH);
+        assert(!pmic_glink_state.diag_ab_hv_allowed && (pmic_glink_state.fault_mask & CHG_FAULT_ANTIBURN) == 0u);
+        assert(!last_limits.input_suspend && last_limits.enable);
+
+        /* 4. Mid-cycle quarantine stops further channel reads and resets shadow antiburn state. */
+        fake_adc5_calls = 0;
+        fake_now += NSEC_PER_SEC;
+        fake_adc5[ANN_ADC5_CONN_THERM2] = {ANN_ADC5_ERR_QUARANTINED, 0, 0, false};
+        check_charger(1, 1, 62, false, 1600, 3000);
+        assert(fake_adc5_calls == 2u && !pmic_glink_state.diag_adc5_active);
+        assert(pmic_glink_state.diag_adc5_err == ANN_ADC5_ERR_QUARANTINED);
+        assert(!pmic_glink_state.diag_ab_active && !pmic_glink_state.diag_ab_hv_allowed);
 #endif
     } else {
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);

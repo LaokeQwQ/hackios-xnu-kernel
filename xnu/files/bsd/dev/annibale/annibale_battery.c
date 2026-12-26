@@ -21,6 +21,7 @@
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
+#include <sys/annibale_spmi_adc5.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
@@ -476,6 +477,123 @@ sample_note_invalid(void)
 	power_hud_publish(&hud);
 }
 
+static uint64_t
+adc5_abs_to_ms(uint64_t abs_time)
+{
+	if (abs_time == 0ULL) {
+		return 0ULL;
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(abs_time, &ns);
+	uint64_t ms = ns / NSEC_PER_MSEC;
+	return ms != 0ULL ? ms : 1ULL;
+}
+
+/*
+ * Stage 2 observe-only SPMI ADC5 charging thermistor telemetry and shadow
+ * dual-NTC connector antiburn evaluation.
+ *
+ * Must be called strictly outside pmic_glink_lock because annibale_adc5_read()
+ * acquires sleepable adc5_sdam_mtx. When pmic_adc5=0/1 (inactive), the first
+ * call returns immediately with zero MMIO and clears shadow antiburn baselines.
+ * Never latches CHG_FAULT_ANTIBURN or writes GPIO9 before K90 scaling audit.
+ */
+static void
+stage2_adc5_observe_unlocked(bool usb_online)
+{
+	static const enum annibale_adc5_chan_id chans[5] = {
+		ANN_ADC5_USB_THERM,      /* 0x747 pmih010x_usb_therm (conn_therm) */
+		ANN_ADC5_CONN_THERM2,    /* 0x14b pm8550_conn_therm2 (conn_therm2) */
+		ANN_ADC5_QUIET_THERM,    /* 0x74a pmih010x_quiet_therm */
+		ANN_ADC5_CHARGER_THERM0, /* 0x046 pmk8550_charger_therm0 */
+		ANN_ADC5_CHG_TEMP,       /* 0x710 pmih010x_chg_temp */
+	};
+	static struct charger_antiburn_state ab_state;
+	uint8_t valid_mask = 0;
+	int32_t mc[5] = { 0, 0, 0, 0, 0 };
+	uint16_t raw_ntc[2] = { 0, 0 };
+	uint64_t ntc_ms[2] = { 0, 0 };
+	enum annibale_adc5_err last_err = ANN_ADC5_OK;
+	bool inactive = false;
+
+	for (unsigned i = 0; i < 5u; i++) {
+		struct annibale_adc5_reading r;
+		enum annibale_adc5_err err = annibale_adc5_read(chans[i], &r);
+
+		if (err == ANN_ADC5_ERR_INVAL || err == ANN_ADC5_ERR_NOT_OWNER ||
+		    err == ANN_ADC5_ERR_QUARANTINED) {
+			inactive = true;
+			last_err = err;
+			break;
+		}
+		if (err == ANN_ADC5_OK && r.valid) {
+			valid_mask |= (uint8_t)(1u << i);
+			mc[i] = r.temp_mc;
+			if (i < 2u) {
+				raw_ntc[i] = r.raw_code;
+				ntc_ms[i] = adc5_abs_to_ms(r.completed_at);
+			}
+		} else if (err != ANN_ADC5_OK) {
+			last_err = err;
+		}
+	}
+
+	if (inactive) {
+		charger_antiburn_init(&ab_state);
+		lck_mtx_lock(&pmic_glink_lock);
+		pmic_glink_state.diag_adc5_active = false;
+		pmic_glink_state.diag_adc5_err = (int8_t)last_err;
+		pmic_glink_state.diag_adc5_valid_mask = 0;
+		bzero(pmic_glink_state.diag_adc5_mc, sizeof(pmic_glink_state.diag_adc5_mc));
+		bzero(pmic_glink_state.diag_adc5_raw, sizeof(pmic_glink_state.diag_adc5_raw));
+		pmic_glink_state.diag_ab_active = false;
+		pmic_glink_state.diag_ab_hv_allowed = false;
+		pmic_glink_state.diag_ab_hot_valid = false;
+		pmic_glink_state.diag_ab_rate_valid = false;
+		pmic_glink_state.diag_ab_reason = 0;
+		pmic_glink_state.diag_ab_hot_ch = 0;
+		pmic_glink_state.diag_ab_hot_c = 0;
+		pmic_glink_state.diag_ab_rate_cs = 0;
+		lck_mtx_unlock(&pmic_glink_lock);
+		return;
+	}
+
+	struct charger_antiburn_input ab_in;
+	struct charger_antiburn_decision ab_dec;
+	bzero(&ab_in, sizeof(ab_in));
+	ab_in.ntc_valid[0] = (valid_mask & (1u << 0)) != 0u;
+	ab_in.ntc_mc[0] = mc[0];
+	ab_in.ntc_ms[0] = ntc_ms[0];
+	ab_in.ntc_valid[1] = (valid_mask & (1u << 1)) != 0u;
+	ab_in.ntc_mc[1] = mc[1];
+	ab_in.ntc_ms[1] = ntc_ms[1];
+	if ((valid_mask & (1u << 2)) != 0u) {
+		ab_in.board_valid = true;
+		ab_in.board_mc = mc[2];
+	} else if ((valid_mask & (1u << 3)) != 0u) {
+		ab_in.board_valid = true;
+		ab_in.board_mc = mc[3];
+	}
+	ab_in.usb_online = usb_online;
+	charger_antiburn_step(&ab_state, &ab_in, &ab_dec);
+
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.diag_adc5_active = true;
+	pmic_glink_state.diag_adc5_err = (int8_t)last_err;
+	pmic_glink_state.diag_adc5_valid_mask = valid_mask;
+	memcpy(pmic_glink_state.diag_adc5_mc, mc, sizeof(mc));
+	memcpy(pmic_glink_state.diag_adc5_raw, raw_ntc, sizeof(raw_ntc));
+	pmic_glink_state.diag_ab_active = ab_dec.active;
+	pmic_glink_state.diag_ab_hv_allowed = ab_dec.hv_allowed;
+	pmic_glink_state.diag_ab_hot_valid = ab_dec.hot_valid;
+	pmic_glink_state.diag_ab_rate_valid = ab_dec.rate_valid;
+	pmic_glink_state.diag_ab_reason = (uint8_t)ab_dec.trigger_reason;
+	pmic_glink_state.diag_ab_hot_ch = ab_dec.hot_channel;
+	pmic_glink_state.diag_ab_hot_c = ab_dec.hot_temp_c;
+	pmic_glink_state.diag_ab_rate_cs = ab_dec.hot_rate_cs;
+	lck_mtx_unlock(&pmic_glink_lock);
+}
+
 static bool
 sample(void)
 {
@@ -641,6 +759,7 @@ sample(void)
 			state.usb_current_ua = 0;
 		}
 	}
+	stage2_adc5_observe_unlocked(state.external != 0);
 	faults = mca_fault_mask_snapshot();
 	uint64_t recent_win = 0, hud_now = mach_absolute_time(), recent_min;
 	nanoseconds_to_absolutetime(MCA_RECENT_NS, &recent_win);

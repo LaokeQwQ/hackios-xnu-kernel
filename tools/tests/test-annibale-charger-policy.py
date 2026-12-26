@@ -486,13 +486,39 @@ static void test_mca_transactions_and_faults(void) {
     pmic_glink_state.diag_cp_int_high = true;
     pmic_glink_state.diag_cp_errorhl = 0u;
     pmic_glink_state.diag_cp_int_reg = 0x01u;
+    pmic_glink_state.diag_adc5_active = false;
+    pmic_glink_state.diag_adc5_err = -1;
     struct sysctl_req req = { 0 };
     assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
     assert(strstr(req.text, "fsm=") != NULL && strstr(req.text, "stats ok=") != NULL &&
            strstr(req.text, "pdos=") != NULL &&
            strstr(req.text, "chls=1 soc=80 flags=0x2 gen=3 hold=1") != NULL &&
            strstr(req.text, "stage2 probed=1 cell=6(atl) dev=NVT7100") != NULL &&
-           strstr(req.text, "probe_st=1 nlpm=1 int=1 errhl=0 irq=0x1") != NULL);
+           strstr(req.text, "probe_st=1 nlpm=1 int=1 errhl=0 irq=0x1") != NULL &&
+           strstr(req.text, "adc5 active=0 err=-1") != NULL);
+
+    pmic_glink_state.diag_adc5_active = true;
+    pmic_glink_state.diag_adc5_err = 0;
+    pmic_glink_state.diag_adc5_valid_mask = 0x1fu;
+    pmic_glink_state.diag_adc5_mc[0] = 31200;
+    pmic_glink_state.diag_adc5_mc[1] = 30500;
+    pmic_glink_state.diag_adc5_mc[2] = 32100;
+    pmic_glink_state.diag_adc5_mc[3] = 33400;
+    pmic_glink_state.diag_adc5_mc[4] = 34000;
+    pmic_glink_state.diag_adc5_raw[0] = 0x4123u;
+    pmic_glink_state.diag_adc5_raw[1] = 0x2234u;
+    pmic_glink_state.diag_ab_active = false;
+    pmic_glink_state.diag_ab_hv_allowed = true;
+    pmic_glink_state.diag_ab_hot_valid = true;
+    pmic_glink_state.diag_ab_rate_valid = true;
+    pmic_glink_state.diag_ab_reason = 0u;
+    pmic_glink_state.diag_ab_hot_ch = 0u;
+    pmic_glink_state.diag_ab_hot_c = 31;
+    pmic_glink_state.diag_ab_rate_cs = 1;
+    memset(&req, 0, sizeof(req));
+    assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "adc5 active=1 err=0 mask=0x1f usb=31200(0x4123) conn2=30500(0x2234) "
+                            "quiet=32100 chg0=33400 pmih=34000 ab=0 reason=0 hv=1 hot=31(1:0) rate=1(1)") != NULL);
 }
 
 /* ---- Row 10: CP presence vs enabled, wrong mode, unknown shutdown blocks Buck ---- */

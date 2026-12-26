@@ -186,6 +186,20 @@ static struct {
 	bool     diag_cp_int_high;
 	uint8_t  diag_cp_errorhl;
 	uint8_t  diag_cp_int_reg;
+	/* Stage 2 observe-only SPMI ADC5 charging NTC & shadow antiburn snapshot. */
+	bool     diag_adc5_active;
+	int8_t   diag_adc5_err;
+	uint8_t  diag_adc5_valid_mask;
+	int32_t  diag_adc5_mc[5];
+	uint16_t diag_adc5_raw[2];
+	bool     diag_ab_active;
+	bool     diag_ab_hv_allowed;
+	bool     diag_ab_hot_valid;
+	bool     diag_ab_rate_valid;
+	uint8_t  diag_ab_reason;
+	uint8_t  diag_ab_hot_ch;
+	int32_t  diag_ab_hot_c;
+	int32_t  diag_ab_rate_cs;
 } pmic_glink_state;
 
 static LCK_GRP_DECLARE(pmic_glink_lck_grp, "pmic-glink");
@@ -854,6 +868,21 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	bool cp_int = pmic_glink_state.diag_cp_int_high;
 	uint8_t cp_errhl = pmic_glink_state.diag_cp_errorhl;
 	uint8_t cp_irq = pmic_glink_state.diag_cp_int_reg;
+	bool adc5_active = pmic_glink_state.diag_adc5_active;
+	int8_t adc5_err = pmic_glink_state.diag_adc5_err;
+	uint8_t adc5_mask = pmic_glink_state.diag_adc5_valid_mask;
+	int32_t adc5_mc[5];
+	uint16_t adc5_raw[2];
+	memcpy(adc5_mc, pmic_glink_state.diag_adc5_mc, sizeof(adc5_mc));
+	memcpy(adc5_raw, pmic_glink_state.diag_adc5_raw, sizeof(adc5_raw));
+	bool ab_active = pmic_glink_state.diag_ab_active;
+	bool ab_hv = pmic_glink_state.diag_ab_hv_allowed;
+	bool ab_hot_v = pmic_glink_state.diag_ab_hot_valid;
+	bool ab_rate_v = pmic_glink_state.diag_ab_rate_valid;
+	uint8_t ab_reason = pmic_glink_state.diag_ab_reason;
+	uint8_t ab_hot_ch = pmic_glink_state.diag_ab_hot_ch;
+	int32_t ab_hot_c = pmic_glink_state.diag_ab_hot_c;
+	int32_t ab_rate_cs = pmic_glink_state.diag_ab_rate_cs;
 	lck_mtx_unlock(&pmic_glink_lock);
 
 	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
@@ -895,6 +924,18 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 		}
 	}
 	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used, "\n");
+	if (adc5_active) {
+		used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
+		    "adc5 active=1 err=%d mask=%#x usb=%d(%#x) conn2=%d(%#x) quiet=%d chg0=%d pmih=%d "
+		    "ab=%u reason=%u hv=%u hot=%d(%u:%u) rate=%d(%u)\n",
+		    (int)adc5_err, adc5_mask, adc5_mc[0], adc5_raw[0], adc5_mc[1], adc5_raw[1],
+		    adc5_mc[2], adc5_mc[3], adc5_mc[4],
+		    ab_active ? 1u : 0u, ab_reason, ab_hv ? 1u : 0u,
+		    ab_hot_c, ab_hot_v ? 1u : 0u, ab_hot_ch, ab_rate_cs, ab_rate_v ? 1u : 0u);
+	} else {
+		used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
+		    "adc5 active=0 err=%d\n", (int)adc5_err);
+	}
 	int error = SYSCTL_OUT(req, text, used + 1);
 	kfree_data(text, CHARGER_STATE_REPORT_SIZE);
 	return error;
