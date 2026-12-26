@@ -17,6 +17,7 @@ static struct {
 	__typeof__(&rwa_buffer_fill_nowait) buffer_fill_nowait;
 	__typeof__(&rwa_texture_copy) texture_copy;
 	__typeof__(&rwa_texture_copy_nowait) texture_copy_nowait;
+	int (*texture_copy_stencil)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 	__typeof__(&rwa_texture_rotate) texture_rotate;
 	__typeof__(&rwa_texture_generate_mipmaps) texture_generate_mipmaps;
 	__typeof__(&rwa_texture_from_buffer) texture_from_buffer;
@@ -103,6 +104,7 @@ static struct {
 					    const struct rwa_render_shape *,
 					    struct rwa_render_info *, char *, size_t);
 	void (*render_destroy)(struct rwa_render *);
+	unsigned (*render_fbfetch_targets)(const struct rwa_render *);
 	int (*render_clear)(struct rwa_device *, const struct rwa_draw *, char *, size_t);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
@@ -137,6 +139,7 @@ mesa_available(void)
 	*(void **)&mesa.buffer_fill_nowait = dlsym(mesa.handle, "rwa_buffer_fill_nowait");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.texture_copy_nowait = dlsym(mesa.handle, "rwa_texture_copy_nowait");
+	*(void **)&mesa.texture_copy_stencil = dlsym(mesa.handle, "rwa_texture_copy_stencil");
 	*(void **)&mesa.texture_rotate = dlsym(mesa.handle, "rwa_texture_rotate");
 	*(void **)&mesa.texture_generate_mipmaps = dlsym(mesa.handle, "rwa_texture_generate_mipmaps");
 	*(void **)&mesa.texture_from_buffer = dlsym(mesa.handle, "rwa_texture_from_buffer");
@@ -212,6 +215,7 @@ mesa_available(void)
 	*(void **)&mesa.render_create = dlsym(mesa.handle, "rwa_render_create");
 	*(void **)&mesa.render_create_linked = dlsym(mesa.handle, "rwa_render_create_linked");
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
+	*(void **)&mesa.render_fbfetch_targets = dlsym(mesa.handle, "rwa_render_fbfetch_targets");
 	*(void **)&mesa.render_clear = dlsym(mesa.handle, "rwa_render_clear");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
 	/* Depth likewise: a library that can draw and not test depth is a real state of

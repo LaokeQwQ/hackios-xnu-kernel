@@ -26,6 +26,8 @@ blit = b[b.index('static void\nrw_record_resolve_blits('):].split('\n}', 1)[0] +
 end = s[s.index('- (void)endEncoding\n'):].split('\n}', 1)[0] + '\n}\n'
 rot = r[r.index('- (void)recordRotatedColor:(id)texture load:(BOOL)load\n'):].split('\n}', 1)[0] + '\n}\n'
 imported = r[r.index('- (void)recordImportedColorPass:'):].split('\n}', 1)[0] + '\n}\n'
+stencil_load = r[r.index('- (void)recordSeparateStencilLoadIfNeeded\n'):].split('\n}', 1)[0] + '\n}\n'
+stencil_store = r[r.index('- (void)recordSeparateStencilStoreIfNeeded\n'):].split('\n}', 1)[0] + '\n}\n'
 clear = r[r.index('- (void)recordPassClear'):].split('\n}', 1)[0] + '\n}\n'
 droppable = r[r.index('- (BOOL)storeMayBeDropped:'):].split('\n}', 1)[0] + '\n}\n'
 store_actions = s[s.index('- (void)setColorStoreAction:(NSUInteger)action atIndex:'):
@@ -164,7 +166,7 @@ static unsigned unstored(unsigned action, unsigned late, int resolve, bool surfa
   if (resolve == 2) e->_resolveTo[1] = [to retain];
   AnnibaleMetalWork *first = nil, *last = nil;
   for (int i = 0; i < draws; i++) {
-    AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW;
+    AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW; draw->colorCount = 2;
     [cb recordWork:draw]; [e->_lastDraw release]; e->_lastDraw = draw;
     if (i == 0) first = draw;
     last = draw;
@@ -339,7 +341,7 @@ pre = r'''
 static bool rw_log_verbose;
 static void rw_print(const char *fmt, ...) { (void)fmt; }
 static bool rw_same_texture(id first, id second) { return first == second; }
-enum { RW_COPY_TEXTURE, RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
+enum { RW_COPY_TEXTURE, RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_STENCIL_LOAD, RW_COPY_STENCIL_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
 enum { MTLTextureSwizzleZero = 0, MTLTextureSwizzleOne = 1, MTLTextureSwizzleRed = 2,
        MTLTextureSwizzleGreen = 3, MTLTextureSwizzleBlue = 4, MTLTextureSwizzleAlpha = 5 };
 enum { MTLStorageModeMemoryless = 3 };
@@ -485,10 +487,26 @@ static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture
   unsigned resolveYInvertMask;
   bool retained;
 }
+- (void)setResolveTexture:(id)texture atIndex:(unsigned)index;
 @end
 @implementation AnnibaleMetalWork
-- (void)retainResources { retained = true; for (unsigned i=0;i<textureCount;i++) [textures[i] retain]; }
-- (void)dealloc { if (retained) for (unsigned i=0;i<textureCount;i++) [textures[i] release]; [super dealloc]; }
+- (void)retainResources {
+  retained = true;
+  for (unsigned i=0;i<textureCount;i++) [textures[i] retain];
+  for (unsigned i=0;i<colorCount;i++) [resolve[i] retain];
+}
+- (void)setResolveTexture:(id)texture atIndex:(unsigned)index {
+  if (index >= 8 || index >= colorCount) return;
+  if (retained) { [texture retain]; [resolve[index] release]; }
+  resolve[index] = texture;
+}
+- (void)dealloc {
+  if (retained) {
+    for (unsigned i=0;i<textureCount;i++) [textures[i] release];
+    for (unsigned i=0;i<colorCount;i++) [resolve[i] release];
+  }
+  [super dealloc];
+}
 @end
 @interface AnnibaleMetalCommandBuffer : NSObject { @public NSMutableArray *jobs; bool accept; }
 - (void)recordWork:(AnnibaleMetalWork *)w;
@@ -509,10 +527,13 @@ static bool rw_one_sample(void) { return rw_one_sample_enabled; }
   AnnibaleMetalCommandBuffer *_commandBuffer;
   unsigned _colorCount, _colorLevel[8], _colorSlice[8], _resolveLevel[8], _resolveSlice[8];
   id _attachment[8], _color[8], _resolve[8], _resolveTo[8], _depth, _stencil, _depthStencilState;
-  unsigned _discards, _clearStencil; float _clearColor[8][4], _clearDepth;
+  unsigned _discards, _dontCareInitialMask, _passFbfetchMask, _colorStoreSuppressedResolveMask;
+  unsigned _clearStencil; float _clearColor[8][4], _clearDepth;
   unsigned _loadAction[8], _directResolveMask, _resolveYInvertMask, _storeDiscards;
-  AnnibaleMetalWork *_lastDraw;
+  uint8_t _stencilLoadAction, _stencilStoreAction;
+  AnnibaleMetalWork *_firstPassWork, *_lastDraw;
   BOOL _ended, _clears, _clearsDepth, _clearsStencil, _importedColorPassBegun;
+  BOOL _separateStencil, _separateStencilLoaded, _stencilPassTouched;
 }
 - (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice
                      depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
@@ -529,10 +550,16 @@ backend = r"""
 #define RWA_LOCKED
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 #define say snprintf
+enum pipe_format {
+    PIPE_FORMAT_B8G8R8A8_UNORM = 1,
+    PIPE_FORMAT_R8G8B8A8_UNORM = 2,
+    PIPE_FORMAT_B8G8R8A8_SRGB = 3,
+    PIPE_FORMAT_R8G8B8A8_SRGB = 4,
+};
 enum { PIPE_BIND_SHADER_IMAGE=1, PIPE_IMAGE_ACCESS_READ=1, PIPE_IMAGE_ACCESS_WRITE=2,
        PIPE_BARRIER_FRAMEBUFFER=1, PIPE_BARRIER_IMAGE=2, PIPE_BARRIER_TEXTURE=4,
        MESA_SHADER_COMPUTE=1, PIPE_SHADER_IR_NIR=1, PIPE_MASK_RGBA=15, PIPE_TEX_FILTER_NEAREST=0,
-       PIPE_FORMAT_B8G8R8A8_UNORM=1, PIPE_TEXTURE_2D=2, PIPE_BIND_RENDER_TARGET=4,
+       PIPE_TEXTURE_2D=2, PIPE_BIND_RENDER_TARGET=4,
        PIPE_BIND_SAMPLER_VIEW=8, PIPE_USAGE_DEFAULT=1 };
 struct pipe_resource {
     unsigned nr_samples, width0, height0, depth0, array_size, format, bind, target,
@@ -584,7 +611,7 @@ static nir_shader *rotation_shader(void *options, bool load) { (void)options; re
 static void finalize_for_gallium(nir_shader *s, void *screen, bool software) {
     (void)s; (void)screen; (void)software;
 }
-static unsigned texture_format(struct rwa_texture *t) { return t->shape.pixel_format; }
+static enum pipe_format texture_format(struct rwa_texture *t) { return (enum pipe_format)t->shape.pixel_format; }
 static bool texture_require_backing(struct rwa_texture *t, const char *kind, char *why, size_t n) {
     (void)kind; (void)why; (void)n; return t->res != NULL;
 }
@@ -717,6 +744,7 @@ with tempfile.TemporaryDirectory() as d:
                  'static int fixture_copy_texture(AnnibaleMetalWork *work, char *why, size_t why_size) {\n' +
                  copy_tex_branch + '\treturn -1;\n}\n' +
                  blit + '\n' + spi_helper + '\n@implementation Enc\n' + rot + imported +
+                 stencil_load + stencil_store +
                  clear + end + spi_methods + '\n' + droppable + store_actions + '\n@end\n' + main)
     exe = c.with_suffix('')
     subprocess.run(['clang', '-fno-objc-arc', '-fsanitize=address,undefined', '-framework', 'Foundation', str(c), '-o', str(exe)], check=True)

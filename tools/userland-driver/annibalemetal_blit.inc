@@ -25,6 +25,19 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		return mesa.texture_rotate([texture mesaTexture], [texture annibaleRotationStorage],
 		    work->copyKind == RW_COPY_ROTATION_LOAD, why, why_size);
 	}
+	if (work->copyKind == RW_COPY_STENCIL_LOAD || work->copyKind == RW_COPY_STENCIL_STORE) {
+		if (mesa.texture_copy_stencil == NULL) {
+			return 0;
+		}
+		struct rwa_texture *src = [work->textures[0] mesaTexture];
+		struct rwa_texture *dst = [work->textures[1] mesaTexture];
+		if (src == NULL || dst == NULL) {
+			snprintf(why, why_size, "separate stencil %s requires AIR textures",
+				 work->copyKind == RW_COPY_STENCIL_LOAD ? "load" : "store");
+			return -1;
+		}
+		return mesa.texture_copy_stencil(src, dst, why, why_size);
+	}
 	if (work->copyKind == RW_COPY_CLEAR) {
 		struct rwa_texture *color[8] = { 0 }, *resolve[8] = { 0 };
 		id owner = work->depth;
