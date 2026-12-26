@@ -27,9 +27,9 @@ static void check_halt_release(void)
     gpu_regs[0][0x3c45]=8; gpu_regs[0][0x00a]=1;
     gpu_regs[0][0x3c46]=3; gpu_regs[0][0x00b]=1;
     assert(adreno8_gpu_cp_init() && adreno8_gpu_cp_ready());
-    assert(gpu_regs[0][0x3c45]==8 && gpu_regs[0][0x00a]==1);
+    assert(gpu_regs[0][0x3c45]==0 && gpu_regs[0][0x00a]==0);
     assert(gpu_regs[0][0x3c46]==3 && gpu_regs[0][0x00b]==1);
-    puts("ordinary HALT release: ordered zero/readback, nonzero ACK retention, failures stop writes, HWSCHED unchanged passed");
+    puts("HALT release: ordered zero/readback, nonzero ACK retention, failures stop writes, direct-ring and HWSCHED cleared passed");
 }
 '''
 source = fixture["source"].replace("int main(int argc, char **argv)", cases + "\nint main(int argc, char **argv)", 1)
@@ -37,10 +37,11 @@ source = source.replace("    check_ring_setup_only();", "    check_ring_setup_on
 production = (dev / "adreno8_gpu.c").read_text()
 config = re.search(r"static bool\ngpu_register_config\(.*?\n}", production, re.S)[0]
 mutations = [
-    ("all-modes", "if (adreno8_direct_ring)", "if (true)"),
+    ("skip-hwsched", "for (unsigned i = 0; i < A8_COUNT(release); i++)",
+     "for (unsigned i = 0; adreno8_direct_ring && i < A8_COUNT(release); i++)"),
     ("wrong-order", "{ GEN8_GBIF_HALT, GEN8_RBBM_GBIF_HALT }", "{ GEN8_RBBM_GBIF_HALT, GEN8_GBIF_HALT }"),
     ("missing-write", "gpu_write(release[i], 0);", ""),
-    ("missing-barrier", "gpu_write(release[i], 0);\n\t\t\tadreno8_settle();", "gpu_write(release[i], 0);"),
+    ("missing-barrier", "gpu_write(release[i], 0);\n\t\tadreno8_settle();", "gpu_write(release[i], 0);"),
     ("missing-readback", "if (gpu_read(release[i]) != 0)", "if (false)"),
     ("only-all1-rejected", "if (gpu_read(release[i]) != 0)", "if (gpu_read(release[i]) == 0xffffffffu)"),
 ]

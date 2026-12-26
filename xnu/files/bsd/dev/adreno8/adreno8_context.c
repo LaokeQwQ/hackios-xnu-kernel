@@ -55,6 +55,7 @@ struct adreno8_context_slot {
 	vm_offset_t queue_view, timestamp_view;
 	uint32_t last, sequence;
 	uint32_t fault_count, last_fault_ts, last_fault_err;
+	uint32_t struck_ts;             /* timestamp already counted by context_strike() before recovery */
 	bool reported;                  /* isolated after the GMU's own report (HFI 150), which ran its queue no further */
 	uint64_t checked;
 };
@@ -477,11 +478,15 @@ context_wait_slot(uint32_t slot, uint32_t raw_ts)
 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
 		if (elapsed >= CONTEXT_STALL_NS) {
 			uint32_t cur_eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
-			int pid = context_inflight_pid(slot, context_next_ts(cur_eop));
+			uint32_t guilty_ts = context_next_ts(cur_eop);
+			int pid = context_inflight_pid(slot, guilty_ts);
 
 			printf("adreno8: ctx %u EOP timeout waiting for %u: last %u, EOP %u\n",
 			    s->id, raw_ts, s->last, cur_eop);
-			context_strike(pid ? pid : s->owner_pid, "EOP timeout");
+			if (s->struck_ts != guilty_ts) {
+				s->struck_ts = guilty_ts;
+				context_strike(pid ? pid : s->owner_pid, "EOP timeout");
+			}
 			adreno8_gpu_hang_dump();
 			return context_slot_fail(slot, "EOP timeout");
 		}
@@ -603,9 +608,10 @@ adreno8_context_record_fault(uint32_t context_id, uint32_t timestamp, uint32_t e
 		s->last_fault_ts = timestamp;
 		s->last_fault_err = error;
 		printf("adreno8: ctx %u fault record ts %u err %#x\n", context_id, timestamp, error);
-		if (s->state != CONTEXT_FAILED) {
+		if (s->state != CONTEXT_FAILED && s->struck_ts != timestamp) {
 			int pid = context_inflight_pid(i, timestamp);
 
+			s->struck_ts = timestamp;
 			context_strike(pid ? pid : s->owner_pid, "the GMU reported its context bad");
 		}
 		context_slot_fail(i, "HFI fault");
@@ -699,6 +705,7 @@ context_reclaim_slot(uint32_t slot)
 	adreno8_wr(s->timestamp_view + CONTEXT_EOP, s->last);
 	adreno8_settle();
 	s->state = CONTEXT_PREPARED;
+	s->struck_ts = 0;
 	s->reported = false;
 	s->checked = 0;
 	printf("adreno8: ctx %u (slot %u) isolated after a GMU report is unregistered and free again\n", s->id, slot);
@@ -989,7 +996,10 @@ adreno8_context_reset_for_recovery(void)
 		if (context_ts_before(eop[i], sop[i]) || !known) {
 			int pid = context_inflight_pid(i, first);
 
-			context_strike(pid ? pid : s->owner_pid, "the GPU stood in its submission at a recovery");
+			if (s->struck_ts != first) {
+				s->struck_ts = first;
+				context_strike(pid ? pid : s->owner_pid, "the GPU stood in its submission at a recovery");
+			}
 			if (first != s->last) {
 				context_replay_first[i] = context_next_ts(first);
 				done[i] = first;
@@ -1007,6 +1017,7 @@ adreno8_context_reset_for_recovery(void)
 		s->fault_count = 0;
 		s->last_fault_ts = 0;
 		s->last_fault_err = 0;
+		s->struck_ts = 0;
 		s->reported = false;
 		if (s->state == CONTEXT_COLD)
 			continue;

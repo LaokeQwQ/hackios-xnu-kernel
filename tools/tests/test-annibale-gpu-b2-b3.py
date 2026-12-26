@@ -329,7 +329,52 @@ int main(void) {
     assert(g_now_ns - t0 >= 10 * NSEC_PER_SEC && g_now_ns - t0 < 11 * NSEC_PER_SEC);
     assert(context_slots[s3].state == CONTEXT_FAILED && context_slots[0].state == CONTEXT_REGISTERED);
 
-    puts("B3 10s hang timeout, selective recovery replay, 3-strike PID disable & compositor exempt: PASS");
+    /* G30 duplicate-strike guard: EOP timeout + recovery counts 1 strike (not 2) while keeping selective replay. */
+    adreno8_context_reset_for_recovery();
+    assert(adreno8_context_rebind_for_recovery());
+    adreno8_context_release((uint32_t)s3);
+    int32_t s4 = adreno8_context_acquire(1, false, 313);
+    assert(s4 == 2);
+    g_self_pid = 313;
+    uint64_t ib_d1 = 0x100031000ULL, ib_d2 = 0x100032000ULL;
+    uint32_t fd1 = adreno8_context_submit_slot((uint32_t)s4, &ib_d1, &w, 1);
+    uint32_t fd2 = adreno8_context_submit_slot((uint32_t)s4, &ib_d2, &w, 1);
+    assert(fd1 != 0 && fd2 != 0);
+    uint32_t d1_ts = fd1 & CONTEXT_FENCE_TS_MASK;
+    uint32_t d2_ts = fd2 & CONTEXT_FENCE_TS_MASK;
+    *(uint32_t *)(context_slots[s4].timestamp_view + CONTEXT_SOP) = d1_ts;
+    assert(!context_wait_slot((uint32_t)s4, d1_ts));
+    assert(context_slots[s4].struck_ts == d1_ts);
+    uint32_t strikes_after_timeout = 0;
+    for (uint32_t k = 0; k < CONTEXT_STRIKE_PIDS; k++)
+        if (context_strikes[k].pid == 313) strikes_after_timeout = context_strikes[k].count;
+    assert(strikes_after_timeout == 1 && !adreno8_context_pid_disabled(313));
+    /* Recovery gives up d1_ts without double-counting, replays d2_ts, and clears struck_ts. */
+    adreno8_context_reset_for_recovery();
+    assert(adreno8_context_rebind_for_recovery());
+    assert(context_slots[s4].struck_ts == 0);
+    uint32_t strikes_after_recover = 0;
+    for (uint32_t k = 0; k < CONTEXT_STRIKE_PIDS; k++)
+        if (context_strikes[k].pid == 313) strikes_after_recover = context_strikes[k].count;
+    assert(strikes_after_recover == 1 && !adreno8_context_pid_disabled(313));
+    assert(adreno8_context_done(fd1) && !adreno8_context_done(fd2));
+    parse_queue_ts(&context_slots[s4], ts_buf, ib_buf, &n);
+    assert(n == 1 && ts_buf[0] == d2_ts && ib_buf[0] == ib_d2);
+    /* Two more distinct timeouts (2nd + 3rd within 60 s) then disable pid 313. */
+    *(uint32_t *)(context_slots[s4].timestamp_view + CONTEXT_SOP) = d2_ts;
+    assert(!context_wait_slot((uint32_t)s4, d2_ts));
+    adreno8_context_reset_for_recovery();
+    assert(adreno8_context_rebind_for_recovery());
+    assert(!adreno8_context_pid_disabled(313));
+    uint64_t ib_d3 = 0x100033000ULL;
+    uint32_t fd3 = adreno8_context_submit_slot((uint32_t)s4, &ib_d3, &w, 1);
+    assert(fd3 != 0);
+    *(uint32_t *)(context_slots[s4].timestamp_view + CONTEXT_SOP) = fd3 & CONTEXT_FENCE_TS_MASK;
+    assert(!context_wait_slot((uint32_t)s4, fd3 & CONTEXT_FENCE_TS_MASK));
+    adreno8_context_reset_for_recovery();
+    assert(adreno8_context_pid_disabled(313));
+
+    puts("B3 10s hang timeout, selective recovery replay, deduped strike & 3-strike PID disable: PASS");
     return 0;
 }
 '''

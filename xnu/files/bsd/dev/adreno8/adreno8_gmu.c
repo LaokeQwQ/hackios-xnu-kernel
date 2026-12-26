@@ -1,5 +1,6 @@
 /* SM8750 GMU memory, firmware loading, startup and diagnostics. */
 #include "adreno8_memory_private.h"
+#include <sys/annibale_rpmh.h>
 
 #define printf adreno8_say
 
@@ -594,6 +595,7 @@ adreno8_step_gmu_start(void)
 			adreno8_put(&adreno8_gmu, "restore RSC request after wake", GMU_RSCC_CONTROL_REQ, req);
 			adreno8_rsc_woken_by_us = false;
 		}
+		adreno8_rsc_asleep_at_first = false;
 	}
 
 	/* gen8_gmu_register_config; BCL remains disabled. */
@@ -706,19 +708,186 @@ adreno8_unit_wake(void)
 	return true;
 }
 
+static void
+adreno8_force_off_wait_us(bool allow_rpmh, uint32_t us)
+{
+	if (allow_rpmh) {
+		adreno8_sleep_us(us);
+	} else {
+		delay(us);
+	}
+}
+
+static bool
+adreno8_poll_reg_mask(struct adreno8_block *b, uint32_t offset, uint32_t mask, uint32_t want,
+    uint32_t timeout_us, bool allow_rpmh)
+{
+	if (b->base == 0) {
+		return false;
+	}
+	for (uint32_t waited = 0;; waited += 10u) {
+		uint32_t val = adreno8_rd(b->base + offset);
+		if (val == 0xffffffffu) {
+			return false;
+		}
+		if ((val & mask) == want) {
+			return true;
+		}
+		if (waited >= timeout_us) {
+			return false;
+		}
+		adreno8_force_off_wait_us(allow_rpmh, 10u);
+	}
+}
+
+/*
+ * Force GMU and GX off safely (KGSL gen8_gmu_pwrctrl_suspend / Linux a6xx_gmu_force_off &
+ * a8xx_bus_clear_pending_transactions / gxclkctl-kaanapali.c).
+ * With allow_rpmh=true (recovery in normal thread context), places a temporary host gfx/gmxc
+ * ARC vote while collapsing GX GDSC. With allow_rpmh=false (loader_return panic/stop path),
+ * uses pure lockless MMIO + spin delay without touching RPMh mutexes.
+ */
+static void
+adreno8_gmu_force_off(bool allow_rpmh)
+{
+	uint32_t pwr = 0xffffffffu;
+	bool gx_up = false;
+
+	if (adreno8_gmu.base == 0) {
+		return;
+	}
+	if (allow_rpmh) {
+		(void)adreno8_unit_wake();
+	}
+	/* 1. Mask/clear GMU interrupts, veto GEMNOC collapse (FALNEXT), clear hang keepalive. */
+	adreno8_wr(adreno8_gmu.base + GMU_AO_INTERRUPT_MASK, ~0u);
+	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~0u);
+	adreno8_wr(adreno8_gmu.base + GMU_AO_INTERRUPT_CLR, ~0u);
+	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, ~0u);
+	adreno8_wr(adreno8_gmu.base + GMU_CX_FALNEXT_INTF, 1u);
+	adreno8_wr(adreno8_gmu.base + GMU_PWR_COL_KEEPALIVE, 0u);
+	adreno8_settle();
+
+	/* 2. Wait for pending GPU RSCC RPMh TCS votes to finish (1 ms per TCS). */
+	if (adreno8_rscc.base != 0) {
+		for (unsigned t = 0; t < RSCC_TCS_COUNT; t++) {
+			(void)adreno8_poll_reg_mask(&adreno8_rscc, RSCC_TCS_STATUS(t),
+			    RSCC_TCS_IDLE, RSCC_TCS_IDLE, 1000u, allow_rpmh);
+		}
+	}
+
+	/* 3. Clear AHB fence write-dropped status and switch fence to ALLOW mode. */
+	adreno8_wr(adreno8_gmu.base + GMU_AHB_FENCE_CLR, 0x7u);
+	adreno8_wr(adreno8_gmu.base + GMU_AHB_FENCE_CTRL, 0u);
+	adreno8_settle();
+
+	/* 4. Hold CM3 in reset first so GMU firmware cannot toggle GX/IFPC or vote concurrently. */
+	adreno8_wr(adreno8_gmu.base + GMU_CM3_SYSRESET, 1u);
+	adreno8_wr(adreno8_gmu.base + GMU_FW_INIT_RESULT, 0u);
+	adreno8_settle();
+
+	/* 5. Halt GX and CX sides of GBIF. Touch GX registers only when GX is confirmed up. */
+	pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
+	gx_up = pwr != 0xffffffffu && GMU_PWR_GX_UP(pwr);
+	if (adreno8_gpu.base != 0) {
+		uint32_t halt_us = allow_rpmh ? 100000u : 20000u;
+
+		if (gx_up) {
+			adreno8_wr(adreno8_gpu.base + GPU_RBBM_INT_0_MASK, 0u);
+			adreno8_wr(adreno8_gpu.base + GPU_RBBM_GBIF_HALT, GPU_RBBM_GBIF_HALT_GX);
+			adreno8_settle();
+			if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_RBBM_GBIF_HALT_ACK,
+			    GPU_RBBM_GBIF_HALT_GX, GPU_RBBM_GBIF_HALT_GX, halt_us, allow_rpmh) && allow_rpmh) {
+				printf("adreno8: recovery: GX RBBM_GBIF_HALT timed out (ack %#x)\n",
+				    adreno8_rd(adreno8_gpu.base + GPU_RBBM_GBIF_HALT_ACK));
+			}
+		}
+		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, GPU_GBIF_CLIENT_HALT);
+		adreno8_settle();
+		if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_GBIF_HALT_ACK,
+		    GPU_GBIF_CLIENT_HALT, GPU_GBIF_CLIENT_HALT, halt_us, allow_rpmh) && allow_rpmh) {
+			printf("adreno8: recovery: CX GBIF client halt timed out (ack %#x)\n",
+			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
+		}
+		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, GPU_GBIF_ARB_HALT);
+		adreno8_settle();
+		if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_GBIF_HALT_ACK,
+		    GPU_GBIF_ARB_HALT, GPU_GBIF_ARB_HALT, halt_us, allow_rpmh) && allow_rpmh) {
+			printf("adreno8: recovery: CX GBIF arbiter halt timed out (ack %#x)\n",
+			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
+		}
+	}
+
+	/* 6. Collapse GX GDSC if GX is still powered (CFG_GDSCR bit 15 POWER_DOWN_COMPLETE). */
+	pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
+	if (pwr != 0xffffffffu && (pwr & 3u) != 3u) {
+		bool voted_gfx = false, voted_gmxc = false;
+
+		if (allow_rpmh) {
+			voted_gfx = annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "gfx.lvl", 1u);
+			voted_gmxc = annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "gmxc.lvl", 1u);
+		}
+		uint32_t gdscr = adreno8_rd(adreno8_gmu.base + GMU_GX_GDSCR);
+		if (gdscr != 0xffffffffu) {
+			adreno8_wr(adreno8_gmu.base + GMU_GX_GDSCR, gdscr | GDSC_SW_COLLAPSE);
+			adreno8_settle();
+			if (!adreno8_poll_reg_mask(&adreno8_gmu, GMU_GX_CFG_GDSCR,
+			    GDSC_CFG_POWER_DOWN, GDSC_CFG_POWER_DOWN,
+			    allow_rpmh ? 50000u : 10000u, allow_rpmh) && allow_rpmh) {
+				printf("adreno8: recovery: GX GDSC collapse timed out (cfg %#x, pwr %#x)\n",
+				    adreno8_rd(adreno8_gmu.base + GMU_GX_CFG_GDSCR),
+				    adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS));
+			}
+		}
+		if (voted_gmxc) {
+			(void)annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "gmxc.lvl", 0u);
+		}
+		if (voted_gfx) {
+			(void)annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "gfx.lvl", 0u);
+		}
+	}
+
+	/* 7. RSCC sleep drops GMU-held GX/MXC/DDR votes; arm wake for next adreno8_step_gmu_start(). */
+	if (adreno8_rscc.base != 0) {
+		adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 1u);
+		adreno8_settle();
+		if (adreno8_poll_reg_mask(&adreno8_rscc, RSCC_RSC_STATUS,
+		    RSCC_ASLEEP, RSCC_ASLEEP, allow_rpmh ? 100000u : 10000u, allow_rpmh)) {
+			adreno8_rsc_asleep_at_first = true;
+		} else if (allow_rpmh) {
+			printf("adreno8: recovery: RSCC sleep timed out (status %#x)\n",
+			    adreno8_rd(adreno8_rscc.base + RSCC_RSC_STATUS));
+		}
+		adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0u);
+		adreno8_settle();
+	}
+
+	/* 8. Release CX GBIF halt after GX collapse and RSCC sleep; gpu_register_config() clears RBBM halt. */
+	if (adreno8_gpu.base != 0) {
+		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, 0u);
+		adreno8_settle();
+	}
+	if (allow_rpmh) {
+		pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
+		if (pwr != 0xffffffffu && (pwr & 3u) != 3u) {
+			printf("adreno8: recovery: GX still powered after force-off (pwr %#x)\n", pwr);
+		}
+	}
+}
+
+void
+adreno8_gmu_quiesce_for_return(void)
+{
+	adreno8_gmu_force_off(false);
+	adreno8_unit_asleep = false;
+	adreno8_gmu_runs = false;
+	adreno8_gmu_talks = false;
+}
+
 void
 adreno8_gmu_reset_for_recovery(void)
 {
-	(void)adreno8_unit_wake();
-	if (adreno8_gmu.base != 0) {
-		adreno8_put(&adreno8_gmu, "mask ao interrupts for recovery", GMU_AO_INTERRUPT_MASK, ~0u);
-		adreno8_put(&adreno8_gmu, "mask gmu2host interrupts for recovery", GMU_GMU2HOST_MASK, ~0u);
-		adreno8_put(&adreno8_gmu, "clear ao interrupts for recovery", GMU_AO_INTERRUPT_CLR, ~0u);
-		adreno8_put(&adreno8_gmu, "clear gmu2host interrupts for recovery", GMU_GMU2HOST_CLR, ~0u);
-		adreno8_put(&adreno8_gmu, "hold CM3 in reset for recovery", GMU_CM3_SYSRESET, 1);
-		adreno8_put(&adreno8_gmu, "clear firmware init result for recovery", GMU_FW_INIT_RESULT, 0);
-		adreno8_settle();
-	}
+	adreno8_gmu_force_off(true);
 	adreno8_fw_loaded = false;
 	adreno8_gmu_runs = false;
 	adreno8_gmu_talks = false;

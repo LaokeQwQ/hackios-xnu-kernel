@@ -35,12 +35,24 @@ PREFIX = r'''
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
+#include <notify.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+struct rwa_texture_shape {
+ unsigned pixel_format, type, width, height, depth;
+ unsigned array_length, mip_levels, sample_count, usage;
+};
+struct rwa_sampler_state {
+ unsigned address[3];
+ unsigned min_filter, mag_filter, mip_filter, compare_function, max_anisotropy;
+ unsigned normalized_coordinates;
+ float lod_min, lod_max;
+};
+static const struct rwa_sampler_state *rw_sampler_lookup(const void *o) { (void)o; return NULL; }
 #include "annibalemetal_work_private.h"
 struct rwa_device { int unused; };
 struct rwa_texture { int unused; };
@@ -99,6 +111,7 @@ static struct {
  void (*fence_release)(struct rwa_device *, struct rwa_fence *);
  int (*texture_rgb2p_pass)(struct rwa_texture *,bool,char *,size_t);
  int (*texture_thumbnail)(struct rwa_texture *,unsigned,unsigned,uint8_t *);
+ void (*texture_dump)(struct rwa_texture *);
  void (*buffer_textures_refresh)(struct rwa_device *);
  void (*buffer_textures_writeback)(struct rwa_device *);
  __typeof__(&dispatch_async_mock) dispatch_nowait,dispatch_threadgroup;
@@ -163,6 +176,8 @@ static unsigned commit_count,commit_in_flight,commit_phase;
 static uint64_t commit_started,commit_progress_us;
 static pthread_once_t rw_watch_once=PTHREAD_ONCE_INIT;
 static void rw_start_watch(void) {}
+static void rw_watch_wake(void) {}
+static long long rw_buffers_alive, rw_textures_alive;
 static uint64_t rw_now_us(void) { return 1; }
 static uint64_t rw_ticks_us(uint64_t t) { (void)t;return 1; }
 static int rw_run_copy(AnnibaleMetalWork *w,char *why,size_t n) { (void)w;(void)why;(void)n;event('C');return 0; }
@@ -196,7 +211,7 @@ FIXTURE = r'''
 @end
 static FixtureResource *matching,*other,*texture;
 static FixtureData *data;
-static void keep(FixtureResource *p,const char *name) { rw_keep_air([p render],(id)data,"vertex",(id)data,name); }
+static void keep(FixtureResource *p,const char *name) { rw_keep_air([p render],(id)data,"vertex",(id)data,name,NULL); }
 static AnnibaleMetalWork *draw(FixtureResource *p) {
  AnnibaleMetalWork *w=[AnnibaleMetalWork new];w->render=(id)p;w->colorCount=1;
  w->color[0]=texture;w->textures[0]=texture;w->textureCount=1;
@@ -234,7 +249,7 @@ int main(int argc,char **argv) { @autoreleasepool {
   NSMutableArray *works=[NSMutableArray array];for(unsigned i=0;i<20;i++) [works addObject:draw(matching)];
   [buffer(works) commit];
  } else if(!strcmp(scenario,"table-full")) {
-  for(unsigned i=0;i<256;i++) rw_keep_air((void *)(uintptr_t)(i+1),(id)data,"v",(id)data,"target");
+  for(unsigned i=0;i<256;i++) rw_keep_air((void *)(uintptr_t)(i+1),(id)data,"v",(id)data,"target",NULL);
   keep(other,"target");[buffer(@[draw(other)]) commit];
  } else if(!strcmp(scenario,"compute-copy")) {
   AnnibaleMetalWork *c=[AnnibaleMetalWork new];c->pipeline=(id)matching;

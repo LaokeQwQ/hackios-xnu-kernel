@@ -22,7 +22,7 @@ constants = "\n".join(
 )
 functions = "\n".join(
     re.search(rf"(?:static )?void\n{name}\(void\)\n\{{.*?\n}}", driver, re.S).group()
-    for name in ("adreno8_gpu8_block_stop", "adreno8_quiesce")
+    for name in ("adreno8_gpu8_block_stop", "adreno8_quiesce", "adreno8_return_quiesce")
 )
 # Returning from WFE is intercepted so the test can inspect retained resources.
 functions, waits = re.subn(r'__asm__ volatile \("wfe"\);', "mock_wfe();", functions)
@@ -48,7 +48,7 @@ static struct {
     vm_offset_t log_view[4], hfi_view_table, hfi_view_cmd, hfi_view_resp, hfi_view_debug;
 } resources;
 static unsigned mmio_reads, mmio_writes, frees, space_off_calls, log_chars;
-static unsigned loader_reuses, parks;
+static unsigned loader_reuses, parks, return_gmu_quiesce_calls;
 static bool stop_succeeds;
 static bool dynamic_memory;
 static bool adreno8_memory_retained(void) { return dynamic_memory; }
@@ -66,6 +66,13 @@ static void adreno8_put(struct adreno8_block *block, const char *name,
 static void kmem_free(int map, vm_offset_t address, size_t size) {
     assert(address && size && !(size & PAGE_MASK));
     frees++;
+}
+static void adreno8_gmu_quiesce_for_return(void) {
+    /* Must force-off GMU/GBIF/GX BEFORE disabling the GMU SMMU context bank. */
+    assert(space_off_calls == 0);
+    return_gmu_quiesce_calls++;
+    resources.gmu_runs = false;
+    resources.gmu_talks = false;
 }
 static void adreno8_space_off(struct adreno8_gpu_space *space, uint32_t match) {
     assert(match == GMU_MATCH);
@@ -85,7 +92,7 @@ tests = r'''
 static void reset(bool requested) {
     memset(&resources, 0, sizeof(resources));
     mmio_reads = mmio_writes = frees = space_off_calls = log_chars = 0;
-    loader_reuses = parks = 0;
+    loader_reuses = parks = return_gmu_quiesce_calls = 0;
     stop_succeeds = true;
     dynamic_memory = false;
     resources.reset_required = requested;
@@ -169,7 +176,25 @@ int main(void) {
         assert(!"Incomplete SMMU shutdown returned to its caller");
     }
     assert(parks == 1 && loader_reuses == 0 && frees == 0);
-    puts("DCVS resource retention, panic return and ordinary cleanup: PASS");
+
+    /* adreno8_return_quiesce: calls adreno8_gmu_quiesce_for_return() before SMMU off when GMU active or fw loaded. */
+    reset(true);
+    adreno8_return_quiesce();
+    assert(return_gmu_quiesce_calls == 1 && space_off_calls == 1);
+    assert(!resources.gmu_runs && !resources.gmu_talks && !resources.gmu_space.is_on);
+
+    reset(true);
+    resources.gmu_runs = false;
+    resources.fw_loaded = true;
+    adreno8_return_quiesce();
+    assert(return_gmu_quiesce_calls == 1 && space_off_calls == 1);
+
+    reset(true);
+    resources.gmu.base = 0;
+    adreno8_return_quiesce();
+    assert(return_gmu_quiesce_calls == 0 && space_off_calls == 1);
+
+    puts("DCVS resource retention, panic return, loader return quiesce and ordinary cleanup: PASS");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="adreno8-quiesce-") as directory:

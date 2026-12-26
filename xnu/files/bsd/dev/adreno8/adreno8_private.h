@@ -136,11 +136,21 @@ struct adreno8_gpu_space {
 #define RSCC_RSC_STATUS         RSCC(0x4)       /* bit 16: the RSC is asleep */
 #define RSCC_SEQ_BUSY           RSCC(0x101)
 #define RSCC_ASLEEP             (1u << 16)      /* set means asleep, as in Linux's RSC_STATUS_PM_STATUS */
+#define RSCC_TCS_STATUS(n)      RSCC(0x34au + 0xa8u * (n)) /* GEN8_RSCC_TCS0..9_DRV0_STATUS */
+#define RSCC_TCS_COUNT          10u
+#define RSCC_TCS_IDLE           (1u << 0)
 #define GBIF_HALT               0x114           /* window bytes: a6xx gbif's halt/ack pair (word 0x45/0x46) */
 #define GBIF_HALT_ACK           0x118
 #define GMU(n)                  (4u * (n) - 0x37000u)   /* xml dword index -> byte in this window */
+#define GPU_RBBM_INT_0_MASK     (4u * 0x062u)   /* GEN8_RBBM_INT_0_MASK, GX domain */
+#define GPU_RBBM_GBIF_HALT      (4u * 0x00au)   /* GEN8_RBBM_GBIF_HALT, GX domain */
+#define GPU_RBBM_GBIF_HALT_ACK  (4u * 0x00bu)   /* GEN8_RBBM_GBIF_HALT_ACK, GX domain */
+#define GPU_RBBM_GBIF_HALT_GX   (1u << 0)
 #define GPU_GBIF_CX_CONFIG      0xf000          /* the four QSB sides are the words after it */
 #define GPU_GBIF_HALT           0xf114          /* GEN8_GBIF_HALT, dword 0x3c45 */
+#define GPU_GBIF_HALT_ACK       0xf118          /* GEN8_GBIF_HALT_ACK, dword 0x3c46 */
+#define GPU_GBIF_CLIENT_HALT    (1u << 0)
+#define GPU_GBIF_ARB_HALT       (1u << 1)
 #define GPU_GBIF_QSB_SIDE0      0xf00c          /* gen8_0_0_gbif_cx_regs: all four use 0x00071e20 */
 #define GPU_GBIF_QSB_VALUE      0x00071e20
 #define GPU_GBIF_CX_VALUE       0x20023000
@@ -152,8 +162,13 @@ struct adreno8_gpu_space {
 #define GMU_DCACHE_CONFIG       GMU(0x1f401)
 #define GMU_SYS_BUS_CONFIG      GMU(0x1f40f)
 #define GMU_MRC_GBIF_QOS        GMU(0x1f50b)
+#define GMU_PWR_COL_KEEPALIVE   GMU(0x1f7e4)    /* GEN8_GMUCX_PWR_COL_KEEPALIVE */
 #define GMU_PWR_CLK_STATUS      GMU(0x1f7e8)    /* bit 0: the 3D core's supply off; bit 1: its clock off */
 #define GMU_PWR_GX_UP(mask)     (((mask) & 3) == 0)
+/* gxclkctl@0x03d64000 + 0x4024 = 0x03d68024, inside adreno8_gmu window (0x03d37000 + 0x68000). */
+#define GMU_GX_GDSCR            (0x03d68024u - 0x03d37000u)
+#define GMU_GX_CFG_GDSCR        (GMU_GX_GDSCR + 4u)
+#define GDSC_CFG_POWER_DOWN     (1u << 15)      /* Linux gdsc.c GDSC_POWER_DOWN_COMPLETE */
 #define GMU_RPMH_POWER_STATE    GMU(0x1f7e9)
 #define GMU_CX_FAL_INTF         GMU(0x1f7ec)
 #define GMU_CX_FALNEXT_INTF     GMU(0x1f7ed)
@@ -458,6 +473,7 @@ adreno8_step_last_look(void);
 bool adreno8_context_test(void);
 bool adreno8_step_service(void);
 void adreno8_gmu_reset_for_recovery(void);
+void adreno8_gmu_quiesce_for_return(void);
 void adreno8_quiesce(void);
 void adreno8_return_quiesce(void);
 
