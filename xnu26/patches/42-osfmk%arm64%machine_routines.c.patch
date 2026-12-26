@@ -1,19 +1,20 @@
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 07143d539042..8006081dfe49 100644
+index 07143d5..53c8f0f 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -38,6 +38,10 @@
+@@ -38,6 +38,11 @@
  #include <arm/machdep_call.h>
  #include <arm/machine_routines.h>
  #include <arm/rtclock.h>
 +#include <arm/annibale_mach_timebase.h>
++#include <arm64/arm64_el0_cntkctl_policy.h>
 +#if defined(ANNIBALE_DUAL_CLUSTER)
 +#include <arm64/annibale_cpu_topology.h>
 +#endif /* ANNIBALE_DUAL_CLUSTER */
  #include <arm/cpuid_internal.h>
  #include <arm/cpu_capabilities.h>
  #include <console/serial_protos.h>
-@@ -499,6 +503,9 @@ user_cont_hwclock_allowed(void)
+@@ -499,6 +504,9 @@ user_cont_hwclock_allowed(void)
  uint8_t
  user_timebase_type(void)
  {
@@ -23,7 +24,7 @@ index 07143d539042..8006081dfe49 100644
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif HAS_APPLE_GENERIC_TIMER
-@@ -907,10 +914,21 @@ ml_get_machine_mem(void)
+@@ -907,10 +915,21 @@ ml_get_machine_mem(void)
  	return machine_info.memory_size;
  }
  
@@ -45,7 +46,7 @@ index 07143d539042..8006081dfe49 100644
  	if (reboot) {
  		printf("MACH Reboot\n");
  		PEHaltRestart(kPERestartCPU);
-@@ -918,6 +936,9 @@ halt_all_cpus(boolean_t reboot)
+@@ -918,6 +937,9 @@ halt_all_cpus(boolean_t reboot)
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
  	}
@@ -55,7 +56,7 @@ index 07143d539042..8006081dfe49 100644
  	while (1) {
  		;
  	}
-@@ -1140,6 +1161,21 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -1140,6 +1162,21 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  
@@ -77,7 +78,7 @@ index 07143d539042..8006081dfe49 100644
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1236,6 +1272,13 @@ ml_parse_cpu_topology(void)
+@@ -1236,6 +1273,13 @@ ml_parse_cpu_topology(void)
  		} else if (cluster_type == 'P') {
  			cpu->cluster_type = CLUSTER_TYPE_P;
  		}
@@ -91,7 +92,7 @@ index 07143d539042..8006081dfe49 100644
  
  		if (ml_readprop(child, "cluster-power-down", 0)) {
  			topology_info.cluster_power_down = 1;
-@@ -1289,10 +1332,16 @@ ml_parse_cpu_topology(void)
+@@ -1289,10 +1333,16 @@ ml_parse_cpu_topology(void)
  		}
  #endif
  
@@ -108,7 +109,7 @@ index 07143d539042..8006081dfe49 100644
  
  		cpu->cpu_pset_id = PSET_ID_INVALID; /* initialized by ml_bootstrap_processors() */
  
-@@ -1414,7 +1463,11 @@ ml_get_boot_cluster_type(void)
+@@ -1414,7 +1464,11 @@ ml_get_boot_cluster_type(void)
  int
  ml_get_cpu_number(uint32_t phys_id)
  {
@@ -120,7 +121,7 @@ index 07143d539042..8006081dfe49 100644
  
  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
  		if (topology_info.cpus[i].phys_id == phys_id) {
-@@ -2517,14 +2570,14 @@ uint64_t
+@@ -2517,14 +2571,14 @@ uint64_t
  ml_get_hwclock()
  {
  	uint64_t timebase = nonspeculative_timebase();
@@ -137,7 +138,7 @@ index 07143d539042..8006081dfe49 100644
  }
  
  uint64_t
-@@ -2587,7 +2640,7 @@ ml_get_speculative_timebase(void)
+@@ -2587,7 +2641,7 @@ ml_get_speculative_timebase(void)
  	do {
  		timebase = getCpuDatap()->cpu_base_timebase;
  		os_compiler_barrier();
@@ -146,16 +147,19 @@ index 07143d539042..8006081dfe49 100644
  
  		os_compiler_barrier();
  	} while (getCpuDatap()->cpu_base_timebase != timebase);
-@@ -2687,6 +2740,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,9 +2739,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
  	 */
- 	if (user_timebase_type() != USER_TIMEBASE_NONE) {
- 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
-+	} else {
-+		cntkctl &= ~(CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
- 	}
+-	if (user_timebase_type() != USER_TIMEBASE_NONE) {
+-		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+-	}
++	cntkctl = arm64_cntkctl_apply_el0_policy(cntkctl, user_timebase_type(),
++	    CNTKCTL_EL1_PL0PCTEN, CNTKCTL_EL1_PL0VCTEN);
  
  	__builtin_arm_wsr64(KERNEL_CNTKCTL_EL1, cntkctl);
-@@ -2708,8 +2763,16 @@ _enable_virtual_timer(void)
+ 
+@@ -2708,8 +2761,16 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -172,7 +176,7 @@ index 07143d539042..8006081dfe49 100644
  #if HAS_APPLE_GENERIC_TIMER
  	__builtin_arm_wsr64("S3_1_C15_C13_4", CNTP_CTL_EL0_IMASKED);
  #endif
-@@ -2761,7 +2824,7 @@ wfe_timeout_configure(void)
+@@ -2761,7 +2822,7 @@ wfe_timeout_configure(void)
  	} else {
  		events_per_sec = USEC_PER_SEC;
  	}
@@ -181,7 +185,7 @@ index 07143d539042..8006081dfe49 100644
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3395,6 +3458,13 @@ ml_unsafe_kernel_text_init(void)
+@@ -3395,6 +3456,13 @@ ml_unsafe_kernel_text_init(void)
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
  	}

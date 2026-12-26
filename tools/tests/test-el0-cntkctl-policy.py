@@ -69,13 +69,15 @@ def test_c_and_cpp() -> None:
 def test_patch_and_xnu_temp_copy() -> None:
     mr_patch = MACHINE_ROUTINES_PATCH.read_text(encoding="utf-8")
     assert "return USER_TIMEBASE_NONE;" in mr_patch, "USER_TIMEBASE_NONE guard missing from machine_routines.c patch"
+    assert "#include <arm64/arm64_el0_cntkctl_policy.h>" in mr_patch, "arm64_el0_cntkctl_policy.h include missing from patch 42"
+    assert "arm64_cntkctl_apply_el0_policy(cntkctl, user_timebase_type()," in mr_patch, "arm64_cntkctl_apply_el0_policy call missing from patch 42"
     locore = LOCORE_PATCH.read_text(encoding="utf-8")
     assert "ARM64_FASTTRAP_ESR_SVC64_SWI80" in locore, "locore.s 5/4 fast-trap missing"
 
-    cpo = KERNEL_ROOT / "xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/machine_routines.o.json"
-    mr_src = KERNEL_ROOT / "xnu-src/xnu-12377.121.6/osfmk/arm64/machine_routines.c"
-    if not (cpo.is_file() and mr_src.is_file()):
-        print("SKIP: local XNU machine_routines.cpo.json not present")
+    xnu_src = KERNEL_ROOT / "xnu-src/xnu-12377.121.6"
+    cpo = KERNEL_ROOT / "build/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/machine_routines.o.json"
+    if not (cpo.is_file() and (xnu_src / ".git").exists()):
+        print("SKIP: local XNU machine_routines.o.json or xnu-src git repo not present")
         return
 
     entry = json.loads(cpo.read_text(encoding="utf-8").strip().rstrip(","))
@@ -92,31 +94,46 @@ def test_patch_and_xnu_temp_copy() -> None:
         if a in ("-o", "-MF", "-MT", "-MQ", "-MJ"):
             skip_next = True
             continue
-        if a in ("-c", "-MMD", "-MD") or a.endswith("machine_routines.c"):
+        if a in ("-c", "-MMD", "-MD", "-MP") or a.startswith("-MJ") or a.endswith("machine_routines.c"):
             continue
         filtered.append(a)
 
-    text = mr_src.read_text(encoding="utf-8")
-    old_block = (
-        "\tif (user_timebase_type() != USER_TIMEBASE_NONE) {\n"
-        "\t\tcntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);\n"
-        "\t} else {\n"
-        "\t\tcntkctl &= ~(CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);\n"
-        "\t}"
-    )
-    new_block = (
-        "\tcntkctl = arm64_cntkctl_apply_el0_policy(cntkctl, user_timebase_type(),\n"
-        "\t    CNTKCTL_EL1_PL0PCTEN, CNTKCTL_EL1_PL0VCTEN);"
-    )
-    assert old_block in text, "expected _enable_timebase_event_stream() block not found in xnu-src machine_routines.c"
-    patched = '#include "arm64_el0_cntkctl_policy.h"\n' + text.replace(old_block, new_block, 1)
-
+    xnu_base = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+    rel = "osfmk/arm64/machine_routines.c"
     with tempfile.TemporaryDirectory(prefix="xnu-mr-cntkctl-") as td:
-        tmp_c = Path(td) / "machine_routines.c"
-        tmp_c.write_text(patched, encoding="utf-8")
-        cmd = filtered + ["-fsyntax-only", "-Wno-missing-include-dirs", "-I", str(POLICY_H.parent), str(tmp_c)]
-        subprocess.run(cmd, cwd=cwd, check=True)
-    print("PASS: real XNU 12377 arm64 clang -fsyntax-only on patched machine_routines.c temp copy")
+        td_path = Path(td)
+        subprocess.run(["git", "init", "-q"], cwd=td_path, check=True)
+        dst = td_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(
+            subprocess.check_output(["git", "-C", str(xnu_src), "show", f"{xnu_base}:{rel}"])
+        )
+        subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", str(MACHINE_ROUTINES_PATCH)],
+            cwd=td_path,
+            check=True,
+        )
+        for label, extra in (("single", []), ("dual", ["-DANNIBALE_DUAL_CLUSTER=1"])):
+            cmd = (
+                [filtered[0]]
+                + extra
+                + [
+                    "-fsyntax-only",
+                    "-Wno-missing-include-dirs",
+                    f"-I{xnu_src / 'pexpert'}",
+                    f"-I{KERNEL_ROOT / 'xnu/files/osfmk'}",
+                ]
+                + filtered[1:]
+                + [str(dst)]
+            )
+            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+            real_warns = [l for l in p.stderr.splitlines() if "warning:" in l and "missing-include-dirs" not in l]
+            real_errs = [l for l in p.stderr.splitlines() if "error:" in l]
+            if p.returncode != 0 or real_warns or real_errs:
+                print(f"FAIL {label}: rc={p.returncode} errs={len(real_errs)} warns={len(real_warns)}")
+                print(p.stderr)
+                sys.exit(1)
+            print(f"PASS: real XNU 12377 arm64 clang -fsyntax-only on patch-42 machine_routines.c ({label})")
 
 
 def main() -> int:
