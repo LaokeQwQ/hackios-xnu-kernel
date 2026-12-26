@@ -23,9 +23,29 @@
  *     USB_HP_ERR_IRQ_UNMASKED_BY_CALLBACK for the rest of this boot.
  *   - Handles first connection only (USB_HP_CONNECTED_ONCE latches permanently until cold
  *     boot). Charger-only ports (DCP/floating/unknown) never force device mode.
- *   - Held as a standalone include until Wave 2 lands; wired into loader_06_usb_entry.inc,
- *     loader_03_ufs_block_watch.inc, and efi.h in Wave 3 integration.
+ *   - Wired into loader.c, loader_03_ufs_block_watch.inc, and loader_06_usb_entry.inc.
+ *     Defaults to Mu PollPortOnce only; diagnostic QCOM_USB_CONFIG_PROTOCOL fallback
+ *     requires explicit "oem usb-hotplug diag" before kernel launch.
  */
+
+static uint64_t
+usb_hp_now_tick(void)
+{
+	return READ_SYSREG(CNTVCT_EL0);
+}
+
+static void
+usb_hp_irq_snapshot(uint64_t *daif, uint64_t *grp1)
+{
+	*daif = READ_SYSREG(DAIF);
+	*grp1 = READ_SYSREG(S3_0_C12_C12_7);
+}
+
+static void
+usb_hp_irq_remask(void)
+{
+	__asm__ volatile ("msr daifset, #0xf\nmsr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+}
 
 /* HP-BEGIN -- extracted verbatim by tools/tests/test-loader-usb-hotplug.py. */
 
@@ -414,7 +434,12 @@ usb_hp_poll_once(int ctx, uint64_t now_tick, uint64_t freq, uint64_t remain_budg
 		usb_hp.last_skip_reason = USB_HP_ERR_USB_RESTING;
 		return 0;
 	}
-	if (kernel_resources_held) {
+	if (ctx == USB_HP_CTX_WATCH_IDLE) {
+		if (!active_watch) {
+			usb_hp.last_skip_reason = USB_HP_ERR_HELD;
+			return 0;
+		}
+	} else if (kernel_resources_held) {
 		usb_hp.last_skip_reason = USB_HP_ERR_HELD;
 		return 0;
 	}
@@ -538,3 +563,149 @@ usb_hp_poll_once(int ctx, uint64_t now_tick, uint64_t freq, uint64_t remain_budg
 }
 
 /* HP-END */
+
+static int usb_hp_diag_opt_in;
+static int usb_hp_initialized;
+
+static void
+usb_hp_on_usb_started(void)
+{
+	if (USB == NULL || usb_handed_off) {
+		return;
+	}
+	(void)usb_hp_init(PLAT == &platform_annibale, usb_hp_diag_opt_in);
+	usb_hp_initialized = 1;
+	print("usb-hotplug: state=%d backend=%d err=%d\n", (uint64_t)usb_hp.state,
+	    (uint64_t)usb_hp.backend, (uint64_t)usb_hp.latched_err);
+}
+
+/*
+ * Watch-loop idle hook (run_on_other_cpu, strictly after lc_watch_round returns 0).
+ * Only dispatches while loader holds IRQs masked (preventing double-trigger with
+ * UEFI's own 100 ms timer) and while run/watchdog budgets stay safely above 50 ms.
+ */
+static void
+usb_hp_watch_idle(uint64_t started, uint64_t budget, uint64_t last_pet)
+{
+	if (usb_connected) {
+		usb_hp_note_connected();
+		return;
+	}
+	if (!held_irq_masked || usb_hp.state == USB_HP_DISABLED || usb_hp.state == USB_HP_CONNECTED_ONCE) {
+		return;
+	}
+	/* Diagnostic fallback (UsbConfigDxe) must not run while XNU owns UFS. */
+	if (usb_hp.backend == 2 && !hc_is_uefis_while_running()) {
+		usb_hp.last_skip_reason = USB_HP_ERR_HELD;
+		return;
+	}
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	uint64_t now = READ_SYSREG(CNTVCT_EL0);
+	uint64_t remain_us = 1000000ULL;
+	if (budget != 0) {
+		uint64_t elapsed = seconds_since(started);
+		uint64_t total_s = budget + 60ULL;
+		remain_us = (elapsed + 1ULL >= total_s) ? 0ULL : (total_s - elapsed) * 1000000ULL;
+	}
+	if (wdt_armed && seconds_since(last_pet) >= 4ULL) {
+		remain_us = 0ULL;
+	}
+	(void)usb_hp_poll_once(USB_HP_CTX_WATCH_IDLE, now, freq, remain_us,
+	    held_irq_masked, usb_active_within(100));
+}
+
+/*
+ * Outermost idle command-loop hook (usb_command_loop when !usb_connected).
+ * Inactive while firmware IRQs are unmasked so stock UEFI timer owns hotplug.
+ */
+static void
+usb_hp_cmd_loop_idle(void)
+{
+	if (!usb_hp_initialized && USB != NULL && !usb_handed_off) {
+		usb_hp_on_usb_started();
+	}
+	if (usb_connected) {
+		usb_hp_note_connected();
+		return;
+	}
+	if (!held_irq_masked || usb_hp.state == USB_HP_DISABLED || usb_hp.state == USB_HP_CONNECTED_ONCE) {
+		return;
+	}
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	uint64_t now = READ_SYSREG(CNTVCT_EL0);
+	(void)usb_hp_poll_once(USB_HP_CTX_CMD_LOOP_IDLE, now, freq, 500000ULL,
+	    held_irq_masked, usb_active_within(100));
+}
+
+static void
+usb_hp_command(const char *word)
+{
+	if (str_eq(word, "off")) {
+		usb_hp_diag_opt_in = 0;
+		usb_hp_latch_disable(USB_HP_ERR_NONE);
+		fb_reply("OKAY", "off");
+		return;
+	}
+	if (str_eq(word, "diag")) {
+		if (PLAT != &platform_annibale || running_live != NULL || kernel_resources_held ||
+		    firmware_fault || usb_handed_off || usb_resting || USB == NULL) {
+			fb_reply("FAIL", "usb-hotplug diag requires idle annibale fastboot");
+			return;
+		}
+		usb_hp_diag_opt_in = 1;
+		int ok = usb_hp_init(1, 1);
+		usb_hp_initialized = 1;
+		fb_reply(ok ? "OKAY" : "FAIL", ok ? "diag" : "hotplug init rejected");
+		return;
+	}
+	fb_reply("FAIL", "expected: oem usb-hotplug diag|off");
+}
+
+static void
+usb_hp_append_str(char *buf, uint32_t cap, uint32_t *pos, const char *s)
+{
+	while (*s != '\0' && *pos + 1U < cap) {
+		buf[(*pos)++] = *s++;
+	}
+}
+
+static void
+usb_hp_append_u64(char *buf, uint32_t cap, uint32_t *pos, uint64_t val)
+{
+	char rev[24];
+	uint32_t n = 0;
+
+	do {
+		rev[n++] = (char)('0' + (val % 10ULL));
+		val /= 10ULL;
+	} while (val != 0ULL && n < sizeof(rev));
+	while (n > 0U && *pos + 1U < cap) {
+		buf[(*pos)++] = rev[--n];
+	}
+}
+
+static void
+usb_hp_report(void)
+{
+	char buf[60];
+	uint32_t pos = 0;
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	uint64_t max_us = freq != 0 ? (usb_hp.max_dispatch_ticks * 1000000ULL) / freq : 0ULL;
+
+	usb_hp_append_str(buf, sizeof(buf), &pos, "s=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, (uint64_t)usb_hp.state);
+	usb_hp_append_str(buf, sizeof(buf), &pos, " b=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, (uint64_t)usb_hp.backend);
+	usb_hp_append_str(buf, sizeof(buf), &pos, " e=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, (uint64_t)usb_hp.latched_err);
+	usb_hp_append_str(buf, sizeof(buf), &pos, " sk=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, (uint64_t)usb_hp.last_skip_reason);
+	usb_hp_append_str(buf, sizeof(buf), &pos, " n=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, usb_hp.dispatch_count);
+	usb_hp_append_str(buf, sizeof(buf), &pos, " nr=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, usb_hp.not_ready_count);
+	usb_hp_append_str(buf, sizeof(buf), &pos, " max=");
+	usb_hp_append_u64(buf, sizeof(buf), &pos, max_us);
+	buf[pos] = '\0';
+	fb_reply("OKAY", buf);
+}

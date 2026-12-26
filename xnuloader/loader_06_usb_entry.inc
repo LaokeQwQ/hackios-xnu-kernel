@@ -572,55 +572,14 @@ oem_shell(const char *text)
 	log_len = mark;
 }
 
-/*
- * "oem push" and the download after it: a file into the running kernel's inbox, where annsh "pull"
- * finds it (kern.annibale.inbox), so a library can be replaced while iOS runs. The download goes
- * straight into the kernel's buffer, which is the kernel's memory and none of the loader's or the
- * payload's; the length and then the sequence number follow it, the order the kernel reads them in.
- */
-static int download_to_inbox;
+#include "loader_06e_inbox.inc"
 
-static struct kernel_live *
-inbox_live(void)
-{
-	struct kernel_live *live = (struct kernel_live *)(uintptr_t)running_live;
-
-	return live != NULL && live->magic2 == KERNEL_LIVE_MAGIC2 && live->magic3 == KERNEL_LIVE_MAGIC3 &&
-	    live->magic4 == KERNEL_LIVE_MAGIC4 ? live : NULL;
-}
-
-static void
-inbox_download(const char *size)
-{
-	struct kernel_live *live = inbox_live();
-	uint64_t total = parse_number(size, 16), got = 0;
-	uint8_t *dest;
-
-	download_to_inbox = 0;
-	if (live == NULL || total == 0 || total > live->inbox_size) {
-		fb_reply("FAIL", live == NULL ? "this kernel has no inbox" : "bad size");
-		return;
-	}
-	dest = (uint8_t *)(uintptr_t)(live->inbox + running_slide);
-	fb_reply_data(total);
-	while (got < total) {
-		uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
-		int64_t r = usb_rx(usb_rx_buf, want, 0);
-		if (r <= 0) {
-			break;
-		}
-		memcpy(dest + got, usb_rx_buf, (size_t)r);
-		got += (uint64_t)r;
-	}
-	if (got != total) {
-		fb_reply("FAIL", "short transfer");
-		return;
-	}
-	*(volatile uint64_t *)&live->inbox_len = total;
-	__asm__ volatile ("dmb ish" ::: "memory");
-	*(volatile uint64_t *)&live->inbox_seq = live->inbox_seq + 1;
-	fb_reply("OKAY", "");
-}
+/* P25 USB hotplug wrappers (defined in loader_06d_usb_hotplug.inc). */
+static void usb_hp_on_usb_started(void);
+static void usb_hp_cmd_loop_idle(void);
+static void usb_hp_note_connected(void);
+static void usb_hp_command(const char *word);
+static void usb_hp_report(void);
 
 /* A host command while the boot menu counts down: queries, the log, upload and the screen leave
  * the countdown and the panel alone; a command a running kernel refuses (lc_blocked_cmd: download,
@@ -681,6 +640,8 @@ fb_command(char *cmd)
 			core_sleep_command(cmd + 15);
 		} else if (starts_with(cmd, "oem usb-rest ")) {
 			usb_rest_command(cmd + 13);
+		} else if (starts_with(cmd, "oem usb-hotplug ")) {
+			usb_hp_command(cmd + 16);
 		} else if (starts_with(cmd, "oem sh ")) {
 			oem_shell(cmd + 7);
 		} else if (starts_with(cmd, "getvar:")) {
@@ -694,6 +655,8 @@ fb_command(char *cmd)
 				fb_reply("OKAY", boot_menu_active ? "active" : "off");
 			} else if (str_eq(var, "core-sleep")) {
 				core_sleep_report();
+			} else if (str_eq(var, "usb-hotplug")) {
+				usb_hp_report();
 			} else if (str_eq(var, "watchdog")) {
 				fb_reply("OKAY", wdt_armed ? "armed" : "off");
 			} else if (str_eq(var, "slot-retry-count:a") || str_eq(var, "slot-retry-count:b")) {
@@ -981,6 +944,9 @@ usb_poll_command(void)
 	if (usb_handoff_poll_gate() || USB == NULL || usb_rest_round()) {
 		return;         /* handed off, not started over USB, or the controller rests */
 	}
+	if (usb_connected) {
+		usb_hp_note_connected();
+	}
 	/* LC-POLL-BEGIN -- extracted verbatim by tools/test-loader-lifecycle.py: the queue rules
 	 * around the ownership flags of the LC-USB block; a queued request ends only through the
 	 * shared verified rule, so the wait and the poll cannot grow two sets of conditions. */
@@ -1074,7 +1040,11 @@ usb_command_loop(void)
 			/* the link wait ends on a cable event: Connected returns so this loop submits
 			 * the first OUT; a disconnect just keeps waiting for the cable to come up */
 			ui_stage("WAITING FOR HOST");
+			usb_hp_cmd_loop_idle();
 			usb_wait(0xff, 0);
+			if (usb_connected) {
+				usb_hp_note_connected();
+			}
 			continue;
 		}
 		n = usb_rx(usb_rx_buf, 511, 1);
@@ -1151,6 +1121,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	slot_detect();
 	/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */
 	(void)usb_start();
+	usb_hp_on_usb_started();
 	int menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();
 	if (menu_choice == MENU_CHOICE_ANDROID) {
 		const char *err = slot_set_active_other();

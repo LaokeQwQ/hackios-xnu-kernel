@@ -34,3 +34,4 @@
 #include "loader_05_layout_run_kernel.inc"
 #include "loader_ramfb.inc"
 #include "loader_06_usb_entry.inc"
+#include "loader_06d_usb_hotplug.inc"

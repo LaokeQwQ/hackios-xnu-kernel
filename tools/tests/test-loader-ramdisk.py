@@ -103,6 +103,10 @@ static void core_sleep_command(const char *word) { (void)word; }
 static void usb_rest_command(const char *word) { (void)word; }
 static void usb_rest_heard(void) { }
 static void core_sleep_report(void) { }
+static void usb_hp_command(const char *word) { (void)word; }
+static void usb_hp_report(void) { }
+static void usb_hp_cmd_loop_idle(void) { }
+static void usb_hp_note_connected(void) { }
 static void screenshot_info(const struct kernel_live *live, uint64_t fb_base,
     uint32_t def_w, uint32_t def_h, uint32_t def_stride,
     uint32_t *w, uint32_t *h, uint32_t *stride, uint32_t *fmt) {
