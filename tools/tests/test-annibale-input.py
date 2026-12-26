@@ -29,7 +29,7 @@ source = r'''
 #include "xnuloader/platform_private.h"
 static uint32_t command_address = 0x10174;
 static uint8_t packet[16], ack = 0x80;
-static unsigned writes, reads, busy_reads;
+static unsigned writes, reads, busy_reads, sleep_1ms, sleep_4ms;
 #define GOODIX_ACK_OK 0x80
 #define GOODIX_ACK_BUSY 2
 static bool goodix_write(uint32_t address, const uint8_t *data, uint32_t size) {
@@ -40,7 +40,11 @@ static bool goodix_read(uint32_t address, uint8_t *data, uint32_t size) {
     assert(address == command_address && size == sizeof(packet));
     memset(data, 0, size); data[1] = reads++ < busy_reads ? 2 : ack; return true;
 }
-static void sleep_ms(unsigned ms) { assert(ms == 1); }
+static void sleep_ms(unsigned ms) {
+    assert(ms == 1 || ms == 4);
+    if (ms == 1) sleep_1ms++;
+    else sleep_4ms++;
+}
 static uint64_t sgi_value;
 #define __builtin_arm_wsr64(reg, value) (sgi_value = (value))
 #define __builtin_arm_isb(value) ((void)0)
@@ -50,22 +54,34 @@ static bool
 int main(void) {
     const uint8_t raw_off[16] = {0, 0, 6, 0x90, 2, 0, 0x98, 0};
     const uint8_t coord_on[16] = {0, 0, 5, 0x91, 1, 0x97, 0};
+    sleep_1ms = sleep_4ms = 0;
     assert(goodix_command(0x90, 2, 2));
-    assert(memcmp(packet, raw_off, 16) == 0);
+    assert(memcmp(packet, raw_off, 16) == 0 && sleep_1ms == 0 && sleep_4ms == 1);
+    sleep_1ms = sleep_4ms = 0;
     assert(goodix_command(0x91, 1, 1));
-    assert(memcmp(packet, coord_on, 16) == 0);
+    assert(memcmp(packet, coord_on, 16) == 0 && sleep_1ms == 0 && sleep_4ms == 1);
     const uint8_t sleep[16] = {0, 0, 4, 0x84, 0x88, 0};
     const uint8_t one_tap[16] = {0, 0, 6, 0xa6, 0xff, 0xef, 0x9a, 2};
+    const uint8_t tap_and_fod[16] = {0, 0, 6, 0xa6, 0xff, 0xcf, 0x7a, 2};
+    const uint8_t fod_press[16] = {0, 0, 5, 0xd2, 4, 0xdb, 0};
+    sleep_1ms = sleep_4ms = 0;
     assert(goodix_command(0x84, 0, 0));
-    assert(memcmp(packet, sleep, 16) == 0);
+    assert(memcmp(packet, sleep, 16) == 0 && sleep_1ms == 0 && sleep_4ms == 1);
+    sleep_1ms = sleep_4ms = 0;
     assert(goodix_command(0xa6, 0xefff, 2));
-    assert(memcmp(packet, one_tap, 16) == 0);
-    reads = 0; busy_reads = 3;
-    assert(goodix_command(0x91, 1, 1) && reads == 4);
-    ack = 0xff; busy_reads = 0; writes = 0;
-    assert(!goodix_command(0x91, 1, 1) && writes == 6);
-    writes = 0; command_address = 0;
-    assert(!goodix_command(0x91, 1, 1) && writes == 0);
+    assert(memcmp(packet, one_tap, 16) == 0 && sleep_1ms == 0 && sleep_4ms == 1);
+    sleep_1ms = sleep_4ms = 0;
+    assert(goodix_command(0xa6, 0xcfff, 2));
+    assert(memcmp(packet, tap_and_fod, 16) == 0 && sleep_1ms == 0 && sleep_4ms == 1);
+    sleep_1ms = sleep_4ms = 0;
+    assert(goodix_command(0xd2, 0x04, 1));
+    assert(memcmp(packet, fod_press, 16) == 0 && sleep_1ms == 0 && sleep_4ms == 1);
+    reads = 0; busy_reads = 3; sleep_1ms = sleep_4ms = 0;
+    assert(goodix_command(0x91, 1, 1) && reads == 4 && sleep_1ms == 3 && sleep_4ms == 1);
+    ack = 0xff; busy_reads = 0; writes = 0; sleep_1ms = sleep_4ms = 0;
+    assert(!goodix_command(0x91, 1, 1) && writes == 6 && sleep_1ms == 6 && sleep_4ms == 0);
+    writes = 0; command_address = 0; sleep_1ms = sleep_4ms = 0;
+    assert(!goodix_command(0x91, 1, 1) && writes == 0 && sleep_1ms == 0 && sleep_4ms == 0);
     const uint32_t expected[] = {0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100};
     for (int i = 0; i < 8; i++) {
         assert(platform_annibale.core_mpidr[i] == expected[i]);
@@ -82,6 +98,7 @@ with tempfile.TemporaryDirectory(prefix="annibale-input-") as directory:
     src = Path(directory) / "check.c"
     binary = Path(directory) / "check"
     src.write_text(source)
-    subprocess.run(["cc", "-std=c11", "-I", str(ROOT), str(src), "-o", str(binary)], check=True)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                    "-I", str(ROOT), str(src), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print("GT9916K commands, ACK handling, MPIDR mapping and GIC Aff2: PASS")

@@ -10,10 +10,12 @@ IOKIT = ROOT / "xnu/files/iokit/Kernel"
 HARNESS = r'''
 #include <assert.h>
 #include <errno.h>
+#include <map>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <string.h>
 #include <vector>
 
@@ -23,6 +25,24 @@ typedef uint32_t IOOptionBits;
 typedef uint64_t IOByteCount;
 typedef int32_t IOReturn;
 typedef void *task_t;
+typedef uint64_t clock_sec_t;
+typedef uint32_t clock_nsec_t;
+
+#define NSEC_PER_SEC 1000000000ULL
+static uint64_t gTestAbsTime = 1000ULL;
+static uint64_t gTestContTime = 2000ULL;
+static clock_sec_t gTestCalSec = 1700000000ULL;
+static clock_nsec_t gTestCalNsec = 123456789u;
+
+static uint64_t mach_absolute_time(void) { return gTestAbsTime; }
+static uint64_t mach_continuous_time(void) { return gTestContTime; }
+static void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result) {
+    *result = abstime * 42ULL;
+}
+static void clock_get_calendar_nanotime(clock_sec_t *secs, clock_nsec_t *nanosecs) {
+    *secs = gTestCalSec;
+    *nanosecs = gTestCalNsec;
+}
 
 #define kIOReturnSuccess 0
 #define kIOReturnError -1
@@ -84,6 +104,27 @@ public:
     virtual void free() {}
 };
 
+template <typename T>
+class OSPtr {
+    T *fPtr = nullptr;
+public:
+    OSPtr() = default;
+    OSPtr(T *p) : fPtr(p) {}
+    T *get() const { return fPtr; }
+    T *operator->() const { return fPtr; }
+    explicit operator bool() const { return fPtr != nullptr; }
+};
+
+class OSSymbol : public OSObject {
+    const char *fName;
+public:
+    explicit OSSymbol(const char *name) : fName(name) {}
+    const char *getCStringNoCopy() const { return fName; }
+    bool isEqualTo(const char *other) const {
+        return fName != nullptr && other != nullptr && strcmp(fName, other) == 0;
+    }
+};
+
 class OSBoolean : public OSObject {
 public:
     static OSBoolean *trueObj() { static OSBoolean b; return &b; }
@@ -98,6 +139,7 @@ public:
         n->fVal = v;
         return n;
     }
+    uint64_t unsigned64BitValue() const { return fVal; }
 };
 
 class OSString : public OSObject {
@@ -106,9 +148,29 @@ public:
 };
 
 class OSDictionary : public OSObject {
+    std::map<std::string, OSObject *> fMap;
 public:
+    ~OSDictionary() override {
+        for (auto &kv : fMap) {
+            if (kv.second) kv.second->release();
+        }
+    }
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary(); }
-    void setObject(const char *, OSObject *) {}
+    bool setObject(const char *key, OSObject *val) {
+        if (!key || !val) return false;
+        val->retain();
+        auto it = fMap.find(key);
+        if (it != fMap.end() && it->second) {
+            it->second->release();
+        }
+        fMap[key] = val;
+        return true;
+    }
+    OSObject *getObject(const char *key) const {
+        auto it = fMap.find(key);
+        return it == fMap.end() ? nullptr : it->second;
+    }
+    size_t getCount() const { return fMap.size(); }
 };
 
 class IOMemoryDescriptor : public OSObject {};
@@ -139,14 +201,30 @@ struct IOExternalMethodArguments {
 class IOService : public OSObject {
     IOService *fProvider = nullptr;
     uint64_t fRegID = 0;
-    pthread_mutex_t fPropLock = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_mutex_t fPropLock = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::string, OSObject *> fProps;
+    std::vector<IOService *> fChildren;
 public:
+    ~IOService() override {
+        for (auto &kv : fProps) {
+            if (kv.second) kv.second->release();
+        }
+        for (auto *child : fChildren) {
+            if (child) child->release();
+        }
+    }
     virtual bool init() { return true; }
     virtual bool start(IOService *) { return true; }
     virtual bool attach(IOService *provider) {
         /* Assert gAnnibaleSPUProxyLock is not held across IOKit attach/start/register. */
         assert(tls_lock_depth == 0);
-        if (provider) provider->retain();
+        if (provider) {
+            provider->retain();
+            this->retain();
+            pthread_mutex_lock(&provider->fPropLock);
+            provider->fChildren.push_back(this);
+            pthread_mutex_unlock(&provider->fPropLock);
+        }
         fProvider = provider;
         return true;
     }
@@ -154,16 +232,48 @@ public:
         assert(tls_lock_depth == 0);
         if (fProvider == provider && provider) {
             fProvider = nullptr;
+            bool removed = false;
+            pthread_mutex_lock(&provider->fPropLock);
+            for (auto it = provider->fChildren.begin(); it != provider->fChildren.end(); ++it) {
+                if (*it == this) {
+                    provider->fChildren.erase(it);
+                    removed = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&provider->fPropLock);
             provider->release();
+            if (removed) this->release();
         }
     }
     virtual IOService *getProvider() { return fProvider; }
+    const std::vector<IOService *> &getChildrenForTest() const { return fChildren; }
     virtual void setName(const char *) {}
-    virtual void setProperty(const char *, OSObject *) {
+    virtual void setProperty(const char *key, OSObject *val) {
         pthread_mutex_lock(&fPropLock);
+        if (key && val) {
+            val->retain();
+            auto it = fProps.find(key);
+            if (it != fProps.end() && it->second) {
+                it->second->release();
+            }
+            fProps[key] = val;
+        }
         pthread_mutex_unlock(&fPropLock);
     }
     virtual void setProperty(const char *, const char *) {}
+    virtual OSPtr<OSObject> copyProperty(const OSSymbol *aKey) const {
+        if (!aKey || !aKey->getCStringNoCopy()) return nullptr;
+        pthread_mutex_lock(&fPropLock);
+        OSObject *res = nullptr;
+        auto it = fProps.find(aKey->getCStringNoCopy());
+        if (it != fProps.end() && it->second) {
+            res = it->second;
+            res->retain();
+        }
+        pthread_mutex_unlock(&fPropLock);
+        return res;
+    }
     virtual void setRegistryEntryID(uint64_t id) { fRegID = id; }
     virtual uint64_t getRegistryEntryID() { return fRegID; }
     virtual void registerService(IOOptionBits = 0) { assert(tls_lock_depth == 0); }
@@ -339,10 +449,57 @@ static void test_concurrent_registration_and_post(void) {
     assert(gAnnibaleSPUProxyCount <= 16u);
 }
 
+static void test_timesync_property(void) {
+    AppleSPUTimesync *ts = nullptr;
+    for (IOService *child : IOService::getPlatform()->getChildrenForTest()) {
+        if (auto *cand = dynamic_cast<AppleSPUTimesync *>(child)) {
+            ts = cand;
+            break;
+        }
+    }
+    assert(ts != nullptr);
+
+    /* Advance clocks and verify copyProperty("timesync") samples live clocks. */
+    gTestAbsTime = 5000ULL;
+    gTestContTime = 9000ULL;
+    gTestCalSec = 1766700000ULL;
+    gTestCalNsec = 987654321u;
+
+    OSSymbol tsKey("timesync");
+    OSPtr<OSObject> obj = ts->copyProperty(&tsKey);
+    assert(obj.get() != nullptr);
+    auto *dict = dynamic_cast<OSDictionary *>(obj.get());
+    assert(dict != nullptr && dict->getCount() == 4);
+    auto *ap = dynamic_cast<OSNumber *>(dict->getObject("ap"));
+    auto *apCont = dynamic_cast<OSNumber *>(dict->getObject("ap-cont"));
+    auto *spu = dynamic_cast<OSNumber *>(dict->getObject("spu"));
+    auto *cal = dynamic_cast<OSNumber *>(dict->getObject("calendar"));
+    assert(ap != nullptr && ap->unsigned64BitValue() == 5000ULL * 42ULL);
+    assert(apCont != nullptr && apCont->unsigned64BitValue() == 9000ULL * 42ULL);
+    assert(spu != nullptr && spu->unsigned64BitValue() == ap->unsigned64BitValue());
+    assert(cal != nullptr && cal->unsigned64BitValue() == 1766700000ULL * NSEC_PER_SEC + 987654321ULL);
+    dict->release();
+
+    /* Non-timesync keys must delegate to IOService::copyProperty(). */
+    OSNumber *tag = OSNumber::withNumber(0x55u, 32);
+    ts->setProperty("CustomProp", tag);
+    tag->release();
+    OSSymbol customKey("CustomProp");
+    OSPtr<OSObject> gotCustom = ts->copyProperty(&customKey);
+    assert(gotCustom.get() != nullptr);
+    auto *gotNum = dynamic_cast<OSNumber *>(gotCustom.get());
+    assert(gotNum != nullptr && gotNum->unsigned64BitValue() == 0x55u);
+    gotNum->release();
+
+    OSSymbol missingKey("NonExistent");
+    assert(ts->copyProperty(&missingKey).get() == nullptr);
+}
+
 int main(void) {
     test_multi_client_cursor();
+    test_timesync_property();
     test_concurrent_registration_and_post();
-    puts("AnnibaleSPU locking & multi-client cursor: PASS");
+    puts("AnnibaleSPU locking, timesync & multi-client cursor: PASS");
     return 0;
 }
 '''

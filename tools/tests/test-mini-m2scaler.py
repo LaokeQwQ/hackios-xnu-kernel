@@ -479,11 +479,81 @@ int main(void) {
     req->srcWFixed16 = (13u << 16) - 1;
     assert(m2ExecuteTransfer(req, screen, reference, &generation, 1) == kIOReturnSuccess);
     assert(!memcmp(full->kpixels, reference->kpixels, full->info.allocSize));
+
+    // BGRA -> 420v scaled fast path matches general path bit-for-bit, and unscaled BGRA -> 420f matches too.
+    auto * videoRef = makeBiplanar(16, FOURCC('4','2','0','v'), 6, 4, false);
+    memset(rawReq, 0, sizeof(rawReq));
+    assert(m2ExecuteTransfer(req, screen, video, &generation, 1) == kIOReturnSuccess);
+    req->srcWFixed16 = (13u << 16) - 1;
+    assert(m2ExecuteTransfer(req, screen, videoRef, &generation, 1) == kIOReturnSuccess);
+    assert(!memcmp(video->kpixels, videoRef->kpixels, video->info.allocSize));
+
+    auto * screen1to1 = makeSingle(17, FOURCC('B','G','R','A'), 6, 4, 4);
+    for (unsigned y = 0; y < 4; y++) {
+        for (unsigned x = 0; x < 6; x++) {
+            uint8_t *p = screen1to1->kpixels + screen1to1->info.offset + y * screen1to1->info.bytesPerRow + x * 4;
+            p[0] = (uint8_t)(20 + x * 30); p[1] = (uint8_t)(40 + y * 40); p[2] = (uint8_t)(10 + x * 25 + y * 15); p[3] = 255;
+        }
+    }
+    memset(rawReq, 0, sizeof(rawReq));
+    assert(m2ExecuteTransfer(req, screen1to1, full, &generation, 1) == kIOReturnSuccess);
+    for (unsigned y = 0; y < 4; y++) {
+        for (unsigned x = 0; x < 6; x++) {
+            const uint8_t *p = screen1to1->kpixels + screen1to1->info.offset + y * screen1to1->info.bytesPerRow + x * 4;
+            int b = p[0], g = p[1], r = p[2];
+            uint8_t expY = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
+            assert(full->kpixels[full->planes[0].offset + y * full->planes[0].bytesPerRow + x] == expY);
+            if (((x | y) & 1u) == 0) {
+                uint8_t expCb = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
+                uint8_t expCr = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
+                const uint8_t *uv = full->kpixels + full->planes[1].offset + (y / 2) * full->planes[1].bytesPerRow + x;
+                assert(uv[0] == expCb && uv[1] == expCr);
+            }
+        }
+    }
+
+    // Same-size 420v -> 420f LUT remap preserves black/white/neutral chroma and respects abort.
+    const uint8_t vCodes[] = {16, 235, 128, 128, 16, 240};
+    const uint8_t fExpY[]  = {0, 255, 130, 130, 0, 255};
+    const uint8_t fExpUV[] = {0, 249, 128, 128, 0, 255};
+    for (auto &p : video->planes) {
+        for (unsigned row = 0; row < p.height; ++row)
+            memcpy(video->kpixels + p.offset + row * p.bytesPerRow, vCodes, sizeof(vCodes));
+    }
+    memset(rawReq, 0, sizeof(rawReq));
+    assert(m2ExecuteTransfer(req, video, full, &generation, 0) == kIOReturnAborted);
+    assert(m2ExecuteTransfer(req, video, full, &generation, 1) == kIOReturnSuccess);
+    for (unsigned row = 0; row < full->planes[0].height; ++row)
+        assert(!memcmp(full->kpixels + full->planes[0].offset + row * full->planes[0].bytesPerRow, fExpY, 6));
+    for (unsigned row = 0; row < full->planes[1].height; ++row)
+        assert(!memcmp(full->kpixels + full->planes[1].offset + row * full->planes[1].bytesPerRow, fExpUV, 6));
+
+    // Scaled 420f -> 420v takes fast biplanar plane scale + LUT path without RGB chroma clipping.
+    auto * srcBigFull = makeBiplanar(18, FOURCC('4','2','0','f'), 12, 8, false);
+    auto * dstSmallVid = makeBiplanar(19, FOURCC('4','2','0','v'), 6, 4, false);
+    for (unsigned row = 0; row < 8; ++row)
+        memset(srcBigFull->kpixels + srcBigFull->planes[0].offset + row * srcBigFull->planes[0].bytesPerRow, 255, 12);
+    for (unsigned row = 0; row < 4; ++row) {
+        uint8_t *uv = srcBigFull->kpixels + srcBigFull->planes[1].offset + row * srcBigFull->planes[1].bytesPerRow;
+        for (unsigned x = 0; x < 6; ++x) { uv[2 * x] = 0; uv[2 * x + 1] = 255; }
+    }
+    memset(rawReq, 0, sizeof(rawReq));
+    assert(m2ExecuteTransfer(req, srcBigFull, dstSmallVid, &generation, 0) == kIOReturnAborted);
+    assert(m2ExecuteTransfer(req, srcBigFull, dstSmallVid, &generation, 1) == kIOReturnSuccess);
+    for (unsigned row = 0; row < 4; ++row) {
+        const uint8_t *yOut = dstSmallVid->kpixels + dstSmallVid->planes[0].offset + row * dstSmallVid->planes[0].bytesPerRow;
+        for (unsigned x = 0; x < 6; ++x) assert(yOut[x] == 235);
+    }
+    for (unsigned row = 0; row < 2; ++row) {
+        const uint8_t *uvOut = dstSmallVid->kpixels + dstSmallVid->planes[1].offset + row * dstSmallVid->planes[1].bytesPerRow;
+        for (unsigned x = 0; x < 3; ++x) assert(uvOut[2 * x] == 16 && uvOut[2 * x + 1] == 240);
+    }
+
     assert(uc->clientClose() == kIOReturnSuccess);
     uc->release();
-    for (int i = 1; i <= 15; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
+    for (int i = 1; i <= 19; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
     printf("MiniM2Scaler host test: P010->NV12, NV12->BGRA CSC, L00h half-float, ZeroFill, CW90, 444f->RGBA, "
-           "unsupported refusal, SharedEvent & AsyncCallback PASS\n");
+           "unsupported refusal, BGRA->420f/420v, scaled 420f<->420v LUT, SharedEvent & AsyncCallback PASS\n");
     return 0;
 }
 '''
