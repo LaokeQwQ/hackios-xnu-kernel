@@ -1110,7 +1110,7 @@ struct tz_assign_perm {
 };
 
 int64_t
-annibale_tz_assign_mem_perms(uint64_t region_pa, uint64_t region_sz,
+annibale_tz_assign_mem_from(uint64_t region_pa, uint64_t region_sz, uint32_t src_vmid,
     const uint32_t *dst_vmids, const uint32_t *dst_perms, uint32_t dst_cnt, uint64_t *res1_out)
 {
 	if (res1_out != NULL) {
@@ -1126,7 +1126,6 @@ annibale_tz_assign_mem_perms(uint64_t region_pa, uint64_t region_sz,
 	uint64_t pa = ipa_tz_hdr_pa[2];
 	uint64_t src_pa = pa + 0x000ULL, mem_pa = pa + 0x040ULL;
 	uint64_t dst_pa = pa + 0x080ULL, ext_pa = pa + 0x100ULL;
-	uint32_t src_vmid = QCOM_VMID_HLOS;
 	struct tz_assign_mem mem = { .addr = region_pa, .size = region_sz };
 	struct tz_assign_perm dst[4] = { 0 };
 	uint64_t dst_sz = (uint64_t)dst_cnt * sizeof(struct tz_assign_perm);
@@ -1150,6 +1149,20 @@ annibale_tz_assign_mem_perms(uint64_t region_pa, uint64_t region_sz,
 	int64_t rc = annibale_tz_smc(SCM_MP_ASSIGN, SCM_MP_ASSIGN_ARGINFO, mem_pa, 16ULL, src_pa, ext_pa, res1_out, NULL);
 	lck_mtx_unlock(&ipa_lock);
 	return rc;
+}
+
+int64_t
+annibale_tz_assign_mem_perms(uint64_t region_pa, uint64_t region_sz,
+    const uint32_t *dst_vmids, const uint32_t *dst_perms, uint32_t dst_cnt, uint64_t *res1_out)
+{
+	return annibale_tz_assign_mem_from(region_pa, region_sz, QCOM_VMID_HLOS, dst_vmids, dst_perms, dst_cnt, res1_out);
+}
+
+int64_t
+annibale_tz_unassign_mem(uint64_t region_pa, uint64_t region_sz, uint32_t src_vmid, uint64_t *res1_out)
+{
+	uint32_t vmid = QCOM_VMID_HLOS, perm = QCOM_PERM_RW;
+	return annibale_tz_assign_mem_from(region_pa, region_sz, src_vmid, &vmid, &perm, 1u, res1_out);
 }
 
 int64_t

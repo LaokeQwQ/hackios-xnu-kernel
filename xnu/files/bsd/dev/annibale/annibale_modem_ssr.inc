@@ -147,6 +147,9 @@ modem_start(void)
 	if (!mpss_pas_fw_authed && mpss_proxy_held != 0 && os_atomic_load(&modem_pas_metadata, seq_cst) == MODEM_PAS_IDLE) {
 		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
 		(void)mpss_drop_proxy_votes();
+		if (!mpss_pas_dtb_authed) {
+			modem_dsm_unassign();
+		}
 	}
 	return mpss_pas_fw_authed;
 }
@@ -234,6 +237,9 @@ modem_ssr_handle_crash(void)
 		if (lock_owner == MPSS_SMEM_HWLOCK_OWNER) {
 			mmio_wr(tcsr_lock_base, 0u);
 		}
+	}
+	if (released) {
+		modem_dsm_unassign();
 	}
 	if (claimed) {
 		modem_pas_finish(terminal);

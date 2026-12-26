@@ -276,6 +276,35 @@ int main(void) {
         memcpy(dv, slot2 + 0x080u, sizeof(dv)); memcpy(ev, slot2 + 0x100u, sizeof(ev));
         assert(dv[0].vmid == 0x16u && dv[0].perm == 7u && dv[1].vmid == 0x25u && dv[1].perm == 7u && ev[2] == 48ULL);
     }
+    /* 1e. annibale_tz_unassign_mem and annibale_tz_assign_mem_from serialize explicit src_vmid (e.g. VMID_MSS_MSA=15 -> HLOS=3 RW=6). */
+    for (unsigned r = 0; r < 2; r++) {
+        uint64_t res1 = 0xdeadbeefULL;
+        smc_count = 0; cacheclean_calls = 0; cacheclean_addr_count = 0; host_dsb_count = 0;
+        mock_assign_rc = 0; mock_assign_res1 = 0;
+        assert(annibale_tz_unassign_mem(regions[r].pa, regions[r].sz, 15u, &res1) == 0 && res1 == 0);
+        assert(smc_count == 1 && strcmp(smc_seq[0], "ASSIGN:0x1117") == 0);
+        assert(last_assign_smc.cacheclean_before_smc == 8u && last_assign_smc.dsb_before_smc == 1u);
+        uint32_t src_v = 0; struct tz_assign_mem mem_v; struct tz_assign_perm dst_v[2]; uint64_t ext_v[7];
+        memcpy(&src_v, slot2 + 0x000u, sizeof(src_v)); memcpy(&mem_v, slot2 + 0x040u, sizeof(mem_v));
+        memcpy(dst_v, slot2 + 0x080u, sizeof(dst_v)); memcpy(ext_v, slot2 + 0x100u, sizeof(ext_v));
+        assert(src_v == 15u && mem_v.addr == regions[r].pa && mem_v.size == regions[r].sz);
+        assert(dst_v[0].vmid == 3u && dst_v[0].perm == 6u && !dst_v[0].ctx && !dst_v[0].ctx_size && !dst_v[0].pad);
+        assert(!dst_v[1].vmid && !dst_v[1].perm);
+        assert(ext_v[0] == 4ULL && ext_v[1] == slot2_pa + 0x080ULL && ext_v[2] == 24ULL);
+        assert(!ext_v[3] && !ext_v[4] && !ext_v[5] && !ext_v[6]);
+    }
+    {
+        uint64_t res1 = 0x5555ULL;
+        const uint32_t dv_in[2] = { 3u, 15u }, dp_in[2] = { 6u, 6u };
+        uint32_t src_v = 0;
+        assert(annibale_tz_assign_mem_from(0x84a00000ULL, 0x1000ULL, 15u, dv_in, dp_in, 2u, &res1) == 0 && res1 == 0);
+        memcpy(&src_v, slot2 + 0x000u, sizeof(src_v));
+        assert(src_v == 15u);
+        assert(annibale_tz_unassign_mem(0x84a00000ULL, 0ULL, 15u, &res1) == -1 && res1 == 0);
+        mock_assign_rc = -22; mock_assign_res1 = 0x99ULL;
+        assert(annibale_tz_unassign_mem(0x84a00000ULL, 0x1000ULL, 15u, &res1) == -22 && res1 == 0x99ULL);
+        mock_assign_rc = 0; mock_assign_res1 = 0;
+    }
     lowdma_enabled = false;
 
     /* 2. Non-relocatable ELF with out-of-range paddr must fail cleanly without touching carveout. */

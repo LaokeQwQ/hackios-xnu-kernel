@@ -739,7 +739,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	size_t nv_added = nvram_append_annibale_bootargs(nvram_image, sizeof(nvram_image), line, &line_len, line_capacity);
 	if (nv_added > 0u) {
 		n = (uint32_t)line_len;
-		print("nvram: appended annibale-boot-args (%d bytes)\n", (uint64_t)nv_added);
+		int sm = nvram_read_annibale_safemode(nvram_image, sizeof(nvram_image));
+		if (sm) { print("nvram: safe mode %d active, skipped annibale-boot-args (%d bytes)\n", (uint64_t)sm, (uint64_t)nv_added); }
+		else { print("nvram: appended annibale-boot-args (%d bytes)\n", (uint64_t)nv_added); }
 	}
 	if (pi.extended_cmdline) {
 		uint32_t legacy = n;

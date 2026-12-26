@@ -156,6 +156,21 @@ int main(void) {
         memset(&ba, 0, sizeof(ba));
         line = compose(&ba, "root_apfs=ufs_darwin annibale_nvram_args=0", 1);
         assert(strstr(line, "nfc=1") == NULL && strstr(line, "syssleep=1") == NULL);
+
+        /* One-shot annibale-safemode=2 skips annibale-boot-args and appends safe flags */
+        const char *sm_kv = "annibale-safemode=2";
+        memcpy(mock_nvram_bank + 0x30 + strlen(kv) + 1u, sm_kv, strlen(sm_kv) + 1u);
+        ad = nba_adler32(mock_nvram_bank, sizeof(mock_nvram_bank));
+        mock_nvram_bank[16] = (uint8_t)(ad & 0xffu);
+        mock_nvram_bank[17] = (uint8_t)((ad >> 8) & 0xffu);
+        mock_nvram_bank[18] = (uint8_t)((ad >> 16) & 0xffu);
+        mock_nvram_bank[19] = (uint8_t)((ad >> 24) & 0xffu);
+        memset(&ba, 0, sizeof(ba));
+        line = compose(&ba, "root_apfs=ufs_darwin", 1);
+        assert(strstr(line, " annibale_safemode=1 annibale_safe_gfx=1") != NULL);
+        assert(strstr(line, "nfc=1") == NULL && strstr(line, "syssleep=1") == NULL);
+        assert(strcmp(ba.commandLine, line) == 0);
+
         allow_print = 0;
         memset(mock_nvram_bank, 0, sizeof(mock_nvram_bank));
     }

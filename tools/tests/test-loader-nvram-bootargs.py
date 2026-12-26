@@ -18,10 +18,10 @@ Verifies:
      -Wall -Wextra -Werror) compilation check matching xnuloader build flags.
 """
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
-import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 LOADER_DIR = ROOT / "xnuloader"
@@ -180,10 +180,127 @@ static void test_append_bypass_and_bounds(void) {
     puts("  [PASS] cmdline append, boot_defaults=0 / annibale_nvram_args=0 bypass & token boundary safety");
 }
 
+static void test_safemode_oneshot_and_preservation(void) {
+    uint8_t bank[BANK_SIZE], snapshot[BANK_SIZE];
+    char cmd[256];
+    size_t len, added;
+
+    /* Mode 1: skips annibale-boot-args and appends annibale_safemode=1; NVRAM untouched. */
+    const char *m1[] = {
+        "annibale-boot-args=nfc=1 syssleep=1 fb_relbuf=1",
+        "annibale-safemode=1",
+    };
+    build_bank(bank, m1, 2, 1);
+    memcpy(snapshot, bank, sizeof(bank));
+    assert(nvram_read_annibale_safemode(bank, sizeof(bank)) == 1);
+    snprintf(cmd, sizeof(cmd), "fbwidth=1206");
+    len = strlen(cmd);
+    added = nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd));
+    assert(strcmp(cmd, "fbwidth=1206 annibale_safemode=1") == 0);
+    assert(added == strlen(" annibale_safemode=1") && len == strlen(cmd));
+    assert(memcmp(bank, snapshot, sizeof(bank)) == 0);
+
+    /* Mode 2 (GUID-prefixed): skips annibale-boot-args and appends both safe flags. */
+    const char *m2[] = {
+        "annibale-boot-args=nfc=1 syssleep=1",
+        "7C436110-AB2A-4BBB-A880-FE41995C9F82:annibale-safemode=2",
+    };
+    build_bank(bank, m2, 2, 0);
+    memcpy(snapshot, bank, sizeof(bank));
+    assert(nvram_read_annibale_safemode(bank, sizeof(bank)) == 2);
+    snprintf(cmd, sizeof(cmd), "fbwidth=1206");
+    len = strlen(cmd);
+    added = nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd));
+    assert(strcmp(cmd, "fbwidth=1206 annibale_safemode=1 annibale_safe_gfx=1") == 0);
+    assert(added == strlen(" annibale_safemode=1 annibale_safe_gfx=1") && len == strlen(cmd));
+    assert(memcmp(bank, snapshot, sizeof(bank)) == 0);
+
+    /* Tight cmdline buffer with mode 2: keeps annibale_safemode=1, drops annibale_safe_gfx=1 cleanly. */
+    char tight[36];
+    snprintf(tight, sizeof(tight), "fb=1"); /* 4 + 20 = 24 <= 35; + 20 = 44 > 35 */
+    len = strlen(tight);
+    added = nvram_append_annibale_bootargs(bank, sizeof(bank), tight, &len, sizeof(tight));
+    assert(strcmp(tight, "fb=1 annibale_safemode=1") == 0);
+    assert(len == 24u && added == 20u);
+
+    /* Fastboot bypass (boot_defaults=0 / annibale_nvram_args=0) suppresses safe mode too. */
+    snprintf(cmd, sizeof(cmd), "boot_defaults=0");
+    len = strlen(cmd);
+    assert(nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd)) == 0u);
+    assert(strcmp(cmd, "boot_defaults=0") == 0);
+    snprintf(cmd, sizeof(cmd), "annibale_nvram_args=0");
+    len = strlen(cmd);
+    assert(nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd)) == 0u);
+    assert(strcmp(cmd, "annibale_nvram_args=0") == 0);
+
+    /* Mode 2 with existing annibale_safemode=1 on cmdline appends only annibale_safe_gfx=1 (no dup). */
+    snprintf(cmd, sizeof(cmd), "fb=1 annibale_safemode=1");
+    len = strlen(cmd);
+    added = nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd));
+    assert(strcmp(cmd, "fb=1 annibale_safemode=1 annibale_safe_gfx=1") == 0);
+    assert(added == strlen(" annibale_safe_gfx=1"));
+
+    /* Corrupt bank -> safemode returns 0 and append is refused. */
+    bank[0x60] ^= 0x01u;
+    assert(nvram_read_annibale_safemode(bank, sizeof(bank)) == 0);
+    snprintf(cmd, sizeof(cmd), "fb=1");
+    len = strlen(cmd);
+    assert(nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd)) == 0u);
+
+    /* Invalid / inactive values ("0", "3", "yes", "") do not trigger safe mode -> normal boot-args apply. */
+    const char *inactive_vals[] = {
+        "annibale-safemode=0",
+        "annibale-safemode=3",
+        "annibale-safemode=12",
+        "annibale-safemode=yes",
+        "annibale-safemode=",
+    };
+    for (size_t i = 0; i < sizeof(inactive_vals) / sizeof(inactive_vals[0]); i++) {
+        const char *e[] = { "annibale-boot-args=nfc=1", inactive_vals[i] };
+        build_bank(bank, e, 2, 0);
+        assert(nvram_read_annibale_safemode(bank, sizeof(bank)) == 0);
+        snprintf(cmd, sizeof(cmd), "fb=1");
+        len = strlen(cmd);
+        assert(nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd)) == strlen(" nfc=1"));
+        assert(strcmp(cmd, "fb=1 nfc=1") == 0);
+    }
+
+    /* Manual Fastboot annibale_safemode=1 without NVRAM flag still skips annibale-boot-args. */
+    const char *normal[] = { "annibale-boot-args=nfc=1 syssleep=1" };
+    build_bank(bank, normal, 1, 0);
+    snprintf(cmd, sizeof(cmd), "fb=1 annibale_safemode=1");
+    len = strlen(cmd);
+    assert(nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd)) == 0u);
+    assert(strcmp(cmd, "fb=1 annibale_safemode=1") == 0);
+
+    /* Next normal boot after annibale-safemode is removed restores preserved annibale-boot-args. */
+    snprintf(cmd, sizeof(cmd), "fb=1");
+    len = strlen(cmd);
+    added = nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd));
+    assert(strcmp(cmd, "fb=1 nfc=1 syssleep=1") == 0 && added == strlen(" nfc=1 syssleep=1"));
+
+    /* Non-common `system` partition annibale-safemode=1 must be ignored. */
+    memset(bank, 0, sizeof(bank));
+    write_chrp_hdr(bank, 0x5au, 0x20u, "nvram");
+    write_chrp_hdr(bank + 0x20u, 0x70u, 0x100u, "system");
+    memcpy(bank + 0x30u, "annibale-safemode=1", 20u);
+    write_chrp_hdr(bank + 0x120u, 0x70u, (uint32_t)(BANK_SIZE - 0x120u), "common");
+    memcpy(bank + 0x130u, "annibale-boot-args=nfc=1", 25u);
+    seal_bank(bank, 9u);
+    assert(nvram_read_annibale_safemode(bank, sizeof(bank)) == 0);
+    snprintf(cmd, sizeof(cmd), "fb=1");
+    len = strlen(cmd);
+    assert(nvram_append_annibale_bootargs(bank, sizeof(bank), cmd, &len, sizeof(cmd)) == strlen(" nfc=1"));
+    assert(strcmp(cmd, "fb=1 nfc=1") == 0);
+
+    puts("  [PASS] one-shot annibale-safemode (1/2, GUID, preserve boot-args, invalid/system rejection)");
+}
+
 int main(void) {
     test_chrp_extraction_and_corruption();
     test_allowlist_and_denylist();
     test_append_bypass_and_bounds();
+    test_safemode_oneshot_and_preservation();
     return 0;
 }
 '''
@@ -230,8 +347,11 @@ def main() -> int:
         ext_pos = layout_inc.index("if (pi.extended_cmdline)")
         dt_pos = layout_inc.index('dt_prop(&w, "nvram-proxy-data"')
         assert call_pos < ext_pos < dt_pos, "nvram_append must run before extended_cmdline copy and DT emit"
+        lld = shutil.which("lld-link")
+        linked = 0
         for label, extra in (("generic", []), ("phone", ["-DDIRECT_PHONE_PLAT", "-Wno-unused-function"])):
             obj = tmpdir / f"loader-{label}.obj"
+            efi = tmpdir / f"loader-{label}.efi"
             subprocess.run(
                 ["clang", '-DLOADER_VERSION="test"', "--target=aarch64-unknown-windows",
                  "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fshort-wchar",
@@ -240,7 +360,16 @@ def main() -> int:
                 check=True,
             )
             assert obj.is_file() and obj.stat().st_size > 16384
-        print("  [PASS] live xnuloader/loader.c generic & DIRECT_PHONE_PLAT compile (-Werror, 0 warnings)")
+            if lld:
+                subprocess.run(
+                    [lld, "/subsystem:efi_application", "/entry:efi_main",
+                     "/nodefaultlib", "/base:0xA1000000", f"/out:{efi}", str(obj)],
+                    check=True,
+                )
+                assert efi.is_file() and efi.stat().st_size > 16384
+                linked += 1
+        suffix = f", linked {linked}/2 EFI images" if lld else ""
+        print(f"  [PASS] live xnuloader/loader.c generic & DIRECT_PHONE_PLAT compile (-Werror, 0 warnings{suffix})")
     print("PASS: all xnuloader NVRAM annibale-boot-args tests passed")
     return 0
 

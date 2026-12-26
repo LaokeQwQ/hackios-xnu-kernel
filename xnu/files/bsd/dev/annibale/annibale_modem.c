@@ -85,6 +85,8 @@ extern bool annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_
 extern int64_t annibale_tz_pas_is_supported(uint32_t pas_id, uint64_t *res1_out);
 extern int64_t annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz,
     uint32_t peer_vmid, bool shared, uint64_t *res1_out);
+extern int64_t annibale_tz_unassign_mem(uint64_t region_pa, uint64_t region_sz,
+    uint32_t src_vmid, uint64_t *res1_out);
 extern bool annibale_aoss_send_msg(const char *msg);
 
 /* ---- SM8750 MPSS hardware addresses & constants (from annibale.dtb & SM8750 map) ------------------ */
@@ -292,8 +294,8 @@ static uint16_t modem_uim_config_txn;
  * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up, and DMS only reads the
  * operating mode (annibale_modem_poll.inc). */
 static uint32_t modem_bb_arg;
-/* DSM 1 & 2 given to the MSA (once per boot, annibale_modem_boot.inc). */
-static bool mpss_dsm_assigned;
+/* DSM 1 (bit 0) & DSM 2 (bit 1) currently assigned exclusively to VMID_MSS_MSA. */
+static uint8_t mpss_dsm_assigned;
 static volatile uint32_t *smem_base;
 static uint64_t smem_phys_active = SM8750_SMEM_PHYS;
 static vm_offset_t ipcc_base;
@@ -433,6 +435,30 @@ modem_sync_sysctls(void)
 	strlcpy(sysctl_cellular_operator, modem_status.operator_name, sizeof(sysctl_cellular_operator));
 	modem_format_loc_status(sysctl_modem_loc_status, sizeof(sysctl_modem_loc_status),
 	    loc_reg_ok, loc_min_retried);
+}
+
+/* qcom_q6v5_pas.ko adsp_unassign_memory_region(): return DSM 1 & 2 from VMID_MSS_MSA back to VMID_HLOS. */
+static void
+modem_dsm_unassign(void)
+{
+	uint8_t was = mpss_dsm_assigned;
+	int64_t dsm1_rc = 0, dsm2_rc = 0;
+	uint64_t dsm1_res1 = 0, dsm2_res1 = 0;
+
+	if ((was & 1u) != 0u &&
+	    (dsm1_rc = annibale_tz_unassign_mem(MPSS_DSM1_MEM_PHYS, MPSS_DSM1_MEM_SIZE, MPSS_VMID_MSA, &dsm1_res1)) == 0 &&
+	    dsm1_res1 == 0) {
+		mpss_dsm_assigned &= (uint8_t)~1u;
+	}
+	if ((was & 2u) != 0u &&
+	    (dsm2_rc = annibale_tz_unassign_mem(MPSS_DSM2_MEM_PHYS, MPSS_DSM2_MEM_SIZE, MPSS_VMID_MSA, &dsm2_res1)) == 0 &&
+	    dsm2_res1 == 0) {
+		mpss_dsm_assigned &= (uint8_t)~2u;
+	}
+	if (was != 0u) {
+		printf("annibale-modem: HYP_UNASSIGN dsm1=(%lld,%#llx) dsm2=(%lld,%#llx) mask=%#x\n",
+		    dsm1_rc, dsm1_res1, dsm2_rc, dsm2_res1, mpss_dsm_assigned);
+	}
 }
 
 #include "annibale_modem_proxy.inc"

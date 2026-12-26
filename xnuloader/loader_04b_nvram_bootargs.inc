@@ -1,12 +1,20 @@
 /*
  * loader_04b_nvram_bootargs.inc - Freestanding CHRP NVRAM allowlisted boot-arg
- * extractor and merger for xnuloader.
+ * and one-shot safe mode extractor/merger for xnuloader.
  *
- * Extracts the dedicated `annibale-boot-args` variable from a verified CHRP
- * NVRAM bank's `common` partition, filters every token through a strict
- * compile-time 12-key allowlist with exact integer bounds (mirroring
- * annibale_settings_catalog.inc), and appends valid tokens to the kernel
- * command line.
+ * Extracts `annibale-safemode` and `annibale-boot-args` from a verified CHRP
+ * NVRAM bank's `common` partition:
+ *   - If `annibale-safemode` is `"1"`, skips `annibale-boot-args` and appends
+ *     `annibale_safemode=1`.
+ *   - If `annibale-safemode` is `"2"`, skips `annibale-boot-args` and appends
+ *     `annibale_safemode=1 annibale_safe_gfx=1`.
+ *   - Otherwise filters `annibale-boot-args` tokens through a strict
+ *     compile-time 12-key allowlist with exact integer bounds (mirroring
+ *     annibale_settings_catalog.inc) and appends valid tokens to the kernel
+ *     command line.
+ *
+ * The NVRAM buffer is read-only here: user `annibale-boot-args` remain intact
+ * for the next normal boot once `annibale-settingsd` clears `annibale-safemode`.
  *
  * Safety invariants:
  *   - Completely bypassed if the payload command line contains
@@ -151,20 +159,21 @@ nba_cmdline_has_token(const char *cmdline, const char *tok, size_t tok_len)
 }
 
 /*
- * Locate `annibale-boot-args=` (or Apple default GUID-prefixed equivalent) inside the
- * verified CHRP NVRAM bank's `common` partition. Returns pointer into `image` and sets
- * `*val_len`, or NULL if absent / invalid bank.
+ * Locate `<key>=` (or Apple default GUID-prefixed equivalent) inside the
+ * verified CHRP NVRAM bank's `common` partition. Returns pointer into `image`
+ * and sets `*val_len`, or NULL if absent / invalid bank.
  */
 static const char *
-nvram_find_annibale_bootargs(const uint8_t *image, size_t image_size, size_t *val_len)
+nba_find_common_var(const uint8_t *image, size_t image_size,
+    const char *key, size_t key_len, size_t *val_len)
 {
-	static const char plain_key[] = "annibale-boot-args=";
-	static const char guid_key[] = "7C436110-AB2A-4BBB-A880-FE41995C9F82:annibale-boot-args=";
+	static const char guid_pfx[] = "7C436110-AB2A-4BBB-A880-FE41995C9F82:";
+	const size_t guid_len = sizeof(guid_pfx) - 1u;
 
 	if (val_len != NULL) {
 		*val_len = 0u;
 	}
-	if (image == NULL || image_size < 0x30u) {
+	if (image == NULL || image_size < 0x30u || key == NULL || key_len == 0u) {
 		return NULL;
 	}
 	if (image[0] != 0x5au || !nba_mem_eq(image + 4, "nvram\0", 6u) ||
@@ -203,19 +212,22 @@ nvram_find_annibale_bootargs(const uint8_t *image, size_t image_size, size_t *va
 				}
 				size_t elen = nul - cur;
 				const char *entry = (const char *)(image + cur);
-				if (elen >= sizeof(plain_key) - 1u &&
-				    nba_mem_eq(entry, plain_key, sizeof(plain_key) - 1u)) {
+				if (elen >= key_len + 1u &&
+				    nba_mem_eq(entry, key, key_len) &&
+				    entry[key_len] == '=') {
 					if (val_len != NULL) {
-						*val_len = elen - (sizeof(plain_key) - 1u);
+						*val_len = elen - (key_len + 1u);
 					}
-					return entry + (sizeof(plain_key) - 1u);
+					return entry + key_len + 1u;
 				}
-				if (elen >= sizeof(guid_key) - 1u &&
-				    nba_mem_eq(entry, guid_key, sizeof(guid_key) - 1u)) {
+				if (elen >= guid_len + key_len + 1u &&
+				    nba_mem_eq(entry, guid_pfx, guid_len) &&
+				    nba_mem_eq(entry + guid_len, key, key_len) &&
+				    entry[guid_len + key_len] == '=') {
 					if (val_len != NULL) {
-						*val_len = elen - (sizeof(guid_key) - 1u);
+						*val_len = elen - (guid_len + key_len + 1u);
 					}
-					return entry + (sizeof(guid_key) - 1u);
+					return entry + guid_len + key_len + 1u;
 				}
 				cur = nul + 1u;
 			}
@@ -223,6 +235,44 @@ nvram_find_annibale_bootargs(const uint8_t *image, size_t image_size, size_t *va
 		off += pbytes;
 	}
 	return NULL;
+}
+
+static const char *
+nvram_find_annibale_bootargs(const uint8_t *image, size_t image_size, size_t *val_len)
+{
+	return nba_find_common_var(image, image_size, "annibale-boot-args", 18u, val_len);
+}
+
+/*
+ * Read one-shot CHRP NVRAM `annibale-safemode` from `common` partition.
+ * Returns 1 ("1": safe mode), 2 ("2": safe mode + safe graphics), or 0 (normal).
+ */
+static int
+nvram_read_annibale_safemode(const uint8_t *image, size_t image_size)
+{
+	size_t vlen = 0u;
+	const char *val = nba_find_common_var(image, image_size, "annibale-safemode", 17u, &vlen);
+
+	if (val == NULL || vlen == 0u) {
+		return 0;
+	}
+	size_t lo = 0u, hi = vlen;
+	while (lo < hi && nba_is_space(val[lo])) {
+		lo++;
+	}
+	while (hi > lo && nba_is_space(val[hi - 1u])) {
+		hi--;
+	}
+	if (hi - lo != 1u) {
+		return 0;
+	}
+	if (val[lo] == '1') {
+		return 1;
+	}
+	if (val[lo] == '2') {
+		return 2;
+	}
+	return 0;
 }
 
 static size_t
@@ -335,11 +385,42 @@ nvram_sanitize_annibale_bootargs(const char *raw, size_t raw_len, char *out, siz
 	return out_len;
 }
 
+static size_t
+nba_append_token(char *cmdline, size_t *cur, size_t cmdline_cap, const char *tok, size_t tlen)
+{
+	if (tlen == 0u || nba_cmdline_has_token(cmdline, tok, tlen)) {
+		return 0u;
+	}
+	size_t c = *cur;
+	size_t need = (c > 0u ? 1u : 0u) + tlen;
+	if (c + need >= cmdline_cap) {
+		return 0u;
+	}
+	size_t added = 0u;
+	if (c > 0u) {
+		cmdline[c++] = ' ';
+		added++;
+	}
+	for (size_t i = 0u; i < tlen; i++) {
+		cmdline[c++] = tok[i];
+		added++;
+	}
+	cmdline[c] = '\0';
+	*cur = c;
+	return added;
+}
+
 /*
- * Append allowlisted NVRAM boot-args to `cmdline` (current length `*cmdline_len`,
- * buffer capacity `cmdline_cap`). Skips completely when `cmdline` already names
- * `boot_defaults=0` or `annibale_nvram_args=0`, or when the bank has no valid tokens.
- * Never truncates mid-token. Returns the number of bytes appended (0 if none).
+ * Append one-shot safe mode tokens or allowlisted NVRAM boot-args to `cmdline`
+ * (current length `*cmdline_len`, buffer capacity `cmdline_cap`).
+ * - Skips completely when `cmdline` already names `boot_defaults=0` or
+ *   `annibale_nvram_args=0`.
+ * - When CHRP NVRAM `annibale-safemode` is `"1"` or `"2"`, skips
+ *   `annibale-boot-args` (preserving it untouched in NVRAM) and appends
+ *   `annibale_safemode=1` (plus `annibale_safe_gfx=1` for `"2"`).
+ * - When `cmdline` already specifies `annibale_safemode=1`, skips
+ *   `annibale-boot-args`.
+ * - Never truncates mid-token. Returns the number of bytes appended (0 if none).
  */
 static size_t
 nvram_append_annibale_bootargs(const uint8_t *nvram_image, size_t image_size,
@@ -354,6 +435,19 @@ nvram_append_annibale_bootargs(const uint8_t *nvram_image, size_t image_size,
 	cmdline[*cmdline_len] = '\0';
 	if (nba_cmdline_has_token(cmdline, "boot_defaults=0", 15u) ||
 	    nba_cmdline_has_token(cmdline, "annibale_nvram_args=0", 21u)) {
+		return 0u;
+	}
+	int safemode = nvram_read_annibale_safemode(nvram_image, image_size);
+	if (safemode != 0) {
+		size_t cur = *cmdline_len;
+		size_t appended = nba_append_token(cmdline, &cur, cmdline_cap, "annibale_safemode=1", 19u);
+		if (safemode == 2) {
+			appended += nba_append_token(cmdline, &cur, cmdline_cap, "annibale_safe_gfx=1", 19u);
+		}
+		*cmdline_len = cur;
+		return appended;
+	}
+	if (nba_cmdline_has_token(cmdline, "annibale_safemode=1", 19u)) {
 		return 0u;
 	}
 	size_t raw_len = 0u;

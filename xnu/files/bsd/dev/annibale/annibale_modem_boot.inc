@@ -175,6 +175,7 @@ static volatile bool mpss_pas_dtb_authed, mpss_pas_fw_authed, mpss_stopping;
  * offline when the crash handler left MPSS stopped; ssr_ack mirrors the remote's last RESTART_DONE. */
 static volatile bool mpss_running, mpss_crashed, mpss_offline;
 static bool mpss_smp2p_ssr_ack;
+static uint32_t mpss_smp2p_ssr_epoch;
 
 enum modem_pas_metadata_state { MODEM_PAS_IDLE, MODEM_PAS_BUSY, MODEM_PAS_HELD };
 static enum modem_pas_metadata_state modem_pas_metadata;
@@ -565,6 +566,7 @@ smp2p_mpss_read_slave(uint32_t *val_out, uint32_t *flags_out)
 			uint32_t flags = smem_rd(ours + 16u) & ~SMP2P_FLAG_RESTART_ACK;
 
 			mpss_smp2p_ssr_ack = !mpss_smp2p_ssr_ack;
+			mpss_smp2p_ssr_epoch++;
 			smem_wr(ours + 16u, flags | (mpss_smp2p_ssr_ack ? SMP2P_FLAG_RESTART_ACK : 0u));
 			(void)smem_rd(ours + 16u);
 			ipcc_ring_mpss(IPCC_SIG_SMP2P);
@@ -941,21 +943,27 @@ modem_bringup_sequence(void)
 	smp2p_mpss_init_ours();
 	mpss_glink_init_preboot();
 
-	/* Once per boot, as qcom_q6v5_pas.c assigns them at probe: a restart finds DSM 1 & 2 still with the MSA. */
-	if (!mpss_dsm_assigned) {
+	/* qcom_q6v5_pas.ko adsp_start() assigns DSM 1 & 2 (region_assign_shared=0) on every start after stop unassigns them. */
+	if (mpss_dsm_assigned != 3u) {
+		int64_t dsm1_rc = 0, dsm2_rc = 0;
 		uint64_t dsm1_res1 = 0, dsm2_res1 = 0;
-		/* sun_mpss_resource sets region_assign_shared=0: exclusive VMID_MSS_MSA ownership for DSM 1 & 2. */
-		int64_t dsm1_rc = annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS, MPSS_DSM1_MEM_SIZE,
-		    MPSS_VMID_MSA, false, &dsm1_res1);
-		int64_t dsm2_rc = annibale_tz_assign_mem(MPSS_DSM2_MEM_PHYS, MPSS_DSM2_MEM_SIZE,
-		    MPSS_VMID_MSA, false, &dsm2_res1);
+
+		if ((mpss_dsm_assigned & 1u) == 0u &&
+		    (dsm1_rc = annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS, MPSS_DSM1_MEM_SIZE, MPSS_VMID_MSA, false, &dsm1_res1)) == 0 &&
+		    dsm1_res1 == 0) {
+			mpss_dsm_assigned |= 1u;
+		}
+		if ((mpss_dsm_assigned & 2u) == 0u &&
+		    (dsm2_rc = annibale_tz_assign_mem(MPSS_DSM2_MEM_PHYS, MPSS_DSM2_MEM_SIZE, MPSS_VMID_MSA, false, &dsm2_res1)) == 0 &&
+		    dsm2_res1 == 0) {
+			mpss_dsm_assigned |= 2u;
+		}
 		printf("annibale-modem: HYP_ASSIGN(excl) dsm1=(%lld,%#llx) dsm2=(%lld,%#llx)\n",
 		    dsm1_rc, dsm1_res1, dsm2_rc, dsm2_res1);
-		if (dsm1_rc != 0 || dsm1_res1 != 0 || dsm2_rc != 0 || dsm2_res1 != 0) {
+		if (mpss_dsm_assigned != 3u) {
 			modem_log_tz_diag();
 			return;
 		}
-		mpss_dsm_assigned = true;
 	}
 
 	if (!modem_pas_stage("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
@@ -977,6 +985,7 @@ modem_bringup_sequence(void)
 	 * until the restarted MPSS writes its own. */
 	uint32_t smp2p_prev = 0;
 	(void)smp2p_mpss_read_slave(&smp2p_prev, NULL);
+	uint32_t smp2p_epoch = mpss_smp2p_ssr_epoch;
 	uint64_t fw_res1 = 0;
 	int64_t fw_rc = modem_pas_auth(fw_pas, &mpss_pas_fw_authed, &fw_res1);
 	printf("annibale-modem: PAS_AUTH_AND_RESET(modem, pas=%u) -> rc=%lld (%#llx) res1=%#llx\n",
@@ -991,6 +1000,10 @@ modem_bringup_sequence(void)
 			uint32_t val = 0, flags = 0;
 
 			if (smp2p_mpss_read_slave(&val, &flags)) {
+				if (mpss_smp2p_ssr_epoch != smp2p_epoch) {
+					smp2p_epoch = mpss_smp2p_ssr_epoch;
+					smp2p_prev = 0;
+				}
 				if (!saw_slave || val != last_val || flags != last_flags) {
 					printf("annibale-modem: SMP2P slave-kernel val=%#x flags=%#x at %u ms\n",
 					    val, flags, ms);
@@ -1107,6 +1120,7 @@ modem_pas_shutdown_active(bool send_aoss_off)
 		return false;
 	}
 	if (!mpss_pas_fw_authed && !mpss_pas_dtb_authed) {
+		modem_dsm_unassign();
 		modem_pas_finish(true);
 		return true;
 	}
@@ -1135,6 +1149,9 @@ modem_pas_shutdown_active(bool send_aoss_off)
 	}
 	if (ok && send_aoss_off) {
 		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
+	}
+	if (ok) {
+		modem_dsm_unassign();
 	}
 	modem_pas_finish(terminal);
 	return ok;
