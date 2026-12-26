@@ -453,12 +453,15 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		struct rwa_linked_function graph = { 0 };
 		NSMutableData *scratch = [NSMutableData data];
 		BOOL valid = rw_stitched_nodes(function, &graph, scratch, &kernel);
-		if (valid && mesa.compute_create_stitched != NULL)
+		if (valid && mesa.compute_create_stitched != NULL) {
+			rw_fg_compile_enter();
 			compute = mesa.compute_create_stitched(_mesa, &kernel, &info, why, sizeof(why));
-		else
+			rw_fg_compile_leave();
+		} else {
 			snprintf(why, sizeof(why), "%s", valid ?
 				 "the AIR library has no stitched compute entry point" :
 				 "invalid stitched compute graph, input type, or dependency order");
+		}
 		rw_linked_free(scratch);
 	} else {
 		if (![function respondsToSelector:bitcode])
@@ -473,8 +476,10 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 			    const char *, struct rwa_compute_info *, char *, size_t) =
 			    mesa.compute_create_deferred != NULL ? mesa.compute_create_deferred :
 			    mesa.compute_create;
+			rw_fg_compile_enter();
 			compute = create_fn(_mesa, [air bytes], [air length],
 				[[function name] UTF8String], &info, why, sizeof(why));
+			rw_fg_compile_leave();
 			if (compute != NULL)
 				rw_compute_pipe_keep(_mesa, key, compute, &info);
 			else

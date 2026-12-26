@@ -119,6 +119,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 
 			rw_image_uuid((const void *)&rw_print, drv_uuid, sizeof(drv_uuid));
 			rw_image_uuid((const void *)mesa.device_open, air_uuid, sizeof(air_uuid));
+			rw_prewarm_set_identity(air_uuid, drv_uuid);
 			snprintf(say_line, sizeof(say_line),
 			         "annibalemetal: uuid=%s air_uuid=%s backend=%s\n",
 			         drv_uuid, air_uuid, _mesa != NULL ? mesa.device_name(_mesa) : "none");
@@ -168,6 +169,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 
 - (void)dealloc
 {
+	rw_prewarm_shutdown();
 	if (_mesa != NULL) {
 		rw_pipe_forget(_mesa);
 		rw_compute_pipe_forget(_mesa);
@@ -541,6 +543,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		}
 	}
 	if (!reused) {
+		rw_fg_compile_enter();
 		render = mesa.render_create_linked != NULL
 		    ? mesa.render_create_linked(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
 			  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
@@ -548,6 +551,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		    : mesa.render_create(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
 			  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
 			  &shape, &info, why, sizeof(why));
+		rw_fg_compile_leave();
 		if (render != NULL) {
 			rw_pipe_keep(_mesa, key, render, &info);
 		}
@@ -566,6 +570,8 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 					  fragment != nil ? fragment_name : NULL,
 					  &shape, linked, num_linked);
 		}
+	} else {
+		rw_harvest_touch(key);
 	}
 	rw_linked_free(linked_scratch);
 	{

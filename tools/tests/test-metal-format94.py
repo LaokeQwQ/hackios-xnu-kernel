@@ -119,6 +119,9 @@ static struct {
 #define rw_pipe_inflight_enter(...) true
 #define rw_pipe_inflight_try_enter(...) true
 #define rw_pipe_inflight_leave(...) ((void)0)
+#define rw_fg_compile_enter() ((void)0)
+#define rw_fg_compile_leave() ((void)0)
+#define rw_harvest_touch(...) ((void)0)
 #define rw_harvest_record(...) ((void)0)
 #define rw_linked_fragment_functions(...) 0u
 #define rw_linked_free(...) ((void)0)
