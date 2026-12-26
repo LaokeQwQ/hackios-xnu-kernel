@@ -161,9 +161,15 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	_hasSwizzle = YES;
 	BOOL identity = sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen &&
 			sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
-	if (!identity && mesa.texture_set_swizzle != NULL && _texture != NULL) {
-		mesa.texture_set_swizzle(_texture, (uint8_t)sw.red, (uint8_t)sw.green,
-					 (uint8_t)sw.blue, (uint8_t)sw.alpha);
+	if (!identity && mesa.texture_set_swizzle != NULL) {
+		if (_texture != NULL) {
+			mesa.texture_set_swizzle(_texture, (uint8_t)sw.red, (uint8_t)sw.green,
+						 (uint8_t)sw.blue, (uint8_t)sw.alpha);
+		}
+		if (_rotationStorage != NULL) {
+			mesa.texture_set_swizzle(_rotationStorage, (uint8_t)sw.red, (uint8_t)sw.green,
+						 (uint8_t)sw.blue, (uint8_t)sw.alpha);
+		}
 	}
 }
 
@@ -359,6 +365,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	char why[256] = { 0 };
 	struct rwa_texture_shape shape = _shape;
 	struct rwa_texture *view;
+	struct rwa_texture *storageView = NULL;
 	AnnibaleMetalTexture *texture;
 	unsigned first = (unsigned)levels.location;
 	unsigned num_levels = (unsigned)levels.length;
@@ -377,9 +384,26 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 			 rw_shape_text(&_shape, described, sizeof(described)), why);
 		return nil;
 	}
+	if (_rotationStorage != NULL) {
+		storageView = mesa.texture_view(_rotationStorage, (unsigned)format, first, num_levels,
+						why, sizeof(why));
+		if (storageView == NULL) {
+			char described[192];
+
+			mesa.texture_destroy(view);
+			rw_print("rotated texture storage view as format %lu, type %lu, levels %u+%u of %s: %s\n",
+				 (unsigned long)format, (unsigned long)type, first, num_levels,
+				 rw_shape_text(&_shape, described, sizeof(described)), why);
+			return nil;
+		}
+	}
 	if (mesa.texture_set_view_slices != NULL) {
 		mesa.texture_set_view_slices(view, (unsigned)type, (unsigned)slices.location,
 					     (unsigned)slices.length);
+		if (storageView != NULL) {
+			mesa.texture_set_view_slices(storageView, (unsigned)type, (unsigned)slices.location,
+						     (unsigned)slices.length);
+		}
 	}
 	BOOL identity = swizzle.red == MTLTextureSwizzleRed &&
 			swizzle.green == MTLTextureSwizzleGreen &&
@@ -388,6 +412,10 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	if (mesa.texture_set_swizzle != NULL && (!identity || _hasSwizzle)) {
 		mesa.texture_set_swizzle(view, (uint8_t)swizzle.red, (uint8_t)swizzle.green,
 					 (uint8_t)swizzle.blue, (uint8_t)swizzle.alpha);
+		if (storageView != NULL) {
+			mesa.texture_set_swizzle(storageView, (uint8_t)swizzle.red, (uint8_t)swizzle.green,
+						 (uint8_t)swizzle.blue, (uint8_t)swizzle.alpha);
+		}
 	}
 	shape.pixel_format = (unsigned)format;
 	shape.type = (unsigned)type;
@@ -402,13 +430,18 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 				: (type == MTLTextureTypeCubeArray ? MAX((unsigned)slices.length / 6u, 1u) : 1u);
 	texture = [[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:_owner texture:view
 							       shape:&shape iosurface:_iosurface plane:_iosurfacePlane];
-	if (texture != nil) {
-		texture->_parentTexture = [self retain];
-		texture->_parentRelativeLevel = levels.location;
-		texture->_parentRelativeSlice = slices.location;
-		texture->_swizzle = swizzle;
-		texture->_hasSwizzle = YES;
+	if (texture == nil) {
+		if (storageView != NULL)
+			mesa.texture_destroy(storageView);
+		return nil;
 	}
+	if (storageView != NULL)
+		[texture annibaleSetRotationStorage:storageView];
+	texture->_parentTexture = [self retain];
+	texture->_parentRelativeLevel = levels.location;
+	texture->_parentRelativeSlice = slices.location;
+	texture->_swizzle = swizzle;
+	texture->_hasSwizzle = YES;
 	return texture;
 }
 
@@ -902,7 +935,11 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 			    (unsigned long)rotation, rw_shape_text(&shape, described, sizeof(described)));
 			return nil;
 		}
-		return [self newRotatedTextureWithShape:&shape iosurface:s];
+		AnnibaleMetalTexture *rotated = [self newRotatedTextureWithShape:&shape iosurface:s];
+		if (rotated != nil && [(id)rotated respondsToSelector:@selector(annibaleApplyDescriptorSwizzle:)]) {
+			[(id)rotated performSelector:@selector(annibaleApplyDescriptorSwizzle:) withObject:d];
+		}
+		return rotated;
 	}
 	if (shape.pixel_format == 500 || shape.pixel_format == 505)
 		return rw_combined_yuv(self, d, s, p, &shape);
