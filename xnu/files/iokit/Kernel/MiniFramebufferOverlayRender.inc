@@ -40,14 +40,6 @@ struct fb_overlay_render_input {
 	uint32_t chart_count;
 };
 
-
-static inline bool
-fb_overlay_layout_same(const struct fb_overlay_layout *a, const struct fb_overlay_layout *b)
-{
-	return a->x0 == b->x0 && a->y0 == b->y0 && a->width == b->width &&
-	    a->height == b->height && a->rotation == b->rotation;
-}
-
 /* Positions are in the panel-native scanout. landscapeRight content reaches that scanout turned
  * clockwise; its visual top-right corner is the scanout's lower-right. landscapeLeft is the
  * mirror case in the upper-left. Unrotated bitmaps are 440x180 (full) or 440x36 (compact). */

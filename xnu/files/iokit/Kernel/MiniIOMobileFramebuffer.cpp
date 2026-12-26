@@ -419,6 +419,8 @@ public:
 	void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void overlayNoteSwapBegin(uint32_t swap_id, uint64_t began);
 	void overlaySample(uint64_t now);
+	bool overlaySyncDirect(bool flush_now);
+	void overlayRecordDirect(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
 	void overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
 	void overlaySetEnabled(bool enabled);
 	void overlaySetInterfaceOrientation(uint32_t orientation);
@@ -434,7 +436,8 @@ public:
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
-	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces), waitDrawn(MiniIOSurface * surface);
+	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t began, uint64_t ready,
+	    uint64_t copy_began), waitDrawn(MiniIOSurface * surface);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
@@ -916,7 +919,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
-	if (showDirect(swap, surfaces)) {
+	if (showDirect(swap, surfaces, began, ready, copy_began)) {
 		layers = 1;
 		recorded = surfaces[0];
 		drew_panel = true;

@@ -160,6 +160,13 @@ IOMobileFramebuffer::overlayPrepareMirror(void)
 		fOverlay.valid[target] = false;
 	}
 	if (!fOverlay.enabled) {
+		if (fbd.hud) {
+			fbd_hud_unstage_guarded();
+		}
+		fOverlay.mirror.pixels = NULL;
+		return;
+	}
+	if (fbd_hud_active()) {
 		fOverlay.mirror.pixels = NULL;
 		return;
 	}
@@ -407,10 +414,126 @@ fb_overlay_make_input(IOMobileFramebuffer * fb, struct fb_overlay_render_input *
 	}
 }
 
+static const uint32_t *
+fb_overlay_render_panel_pixels(IOMobileFramebuffer * fb, const struct fb_overlay_layout * layout)
+{
+	struct fb_overlay_state * overlay = &fb->fOverlay;
+	struct fb_overlay_render_input input;
+	uint32_t src_w = FB_OVERLAY_WIDTH;
+	uint32_t src_h = fb_overlay_mode_height(overlay->mode);
+
+	if (overlay->rendered != overlay->generation || overlay->rendered_mode != overlay->mode) {
+		fb_overlay_make_input(fb, &input);
+		fb_overlay_render_mode(overlay->pixels, src_w, src_h, overlay->mode, &input);
+		overlay->rendered = overlay->generation;
+		overlay->rendered_mode = overlay->mode;
+	}
+	if (layout->rotation == FB_OVERLAY_ROTATE_NONE) {
+		return overlay->pixels;
+	}
+	if (overlay->rotated_generation != overlay->generation ||
+	    overlay->rotated_rotation != layout->rotation ||
+	    overlay->rotated_mode != overlay->mode) {
+		for (uint32_t row = 0; row < layout->height; row++) {
+			for (uint32_t column = 0; column < layout->width; column++) {
+				uint32_t sx, sy;
+
+				fb_overlay_source_coords(layout->rotation, src_w, src_h, column, row, &sx, &sy);
+				overlay->rotated[row * layout->width + column] = overlay->pixels[sy * src_w + sx];
+			}
+		}
+		overlay->rotated_generation = overlay->generation;
+		overlay->rotated_rotation = layout->rotation;
+		overlay->rotated_mode = overlay->mode;
+	}
+	return overlay->rotated;
+}
+
+/* Synchronize the DMA0 hardware HUD overlay for direct scanout (fLock held). */
+bool
+IOMobileFramebuffer::overlaySyncDirect(bool flush_now)
+{
+	if (!fOverlay.prepared || !fOverlay.enabled || !fbd.ready || fbd.hudFailed) {
+		return false;
+	}
+	uint64_t now = mach_absolute_time();
+
+	overlaySample(now);
+	struct fb_overlay_layout layout = fb_overlay_layout_for(fPanelWidth, fPanelHeight,
+	    fIsland.h != 0 ? (uint32_t)(fIsland.y0 + fIsland.h) : 0,
+	    fb_overlay_effective_orientation(&fOverlay, now), fOverlay.mode);
+
+	fOverlay.layout = layout;
+	if (fbd.hud && fbd.hudRenderedGen == fOverlay.generation &&
+	    fbd.hudRenderedMode == fOverlay.mode && fb_overlay_layout_same(&fbd.hudLayout, &layout)) {
+		return true;
+	}
+	const uint32_t * panel_pixels = fb_overlay_render_panel_pixels(this, &layout);
+
+	if (!fbd_hud_update(panel_pixels, &layout, flush_now)) {
+		return false;
+	}
+	fbd.hudRenderedGen = fOverlay.generation;
+	fbd.hudRenderedMode = fOverlay.mode;
+	return true;
+}
+
+void
+IOMobileFramebuffer::overlayRecordDirect(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began)
+{
+	if (!fOverlay.prepared || !fOverlay.enabled) {
+		return;
+	}
+	fb_overlay_note_work(&fOverlay, swap_id, began, ready, copy_began, mach_absolute_time(),
+	    1000000u / refreshHz(), true);
+}
+
+static void
+fb_overlay_hud_apply_locked(IOMobileFramebuffer * fb, bool enable)
+{
+	if (!fbd.ready || (!enable && !fbd.hud) || (enable && fbd.hudFailed)) {
+		return;
+	}
+	bool wake_presenter = false;
+
+	if (dcs.lock != NULL) {
+		IOLockLock(dcs.lock);
+		if (fb_pcc_mdss_awake_locked() && !panel.dark) {
+			if (still.paused || (!fb->fPowerOffRequested && flip.probe_deadline == 0 &&
+			    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0)) {
+				panel_rate(false);
+				(void)flip_restore_autorefresh();
+				__atomic_store_n(&still.busy, mach_absolute_time(), __ATOMIC_RELAXED);
+			}
+			if (flip.pending) {
+				(void)flip_taken(40000, true);
+			}
+			if (enable) {
+				wake_presenter = fb->overlaySyncDirect(true);
+			} else {
+				fbd_hud_unstage(true);
+				wake_presenter = true;
+			}
+		}
+		IOLockUnlock(dcs.lock);
+	} else {
+		if (enable) {
+			wake_presenter = fb->overlaySyncDirect(true);
+		} else {
+			fbd_hud_unstage(true);
+			wake_presenter = true;
+		}
+	}
+	if (wake_presenter) {
+		IOLockLock(fb->fSwapLock);
+		IOLockWakeup(fb->fSwapLock, fb->fSwap, false);
+		IOLockUnlock(fb->fSwapLock);
+	}
+}
+
 void
 IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began)
 {
-	struct fb_overlay_render_input input;
 	const struct fb_overlay_layout *layout;
 	uint32_t rowbuf[FB_OVERLAY_WIDTH];
 	unsigned target;
@@ -429,6 +552,10 @@ IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64
 	    (uint32_t)(fLastBy1 - fLastBy0) * 3u >= fPanelHeight;
 	fb_overlay_note_work(&fOverlay, swap_id, began, ready, copy_began, now,
 	    1000000u / refreshHz(), large_area);
+	if (fbd_hud_active()) {
+		(void)overlaySyncDirect(false);
+		return;
+	}
 	overlaySample(now);
 	layout = &fOverlay.layout;
 	if (!fOverlay.valid[target]) {
@@ -440,33 +567,7 @@ IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64
 		}
 		fOverlay.valid[target] = true;
 	}
-	uint32_t src_w = FB_OVERLAY_WIDTH;
-	uint32_t src_h = fb_overlay_mode_height(fOverlay.mode);
-	if (fOverlay.rendered != fOverlay.generation || fOverlay.rendered_mode != fOverlay.mode) {
-		fb_overlay_make_input(this, &input);
-		fb_overlay_render_mode(fOverlay.pixels, src_w, src_h, fOverlay.mode, &input);
-		fOverlay.rendered = fOverlay.generation;
-		fOverlay.rendered_mode = fOverlay.mode;
-	}
-	const uint32_t *panel_pixels = fOverlay.pixels;
-	if (layout->rotation != FB_OVERLAY_ROTATE_NONE) {
-		if (fOverlay.rotated_generation != fOverlay.generation ||
-		    fOverlay.rotated_rotation != layout->rotation ||
-		    fOverlay.rotated_mode != fOverlay.mode) {
-			for (uint32_t row = 0; row < layout->height; row++) {
-				for (uint32_t column = 0; column < layout->width; column++) {
-					uint32_t sx, sy;
-
-					fb_overlay_source_coords(layout->rotation, src_w, src_h, column, row, &sx, &sy);
-					fOverlay.rotated[row * layout->width + column] = fOverlay.pixels[sy * src_w + sx];
-				}
-			}
-			fOverlay.rotated_generation = fOverlay.generation;
-			fOverlay.rotated_rotation = layout->rotation;
-			fOverlay.rotated_mode = fOverlay.mode;
-		}
-		panel_pixels = fOverlay.rotated;
-	}
+	const uint32_t *panel_pixels = fb_overlay_render_panel_pixels(this, layout);
 	for (uint32_t row = 0; row < layout->height; row++) {
 		uint32_t * scanout = (uint32_t *)(fBase + (layout->y0 + row) * fRowBytes) + layout->x0;
 		const uint32_t * under = fOverlay.shadow[target] + row * layout->width;
@@ -512,7 +613,9 @@ fb_overlay_set_mode(IOMobileFramebuffer * fb, uint32_t mode)
 			}
 		}
 		overlay->generation++;
+		fb_overlay_hud_apply_locked(fb, true);
 	} else {
+		fb_overlay_hud_apply_locked(fb, false);
 		unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
 		uint8_t *shown_base = flip.ready ? flip.va[shown] : fb->fBase;
 
@@ -551,4 +654,7 @@ IOMobileFramebuffer::overlaySetInterfaceOrientation(uint32_t orientation)
 	}
 	fOverlay.interface_orientation = orientation;
 	fOverlay.interface_at = orientation != 0 ? mach_absolute_time() : 0;
+	if (fOverlay.enabled && fbd.hud) {
+		fb_overlay_hud_apply_locked(this, true);
+	}
 }

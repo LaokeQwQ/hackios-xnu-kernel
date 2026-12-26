@@ -93,18 +93,36 @@ IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface)
 
 /* fb_direct: the panel reads the swap's surface where it lies, and no processor touches a pixel of it. */
 bool
-IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces,
+    uint64_t began, uint64_t ready, uint64_t copy_began)
 {
 	int32_t src[4], dst[4];
 
-	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || fOverlay.enabled || fDiff) {
+	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || fDiff) {
 		return false;
 	}
 	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
 	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-	frameInfoHold(swapWord(swap, SWAP_ID));
-	if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swapWord(swap, SWAP_ID))) {
+	if (!fbd_eligible(surfaces[0], src, dst, fWidth, fHeight, NULL, NULL)) {
 		return false;
+	}
+	if (fOverlay.enabled) {
+		if (!fOverlay.prepared || fbd.hudFailed ||
+		    !fbd_ensure_ready(fWidth, fHeight, fPanelWidth, fPanelHeight) ||
+		    !overlaySyncDirect(false)) {
+			return false;
+		}
+	} else if (fbd.hud) {
+		fbd_hud_unstage_guarded();
+	}
+	uint32_t swap_id = swapWord(swap, SWAP_ID);
+
+	frameInfoHold(swap_id);
+	if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swap_id)) {
+		return false;
+	}
+	if (fOverlay.enabled) {
+		overlayRecordDirect(swap_id, began, ready, copy_began);
 	}
 	if (!fGraphics) {
 		fGraphics = true;

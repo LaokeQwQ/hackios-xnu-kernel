@@ -245,7 +245,7 @@ static void fbs_wr(uint32_t off, uint32_t value)
 #define FLIP_SSPP_OP_MODE       0x38
 #define FLIP_SPLASH_PHYS        0xfc800000UL
 #define FLIP_SPLASH_SIZE        0x2b00000UL
-#define FLIP_PIPES              4u
+#define FLIP_PIPES              6u
 
 static const struct {
     const char *name;
@@ -254,6 +254,7 @@ static const struct {
 } flipPipe[FLIP_PIPES] = {
     { "vig0", 0x4000, 1u << 0 }, { "vig1", 0x6000, 1u << 1 },
     { "vig2", 0x8000, 1u << 2 }, { "vig3", 0xa000, 1u << 18 },
+    { "dma0", 0x24000, 1u << 11 }, { "dma1", 0x26000, 1u << 12 },
 };
 
 #define MOCK_MDSS_WORDS (0x60000u / 4u)
@@ -447,8 +448,9 @@ static uint32_t kernel_task;
 #define kIOMemoryKernelUserShared 4
 
 static IOBufferMemoryDescriptor *gIslandMemory;
+static uint64_t gNextOverlayPa = 0x9000000000ull;
 
-/* the island overlay's own buffer, the only one the code under test allocates */
+/* Contiguous overlay buffers (island and DMA0 HUD) allocated by the code under test. */
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t task, uint32_t options,
                                                                       uint64_t bytes, uint64_t align)
 {
@@ -456,7 +458,8 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t t
     IOBufferMemoryDescriptor *m = (IOBufferMemoryDescriptor *)calloc(1, sizeof(IOBufferMemoryDescriptor));
     m->capacity = bytes;
     m->segment = bytes;
-    m->pa = 0x9000000000ull;
+    m->pa = gNextOverlayPa;
+    gNextOverlayPa += (bytes + 0x100000ull) & ~0xfffffull;
     m->retains = 1;
     m->bytes = (uint8_t *)calloc(1, bytes);
     gIslandMemory = m;
@@ -465,6 +468,7 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t t
 
 /* MiniFramebufferFlip.inc's, with the direct path's address where it has one */
 static uint64_t fbd_scanout_base(uint64_t splash);
+static uint32_t fbd_hud_take_pending_flush(void);
 
 static void flip_program(int which)
 {
@@ -475,7 +479,8 @@ static void flip_program(int which)
             flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t)(base + flip.offset[p]));
         }
     }
-    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
+    uint32_t hud_flush = fbd_hud_take_pending_flush();
+    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | hud_flush);
     if (flip.needStart) {
         flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
     }
@@ -573,6 +578,7 @@ static void seed_smmu(void)
 static void reset_all(void)
 {
     memset(&fbd, 0, sizeof(fbd));
+    gNextOverlayPa = 0x9000000000ull;
     for (unsigned i = 0; i < MOCK_SURFACES; i++) gSurfaces[i] = NULL;
     seed_smmu();
     seed_mdss();

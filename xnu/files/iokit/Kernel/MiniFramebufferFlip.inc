@@ -339,6 +339,7 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
  */
 static uint64_t fbd_scanout_base(uint64_t splash);
 static bool fbd_active(void);
+static uint32_t fbd_hud_take_pending_flush(void);
 static uint32_t fb_pcc_flip_prepare(void);
 static bool fb_pcc_quiesce_hw(bool wait_latch);
 
@@ -354,7 +355,8 @@ flip_program(int which)
 		}
 	}
 	uint32_t pcc_flush = fb_pcc_flip_prepare();
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | pcc_flush);
+	uint32_t hud_flush = fbd_hud_take_pending_flush();
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | pcc_flush | hud_flush);
 	if (flip.needStart) {
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
 	}

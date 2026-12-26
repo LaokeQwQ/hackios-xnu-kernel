@@ -557,6 +557,13 @@ struct fb_overlay_layout {
 	uint32_t rotation;
 };
 
+static inline bool
+fb_overlay_layout_same(const struct fb_overlay_layout *a, const struct fb_overlay_layout *b)
+{
+	return a->x0 == b->x0 && a->y0 == b->y0 && a->width == b->width &&
+	    a->height == b->height && a->rotation == b->rotation;
+}
+
 struct fb_overlay_metrics {
 	uint32_t fps_x100;
 	uint32_t refresh_hz;

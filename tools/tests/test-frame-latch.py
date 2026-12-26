@@ -201,8 +201,10 @@ static struct flip_refresh_sample flip_sample_refresh(uint32_t base)
 }
 static bool dim_quiesce(void) { return true; }
 static uint32_t pcc_flush_bits;
+static uint32_t hud_flush_bits;
 static bool pcc_quiesce_ok;
 static unsigned pcc_quiesce_calls;
+static uint32_t fbd_hud_take_pending_flush(void) { uint32_t v = hud_flush_bits; hud_flush_bits = 0; return v; }
 static uint32_t fb_pcc_flip_prepare(void) { return pcc_flush_bits; }
 static bool fb_pcc_quiesce_hw(bool wait_latch) { assert(wait_latch); pcc_quiesce_calls++; return pcc_quiesce_ok; }
 static bool flip_dpu_scale_restore(bool poweroff) { (void)poweroff; return false; }
@@ -224,6 +226,7 @@ static void reset(void)
     dma = tpg = 0;
     brightness_wanted = brightness_retries = 0;
     pcc_flush_bits = 0;
+    hud_flush_bits = 0;
     pcc_quiesce_ok = true;
     pcc_quiesce_calls = 0;
 }
@@ -326,14 +329,16 @@ int main(void)
     assert(!still.paused && hardware_auto == 0x80000001u && brightness_retries == 0 && handed_back && !flip.ready && scanout_reset);
     direct = false;
 
-    /* Hardware PCC: flip_program merges BIT(29) into CTL_FLUSH; quiesce aborts cleanly if PCC disable unconfirmed. */
+    /* Hardware PCC & DMA0 HUD: flip_program merges both flush bits into CTL_FLUSH and consumes hud_flush once. */
     reset();
     flip.ready = true;
     flip.pipes = 1;
     flip.pa[0] = 0x1000;
     pcc_flush_bits = 1u << 29;
+    hud_flush_bits = (1u << 11) | (1u << 17);
     flip_program(0);
-    assert(hardware_flush == (flip.flush | (1u << 29)));
+    assert(hardware_flush == (flip.flush | (1u << 29) | (1u << 11) | (1u << 17)));
+    assert(hud_flush_bits == 0);
     reset();
     flip.ready = true;
     pcc_quiesce_ok = false;

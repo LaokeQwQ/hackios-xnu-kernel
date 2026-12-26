@@ -23,6 +23,7 @@
  *
  * Included by MiniFramebufferFlip.inc after MiniFramebufferDpuScale.inc.
  */
+#include "MiniFramebufferOverlay.h"
 
 #define FBD_IOVA_BASE           0x80000000u     /* the display's addresses for surfaces: 1 GB from here */
 #define FBD_IOVA_SLOT           0x1000000u      /* 16 MB, a frame of 1206x2622 BGRA and its state page */
@@ -79,8 +80,19 @@ static struct {
 	uint32_t        islandFlush;
 	uint32_t        islandStage[DIM_LMS], islandMixers;
 	uint32_t        islandSavedSel[DIM_LMS], islandSavedOp[DIM_LMS], islandSavedAlpha[DIM_LMS];
-	uint32_t        savedFetchActive, savedPipeActive;
+	bool            ctlBaseSaved;
+	uint32_t        baseFetchActive, basePipeActive;
+	uint32_t        islandFetchBits, hudFetchBits;
 	uint32_t        islandGen;
+	/* the DMA0 performance overlay */
+	bool            hud, hudFailed, hudMapped;
+	IOBufferMemoryDescriptor * hudMemory;
+	uint8_t *       hudBits;
+	uint32_t        hudSlot, hudStride, hudFlush, hudPendingFlush;
+	struct fb_overlay_layout hudLayout;
+	uint32_t        hudStage[DIM_LMS], hudMixers;
+	uint32_t        hudSavedSel[DIM_LMS], hudSavedOp[DIM_LMS], hudSavedAlpha[DIM_LMS];
+	uint32_t        hudRenderedGen, hudRenderedMode;
 } fbd;
 
 #ifndef FB_ISLAND_CFG_DEFINED
@@ -374,6 +386,44 @@ fbd_island_free(void)
 }
 
 static void
+fbd_ctl_save_base(void)
+{
+	if (!fbd.ctlBaseSaved) {
+		fbd.baseFetchActive = flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE);
+		fbd.basePipeActive = flip_rd(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE);
+		fbd.ctlBaseSaved = true;
+	}
+}
+
+static void
+fbd_ctl_apply_active_pipes(void)
+{
+	uint32_t bits = fbd.islandFetchBits | fbd.hudFetchBits;
+
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, fbd.baseFetchActive | bits);
+	/* (0 where the loader's DPU does not use it: the fetch bits alone then say which pipes run) */
+	if (fbd.basePipeActive != 0) {
+		flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, fbd.basePipeActive | bits);
+	}
+}
+
+static bool
+fbd_is_overlay_stage(uint32_t stage_addr)
+{
+	for (unsigned i = 0; i < fbd.islandMixers; i++) {
+		if (fbd.island && fbd.islandStage[i] == stage_addr) {
+			return true;
+		}
+	}
+	for (unsigned i = 0; i < fbd.hudMixers; i++) {
+		if (fbd.hud && fbd.hudStage[i] == stage_addr) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
 fbd_island_unstage(void)
 {
 	for (unsigned i = 0; i < fbd.islandMixers; i++) {
@@ -388,11 +438,14 @@ fbd_island_unstage(void)
 		flip_wr(b + FLIP_SSPP_SRC_SIZE, 0);
 		flip_wr(b + FLIP_SSPP_OUT_SIZE, 0);
 	}
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, fbd.savedFetchActive);
-	flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, fbd.savedPipeActive);
+	fbd.islandFetchBits = 0;
+	if (fbd.ctlBaseSaved) {
+		fbd_ctl_apply_active_pipes();
+	}
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, fbd.islandFlush | flipPipe[2].flush | flipPipe[3].flush);
 	flip_taken(40000, false);
 	fbd.island = false;
+	fbd.islandMixers = 0;
 }
 
 /*
@@ -425,7 +478,9 @@ fbd_island_stage(void)
 			continue;
 		}
 		for (unsigned s = 0; s < DIM_LM_STAGES; s++) {
-			if (dim_has_pipe(flip_rd(m + DIM_LM_STAGE(s) + DIM_STAGE_SRC_SEL))) {
+			uint32_t addr = m + DIM_LM_STAGE(s);
+
+			if (!fbd_is_overlay_stage(addr) && dim_has_pipe(flip_rd(addr + DIM_STAGE_SRC_SEL))) {
 				picture = s;
 			}
 		}
@@ -458,8 +513,7 @@ fbd_island_stage(void)
 	uint32_t selector = ((use_right ? FBD_SEL_VIG(3) : 0xc0u) << 8) | (use_left ? FBD_SEL_VIG(2) : 0xc0u);
 	uint32_t fetch_bits = (use_left ? FBD_CTL_FETCH_BIT(2) : 0u) | (use_right ? FBD_CTL_FETCH_BIT(3) : 0u);
 	fbd.islandFlush |= (use_left ? flipPipe[2].flush : 0u) | (use_right ? flipPipe[3].flush : 0u);
-	fbd.savedFetchActive = flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE);
-	fbd.savedPipeActive = flip_rd(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE);
+	fbd_ctl_save_base();
 	if (use_left) {
 		uint32_t lw = (right < seam ? right : seam) - left;
 		fbd_island_pipe(2, 0, lw, left, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
@@ -473,11 +527,8 @@ fbd_island_stage(void)
 		flip_wr(fbd.islandStage[i] + DIM_STAGE_OP, FBD_BLEND_PREMUL);
 		flip_wr(fbd.islandStage[i] + DIM_STAGE_SRC_SEL, selector);
 	}
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, fbd.savedFetchActive | fetch_bits);
-	/* (0 where the loader's DPU does not use it: the fetch bits alone then say which pipes run) */
-	if (fbd.savedPipeActive != 0) {
-		flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, fbd.savedPipeActive | fetch_bits);
-	}
+	fbd.islandFetchBits = fetch_bits;
+	fbd_ctl_apply_active_pipes();
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, fbd.islandFlush);
 	bool ok = flip_taken(50000, true);
 
@@ -554,6 +605,8 @@ fbd_island_reconfigure_guarded(void)
 	return ok;
 #endif
 }
+
+#include "MiniFramebufferDirectHud.inc"
 
 /* * * * bringing it up and putting frames on the panel * * * */
 
@@ -663,21 +716,12 @@ fbd_leave(void)
 	fbd.fallbacks++;
 }
 
-/*
- * One swap straight to the panel, if this is a swap the pipes can take: one surface of 32-bit pixels
- * the pipes fetch, all of it, over the whole display. Anything else returns false and the caller draws
- * the frame as before. The domain is brought up on the first such swap, with the panel already running
- * from the splash buffers. The caller holds fLock and has waited for the GPU and for the flip before
- * this one.
- */
 static bool
-fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t displayW, uint32_t displayH,
-    uint32_t panelW, uint32_t panelH, uint32_t swap_id)
+fbd_eligible(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t displayW, uint32_t displayH,
+    int32_t * out_sw, int32_t * out_sh)
 {
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
-	uint64_t now;
-	bool done;
 
 	if (gFbDirect == 0 || fbd.failed || s == NULL || s->info.bytesPerElement != 4 ||
 	    s->info.planeCount != 0 || s->info.width == 0 || s->info.height == 0 ||
@@ -699,6 +743,14 @@ fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t d
 	    dx != 0 || dy != 0 || dw != (int32_t) displayW || dh != (int32_t) displayH) {
 		return false;
 	}
+	if (out_sw != NULL) *out_sw = sw;
+	if (out_sh != NULL) *out_sh = sh;
+	return true;
+}
+
+static bool
+fbd_ensure_ready(uint32_t displayW, uint32_t displayH, uint32_t panelW, uint32_t panelH)
+{
 	if (!fbd.ready && !fbd_start(displayW, displayH, panelW, panelH)) {
 		return false;
 	}
@@ -706,6 +758,30 @@ fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t d
 		(void)fbd_island_reconfigure_guarded();
 	}
 	if (gFbDirect == 1 && gFBIslandCfg.enabled && !fbd.island) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * One swap straight to the panel, if this is a swap the pipes can take: one surface of 32-bit pixels
+ * the pipes fetch, all of it, over the whole display. Anything else returns false and the caller draws
+ * the frame as before. The domain is brought up on the first such swap, with the panel already running
+ * from the splash buffers. The caller holds fLock and has waited for the GPU and for the flip before
+ * this one.
+ */
+static bool
+fbd_show(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t displayW, uint32_t displayH,
+    uint32_t panelW, uint32_t panelH, uint32_t swap_id)
+{
+	int32_t sw = 0, sh = 0;
+	uint64_t now;
+	bool done;
+
+	if (!fbd_eligible(s, src, dst, displayW, displayH, &sw, &sh)) {
+		return false;
+	}
+	if (!fbd_ensure_ready(displayW, displayH, panelW, panelH)) {
 		return false;
 	}
 	now = mach_absolute_time();
@@ -758,6 +834,9 @@ fbd_mirror(const unsigned * waiting)
 		}
 		memcpy(to + (size_t) y * stride, s->pixels() + (size_t) y * stride, (size_t) n * stride);
 	}
+	if (fbd.hud) {
+		fbd_hud_mirror_blend(to, dpuScale.src_w, dpuScale.src_h, stride, dpuScale.fmt);
+	}
 	__builtin_arm_dsb(0xf);
 	dpu_scale_report_scanout(flip.pa[flip.shown]);
 	fbd.mirrored = fbd.shown;
@@ -803,6 +882,9 @@ fbd_quiesce(bool poweroff)
 			}
 		}
 		drawn = true;
+	}
+	if (fbd.hud) {
+		fbd_hud_unstage(false);
 	}
 	if (fbd.island) {
 		fbd_island_unstage();
