@@ -140,6 +140,11 @@ static int test_pon_ps_hold_sequence(void)
 
 static int test_poweroff_policy_truth_table(void)
 {
+	/* Verify Qualcomm SMCCC Fast+SMC64 ID & param_id from scm_sip_interface.h:2079-2093. */
+	CHECK(ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS == 0x02000902u);
+	CHECK(ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS_SMC64 == 0xC2000902u);
+	CHECK(ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS_PARAM_ID == 0x00000001u);
+
 	/* USB connected ALWAYS stays in Fastboot regardless of PSCI / PON capabilities. */
 	CHECK(annibale_poweroff_plan(true, true, true) == ANNIBALE_POWEROFF_STAY_FASTBOOT);
 	CHECK(annibale_poweroff_plan(true, true, false) == ANNIBALE_POWEROFF_STAY_FASTBOOT);

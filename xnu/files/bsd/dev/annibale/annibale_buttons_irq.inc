@@ -211,6 +211,19 @@ key_interrupts_on(void)
 	}
 }
 
+/* Sleep for KEY_REST_MS only when every usable key peripheral has its IRQ armed. */
+static bool
+key_all_usable_armed(void)
+{
+	if ((power.usable || volume_down.usable) && key_channel[KEY_CHANNEL_PON] == 0) {
+		return false;
+	}
+	if (volume_up.usable && key_channel[KEY_CHANNEL_PIN] == 0) {
+		return false;
+	}
+	return true;
+}
+
 /* Before a look: recover from stray cooldown if due, capture peripheral latches, and re-arm them. */
 static void
 key_interrupts_rearm(uint32_t *answered, struct key_latched *latched)
@@ -229,6 +242,13 @@ key_interrupts_rearm(uint32_t *answered, struct key_latched *latched)
 			key_unmask_at = now + interval;
 			key_unmask_ms = key_unmask_ms < KEY_UNMASK_MAX_MS / 2u ? key_unmask_ms * 2u : KEY_UNMASK_MAX_MS;
 		} else if (now >= key_unmask_at) {
+			/* Drop stale latches accumulated while masked; held keys still read via RT_STATUS. */
+			if (key_channel[KEY_CHANNEL_PON] != 0) {
+				key_latch_clear(KEY_CHANNEL_PON, PON_KPDPWR | PON_RESIN);
+			}
+			if (key_channel[KEY_CHANNEL_PIN] != 0) {
+				key_latch_clear(KEY_CHANNEL_PIN, GPIO_LEVEL);
+			}
 			key_strays = 0;
 			key_unmask_at = 0;
 			os_atomic_store(&key_irq_masked, false, release);
@@ -266,7 +286,7 @@ key_wait(uint32_t answered, bool resting)
 			if (key_unmask_at != 0 && (deadline == 0 || key_unmask_at < deadline)) {
 				deadline = key_unmask_at;
 			}
-		} else if (os_atomic_load(&key_trusted, acquire)) {
+		} else if (os_atomic_load(&key_trusted, acquire) && key_all_usable_armed()) {
 			deadline = annibale_rest_deadline(KEY_REST_MS, KEY_REST_MS);
 		}
 	}

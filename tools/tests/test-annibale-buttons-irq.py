@@ -271,7 +271,54 @@ int main(void) {
     key_interrupts_rearm(&answered, &latched);
     assert(key_unmask_ms == KEY_UNMASK_MIN_MS);
 
-    puts("Buttons wake IRQ (short wake tap, trailing-release guard, stray cooldown & auto-rearm): PASS");
+    /* 5. Stale latch accumulated during masked cooldown MUST be cleared on unmask (no phantom tap). */
+    for (unsigned i = 0; i < KEY_STRAYS; i++) key_interrupt(NULL, KEY_INTID);
+    assert(key_irq_masked);
+    key_interrupts_rearm(&answered, &latched);
+    g_pon_latched = PON_KPDPWR;
+    g_pin_latched = GPIO_LEVEL;
+    g_now = key_unmask_at;
+    key_interrupts_rearm(&answered, &latched);
+    assert(!key_irq_masked && g_pon_latched == 0 && g_pin_latched == 0);
+    assert(latched.pon == 0 && latched.pin == 0);
+
+    /* 6. Partial IRQ init (PON failed while PIN succeeded) MUST NOT sleep KEY_REST_MS (no 1 Hz degradation). */
+    g_panel_dark = false;
+    key_channel[KEY_CHANNEL_PON] = 0;
+    assert(!key_all_usable_armed());
+    unsigned delays_partial = g_delay_calls;
+    key_wait(answered, true);
+    assert(g_delay_calls == delays_partial + 1);
+    key_channel[KEY_CHANNEL_PON] = (vm_offset_t)g_pon_regs;
+    assert(key_all_usable_armed());
+
+    /* 7. Simultaneous Power + VolUp (screenshot) and Power + VolDown (SOS/poweroff) chords track independently. */
+    g_now += 500ULL * NSEC_PER_MSEC;
+    unsigned ev_base = g_event_count;
+    g_pon_regs[CH_IRQ_STATUS / 4] = PON_KPDPWR;
+    g_pin_regs[CH_IRQ_STATUS / 4] = GPIO_LEVEL;
+    g_pon_latched = PON_KPDPWR;
+    g_pin_latched = GPIO_LEVEL;
+    g_pon_rt_status = PON_KPDPWR;
+    g_pin_rt_status = 0; /* active low -> VolUp held */
+    key_interrupt(NULL, KEY_INTID);
+    key_interrupts_rearm(&answered, &latched);
+    buttons_poll(latched.pon, latched.pin, true);
+    assert(power.down && volume_up.down && !volume_down.down);
+    assert(g_event_count == ev_base + 2);
+    assert(g_events[ev_base].kind == ANNIBALE_BUTTON_DOWN && g_events[ev_base].code == ANNIBALE_BUTTON_LOCK);
+    assert(g_events[ev_base + 1].kind == ANNIBALE_BUTTON_DOWN && g_events[ev_base + 1].code == ANNIBALE_BUTTON_VOLUME_UP);
+    g_now += 100ULL * NSEC_PER_MSEC;
+    g_pon_rt_status = 0;
+    g_pin_rt_status = GPIO_LEVEL;
+    buttons_poll(0, 0, false);
+    g_now += 16ULL * NSEC_PER_MSEC;
+    buttons_poll(0, 0, false);
+    assert(!power.down && !volume_up.down && g_event_count == ev_base + 4);
+    assert(g_events[ev_base + 2].kind == ANNIBALE_BUTTON_UP && g_events[ev_base + 2].code == ANNIBALE_BUTTON_LOCK);
+    assert(g_events[ev_base + 3].kind == ANNIBALE_BUTTON_UP && g_events[ev_base + 3].code == ANNIBALE_BUTTON_VOLUME_UP);
+
+    puts("Buttons wake IRQ (short wake tap, trailing-release guard, stray cooldown/clear, partial IRQ, chords): PASS");
     return 0;
 }
 '''

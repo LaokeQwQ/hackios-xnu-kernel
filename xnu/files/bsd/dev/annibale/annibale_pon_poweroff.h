@@ -155,8 +155,10 @@ annibale_pon_configure_ps_hold(const struct annibale_pon_ops *ops, uint8_t owner
 #define ANNIBALE_PSCI_SYSTEM_OFF                0x84000008u
 #define ANNIBALE_PSCI_SYSTEM_RESET              0x84000009u
 #define ANNIBALE_PSCI_FEATURES                  0x8400000au
-/* Mu-Silicium scm_sip_interface.h: disables SPMI bus then deasserts PS_HOLD */
-#define ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS      0x02000902u
+/* Mu-Silicium scm_sip_interface.h:2079-2093: monitor-mode SPMI disable + PS_HOLD deassert. */
+#define ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS          0x02000902u
+#define ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS_SMC64    0xC2000902u
+#define ANNIBALE_TZ_POWER_SPMI_DISABLE_BUS_PARAM_ID 0x00000001u
 
 enum annibale_poweroff_action {
 	ANNIBALE_POWEROFF_STAY_FASTBOOT = 0,

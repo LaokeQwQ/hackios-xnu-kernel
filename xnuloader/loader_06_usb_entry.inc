@@ -106,6 +106,8 @@ usb_start(void)
 
 #include "loader_06b_android_slot.inc"
 
+#include "loader_poweroff_private.h"
+
 /* LC-USB-BEGIN -- extracted verbatim by tools/test-loader-lifecycle.py.
  * Each endpoint has one owned request. Only a successful, full-sized transfer event with
  * the recorded buffer and a byte count within its submitted length may end that request.
@@ -1149,12 +1151,10 @@ efi_main(efi_handle image, efi_system_table *st)
 		if (kernel_return_intent == LOADER_INTENT_RESTART) {
 			reboot();
 		} else if (kernel_return_intent == LOADER_INTENT_POWEROFF) {
-			int64_t status;
-
 			flush_log();
-			status = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
-			print("PSCI SYSTEM_OFF returned %d\n", (uint64_t)status);
-			set_result("poweroff-failed", (uint64_t)status, 0);
+			if (!loader_handle_poweroff()) {
+				loader_poweroff_halt();
+			}
 		}
 		/* The Fastboot fallback is there for a computer to read the staged kernel log. Only a
 		 * cable that was in before the kernel started gives a working link: one plugged in while
@@ -1164,7 +1164,8 @@ efi_main(efi_handle image, efi_system_table *st)
 			print("boot fallback: no computer on USB: restarting\n");
 			reboot();
 		}
-		boot_fallback_stay = kernel_return_intent == LOADER_INTENT_GESTURE;
+		boot_fallback_stay = kernel_return_intent == LOADER_INTENT_GESTURE ||
+		    kernel_return_intent == LOADER_INTENT_POWEROFF;
 		boot_fallback_enter();
 	}
 	if (USB != NULL || usb_start()) {
