@@ -11,6 +11,8 @@
 #ifndef _ANNIBALE_CHARGER_MCA_INC_
 #define _ANNIBALE_CHARGER_MCA_INC_
 
+#include "annibale_usbc_diag.h"
+
 #define BATTMGR_OWNER           32778u          /* 0x800a */
 #define BATTMGR_TYPE_REQ        1u
 #define BATTMGR_TYPE_NOTIFY     2u
@@ -24,6 +26,8 @@
 #define MCA_PROP_ITERM          0x2006u         /* W4: termination current in mA */
 #define MCA_PROP_VTERM          0x2007u         /* W4: float voltage in mV */
 #define MCA_PROP_INPUT_CURR     0x2008u         /* W4: USB input current limit (ICL) in mA */
+#define MCA_PROP_OTG_BOOST_EN   0x200du         /* R4: OTG 5 V boost enable status (subpmic_proxy:0x18d8) */
+#define MCA_PROP_OTG_GATE_EN    0x200eu         /* R4: OTG VBUS gate enable status (subpmic_proxy:0x1888) */
 #define MCA_PROP_QC_VOLT        0x2011u         /* W4: QC target voltage (Stage 3) */
 #define MCA_PROP_AICL_CONT_THD  0x2015u         /* R4: USB AICL continuous threshold in mV */
 #define MCA_PROP_INPUT_SUSPEND  0x2019u         /* W1: 0=unsuspend, 1=suspend */
@@ -83,14 +87,14 @@ struct pmic_mca_response {
 enum {
 	MCA_VBUS, MCA_CHG_STATUS, MCA_USB_REAL_TYPE, MCA_PDOS, MCA_IBUS, MCA_CHG_TYPE, MCA_CHG_ENABLE,
 	MCA_INPUT_SUSPEND, MCA_INPUT_CURR, MCA_ICHG, MCA_ITERM, MCA_VTERM, MCA_AICL_CONT_THD, MCA_AICL_STATUS,
-	MCA_PACK_VBAT, MCA_PACK_IBAT, MCA_PACK_TBAT, MCA_USB_ONLINE, MCA_KEPT
+	MCA_PACK_VBAT, MCA_PACK_IBAT, MCA_PACK_TBAT, MCA_USB_ONLINE, MCA_OTG_BOOST_EN, MCA_OTG_GATE_EN, MCA_KEPT
 };
 #define MCA_POLLED              4
 static const uint32_t mca_kept[MCA_KEPT] = {
 	MCA_PROP_VBUS_UV, MCA_PROP_CHG_STATUS, MCA_PROP_USB_REAL_TYPE, MCA_PROP_PDOS, MCA_PROP_IBUS_UA,
 	MCA_PROP_CHG_TYPE, MCA_PROP_CHG_ENABLE, MCA_PROP_INPUT_SUSPEND, MCA_PROP_INPUT_CURR, MCA_PROP_ICHG,
 	MCA_PROP_ITERM, MCA_PROP_VTERM, MCA_PROP_AICL_CONT_THD, MCA_PROP_AICL_STATUS, MCA_PROP_PACK_VBAT,
-	MCA_PROP_PACK_IBAT, MCA_PROP_PACK_TBAT, MCA_PROP_USB_ONLINE
+	MCA_PROP_PACK_IBAT, MCA_PROP_PACK_TBAT, MCA_PROP_USB_ONLINE, MCA_PROP_OTG_BOOST_EN, MCA_PROP_OTG_GATE_EN
 };
 
 enum mca_txn_status {
@@ -200,6 +204,10 @@ static struct {
 	uint8_t  diag_ab_hot_ch;
 	int32_t  diag_ab_hot_c;
 	int32_t  diag_ab_rate_cs;
+	/* GH #31: OTG 5 V VBUS boost guard and passive UCSI/Altmode PMIC GLINK observer. */
+	struct annibale_otg_source_state otg_state;
+	struct annibale_usbc_glink_obs usbc_obs;
+	bool     otg_write_skip_logged;
 } pmic_glink_state;
 
 static LCK_GRP_DECLARE(pmic_glink_lck_grp, "pmic-glink");
@@ -225,6 +233,8 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 	bzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));
 	bzero(&pmic_glink_state.pdos, sizeof(pmic_glink_state.pdos));
 	bzero(&pmic_glink_state.diag_contract, sizeof(pmic_glink_state.diag_contract));
+	bzero(&pmic_glink_state.otg_state, sizeof(pmic_glink_state.otg_state));
+	pmic_glink_state.otg_write_skip_logged = false;
 	thread_wakeup((event_t)&pmic_glink_state.pending);
 	lck_mtx_unlock(&pmic_glink_lock);
 }
@@ -286,11 +296,12 @@ mca_fault_mask_snapshot(void)
 }
 
 static void
-mca_apply_notify_fault_locked(uint32_t notify_id, bool has_value, int32_t val)
+mca_apply_notify_fault_locked(uint32_t notify_id, bool has_value, int32_t val, uint64_t now)
 {
 	if (notify_id < 32u) {
 		pmic_glink_state.notice_mask |= (1u << notify_id);
 	}
+	annibale_otg_on_notify(&pmic_glink_state.otg_state, notify_id, has_value, val, now);
 	/* Short 16 B notifications carry no value and must never clear fault latches. */
 	if (!has_value) {
 		pmic_glink_state.stats.short_notices++;
@@ -334,11 +345,17 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 {
 	uint32_t hdr[6] = { 0 };
 
-	if (data == NULL || len < 16u) {
+	if (data == NULL || len < 12u) {
 		return;
 	}
 	memcpy(hdr, data, len < sizeof(hdr) ? len : sizeof(hdr));
 	if (hdr[0] != BATTMGR_OWNER) {
+		lck_mtx_lock(&pmic_glink_lock);
+		annibale_usbc_glink_observe(&pmic_glink_state.usbc_obs, data, len);
+		lck_mtx_unlock(&pmic_glink_lock);
+		return;
+	}
+	if (len < 16u) {
 		return;
 	}
 
@@ -353,7 +370,7 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 		pmic_glink_state.notice_op = hdr[2];
 		pmic_glink_state.notice_id = hdr[3];
 		pmic_glink_state.notice_value = val;
-		mca_apply_notify_fault_locked(hdr[3], has_value, val);
+		mca_apply_notify_fault_locked(hdr[3], has_value, val, now);
 		pmic_glink_state.notified = true;
 		thread_wakeup((event_t)&pmic_glink_state.notified);
 		lck_mtx_unlock(&pmic_glink_lock);
@@ -474,6 +491,51 @@ mca_copy_pdos(struct mca_pdo_table *out)
 		bzero(out, sizeof(*out));
 	}
 	lck_mtx_unlock(&pmic_glink_lock);
+}
+
+static bool
+mca_otg_sourcing_locked(uint64_t now)
+{
+	uint64_t window = 0;
+
+	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
+	uint64_t min_at = now > window ? now - window : 0ULL;
+	uint32_t gen = pmic_glink_state.glink_gen;
+	const struct mca_answer *b = &pmic_glink_state.mca[MCA_OTG_BOOST_EN];
+	const struct mca_answer *g = &pmic_glink_state.mca[MCA_OTG_GATE_EN];
+	bool b_ok = b->valid && b->gen == gen && b->at != 0 && b->result == 0 && b->at >= min_at;
+	bool g_ok = g->valid && g->gen == gen && g->at != 0 && g->result == 0 && g->at >= min_at;
+	return annibale_otg_is_sourcing(&pmic_glink_state.otg_state,
+	    b_ok, b->at, b->value, g_ok, g->at, g->value);
+}
+
+static bool
+mca_otg_sourcing(void)
+{
+	uint64_t now = mach_absolute_time();
+
+	lck_mtx_lock(&pmic_glink_lock);
+	bool sourcing = mca_otg_sourcing_locked(now);
+	lck_mtx_unlock(&pmic_glink_lock);
+	return sourcing;
+}
+
+static bool
+mca_otg_want_poll_locked(uint64_t now, uint32_t gen)
+{
+	uint64_t window = 0;
+
+	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
+	uint64_t min_at = now > window ? now - window : 0ULL;
+	const struct mca_answer *vb = &pmic_glink_state.mca[MCA_VBUS];
+	const struct mca_answer *rt = &pmic_glink_state.mca[MCA_USB_REAL_TYPE];
+	const struct mca_answer *cg = &pmic_glink_state.mca[MCA_CHG_STATUS];
+	bool vb_pres = vb->valid && vb->gen == gen && vb->at != 0 && vb->result == 0 &&
+	    vb->at >= min_at && vb->value > 4000000;
+	bool rt_ok = rt->valid && rt->gen == gen && rt->at != 0 && rt->result == 0 && rt->at >= min_at;
+	bool cg_ok = cg->valid && cg->gen == gen && cg->at != 0 && cg->result == 0 && cg->at >= min_at;
+	return annibale_otg_should_poll(&pmic_glink_state.otg_state, vb_pres, rt_ok,
+	    rt_ok ? rt->value : 0, cg_ok, cg_ok ? cg->value : -1);
 }
 
 /*
@@ -722,8 +784,10 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 {
 	static uint32_t poll_tick = 0;
 	bool voltage = false, changed = false, had_applied = false, stop_unconf = false;
+	bool otg_active = false, want_otg_poll = false, skip_otg_log = false;
 	struct charge_limits was = { 0 };
 	uint32_t glink_gen = 0, supply_gen = 0;
+	uint64_t poll_now = mach_absolute_time();
 
 	lck_mtx_lock(&pmic_glink_lock);
 	if (pmic_glink_state.tx_fn == NULL) {
@@ -736,6 +800,18 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	had_applied = pmic_glink_state.applied_set && pmic_glink_state.applied_gen == glink_gen;
 	was = pmic_glink_state.applied;
 	stop_unconf = pmic_glink_state.stop_unconfirmed;
+	otg_active = mca_otg_sourcing_locked(poll_now);
+	want_otg_poll = otg_active || mca_otg_want_poll_locked(poll_now, glink_gen);
+	if (otg_active && limits != NULL &&
+	    (pmic_glink_state.fault_mask & CHG_FAULT_ISOLATE_MASK) == 0 && battery_only == 0) {
+		pmic_glink_state.applied_set = false;
+		if (!pmic_glink_state.otg_write_skip_logged) {
+			pmic_glink_state.otg_write_skip_logged = true;
+			skip_otg_log = true;
+		}
+	} else {
+		pmic_glink_state.otg_write_skip_logged = false;
+	}
 	if (limits != NULL) {
 		pmic_glink_state.target = *limits;
 		pmic_glink_state.target_valid = true;
@@ -780,6 +856,12 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 				printf("battery: MCA charging stopped (missing valid temperature/gauge sample)\n");
 			}
 		}
+	} else if (otg_active && (mca_fault_mask_snapshot() & CHG_FAULT_ISOLATE_MASK) == 0 &&
+	    battery_only == 0) {
+		/* ADSP is sourcing 5 V OTG boost (e.g. USB-C headset): never send Buck CHG_ENABLE=1 writes. */
+		if (skip_otg_log) {
+			printf("battery: OTG 5 V boost active; skipping Buck charger writes\n");
+		}
 	} else if (changed || (poll_tick % 3) == 1) {
 		bool ok = pmic_glink_write_limits(limits, voltage, had_applied, &was, glink_gen, supply_gen);
 		if (changed && ok) {
@@ -806,8 +888,22 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	 */
 	bool want_ibus = os_atomic_load(&battery_power_capture, relaxed) != 0 || annibale_battery_external() != 0;
 	unsigned queries = want_ibus ? MCA_IBUS + 1 : MCA_POLLED;
+	if (!battery_trace && want_otg_poll) {
+		(void)pmic_glink_mca_read(MCA_PROP_OTG_GATE_EN);
+		(void)pmic_glink_mca_read(MCA_PROP_OTG_BOOST_EN);
+	}
 	for (unsigned i = battery_trace ? MCA_KEPT : queries; i-- > 0;) {
 		(void)pmic_glink_mca_read(mca_kept[i]);
+	}
+	if (!battery_trace && !want_otg_poll) {
+		uint64_t after_now = mach_absolute_time();
+		lck_mtx_lock(&pmic_glink_lock);
+		bool post_otg = mca_otg_want_poll_locked(after_now, pmic_glink_state.glink_gen);
+		lck_mtx_unlock(&pmic_glink_lock);
+		if (post_otg) {
+			(void)pmic_glink_mca_read(MCA_PROP_OTG_GATE_EN);
+			(void)pmic_glink_mca_read(MCA_PROP_OTG_BOOST_EN);
+		}
 	}
 }
 
@@ -883,6 +979,10 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	uint8_t ab_hot_ch = pmic_glink_state.diag_ab_hot_ch;
 	int32_t ab_hot_c = pmic_glink_state.diag_ab_hot_c;
 	int32_t ab_rate_cs = pmic_glink_state.diag_ab_rate_cs;
+	struct mca_answer otg_b = pmic_glink_state.mca[MCA_OTG_BOOST_EN];
+	struct mca_answer otg_g = pmic_glink_state.mca[MCA_OTG_GATE_EN];
+	struct annibale_otg_source_state otg_st = pmic_glink_state.otg_state;
+	bool otg_src = mca_otg_sourcing_locked(mach_absolute_time());
 	lck_mtx_unlock(&pmic_glink_lock);
 
 	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
@@ -936,6 +1036,12 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 		used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
 		    "adc5 active=0 err=%d\n", (int)adc5_err);
 	}
+	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
+	    "otg src=%u notify=%u cp_cfg=%u boost=%d gate=%d n_cnt=%u/%u\n",
+	    otg_src ? 1u : 0u, otg_st.notify_enable_boost ? 1u : 0u,
+	    otg_st.notify_otg_cp_cfg ? 1u : 0u,
+	    otg_b.valid ? otg_b.value : -1, otg_g.valid ? otg_g.value : -1,
+	    otg_st.notify_boost_count, otg_st.notify_cp_count);
 	int error = SYSCTL_OUT(req, text, used + 1);
 	kfree_data(text, CHARGER_STATE_REPORT_SIZE);
 	return error;

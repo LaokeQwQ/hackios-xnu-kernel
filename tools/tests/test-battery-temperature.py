@@ -12,11 +12,12 @@ POLICY = "xnu/files/bsd/dev/annibale/annibale_charger_policy.inc"
 MCA = "xnu/files/bsd/dev/annibale/annibale_charger_mca.inc"
 SMC_HDR = "xnu/files/bsd/dev/annibale/annibale_smc.h"
 PROBE_HDR = "xnu/files/bsd/dev/annibale/annibale_charger_probe.h"
+USBC_DIAG_HDR = "xnu/files/bsd/dev/annibale/annibale_usbc_diag.h"
 ADC5_SYS_HDR = "xnu/files/bsd/sys/annibale_spmi_adc5.h"
 ADC5_PMIC_HDR = "xnu/files/bsd/dev/annibale/annibale_pmic_adc5.h"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 42
+CASES = 43
 
 
 def function(source, name):
@@ -44,13 +45,17 @@ def build(revision, work_dir):
     split_mode = '#include "annibale_charger_policy.inc"' in battery
     has_chls = '#include "annibale_smc.h"' in battery
     has_adc5 = '#include <sys/annibale_spmi_adc5.h>' in battery
+    mca_src = source(MCA, revision) if split_mode else ""
+    has_usbc_diag = split_mode and '#include "annibale_usbc_diag.h"' in mca_src
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
     globals_ = re.findall(r"^static (?:int|uint64_t) battery_.*?;", state, re.M)
     defines = re.findall(r"^#define (?:MCA_PROP_|BATTMGR_|MCA_RECENT_NS|MCA_POLLED|VBUS_PRESENT_UV|SHOWN_|CHARGE_|"
                          r"GAUGE_MAH_MAX)\w*.*$", battery, re.M)
     if split_mode:
         (work_dir / "annibale_charger_policy.inc").write_text(source(POLICY, revision))
-        (work_dir / "annibale_charger_mca.inc").write_text(source(MCA, revision))
+        (work_dir / "annibale_charger_mca.inc").write_text(mca_src)
+        if has_usbc_diag:
+            (work_dir / "annibale_usbc_diag.h").write_text(source(USBC_DIAG_HDR, revision))
         if has_chls:
             (work_dir / "annibale_smc.h").write_text(source(SMC_HDR, revision))
             (work_dir / "annibale_charger_probe.h").write_text(source(PROBE_HDR, revision))
@@ -185,6 +190,8 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
         code += "\n#define HAS_CHLS_STAGE4 1\n"
     if has_adc5:
         code += "\n#define HAS_ADC5_STAGE2 1\n"
+    if has_usbc_diag:
+        code += "\n#define HAS_OTG_USBC_GUARD 1\n"
     code += r'''
 #define SDA 0
 #define SCL 1
@@ -1049,6 +1056,34 @@ int main(int argc, char **argv) {
         assert(fake_adc5_calls == 2u && !pmic_glink_state.diag_adc5_active);
         assert(pmic_glink_state.diag_adc5_err == ANN_ADC5_ERR_QUARANTINED);
         assert(!pmic_glink_state.diag_ab_active && !pmic_glink_state.diag_ab_hv_allowed);
+#endif
+    } else if (which == 42) {
+        /* GH #31: Type-C UFP headset 5 V OTG boost must not publish ExternalConnected=true. */
+#ifdef HAS_OTG_USBC_GUARD
+        fake_now = 5000ULL * NSEC_PER_MSEC; usb_link(false);
+        uint32_t otg_on[68] = {32778u, 2, 18, MCA_NOTIFY_ENABLE_BOOST, 1};
+        annibale_pmic_glink_rx(otg_on, sizeof(otg_on));
+        /* Trailing 16 B short notice must not clear active OTG boost. */
+        uint32_t otg_short[4] = {32778u, 2, 7, MCA_NOTIFY_ENABLE_BOOST};
+        annibale_pmic_glink_rx(otg_short, sizeof(otg_short));
+        replies = {{0x20002, 5040000}, {0x2001, 7}, {0x2000c, 0}, {0x200d, 1}, {0x200e, 1}};
+        gauge(60, -320, 3600, 6000);
+        check_charger(0, 2, 62, false);
+        assert(!flags["ExternalConnected"] && !flags["IsCharging"]);
+        assert(dict_properties["AdapterDetails"].numbers["FamilyCode"] == 0u);
+
+        /* Detach headset: OTG boost off + VBUS drops; then real PD charger attaches cleanly. */
+        fake_now += NSEC_PER_SEC;
+        uint32_t otg_off[68] = {32778u, 2, 18, MCA_NOTIFY_ENABLE_BOOST, 0};
+        annibale_pmic_glink_rx(otg_off, sizeof(otg_off));
+        replies = {{0x20002, 10000}, {0x2001, 7}, {0x2000c, 0}, {0x200d, 0}, {0x200e, 0}};
+        check_charger(0, 2, 62, false);
+
+        fake_now += NSEC_PER_SEC;
+        replies = {{0x20002, 5000000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 3000}, {0x200d, 0}, {0x200e, 0}};
+        gauge(60, 1200, 3600, 6000);
+        check_charger(1, 1, 62, false);
+        assert(flags["ExternalConnected"] && flags["IsCharging"]);
 #endif
     } else {
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);

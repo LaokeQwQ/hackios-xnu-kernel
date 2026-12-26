@@ -714,8 +714,11 @@ sample(void)
 		chgr = -1;
 	}
 	bool type_answered = mca_since(MCA_USB_REAL_TYPE, asked, &type_now);
-	bool gone = type_answered && type_now == XM_UNKNOWN && chgr_now && chgr == CHGR_DISABLE;
-	state.external = external_power(vbus_now, vbus_known, vbus_uv, gone, state.current_ua, host_link);
+	bool otg_sourcing = mca_otg_sourcing();
+	bool gone = (type_answered && type_now == XM_UNKNOWN && chgr_now && chgr == CHGR_DISABLE) ||
+	    otg_sourcing;
+	state.external = (otg_sourcing && state.current_ua < CHARGE_FLOW_UA) ? 0 :
+	    external_power(vbus_now, vbus_known, vbus_uv, gone, state.current_ua, host_link);
 	state.status = charge_status(state.external, chgr, state.current_ua, percent);
 
 	static int32_t was_external = -1, was_status = -1;
@@ -1056,6 +1059,7 @@ battery_on_chls_write(__unused uint8_t soc, __unused uint8_t flags, __unused uin
 }
 
 #include "annibale_battery_wait.inc"
+#include "annibale_usbc_switch_sysctl.inc"
 
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)

@@ -303,13 +303,21 @@ enum tx_behavior {
 static enum tx_behavior g_tx_mode = TX_OK_REPLY;
 static uint32_t g_fail_prop;
 static uint32_t g_tx_calls;
+static uint32_t g_ctrl_writes;
 static uint32_t g_last_en_sent;
 static uint32_t g_last_susp_sent;
+static uint32_t g_mock_vbus_uv = 5050000u;
+static uint32_t g_mock_chgr = 0u;
+static uint32_t g_mock_otg_boost = 0u;
+static uint32_t g_mock_otg_gate = 0u;
 
 static int mock_tx(const void *data, uint32_t len) {
     assert(len == sizeof(struct pmic_mca_request));
     const struct pmic_mca_request *req = (const struct pmic_mca_request *)data;
     g_tx_calls++;
+    if (req->opcode == BATTMGR_OP_CHG_CTRL) {
+        g_ctrl_writes++;
+    }
     if (req->opcode == BATTMGR_OP_CHG_CTRL && req->property == MCA_PROP_CHG_ENABLE) {
         g_last_en_sent = req->data[0];
     }
@@ -359,7 +367,13 @@ static int mock_tx(const void *data, uint32_t len) {
     if (g_tx_mode == TX_FAIL_PROP && req->property == g_fail_prop) {
         resp.result = 5u;
     } else if (req->opcode == BATTMGR_OP_BAT_INFO && req->property == MCA_PROP_VBUS_UV) {
-        put_le32(resp.value, 5050000u);
+        put_le32(resp.value, g_mock_vbus_uv);
+    } else if (req->opcode == BATTMGR_OP_BAT_INFO && req->property == MCA_PROP_CHG_STATUS) {
+        put_le32(resp.value, g_mock_chgr);
+    } else if (req->opcode == BATTMGR_OP_BAT_INFO && req->property == MCA_PROP_OTG_BOOST_EN) {
+        put_le32(resp.value, g_mock_otg_boost);
+    } else if (req->opcode == BATTMGR_OP_BAT_INFO && req->property == MCA_PROP_OTG_GATE_EN) {
+        put_le32(resp.value, g_mock_otg_gate);
     }
     annibale_pmic_glink_rx(&resp, sizeof(resp));
     /* Duplicate reply with same seq must be counted as dup and ignored. */
@@ -519,6 +533,67 @@ static void test_mca_transactions_and_faults(void) {
     assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
     assert(strstr(req.text, "adc5 active=1 err=0 mask=0x1f usb=31200(0x4123) conn2=30500(0x2234) "
                             "quiet=32100 chg0=33400 pmih=34000 ab=0 reason=0 hv=1 hot=31(1:0) rate=1(1)") != NULL);
+    assert(strstr(req.text, "otg src=0 notify=0 cp_cfg=0") != NULL);
+}
+
+/* ---- Row 9: GH #31 OTG 5 V boost skips Buck writes and passive UCSI observer ---- */
+static void test_otg_boost_and_usbc_observer(void) {
+    struct charge_limits lim = { .enable = true, .icl_ma = 100, .ichg_ma = 100, .fv_mv = 4480, .iterm_ma = 374 };
+    annibale_pmic_glink_set_tx(mock_tx);
+    g_tx_mode = TX_OK_REPLY;
+    g_mock_vbus_uv = 5050000u;
+    g_mock_chgr = CHGR_DISABLE;
+    g_mock_otg_boost = 1u;
+    g_mock_otg_gate = 1u;
+
+    /* 1. MCA_NOTIFY_ENABLE_BOOST(1) + 0x200d=1 blocks Buck CHG_ENABLE=1 writes completely. */
+    uint32_t otg_on[68] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, MCA_NOTIFY_ENABLE_BOOST, 1 };
+    annibale_pmic_glink_rx(otg_on, sizeof(otg_on));
+    uint32_t otg_cp[68] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, MCA_NOTIFY_OTG_CP_CONFIG, 1 };
+    annibale_pmic_glink_rx(otg_cp, sizeof(otg_cp));
+    assert(mca_otg_sourcing());
+
+    g_ctrl_writes = 0;
+    pmic_glink_poll_and_control(&lim);
+    assert(g_ctrl_writes == 0 && !pmic_glink_state.applied_set);
+    assert(pmic_glink_state.mca[MCA_OTG_BOOST_EN].valid && pmic_glink_state.mca[MCA_OTG_BOOST_EN].value == 1);
+    assert(pmic_glink_state.mca[MCA_OTG_GATE_EN].valid && pmic_glink_state.mca[MCA_OTG_GATE_EN].value == 1);
+
+    /* 2. Passive UCSI owner 32779 & Altmode 32782 RX never wake BATTMGR or bump notices. */
+    uint32_t notices_before = pmic_glink_state.notices;
+    uint32_t wakeups_before = wakeups;
+    uint8_t ucsi_read[64] = { 0 };
+    put_le32(ucsi_read + 0, ANNIBALE_GLINK_OWNER_UCSI);
+    put_le32(ucsi_read + 4, 1u);
+    put_le32(ucsi_read + 8, ANNIBALE_UCSI_OP_READ);
+    ucsi_read[12] = 0x20u; ucsi_read[13] = 0x01u; /* UCSI v1.2 */
+    put_le32(ucsi_read + 16, ANNIBALE_UCSI_CCI_COMPLETE | (9u << 8));
+    /* flags = connected(bit3) | pwr_src(bit4) | usb(bit5) | UFP(2 << 13) */
+    uint16_t flags = (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (2u << 13));
+    ucsi_read[28] = 0x00u; ucsi_read[29] = 0x40u; /* change = CONNECT */
+    ucsi_read[30] = (uint8_t)(flags & 0xffu);
+    ucsi_read[31] = (uint8_t)(flags >> 8);
+    annibale_pmic_glink_rx(ucsi_read, sizeof(ucsi_read));
+    assert(pmic_glink_state.notices == notices_before && wakeups == wakeups_before);
+    assert(pmic_glink_state.usbc_obs.ucsi_conn_valid && pmic_glink_state.usbc_obs.ucsi_connected &&
+           pmic_glink_state.usbc_obs.ucsi_partner_type == 2u &&
+           pmic_glink_state.usbc_obs.ucsi_headset_kind == ANNIBALE_USBC_HS_DIGITAL_UAC);
+
+    /* 3. OTG detach clears sourcing and allows fresh Buck programming on next real charger. */
+    fake_now += NSEC_PER_SEC;
+    g_mock_otg_boost = 0u;
+    g_mock_otg_gate = 0u;
+    g_mock_chgr = CHGR_FULLON;
+    uint32_t otg_off[68] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, MCA_NOTIFY_ENABLE_BOOST, 0 };
+    annibale_pmic_glink_rx(otg_off, sizeof(otg_off));
+    assert(pmic_glink_mca_read(MCA_PROP_OTG_BOOST_EN) == MCA_TXN_OK);
+    assert(pmic_glink_mca_read(MCA_PROP_OTG_GATE_EN) == MCA_TXN_OK);
+    assert(!mca_otg_sourcing());
+    g_ctrl_writes = 0;
+    pmic_glink_poll_and_control(&lim);
+    assert(g_ctrl_writes > 0 && pmic_glink_state.applied_set && pmic_glink_state.applied.enable);
+    g_mock_vbus_uv = 5050000u;
+    g_mock_chgr = 0u;
 }
 
 /* ---- Row 10: CP presence vs enabled, wrong mode, unknown shutdown blocks Buck ---- */
@@ -606,9 +681,10 @@ int main(void) {
     test_connector_antiburn();
     test_pdo_and_encoders();
     test_mca_transactions_and_faults();
+    test_otg_boost_and_usbc_observer();
     test_cp_safety_guards();
     test_power_hud_getter();
-    printf("annibale charger policy & MCA safety suite: all 8 groups passed\n");
+    printf("annibale charger policy & MCA safety suite: all 9 groups passed\n");
     return 0;
 }
 """
