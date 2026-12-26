@@ -60,6 +60,7 @@ static efi_block_io *block_bios[4];
 static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, flushed_count;
 static int block_enabled = 1, block_darwin_nvram_part = -1, list_is_uefis = 1;
+static int fail_read_lba = -1, corrupt_read_lba = -1;
 static uint8_t block_buffer[4 << 20], disk[64 << 10];
 static unsigned str_len(const char *s) { return (unsigned)strlen(s); }
 static int hc_list_is_uefis(void) { return list_is_uefis; }
@@ -70,7 +71,9 @@ read_disk(efi_block_io *b, uint32_t m, uint64_t lba, uint64_t n, void *to)
 {
 	(void)b; (void)m;
 	if ((lba * 4096 + n) > sizeof(disk)) return 1;
+	if (fail_read_lba >= 0 && lba == (uint64_t)fail_read_lba) return 1;
 	memcpy(to, disk + lba * 4096, n);
+	if (corrupt_read_lba >= 0 && lba == (uint64_t)corrupt_read_lba && n > 0) ((uint8_t *)to)[0] ^= 0xff;
 	return 0;
 }
 static efi_status
@@ -125,6 +128,15 @@ main(int argc, char **argv)
 		list_is_uefis = 0;
 		if (nvram_fastboot_set() != 0) return 17;
 		list_is_uefis = 1;
+		if (nvram_fastboot_set_verified() != 1) return 18;
+		if (nvram_fastboot_consume() != 1) return 19;
+		corrupt_read_lba = NVRAM_FASTBOOT_AT / 4096;
+		if (nvram_fastboot_set_verified() != 0) return 33;
+		corrupt_read_lba = -1;
+		fail_read_lba = NVRAM_FASTBOOT_AT / 4096;
+		if (nvram_fastboot_set_verified() != 0) return 34;
+		fail_read_lba = -1;
+		if (nvram_fastboot_consume() != 1) return 35;
 
 		memset(&live, 0, sizeof(live));
 		if (screenshot_base(NULL, fb, len) != fb) return 20;
@@ -225,7 +237,7 @@ def check_image(img):
 def main():
     funcs = ''.join(function(SOURCE, n) for n in (
         'nvram_chrp_sum', 'nvram_chrp_header', 'nvram_adler', 'build_nvram_image', 'nvram_bank_whole', 'nvram_load',
-        'nvram_fastboot_set', 'nvram_fastboot_consume', 'screenshot_info', 'screenshot_base', 'screenshot_stage'))
+        'nvram_fastboot_set', 'nvram_fastboot_set_verified', 'nvram_fastboot_consume', 'screenshot_info', 'screenshot_base', 'screenshot_stage'))
     defines = '\n'.join(re.findall(r'#define (?:NVRAM_BANKS|NVRAM_FASTBOOT_AT|NVRAM_FASTBOOT_MAGIC|SPLASH_REGION_BYTES) [^\n]+', SOURCE))
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)

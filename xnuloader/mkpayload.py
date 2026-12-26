@@ -49,7 +49,7 @@ LEGACY_MAX = 1024 - 1 - len(LOADER_WORDS)
 CMDLINE_MAX = 4096 - 1 - len(LOADER_WORDS)
 EXTENDED_ABI = b'annibale.bootargs.v3:4096'
 
-FLAG_OWNED = ('cmdline', 'physbase', 'rdres', 'rdfile', 'usb', 'checkpoint', 'memsize', 'identity')
+FLAG_OWNED = ('cmdline', 'physbase', 'rdres', 'rdfile', 'usb', 'usb_handoff', 'checkpoint', 'memsize', 'identity')
 
 ap = argparse.ArgumentParser()
 ap.add_argument('-o', '--output', required=True)
@@ -60,6 +60,8 @@ ap.add_argument('--memsize', default='', help="hex: the largest memory window, f
 ap.add_argument('--identity', default='', choices=('', 'd22', 'v57'),
                 help='the iPhone the device tree names: d22 (iPhone X, the default, iOS 16.5) or v57 (iPhone 17, iOS 26)')
 ap.add_argument('--usb', action='store_true', help='make the loader stay resident and take commands over USB')
+ap.add_argument('--usb-handoff', default='', choices=('', 'stop-test', 'device-hs'),
+                help='diagnostic one-way USB controller handoff (stop-test or device-hs)')
 ap.add_argument('--rdres', default='', help='hex size of a root image already placed at the resident address (QEMU)')
 ap.add_argument('--rdfile', default='', help='partition:size[:offset|tail] - staged system image on a GPT partition (phone)')
 ap.add_argument('--checkpoint', default='', help='kernel checkpoint to stop at; 999 = loader self test')
@@ -98,6 +100,8 @@ for item in args.items:
 resident_sources = sum(name == 'rdimage' for name in inputs) + bool(args.rdres) + bool(args.rdfile)
 if resident_sources > 1:
     sys.exit('resident image: use only one of rdimage, --rdres, or --rdfile')
+if args.usb and args.usb_handoff:
+    sys.exit('usb_handoff: cannot combine --usb with --usb-handoff')
 
 # One read per input file; the bytes below are what both --require and the
 # payload see.
@@ -164,7 +168,8 @@ if extended:
     entries.append('kernel4k')
 for name, present in (('cmdline', args.cmdline), ('physbase', args.physbase),
                       ('rdres', args.rdres), ('rdfile', args.rdfile),
-                      ('usb', args.usb), ('checkpoint', args.checkpoint), ('memsize', args.memsize),
+                      ('usb', args.usb), ('usb_handoff', args.usb_handoff),
+                      ('checkpoint', args.checkpoint), ('memsize', args.memsize),
                       ('identity', args.identity)):
     if present:
         entries.append(name)
@@ -195,6 +200,8 @@ if args.rdfile:
     add('rdfile', args.rdfile.encode() + b'\0')
 if args.usb:
     add('usb', b'1\0')
+if args.usb_handoff:
+    add('usb_handoff', args.usb_handoff.encode() + b'\0')
 if args.checkpoint:
     add('checkpoint', args.checkpoint.encode() + b'\0')
 body += b'\0' * 24

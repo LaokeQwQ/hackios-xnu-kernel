@@ -163,6 +163,8 @@ def build_standalone_payload(
         "rdfile",
         "--forbid-entry",
         "rdres",
+        "--forbid-entry",
+        "usb_handoff",
         "--require-cmd",
         "rootdev=md0",
         "--require-cmd",

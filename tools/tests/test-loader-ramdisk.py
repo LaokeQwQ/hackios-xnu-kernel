@@ -72,7 +72,8 @@ static struct { efi_status (*get_memory_map)(uint64_t *, void *, uint64_t *, uin
     efi_status (*allocate_pages)(int, int, uint64_t, uint64_t *); } services = { get_map, allocate }, *BS = &services;
 static uint64_t win_base, win_size, resident_rd_size, payload_bytes;
 static int download_to_ramdisk, kernel_resources_held, firmware_fault, usb_connected = 1;
-static int usb_out_lost, usb_in_lost, screen_quiet;
+static int usb_out_lost, usb_in_lost, screen_quiet, usb_handed_off;
+static void usb_handoff_finish_reset(void) { assert(0); }
 static int usb_out_owned = 71, usb_in_owned = 72;
 struct kernel_live { int stop; };
 static struct kernel_live *running_live;
@@ -183,12 +184,12 @@ int main(void)
     clean(); PLAT = &platform_qemu;
     CK(!ramdisk_begin("140000000 2c0000000"));
     CK(ramdisk_transfer.total == 0x140000000ULL && allocations == 1);
-    CK(ramdisk_begin("288000001 2c0000000") != NULL);
+    CK(ramdisk_begin("284000001 2c0000000") != NULL);
     clean(); CK(!ramdisk_begin("4000000 2c0000000"));
     ramdisk_block_done(0x4000000, 0x4000000);
     const char *bad[] = { "0 2c0000000", "1 0", "1 2c0000001", "1 400000000",
         "10000000000000000 2c0000000", "ffffffffffffffff 2c0000000", "1 10000000000000000",
-        "1", "1 2c0000000 trailing", "1x 2c0000000", "1  2c0000000", "288000001 2c0000000" };
+        "1", "1 2c0000000 trailing", "1x 2c0000000", "1  2c0000000", "284000001 2c0000000" };
     for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
         CK(ramdisk_begin(bad[i]) != NULL); CK(resident_rd_size == 0x4000000ULL);
     }
@@ -389,8 +390,16 @@ int main(void) {
     assert(pi.resident_image_size == 11 && !memcmp(pi.resident_image, "boot bytes", 11));
     assert(deliver(pi)); assert(!disk_reads && memory_writes == 3);
     struct run_layout L;
+    assert(RESIDENT_RD_OFFSET == 0x0C000000ULL);
     assert(!plan_layout(win_base, win_size, KERNEL_VIRT_BASE + 0x3000000,
         KERNEL_VIRT_BASE + 0x4000000, 0, 64, MAX_RESIDENT_BOOT_SIZE + 1, &L));
+    /* Kernel + ramdisk crossing 128 MiB fits below the 192 MiB resident line. */
+    assert(plan_layout(win_base, win_size, KERNEL_VIRT_BASE + 0x3000000,
+        KERNEL_VIRT_BASE + 0x8000000, 0x2000000, 0x400000, 0x400000, &L));
+    assert(L.res_pa == win_base + 0x0C000000ULL);
+    /* Kernel + ramdisk crossing 192 MiB is rejected before touching memory. */
+    assert(!plan_layout(win_base, win_size, KERNEL_VIRT_BASE + 0x3000000,
+        KERNEL_VIRT_BASE + 0xA000000, 0x2004000, 0x400000, 0x400000, &L));
     PLAT = &platform_qemu;
     for (unsigned i = 0; i < 2; i++) {
         make_payload(names[i], values[i]); assert(parse_payload(&pi, 0));

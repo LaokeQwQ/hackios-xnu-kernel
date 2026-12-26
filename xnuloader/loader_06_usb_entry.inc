@@ -16,7 +16,7 @@
 static usb_device_protocol *USB;
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
-static int usb_connected;
+static int usb_connected, usb_handed_off;
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -61,8 +61,8 @@ usb_start(void)
 	static int start_attempted;
 	void *event, *interface, *rx, *tx;
 
-	if (USB != NULL || start_attempted) {
-		return USB != NULL;
+	if (USB != NULL || start_attempted || usb_handed_off) {
+		return USB != NULL && !usb_handed_off;
 	}
 	/* Ask the platform to bring the controller up in peripheral mode (as the stock fastboot does). */
 	if (!EFI_ERROR(BS->create_event_ex(0x200 /* EVT_NOTIFY_SIGNAL */, 8 /* TPL_CALLBACK */, usb_dummy_notify, NULL,
@@ -877,14 +877,14 @@ fb_command(char *cmd)
 			int have_cp = selftest || (*arg >= '0' && *arg <= '9');
 			uint64_t cp = selftest ? CHECKPOINT_SELFTEST : parse_number(arg, 10);
 
-			fb_reply("OKAY", "");
+			usb_run_reply_ok = fb_reply_status("OKAY", "");
 			log_len = 0;
 			print("== XNULOADER run (usb) ==\n");
 			ui_stage("BOOTING KERNEL");
 			usb_run_requested = 1;
 			usb_menu_interrupted = 0;
 			int ok = run_kernel(have_cp, cp);
-			usb_run_requested = 0;
+			usb_run_requested = usb_run_reply_ok = 0;
 			if (!ok) {
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
@@ -978,8 +978,8 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL || usb_rest_round()) {
-		return;         /* this run was not started over USB, or the controller rests */
+	if (usb_handoff_poll_gate() || USB == NULL || usb_rest_round()) {
+		return;         /* handed off, not started over USB, or the controller rests */
 	}
 	/* LC-POLL-BEGIN -- extracted verbatim by tools/test-loader-lifecycle.py: the queue rules
 	 * around the ownership flags of the LC-USB block; a queued request ends only through the
@@ -1062,7 +1062,7 @@ usb_command_loop(void)
 	for (;;) {
 		char cmd[128];
 		int64_t n;
-
+		if (usb_handed_off) { usb_handoff_finish_reset(); }
 		if (!usb_connected || firmware_fault || usb_out_lost || usb_in_lost) {
 			ramdisk_fail();
 		}

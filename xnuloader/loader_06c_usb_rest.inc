@@ -102,3 +102,19 @@ usb_rest_run_over(void)
 	}
 }
 /* UR-END */
+
+/* Send a Fastboot reply and return 1 only when the IN transfer completes cleanly. */
+static int
+fb_reply_status(const char *code, const char *text)
+{
+	char msg[64];
+	uint32_t n = 0;
+
+	for (; *code && n < sizeof(msg) - 1; code++) {
+		msg[n++] = (uint8_t)*code;
+	}
+	for (; *text && n < sizeof(msg) - 1; text++) {
+		msg[n++] = (uint8_t)*text;
+	}
+	return usb_tx((const uint8_t *)msg, n) >= 0;
+}

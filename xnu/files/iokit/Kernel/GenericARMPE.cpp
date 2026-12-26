@@ -501,6 +501,7 @@ GenericARMPE::start(IOService * provider)
 	MiniAppleKeyStoreStart();
 	MiniAppleCredentialManagerStart();
 	MiniIONetworkStackStart();
+	AnnibaleUsbScheduleInit();
 	return true;
 }
 

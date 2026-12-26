@@ -35,7 +35,9 @@ static struct kernel_live live;
 static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, held_irq_masked;
 static int usb_menu_interrupted, boot_fallback_active, boot_fallback_stay, usb_out_lost, usb_in_lost;
-static int usb_connected = 1, wdt_armed = 1, usb_run_requested, boot_menu_active;
+static int usb_connected = 1, wdt_armed = 1, usb_run_requested, usb_run_reply_ok, boot_menu_active;
+static int usb_handed_off;
+static uint64_t usb_handoff_deadline;
 static uint64_t kernel_return_intent;
 #define LOADER_INTENT_POWEROFF 1
 #define LOADER_INTENT_RESTART 2

@@ -257,6 +257,20 @@ static int scen(void)
     body_ex = body + b"\x11"
     scenario_c("term_then_extra_byte", b"XNUP" + len(body_ex).to_bytes(4, "little") + body_ex, 0, 0)
     scenario_c("term_only_container", b"XNUP" + (24).to_bytes(4, "little") + TERM, 0, 1)
+    # Diagnostic usb_handoff entry: valid modes and mutual exclusion with usb/duplicates/bad NULs
+    for label, content, valid, want_mode in (
+            ("usb_handoff_stop_test", entry(b"usb_handoff", b"stop-test\0"), 1, 1),
+            ("usb_handoff_device_hs", entry(b"usb_handoff", b"device-hs\0"), 1, 2),
+            ("usb_handoff_unknown", entry(b"usb_handoff", b"host-ss\0"), 0, 0),
+            ("usb_handoff_no_nul", entry(b"usb_handoff", b"stop-test"), 0, 0),
+            ("usb_handoff_interior_nul", entry(b"usb_handoff", b"stop\0test\0"), 0, 0),
+            ("usb_handoff_duplicate", entry(b"usb_handoff", b"stop-test\0") + entry(b"usb_handoff", b"device-hs\0"), 0, 0),
+            ("usb_handoff_after_usb", entry(b"usb", b"1\0") + entry(b"usb_handoff", b"stop-test\0"), 0, 0),
+            ("usb_after_usb_handoff", entry(b"usb_handoff", b"stop-test\0") + entry(b"usb", b"1\0"), 0, 0),
+    ):
+        raw = content + TERM
+        extra = f'\t\tck(pi.usb_handoff == {want_mode}u, "{label}_mode");\n' if valid else ''
+        scenario_c(label, b"XNUP" + len(raw).to_bytes(4, "little") + raw, 0, valid, extra)
 
     def hx(data):
         return ",".join(str(b) for b in data)

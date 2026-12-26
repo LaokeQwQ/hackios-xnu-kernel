@@ -26,6 +26,7 @@ extern "C" void MiniAHSFirmwareReadyNotifierStart(void);
 extern "C" void AnnibaleBTStart(const char * bsdname, const uint8_t * address);
 extern "C" void AnnibaleBTSetAddress(const uint8_t * address);
 extern "C" bool AnnibaleSPUStart(void);
+extern "C" void AnnibaleUsbScheduleInit(void);
 
 /* Between AppleKeyStore and AppleCredentialManager: passcode state and ACM passphrase lookup. */
 bool MiniAppleKeyStoreHasPasscode(void);

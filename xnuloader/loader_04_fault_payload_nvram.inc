@@ -45,9 +45,18 @@ smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2)
 	return x0;
 }
 
+static int usb_handed_off;
+static uint64_t usb_handoff_deadline;
+
 static void
 wdt_pet(void)
 {
+	if (usb_handed_off) {
+		if (wdt_armed && usb_handoff_deadline != 0 && READ_SYSREG(CNTVCT_EL0) < usb_handoff_deadline) {
+			smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+		}
+		return;
+	}
 	if (running_live != NULL) {
 		host_last_cmd = READ_SYSREG(CNTVCT_EL0);
 	}
@@ -61,6 +70,20 @@ wdt_pet(void)
 static void
 wdt_set_ms(uint64_t ms)
 {
+	if (usb_handed_off) {
+		uint64_t now = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
+		if (!wdt_armed || usb_handoff_deadline == 0 || freq == 0 || now >= usb_handoff_deadline) {
+			return;
+		}
+		uint64_t rem = usb_handoff_deadline - now;
+		uint64_t rem_ms = (rem / freq) * 1000ULL + ((rem % freq) * 1000ULL) / freq;
+		if (rem_ms == 0) {
+			return;
+		}
+		if (ms > rem_ms) {
+			ms = rem_ms;
+		}
+	}
 	if (ms > 65000) {
 		ms = 65000;
 	}
@@ -200,6 +223,7 @@ struct payload_info {
 	uint64_t rdfile_off;            /* from the partition start; ~0 means aligned to its end */
 	int resident_source;
 	int usb_mode;
+	uint32_t usb_handoff;           /* USB_HANDOFF_*: diagnostic one-way controller handoff */
 };
 
 static uint64_t
@@ -396,7 +420,25 @@ parse_payload(struct payload_info *pi, int verbose)
 			pi->resident_image_size = e->size;
 			pi->resident_rd = e->size;
 		} else if (str_eq(e->name, "usb")) {
+			if (pi->usb_handoff != 0) {
+				bad = 1;
+				break;
+			}
 			pi->usb_mode = 1;                         /* stay in the loader and take commands over USB */
+		} else if (str_eq(e->name, "usb_handoff")) {
+			if (pi->usb_handoff != 0 || pi->usb_mode != 0 || e->size == 0 ||
+			    text[e->size - 1] != 0 || nul_within(text, e->size - 1)) {
+				bad = 1;
+				break;
+			}
+			if (str_eq(text, "stop-test")) {
+				pi->usb_handoff = 1u;
+			} else if (str_eq(text, "device-hs")) {
+				pi->usb_handoff = 2u;
+			} else {
+				bad = 1;
+				break;
+			}
 		}
 		p += sizeof(*e) + pad;
 	}
@@ -568,6 +610,30 @@ nvram_fastboot_set(void)
 		(void)bio->flush_blocks(bio);
 	}
 	return 1;
+}
+
+/*
+ * Write the one-shot Fastboot marker and verify by reading the block back from
+ * darwin_nvram before committing to an irreversible USB controller handoff.
+ */
+static int
+nvram_fastboot_set_verified(void)
+{
+	int part = block_darwin_nvram_part;
+	uint64_t bs = part >= 0 ? block_shared.part[part].block_size : 0;
+	efi_block_io *bio = part >= 0 ? block_bios[part] : NULL;
+	uint64_t readback = 0;
+
+	if (!nvram_fastboot_set()) {
+		return 0;
+	}
+	memset(block_buffer, 0, bs);
+	if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, NVRAM_FASTBOOT_AT / bs, bs, block_buffer))) {
+		return 0;
+	}
+	flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bs);
+	memcpy(&readback, block_buffer, sizeof(readback));
+	return readback == NVRAM_FASTBOOT_MAGIC;
 }
 
 static int

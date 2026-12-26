@@ -23,7 +23,6 @@ static uint64_t win_base, win_size; /* XNU's physical memory window, claimed onc
 static uint64_t low_dma;
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static char last_result[64] = "idle";
-static int usb_run_requested;
 static uint64_t kernel_return_intent;   /* LOADER_INTENT_*: what the last kernel asked for when it ended, 0 none */
 
 static void
@@ -576,6 +575,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			break;
 		}
 	}
+	if (pi.usb_handoff != 0 &&
+	    !usb_handoff_begin(&pi, checkpoint, kernel_mpidr, this_mpidr, kernel_budget)) {
+		return 0;
+	}
 
 	/* Give the kernel the address of our return stub and the checkpoint to stop at. */
 	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
@@ -839,6 +842,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "nvram-bank-count", nvram_banks);
 	dt_prop_u32(&w, "nvram-current-bank", nvram_bank);
 	dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+	if (usb_handed_off) {
+		struct annibale_usb_handoff_dt handoff_dt;
+		usb_handoff_fill_dt(&handoff_dt);
+		dt_prop(&w, "annibale-usb-handoff", &handoff_dt, sizeof(handoff_dt));
+	}
 	dt_begin(&w, "memory-map");
 	/*
 	 * "RAMDisk" becomes /dev/md0, the root (the kernel and launchd treat
@@ -1103,6 +1111,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				    (uint64_t)SILENCE_SECONDS);
 				set_result(kernel_resources_held ? "hung-held" : "hung", loader_ctx[CTX_LOG_LEN], 0);
 				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
+				if (usb_handed_off) { usb_handoff_finish_reset(); }
 				return 1;
 			} else if (status != 0) {
 				/* the kernel was told it would be on that core (return path, device tree): no second try */
@@ -1113,6 +1122,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				}
 				set_result(kernel_resources_held ? "no-such-core-held" : "no-such-core", (uint64_t)(status < 0 ? -status : status), 0);
 				write_logs(NULL, 0);
+				if (usb_handed_off) { usb_handoff_finish_reset(); }
 				return 1;
 			}
 		} else {
@@ -1135,6 +1145,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* CPU_OFF does not stop device DMA. Read the return reason before deciding whether
 	 * this run's memory and devices can be reused. */
 	uint64_t reason = loader_ctx[CTX_REASON];
+	if (usb_handed_off) {
+		usb_handoff_keep_irqs_masked();
+	}
 	lc_after_return(ran_other_core, cpu_mpidr, cpu_count, reason);
 	lc_after_return_collect(kernel_live, slide, checkpoint);
 	/* LC-RESULT-BEGIN -- host-extracted return status and diagnostic formatting. */
@@ -1171,5 +1184,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	/* LC-RESULT-END */
 	write_logs(klog, klog_len);
+	if (usb_handed_off) { usb_handoff_finish_reset(); }
 	return 1;
 }
