@@ -37,6 +37,7 @@
 #include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 
+#include "../annibale/annibale_gcc_vote_private.h"
 #include "mhi_pcie_private.h"
 #include "mhi_pcie_phy_seq.h"
 
@@ -564,7 +565,7 @@ clocks_on(void)
 	static const uint32_t branches[] = { 0x6b020, 0x6b040, 0x6b044, 0x6b01c, 0x6b064, 0x10058 };
 	vm_offset_t g = w->gcc;
 
-	wr(g + GCC_RSCC_VOTE, rd(g + GCC_RSCC_VOTE) | (1u << 20) | (1u << 21));
+	(void)annibale_gcc_vote1_update(g + GCC_RSCC_VOTE, (1u << 20) | (1u << 21), 0u);
 	if (!gdsc_on(GCC_GDSC_CORE, 1u << 0, "root complex 0's power domain") ||
 	    !gdsc_on(GCC_GDSC_PHY, 1u << 2, "the PHY's power domain")) {
 		return false;

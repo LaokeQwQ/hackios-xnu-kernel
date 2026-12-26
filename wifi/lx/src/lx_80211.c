@@ -871,7 +871,7 @@ lx_handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned leng
 static void
 ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 {
-	if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
+	if (radio->security == ANNIBALE_STA_WPA2_PSK && skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
 		if (radio->reached < IEEE80211_STA_ASSOC && skb->len <= sizeof(radio->pending_eapol)) {
 			lx_os_lock();
 			if (radio->reached < IEEE80211_STA_ASSOC) {

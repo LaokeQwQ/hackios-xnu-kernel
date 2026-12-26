@@ -95,6 +95,12 @@ bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcod
 #define Q6PRM_LPASS_CLK_ROOT_DEF    0u
 #define VA_MACRO_MCLK_HZ            19200000u
 
+#define MIC_PRM_LPASS_CORE          (1u << 0)
+#define MIC_PRM_DCODEC_CORE         (1u << 1)
+#define MIC_PRM_VA_MCLK             (1u << 2)
+#define MIC_PRM_VA_2XMCLK           (1u << 3)
+#define MIC_PRM_TX_MCLK             (1u << 4)
+
 #define PARAM_ID_HW_EP_POWER_MODE_CFG 0x08001176u
 #define PARAM_ID_HW_EP_DMA_DATA_ALIGN 0x08001233u
 #define HW_EP_POWER_MODE_KEEPCLOCKS   2u   /* XO shutdown not allowed while capturing */
@@ -131,6 +137,10 @@ static LCK_MTX_DECLARE(amic_lock, &amic_lck_grp);
 static lck_spin_t *amic_ring_lock;
 
 static vm_offset_t tlmm_base;
+static vm_offset_t lpi_tlmm_base;
+static vm_offset_t va_swrm_base;
+static vm_offset_t va_macro_base;
+static vm_offset_t tx_macro_base;
 static int16_t *mic_ring;
 static uint32_t mic_ring_head;
 static uint32_t mic_ring_tail;
@@ -140,6 +150,7 @@ static uint32_t mic_graphs_opened; /* bit 0 SG_MIC, bit 1 SG_CAPTURE */
 static bool mic_graphs_started;
 static int mic_capture_error;
 static bool mic_hw_prepared;
+static uint32_t mic_prm_held;
 static uint32_t mic_token = 500;
 static uint32_t mic_intf_index = 4;   /* codec-DMA RXTX TX_CDC_DMA_TX_3; mic_intf= overrides */
 static uint32_t mic_lpaif_type = 1;   /* LPAIF block: 1 RXTX, 2 WSA, 3 VA; mic_lpaif= overrides */

@@ -51,14 +51,43 @@ typedef int kern_return_t;
 #define SYSCTL_QUAD(a, b, c, d, e, f) static int sysctl_quad_##c __attribute__((unused))
 #define qtee_silent_printf(...) do { if (0) printf(__VA_ARGS__); } while (0)
 
-static int qtee_lock_depth;
-static void lck_mtx_lock(int *l) { (void)l; assert(qtee_lock_depth == 0); qtee_lock_depth = 1; }
-static void lck_mtx_unlock(int *l) { (void)l; assert(qtee_lock_depth == 1); qtee_lock_depth = 0; }
+static void lck_mtx_lock(int *l) { assert(*l == 0); *l = 1; }
+static void lck_mtx_unlock(int *l) { assert(*l == 1); *l = 0; }
 static void delay_for_interval(uint32_t n, uint64_t u) { (void)n; (void)u; }
+typedef uint64_t clock_sec_t;
+typedef uint32_t clock_nsec_t;
+static void clock_get_calendar_nanotime(clock_sec_t *s, clock_nsec_t *ns) { *s = 1797100800ULL; *ns = 0u; }
 void IOSleep(unsigned int ms) { (void)ms; }
 void FlushPoC_DcacheRegion(vm_offset_t va, size_t len) { (void)va; (void)len; }
 int annibale_ufs_part_read(const char *p, uint64_t o, void *b, uint64_t l) { (void)p; (void)o; (void)b; (void)l; return -1; }
 bool annibale_scm_waitq(int64_t a, uint64_t q, uint64_t *f) { (void)a; (void)q; (void)f; return false; }
+
+/* Minimal VFS/persist/compat stubs so full annibale_qtee.c compiles on host */
+typedef void *vfs_context_t;
+typedef void *vnode_t;
+#define NULLVP NULL
+#define VNODE_LOOKUP_NOFOLLOW_ANY 0
+#define QTEE_PERSIST_DIR_PATH ""
+#define QTEE_PERSIST_OVL_A ""
+#define QTEE_PERSIST_OVL_B ""
+#define QTEE_PERSIST_SFS_A ""
+#define QTEE_PERSIST_SFS_B ""
+static vfs_context_t vfs_context_kernel(void) { return NULL; }
+static int vnode_lookup(const char *p, int f, vnode_t *v, vfs_context_t c) { (void)p; (void)f; (void)v; (void)c; return ENOENT; }
+static bool vnode_isdir(vnode_t v) { (void)v; return false; }
+static void vnode_put(vnode_t v) { (void)v; }
+static void kfree_data(void *p, size_t sz) { (void)sz; free(p); }
+static int qtee_persist_lock;
+static bool qtee_apfs_loaded, qtee_sfs_dirty, qtee_ovl_dirty;
+static uint64_t qtee_sfs_gen, qtee_ovl_gen;
+static void qtee_apfs_load_pair(int o, const char *a, const char *b, int *l) { (void)o; (void)a; (void)b; (void)l; }
+static uint8_t *qtee_vfs_serialize_tree_locked(int o, uint64_t g, size_t *len) { (void)o; (void)g; *len = 0; return NULL; }
+static int qtee_apfs_write_blob(const char *p, const uint8_t *b, size_t l) { (void)p; (void)b; (void)l; return 0; }
+struct qtee_vfs_node { bool is_dir; size_t size; };
+static struct qtee_vfs_node qtee_vfs_nodes[1];
+static int qtee_vfs_find(const char *p) { (void)p; return -1; }
+struct qtee_dyn_region { struct { uint64_t pa; size_t size; } shm; uint32_t mem_map_handle; };
+static struct qtee_dyn_region *qtee_dyn_region_by_objid(uint16_t id) { (void)id; return NULL; }
 
 static uint8_t *alloc_slots[16];
 static size_t alloc_count;
@@ -81,9 +110,11 @@ static unsigned vfs_seed_calls;
 static void qtee_vfs_seed_from_persist(void) { vfs_seed_calls++; }
 static void qtee_listener_dispatch_rpmb(uint8_t *b, size_t l) { (void)b; (void)l; qtee_rpmb_ops++; }
 static void qtee_listener_dispatch_fs(uint8_t *b, size_t l) { (void)b; (void)l; qtee_fs_ops++; }
-static void qtee_listener_dispatch_time(uint8_t *b, size_t l) { (void)b; (void)l; qtee_time_ops++; }
+static void qtee_listener_dispatch_gpfs(uint8_t *b, size_t l) { (void)b; (void)l; qtee_fs_ops++; }
 static uint32_t qtee_rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static void qtee_wr_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void qtee_wr_i32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); }
+static void qtee_wr_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 /* Configurable mock QTEE SMC responder */
 static struct {
@@ -1065,6 +1096,8 @@ def build_qtee_source():
     src = re.sub(r'^#include <[^>]+>\n', '', src, flags=re.M)
     src = src.replace('#include "annibale_ufshc.h"\n', '')
     src = src.replace('#include "annibale_qtee_fs.inc"\n', '')
+    src = src.replace('#include "annibale_qtee_persist.inc"\n', '')
+    src = src.replace('#include "annibale_qtee_compat.inc"\n', '')
     src = re.sub(r'^extern [^;]+;\n', '', src, flags=re.M)
     src, n = re.subn(
         r'static int64_t\nqtee_smc64\(.*?\n}\n',

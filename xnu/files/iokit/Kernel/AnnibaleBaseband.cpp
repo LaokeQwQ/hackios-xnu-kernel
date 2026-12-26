@@ -863,6 +863,7 @@ annibale_bb_modem_reset(void)
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
 	memset(bb_serving, 0, sizeof(bb_serving));
+	memset(bb_rat, 0, sizeof(bb_rat));
 	bb_appender.pdp_blocked_mask = 0;
 	for (unsigned sub = 0; sub < BBQ_NAS_SUBS; sub++) {
 		bb_usage[sub].want = false;

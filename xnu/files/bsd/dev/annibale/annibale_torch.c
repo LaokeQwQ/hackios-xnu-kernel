@@ -40,9 +40,11 @@
  *   torch_ma=M     the current of the test and of later light, 1 to 500 (the device tree's
  *                  torch0 max-current-ma, line 20946).
  *   torch=3        instead of the test: the light for iOS until the run ends, through
- *                  /dev/annibale-torch as on the POCO X5 Pro (level 0 to 1000 of torch_ma), on for
- *                  torch_max_s at a time at most (default 30, at most 120). With any torch=N the
- *                  loader also tells iOS the camera has a flash, which Control Center's button needs.
+ *                  /dev/annibale-torch as on the POCO X5 Pro (level 0 to 1000 of torch_ma),
+ *                  guarded by the 45 C battery check and real-time PMIC fault flags, with an
+ *                  optional torch_max_s time limit (default 0: no time limit, up to 3600 s). With
+ *                  any torch=N the loader also tells iOS the camera has a flash, which Control
+ *                  Center's button needs.
  *
  * Two primitives are kept for a camera driver (task L1b; the dylib's FigFlashlight is served by
  * torch=3 above): annibale_torch_low_on(mA) lights
@@ -64,6 +66,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
+#include <sys/errno.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_sensors.h>
@@ -741,26 +744,62 @@ done:
 
 /*
  * torch=3: the light for iOS, through /dev/annibale-torch and its contract, which
- * libannibale-media.dylib in mediaserverd already speaks (userland/src/inject_media.c): a write of
- * a 32-bit level, 0 to 1000 (thousandths of torch_ma; 0 off), a read of what is lit now. The
- * device is made before mediaserverd opens it, at the thread's start. The light stays on for
- * torch_max_s at most (default 30, at most 120) and then stays off until iOS asks for 0.
+ * libannibale-media.dylib in mediaserverd/cameracaptured speaks (userland/src/inject/inject_media.c
+ * and camera_device_stream.inc): a write of a 32-bit level, 0 to 1000 (thousandths of torch_ma;
+ * 0 off), a read of what is lit now. The device is made once hardware bring-up succeeds. By default
+ * there is no arbitrary duration cutoff (max_secs == 0), matching native torch behavior while the
+ * 10 Hz watch guards battery temperature (<= 45 C) and PMIC real-time fault flags; setting
+ * torch_max_s=N (1..3600) enables a per-request duration limit that latches off until iOS asks for 0.
  */
 static uint32_t wanted;                /* the level asked for last */
-static uint32_t shown;                          /* the level lit now */
-static uint32_t max_secs = 30;
-static bool cut;                 /* Protected by torch_hv_lck; an explicit off request rearms the service. */
+static uint32_t shown;                 /* the level lit now */
+static uint32_t max_secs;              /* 0 = no time limit; optional cap via torch_max_s=1..3600 */
+static bool cut;                       /* Protected by torch_hv_lck; an explicit off request rearms the service. */
+static uint32_t req_gen, ack_gen;      /* Protected by torch_hv_lck; synchronizes torch_write() with serve_thread. */
+static bool service_running;           /* Protected by torch_hv_lck; true while serve_thread serves requests. */
 
-static void
+static uint32_t
 request_level(uint32_t level)
 {
+	uint32_t gen;
+
 	lck_mtx_lock(&torch_hv_lck);
 	wanted = level;
 	if (level == 0) {
 		cut = false;
 	}
+	gen = ++req_gen;
 	thread_wakeup((event_t)&wanted);
 	lck_mtx_unlock(&torch_hv_lck);
+	return gen;
+}
+
+static int
+apply_level(uint32_t level)
+{
+	uint32_t gen = request_level(level);
+	uint64_t timeout, deadline;
+	int error = 0;
+
+	nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &timeout);
+	deadline = mach_absolute_time() + timeout;
+	lck_mtx_lock(&torch_hv_lck);
+	while (service_running && (int32_t)(ack_gen - gen) < 0) {
+		if (mach_absolute_time() >= deadline) {
+			break;
+		}
+		assert_wait_deadline((event_t)&ack_gen, THREAD_INTERRUPTIBLE, deadline);
+		lck_mtx_unlock(&torch_hv_lck);
+		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
+			return EINTR;
+		}
+		lck_mtx_lock(&torch_hv_lck);
+	}
+	if (level > 0 && wanted == level && (!service_running || shown == 0 || cut)) {
+		error = EIO;
+	}
+	lck_mtx_unlock(&torch_hv_lck);
+	return error;
 }
 
 static uint32_t
@@ -831,12 +870,10 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		/* 32-bit binary level 0..1000 has high 16 bits == 0 and value <= 1000 */
 		if (val <= 1000) {
-			request_level(val);
-			return 0;
+			return apply_level(val);
 		}
 		memcpy(raw, &val, sizeof(val));
-		request_level(parse_torch_ascii((const char *)raw, sizeof(val)));
-		return 0;
+		return apply_level(parse_torch_ascii((const char *)raw, sizeof(val)));
 	}
 	if (resid > (user_ssize_t)(sizeof(raw) - 1)) {
 		resid = sizeof(raw) - 1;
@@ -844,8 +881,7 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if ((error = uiomove((caddr_t)raw, (int)resid, uio)) != 0) {
 		return error;
 	}
-	request_level(parse_torch_ascii((const char *)raw, (size_t)resid));
-	return 0;
+	return apply_level(parse_torch_ascii((const char *)raw, (size_t)resid));
 }
 
 static int
@@ -875,25 +911,39 @@ static const struct cdevsw torch_cdevsw = {
 static void
 serve_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint64_t since = 0, limit;
+	uint64_t since = 0, limit = 0;
 	uint32_t times = 0;
-	int major = cdevsw_add(-1, &torch_cdevsw);
+	int major;
 
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-torch") == NULL) {
-		say("torch: /dev/annibale-torch cannot be made\n");
-		goto done;
-	}
 	lck_mtx_lock(&torch_hv_lck);
 	if (!bring_up_locked()) {
 		lck_mtx_unlock(&torch_hv_lck);
 		goto done;
 	}
 	show_state("as found");
+	service_running = true;
 	lck_mtx_unlock(&torch_hv_lck);
-	say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, at most %u s at a time\n", milliamps, max_secs);
-	nanoseconds_to_absolutetime((uint64_t)max_secs * NSEC_PER_SEC, &limit);
+
+	major = cdevsw_add(-1, &torch_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-torch") == NULL) {
+		lck_mtx_lock(&torch_hv_lck);
+		service_running = false;
+		thread_wakeup((event_t)&ack_gen);
+		lck_mtx_unlock(&torch_hv_lck);
+		say("torch: /dev/annibale-torch cannot be made\n");
+		goto done;
+	}
+	if (max_secs > 0) {
+		say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, at most %u s at a time\n",
+		    milliamps, max_secs);
+		nanoseconds_to_absolutetime((uint64_t)max_secs * NSEC_PER_SEC, &limit);
+	} else {
+		say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, thermal and fault guarded\n",
+		    milliamps);
+	}
 	for (;;) {
 		lck_mtx_lock(&torch_hv_lck);
+		uint32_t seen_gen = req_gen;
 		uint32_t want = cut ? 0 : wanted;
 		uint32_t ma = (milliamps * want + 500) / 1000;
 		if (want != shown) {
@@ -915,22 +965,23 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 		if (lit && !watch_locked()) {
 			shown = 0;
 			cut = true;
-		} else if (lit && mach_absolute_time() - since > limit) {
+		} else if (lit && limit > 0 && mach_absolute_time() - since > limit) {
 			say("torch: lit for %u s, the limit: off until iOS asks for 0\n", max_secs);
 			dark_locked();
 			shown = 0;
 			cut = true;
 		}
-		bool is_lit = lit;
-		if (!is_lit) {
+		if (ack_gen != seen_gen) {
+			ack_gen = seen_gen;
+			thread_wakeup((event_t)&ack_gen);
+		}
+		if (lit) {
+			assert_wait_timeout((event_t)&wanted, THREAD_INTERRUPTIBLE, 100, NSEC_PER_MSEC);
+		} else {
 			assert_wait((event_t)&wanted, THREAD_INTERRUPTIBLE);
 		}
 		lck_mtx_unlock(&torch_hv_lck);
-		if (is_lit) {
-			wait_ms(100);
-		} else {
-			thread_block(THREAD_CONTINUE_NULL);
-		}
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 done:
 	thread_terminate(current_thread());
@@ -955,8 +1006,9 @@ annibale_torch_init(void)
 	if (milliamps == 0 || milliamps > TORCH_MAX_MA) {
 		milliamps = 125;                  /* Android's torch current, as the POCO X5 Pro's */
 	}
-	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
-	max_secs = max_secs == 0 || max_secs > 120 ? 30 : max_secs;
+	if (PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs)) && max_secs > 3600) {
+		max_secs = 3600;
+	}
 
 	if (mode != 3 && PE_parse_boot_argn("torch_secs", &secs, sizeof(secs)) && secs > 0) {
 		if (secs > 5) {

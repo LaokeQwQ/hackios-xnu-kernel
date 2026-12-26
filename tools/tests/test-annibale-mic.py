@@ -131,7 +131,7 @@ static void lck_spin_unlock(void *p) { (void)p; assert(spin_locked > 0); spin_lo
 
 static uint32_t tlmm_memory[0x150000 / 4], lpi_memory[0x30000 / 4], va_memory[0x2000 / 4];
 static uint32_t tx_memory[0x20000 / 4], swr_memory[0x8000 / 4];
-static vm_offset_t tlmm_base;
+static vm_offset_t tlmm_base, lpi_tlmm_base, va_swrm_base, va_macro_base, tx_macro_base;
 static bool hw_up = true;
 static unsigned released, cores_asked;
 static unsigned map_calls, fail_map, commands, fail_command;
@@ -173,6 +173,7 @@ static int16_t storage[65536], *mic_ring = storage;
 static uint32_t mic_ring_head, mic_ring_tail, mic_open_clients, mic_token = 500;
 static uint32_t mic_graphs_opened;
 static bool mic_graphs_started, mic_hw_prepared;
+static uint32_t mic_prm_held;
 static int mic_capture_error;
 static uint64_t last_blocking_read_ns;
 static volatile uint64_t mic_last_read_ns;
@@ -267,7 +268,7 @@ static void reset_state(void) {
     assert(locked == 0 && spin_locked == 0);
     thread_test = false;
     thread_stop_mode = 2;
-    tlmm_base = 0;
+    tlmm_base = lpi_tlmm_base = va_swrm_base = va_macro_base = tx_macro_base = 0;
     hw_up = true;
     map_handle = 0x4321u;
     released = cores_asked = 0;
@@ -277,10 +278,13 @@ static void reset_state(void) {
     in_flight_mask = reach_done_count = reach_sent_count = 0;
     reach_write_failed = false;
     mic_hw_prepared = mic_graphs_started = mic_busy = false;
+    mic_prm_held = 0;
     mic_graphs_opened = 0;
     memset(tlmm_memory, 0, sizeof(tlmm_memory));
     memset(lpi_memory, 0, sizeof(lpi_memory));
     memset(va_memory, 0, sizeof(va_memory));
+    memset(tx_memory, 0, sizeof(tx_memory));
+    memset(swr_memory, 0, sizeof(swr_memory));
     mic_capture_error = 0;
     mic_open_clients = 0;
     mic_inflight_mask = 0;
@@ -417,17 +421,33 @@ int main(void) {
     /* Last client close stops & clears error; second open increments refcount cleanly */
     recording = false;
     assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 && mic_capture_error == 0);
+    assert(map_calls == 5u && mic_prm_held == 0u);
+
+    /* Simulate DCODEC/TX power collapse while idle: reopen must reuse cached maps and restore TX MCLK/FS */
+    memset(tx_memory, 0, sizeof(tx_memory));
     assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 1 && mic_graphs_started);
+    assert(map_calls == 5u);
+    assert((tx_memory[0x0000 / 4] & 1u) == 1u && tx_memory[0x0004 / 4] == 0x81u &&
+           (tx_memory[0x0080 / 4] & 2u) == 2u && tx_memory[0x0108 / 4] == 0x10u);
     assert(graph_opens == 2 && graph_prepares == 4); /* prepared+started without re-opening */
     assert(mic_cdev_open(0, 0, 0, NULL) == 0 && mic_open_clients == 2);
     u = (struct uio){ .remaining = 8 };
     assert(mic_cdev_read(0, &u, IO_NDELAY) == EAGAIN);
     /* every open comes here, but only the last close */
     assert(mic_cdev_close(0, 0, 0, NULL) == 0 && mic_open_clients == 0 && !mic_graphs_started && graph_stops == 4);
+    assert(map_calls == 5u && mic_prm_held == 0u);
     mock_time_ns += NSEC_PER_MSEC;
     assert(!mic_capture_active());
     assert(run_thread_once(2) == 2);
     assert(!mic_busy && !mic_graphs_started && graph_prepares == 4);
+
+    /* Partial mic_hw_prepare() failure releases already-acquired PRM votes cleanly */
+    reset_state();
+    fail_command = 4; /* VA_2XMCLK fails after LPASS, DCODEC, VA_MCLK succeeded */
+    assert(!mic_hw_prepare() && !mic_hw_prepared && released == 3u && mic_prm_held == 0u);
+    reset_state();
+    fail_map = 2; /* LPI_TLMM fails after all 5 PRM votes succeeded */
+    assert(!mic_hw_prepare() && !mic_hw_prepared && released == 5u && mic_prm_held == 0u);
 
     /* The audio node has no mic open count. Its reads keep capture running independently. */
     reset_state();
@@ -463,8 +483,8 @@ def main():
     source += extract_function(REACH, "annibale_audio_reach_send_cmd") + builders
     for name in ("mic_prm_vote_hw_core", "mic_prm_set_clk", "mic_configure_dmic_pins",
                  "mic_swr_master_on", "mic_program_dec", "mic_setup_tx_macro",
-                 "mic_configure_va_macro", "mic_hw_prepare", "open_capture_graphs",
-                 "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_graphs", "mic_hw_release",
+                 "mic_configure_va_macro", "mic_hw_release", "mic_hw_prepare", "open_capture_graphs",
+                 "close_capture_graphs", "mic_apply_combo", "mic_dump_regs", "start_graphs",
                  "start_capture_graphs", "stop_capture_graphs", "queue_capture_slot_async", "harvest_capture_period",
                  "annibale_mic_gpr_event", "mic_capture_active", "mic_capture_thread", "mic_read_samples", "annibale_mic_read",
                  "mic_cdev_open", "mic_cdev_close", "mic_cdev_read"):
@@ -488,6 +508,15 @@ def main():
         ("ignore unsolicited slot completion",
          "!addr_ok || (mask & (1u << slot)) == 0 || words[0] != 0",
          "!addr_ok || (mask & 0u) != 0 || words[0] != 0"),
+        ("leak TX macro MMIO map on reopen",
+         "if (tx_macro_base == 0) {\n\t\ttx_macro_base = ml_io_map(TX_MACRO_PHYS, TX_MACRO_SIZE);\n\t}",
+         "tx_macro_base = ml_io_map(TX_MACRO_PHYS, TX_MACRO_SIZE);"),
+        ("skip TX MCLK re-init after power collapse",
+         "tregs[0x0000 / 4] |= 1u; /* MCLK_EN */",
+         "if (!tx_logged) { tregs[0x0000 / 4] |= 1u; } /* MCLK_EN */"),
+        ("leak PRM votes on partial prepare failure",
+         "if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, VA_MACRO_MCLK_HZ, \"REQ VA 2X MCLK\")) {\n\t\tsay(\"LPASS VA 2X MCLK request failed\\n\");\n\t\tmic_hw_release();\n\t\treturn false;\n\t}",
+         "if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, VA_MACRO_MCLK_HZ, \"REQ VA 2X MCLK\")) {\n\t\tsay(\"LPASS VA 2X MCLK request failed\\n\");\n\t\treturn false;\n\t}"),
     )
 
     with tempfile.TemporaryDirectory(prefix="mic-async-") as directory:

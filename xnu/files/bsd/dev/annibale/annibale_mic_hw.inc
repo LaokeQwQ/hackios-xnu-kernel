@@ -77,11 +77,14 @@ mic_configure_dmic_pins(void)
 	}
 	__builtin_arm_dsb(0xf);
 
-	vm_offset_t lpi_tlmm = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);
-	if (lpi_tlmm == 0) {
+	if (lpi_tlmm_base == 0) {
+		lpi_tlmm_base = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);
+	}
+	if (lpi_tlmm_base == 0) {
 		say("LPI TLMM mapping failed\n");
 		return false;
 	}
+	vm_offset_t lpi_tlmm = lpi_tlmm_base;
 	for (unsigned i = 0; i < sizeof(lpi_dmic_pins) / sizeof(lpi_dmic_pins[0]); i++) {
 		vm_offset_t reg = lpi_tlmm + 0x1000UL * lpi_dmic_pins[i].pin;
 		uint32_t v = *(volatile uint32_t *)reg;
@@ -127,12 +130,14 @@ static void mic_dump_regs(void);
 static void
 mic_swr_master_on(void)
 {
-	vm_offset_t swr = ml_io_map(VA_SWRM_PHYS, VA_SWRM_SIZE);
-	if (swr == 0) {
+	if (va_swrm_base == 0) {
+		va_swrm_base = ml_io_map(VA_SWRM_PHYS, VA_SWRM_SIZE);
+	}
+	if (va_swrm_base == 0) {
 		say("VA SWR master mapping failed\n");
 		return;
 	}
-	volatile uint32_t *s = (volatile uint32_t *)swr;
+	volatile uint32_t *s = (volatile uint32_t *)va_swrm_base;
 	uint32_t ver = s[0x0000 / 4];
 	say("VA SWR master HW version %#x\n", ver);
 	/* The v1.6 hw_ctl gate workaround applies via the reset framework's
@@ -185,12 +190,14 @@ mic_swr_master_on(void)
 static void
 mic_configure_va_macro(void)
 {
-	vm_offset_t va = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
-	if (va == 0) {
+	if (va_macro_base == 0) {
+		va_macro_base = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
+	}
+	if (va_macro_base == 0) {
 		say("VA macro mapping failed\n");
 		return;
 	}
-	volatile uint32_t *regs = (volatile uint32_t *)va;
+	volatile uint32_t *regs = (volatile uint32_t *)va_macro_base;
 	say("VA macro core id %#x %#x %#x %#x\n",
 	    regs[0x00c0 / 4], regs[0x00c4 / 4], regs[0x00c8 / 4], regs[0x00cc / 4]);
 
@@ -239,7 +246,10 @@ mic_configure_va_macro(void)
 	 * func0 first (true pad level), then the same read with the dts func1
 	 * restored. A constant func0 level means nothing reaches the pad at all. */
 	{
-		vm_offset_t lpi = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);
+		if (lpi_tlmm_base == 0) {
+			lpi_tlmm_base = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);
+		}
+		vm_offset_t lpi = lpi_tlmm_base;
 		if (lpi != 0) {
 			static const struct { unsigned pin; const char *name; } probes[] = {
 				{ 6u, "dmic01clk" }, { 7u, "dmic01dat" },
@@ -326,30 +336,68 @@ mic_program_dec(volatile uint32_t *regs, uint32_t dec, uint32_t sel, uint32_t sw
 static void
 mic_setup_tx_macro(uint32_t dec, uint32_t dmic, uint32_t swr)
 {
-	vm_offset_t txv = ml_io_map(TX_MACRO_PHYS, TX_MACRO_SIZE);
-	if (txv == 0) {
+	if (tx_macro_base == 0) {
+		tx_macro_base = ml_io_map(TX_MACRO_PHYS, TX_MACRO_SIZE);
+	}
+	if (tx_macro_base == 0) {
 		say("TX macro mapping failed\n");
 		return;
 	}
-	volatile uint32_t *tregs = (volatile uint32_t *)txv;
-	static bool tx_inited;
-	if (!tx_inited) {
-		tx_inited = true;
+	volatile uint32_t *tregs = (volatile uint32_t *)tx_macro_base;
+	static bool tx_logged;
+	if (!tx_logged) {
+		tx_logged = true;
 		/* 0xC0..0xCC are SWR_DMICn_CTL on TX — the reads just prove the map
 		 * is alive, not a core id. */
 		say("TX macro SWR_DMIC_CTL reads %#x %#x %#x %#x\n",
 		    tregs[0x00c0 / 4], tregs[0x00c4 / 4], tregs[0x00c8 / 4], tregs[0x00cc / 4]);
-		tregs[0x0000 / 4] |= 1u; /* MCLK_EN */
-		if (mic_v41) {
-			tregs[0x0004 / 4] = 0x83u;
-			tregs[0x0004 / 4] = 0x81u;
-		} else {
-			tregs[0x0004 / 4] = 3u;
-			tregs[0x0004 / 4] = 1u;
-		}
-		tregs[0x0080 / 4] |= 2u; /* FS_BROADCAST_EN */
 	}
+	/* Re-program MCLK/FS on every prepare so post-release DCODEC power collapse stays clocked. */
+	tregs[0x0000 / 4] |= 1u; /* MCLK_EN */
+	if (mic_v41) {
+		tregs[0x0004 / 4] = 0x83u;
+		tregs[0x0004 / 4] = 0x81u;
+	} else {
+		tregs[0x0004 / 4] = 3u;
+		tregs[0x0004 / 4] = 1u;
+	}
+	tregs[0x0080 / 4] |= 2u; /* FS_BROADCAST_EN */
 	mic_program_dec(tregs, dec, dmic, swr, true);
+}
+
+/* What mic_hw_prepare() asked for, given back in the reverse order: the DSP's audio domain, and with it the
+ * DSP itself, stays powered for as long as any of it is held. */
+static void
+mic_hw_release(void)
+{
+	if (!mic_hw_prepared && mic_prm_held == 0) {
+		return;
+	}
+	mic_hw_prepared = false;
+	bool released = true;
+	if ((mic_prm_held & MIC_PRM_TX_MCLK) != 0) {
+		released &= mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_TX_MCLK, 0, "REL TX MCLK");
+		mic_prm_held &= ~MIC_PRM_TX_MCLK;
+	}
+	if ((mic_prm_held & MIC_PRM_VA_2XMCLK) != 0) {
+		released &= mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, 0, "REL VA 2X MCLK");
+		mic_prm_held &= ~MIC_PRM_VA_2XMCLK;
+	}
+	if ((mic_prm_held & MIC_PRM_VA_MCLK) != 0) {
+		released &= mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_MCLK, 0, "REL VA MCLK");
+		mic_prm_held &= ~MIC_PRM_VA_MCLK;
+	}
+	if ((mic_prm_held & MIC_PRM_DCODEC_CORE) != 0) {
+		released &= mic_prm_vote_hw_core(Q6PRM_HW_CORE_ID_DCODEC, false, "REL DCODEC CORE");
+		mic_prm_held &= ~MIC_PRM_DCODEC_CORE;
+	}
+	if ((mic_prm_held & MIC_PRM_LPASS_CORE) != 0) {
+		released &= mic_prm_vote_hw_core(Q6PRM_HW_CORE_ID_LPASS, false, "REL LPASS CORE");
+		mic_prm_held &= ~MIC_PRM_LPASS_CORE;
+	}
+	if (!released) {
+		say("the DSP did not take back all of the microphone's clocks\n");
+	}
 }
 
 static bool
@@ -371,32 +419,42 @@ mic_hw_prepare(void)
 		say("LPASS core resource request failed\n");
 		return false;
 	}
+	mic_prm_held |= MIC_PRM_LPASS_CORE;
 	/* The codec digital island powers the decimator-to-LPAIF data path; the
 	 * VA macro registers stay writable without it, which matches reads that
 	 * take but never produce samples. Upstream votes it with the macro vote. */
 	if (!mic_prm_vote_hw_core(Q6PRM_HW_CORE_ID_DCODEC, true, "REQ DCODEC CORE")) {
 		say("DCODEC core resource request failed\n");
+		mic_hw_release();
 		return false;
 	}
+	mic_prm_held |= MIC_PRM_DCODEC_CORE;
 	if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_MCLK, VA_MACRO_MCLK_HZ, "REQ VA MCLK")) {
 		say("LPASS VA MCLK request failed\n");
+		mic_hw_release();
 		return false;
 	}
+	mic_prm_held |= MIC_PRM_VA_MCLK;
 	/* The decimator-to-LPAIF path in the VA macro runs on the 2X core clock;
 	 * without this request the TX DMA interface has no clock and returns zeros. */
 	if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, VA_MACRO_MCLK_HZ, "REQ VA 2X MCLK")) {
 		say("LPASS VA 2X MCLK request failed\n");
+		mic_hw_release();
 		return false;
 	}
+	mic_prm_held |= MIC_PRM_VA_2XMCLK;
 	/* The codec-DMA TX interface itself runs on the TX core domain, which is a
 	 * different island from the VA macro's; upstream binds the va-macro mclk to
 	 * it. PRM requests are reference counted, so this stacks on the VA votes. */
 	if (!mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_TX_MCLK, VA_MACRO_MCLK_HZ, "REQ TX MCLK")) {
 		say("LPASS TX MCLK request failed\n");
+		mic_hw_release();
 		return false;
 	}
+	mic_prm_held |= MIC_PRM_TX_MCLK;
 
 	if (!mic_configure_dmic_pins()) {
+		mic_hw_release();
 		return false;
 	}
 	mic_configure_va_macro();
@@ -525,9 +583,11 @@ mic_apply_combo(const struct mic_combo *c)
 	if (c->mac != 0) {
 		mic_setup_tx_macro(c->dec, c->dmic, c->swr);
 	} else {
-		vm_offset_t va = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
-		if (va != 0) {
-			mic_program_dec((volatile uint32_t *)va, c->dec, c->dmic, c->swr, false);
+		if (va_macro_base == 0) {
+			va_macro_base = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
+		}
+		if (va_macro_base != 0) {
+			mic_program_dec((volatile uint32_t *)va_macro_base, c->dec, c->dmic, c->swr, false);
 		}
 	}
 	mic_lpaif_type = c->lpaif;
@@ -570,8 +630,6 @@ start_graphs(void)
 	return true;
 }
 
-static void mic_hw_release(void);
-
 static bool
 start_capture_graphs(void)
 {
@@ -597,11 +655,13 @@ start_capture_graphs(void)
 static void
 mic_dump_regs(void)
 {
-	vm_offset_t va = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
-	if (va == 0) {
+	if (va_macro_base == 0) {
+		va_macro_base = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
+	}
+	if (va_macro_base == 0) {
 		return;
 	}
-	volatile uint32_t *r = (volatile uint32_t *)va;
+	volatile uint32_t *r = (volatile uint32_t *)va_macro_base;
 	uint32_t dec = mic_ch_mask ? (uint32_t)__builtin_ctz(mic_ch_mask) : 0;
 	uint32_t mux = 0x0100 + dec * 8u, tx = 0x0400 + dec * 0x80u;
 	say("VA regs now: mclk %#x fs %#x swr %#x top %#x dmic %#x %#x %#x %#x reset %#x\n",
@@ -611,23 +671,4 @@ mic_dump_regs(void)
 	    dec, r[mux / 4], r[(mux + 4) / 4],
 	    r[tx / 4], r[(tx + 4) / 4], r[(tx + 0x18) / 4], r[(tx + 0x0c) / 4]);
 	say("VA swr-mic ctl: %#x %#x %#x\n", r[0x0d0 / 4], r[0x0d4 / 4], r[0x0d8 / 4]);
-}
-
-/* What mic_hw_prepare() asked for, given back in the reverse order: the DSP's audio domain, and with it the
- * DSP itself, stays powered for as long as any of it is held. */
-static void
-mic_hw_release(void)
-{
-	if (!mic_hw_prepared) {
-		return;
-	}
-	mic_hw_prepared = false;
-	bool released = mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_TX_MCLK, 0, "REL TX MCLK");
-	released &= mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, 0, "REL VA 2X MCLK");
-	released &= mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_MCLK, 0, "REL VA MCLK");
-	released &= mic_prm_vote_hw_core(Q6PRM_HW_CORE_ID_DCODEC, false, "REL DCODEC CORE");
-	released &= mic_prm_vote_hw_core(Q6PRM_HW_CORE_ID_LPASS, false, "REL LPASS CORE");
-	if (!released) {
-		say("the DSP did not take back all of the microphone's clocks\n");
-	}
 }

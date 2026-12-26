@@ -824,6 +824,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "certificate-security-mode", 1);
 	dt_prop_u32(&w, "effective-production-status-ap", 1);
 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
+	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
+	dt_prop_u32(&w, "chip-epoch", 1);
+	dt_prop_u32(&w, "security-domain", 1);
+	dt_prop_u32(&w, "mix-n-match-prevention-status", 1);
 	dt_prop_u32(&w, "secure-boot", 1);
 	dt_prop_u32(&w, "production-cert", 1);
 	dt_prop_u32(&w, "development-cert", 0);
@@ -850,6 +854,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		uint64_t second[2] = { rd_pa, rd_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
 	}
+	dt_end(&w);
+	/* libimage4 (_darwin_el0_init) aborts without this node; mobileassetd and cryptexd depend on it. */
+	dt_begin(&w, "manifest-properties");
 	dt_end(&w);
 	if (more_cores && plat->timeout_scale != 0) {
 		/* multiplies every "machine timeout" of the kernel (machine_timeout_init_with_suffix()) */

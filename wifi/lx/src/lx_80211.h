@@ -113,6 +113,7 @@ struct lx_radio {
 		uint16_t ssn, size, timeout;
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
+	int security;				/* ANNIBALE_STA_OPEN or ANNIBALE_STA_WPA2_PSK */
 	struct ieee80211_key_conf *pairwise_key, *group_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;

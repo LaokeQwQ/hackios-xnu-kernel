@@ -12,6 +12,7 @@
 
 #include <sys/annibale_wake_pin.h>
 #include "annibale_bt_private.h"
+#include "annibale_gcc_vote_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -283,7 +284,7 @@ annibale_bt_uart_open(void)
 		bt_say("bt: stop: mapping GCC, TLMM or SE14 failed\n");
 		return false;
 	}
-	wr(gcc + GCC_QUP_VOTE, rd(gcc + GCC_QUP_VOTE) | GCC_QUP_VOTE_BITS);
+	(void)annibale_gcc_vote1_update(gcc + GCC_QUP_VOTE, GCC_QUP_VOTE_BITS, 0u);
 	for (i = 0; i < 1000 && ((rd(gcc + GCC_QUP2_CORE_CBCR) | rd(gcc + GCC_QUP2_S_AHB_CBCR) |
 	    rd(gcc + GCC_QUP2_M_AHB_CBCR)) & CBCR_OFF); i++) {
 		us(1);

@@ -108,6 +108,7 @@ def test_wave(exe):
 MOCK = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -124,6 +125,7 @@ struct proc;
 #define OS_FALLTHROUGH __attribute__((fallthrough))
 #define LCK_GRP_DECLARE(n, s) int n __unused
 #define LCK_MTX_DECLARE(n, g) int n
+#define LCK_SPIN_DECLARE(n, g) pthread_mutex_t n = PTHREAD_MUTEX_INITIALIZER
 #define PAGE_MASK 0x3ffful
 #define round_page(x) (((x) + PAGE_MASK) & ~PAGE_MASK)
 #define KMA_KOBJECT 1
@@ -162,6 +164,9 @@ static void CleanPoC_DcacheRegion(vm_offset_t va, size_t n) { assert(va == buffe
 static int locked;
 static void lck_mtx_lock(int *l) { assert(!locked); locked = 1; }
 static void lck_mtx_unlock(int *l) { assert(locked); locked = 0; }
+static unsigned spin_ops;
+static void lck_spin_lock(pthread_mutex_t *l) { assert(pthread_mutex_lock(l) == 0); spin_ops++; }
+static void lck_spin_unlock(pthread_mutex_t *l) { assert(pthread_mutex_unlock(l) == 0); }
 
 /* ---- the fake phone ---- */
 enum { OK, SILENT, STUCK, UART, NO_DMA, BUSY, NO_RATE, BUS_OFF, ENGINE_OFF, ERROR, NO_ROUTE, SCENARIOS };
@@ -243,6 +248,21 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *n) { *n = t; }
 """
 
 CASES = r"""
+static void *vote_race_cam(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 20000; i++) {
+        (void)annibale_gcc_vote1_update(GCC_BASE + 0x52010, (1u << 20) | (1u << 21), 0u);
+    }
+    return NULL;
+}
+static void *vote_race_ir(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 20000; i++) {
+        (void)annibale_gcc_vote1_update(GCC_BASE + 0x52010, 1u << 17, 0u);
+        (void)annibale_gcc_vote1_update(GCC_BASE + 0x52010, 0u, 1u << 17);
+    }
+    return NULL;
+}
 static struct annibale_ir_frame frame;
 static struct annibale_ir_status st;
 static int call(u_long command, void *data) { return ir_ioctl(0, command, data, 0, NULL); }
@@ -317,6 +337,20 @@ int main(int argc, char **argv) {
         engine_on(); pins(PIN_SPI); running = true; ends = 0;
         annibale_ir_quiesce();
         assert((pin_regs[0x400] & 0x3ff) == 0 && !running);
+    }
+    /* Concurrent GCC 0x52010 vote serialization: racing IR set/clear bit17 vs camera/PCIe bits 20..21 */
+    if (scenario == OK) {
+        uint32_t prev = gcc_regs[0x52010 / 4];
+        gcc_regs[0x52010 / 4] = 0x0000040fu; /* BT + wrapper2 */
+        unsigned before_ops = spin_ops;
+        pthread_t t_cam, t_ir;
+        assert(pthread_create(&t_cam, NULL, vote_race_cam, NULL) == 0);
+        assert(pthread_create(&t_ir, NULL, vote_race_ir, NULL) == 0);
+        assert(pthread_join(t_cam, NULL) == 0);
+        assert(pthread_join(t_ir, NULL) == 0);
+        assert(gcc_regs[0x52010 / 4] == 0x0030040fu); /* bit17 must NOT be resurrected; bits 20,21,10,0..3 preserved */
+        assert(spin_ops == before_ops + 60000u);
+        gcc_regs[0x52010 / 4] = prev;
     }
     return 0;
 }

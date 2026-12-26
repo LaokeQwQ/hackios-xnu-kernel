@@ -17,9 +17,9 @@
  * and needs nothing from the processor on the way: the sender sleeps until the frame is over. Its
  * stream goes past the apps SMMU's stage 1, so it is given physical addresses.
  *
- * The clock votes share a register with Bluetooth, the camera and PCIe (GCC 0x52010). Those only
- * ever set bits, and have set theirs by the time a program can run; this driver clears nothing but
- * the engine's own bit, so none of their votes can be lost to it.
+ * The clock votes share GCC_APSS_VOTE_1 (0x00152010) with Bluetooth, the camera and PCIe. All five
+ * writers serialize bit-mask updates through annibale_gcc_vote1_update() under a short spinlock so
+ * runtime IR bit 17 toggles and camera open votes cannot clobber each other.
  *
  *   ir=0   leaves the device out
  */
@@ -38,6 +38,7 @@
 #include <vm/vm_kern.h>
 
 #include "annibale_apps_smmu_private.h"
+#include "annibale_gcc_vote_private.h"
 #include "annibale_ir_wave.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -132,6 +133,7 @@ extern uint64_t kvtophys(vm_offset_t va);
 
 static LCK_GRP_DECLARE(ir_lock_group, "annibale-ir");
 static LCK_MTX_DECLARE(ir_lock, &ir_lock_group);        /* one frame at a time, and the state below */
+static LCK_SPIN_DECLARE(gcc_vote1_lock, &ir_lock_group); /* serializes GCC 0x52010 across IR/BT/camera/PCIe */
 static struct annibale_ir_status ir_status;
 static vm_offset_t gcc, tlmm, se;
 static bool seen;                       /* ir_status has the pins and the votes as they were found */
@@ -153,6 +155,23 @@ static void
 wr(vm_offset_t address, uint32_t value)
 {
 	*(volatile uint32_t *)address = value;
+}
+
+uint32_t
+annibale_gcc_vote1_update(uintptr_t vote_reg, uint32_t set_mask, uint32_t clear_mask)
+{
+	uint32_t val;
+
+	lck_spin_lock(&gcc_vote1_lock);
+	val = (rd((vm_offset_t)vote_reg) & ~clear_mask) | set_mask;
+	wr((vm_offset_t)vote_reg, val);
+#if defined(__aarch64__) || defined(__arm64__)
+	__builtin_arm_dsb(0xf);
+#else
+	__sync_synchronize();
+#endif
+	lck_spin_unlock(&gcc_vote1_lock);
+	return val;
 }
 
 /* True once `mask` of the register reads as `value`; looks for 10 ms. */
@@ -238,7 +257,7 @@ engine_on(void)
 		ir_status.clock_vote = rd(gcc + GCC_VOTE);
 		seen = true;
 	}
-	wr(gcc + GCC_VOTE, rd(gcc + GCC_VOTE) | wanted);
+	(void)annibale_gcc_vote1_update(gcc + GCC_VOTE, wanted, 0u);
 	/* the engine's registers sit behind these: reading them with a bus clock off would fault */
 	if (!settles(gcc + GCC_QUP2_CORE_CBCR, CBCR_OFF, 0) || !settles(gcc + GCC_QUP2_S_AHB_CBCR, CBCR_OFF, 0) ||
 	    !settles(gcc + GCC_QUP2_M_AHB_CBCR, CBCR_OFF, 0)) {
@@ -271,7 +290,7 @@ static void
 engine_off(void)
 {
 	if (gcc != 0) {
-		wr(gcc + GCC_VOTE, rd(gcc + GCC_VOTE) & ~VOTE_ENGINE);
+		(void)annibale_gcc_vote1_update(gcc + GCC_VOTE, 0u, VOTE_ENGINE);
 	}
 }
 

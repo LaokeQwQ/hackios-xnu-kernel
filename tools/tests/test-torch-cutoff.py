@@ -35,6 +35,10 @@ typedef void *event_t;
 #define THREAD_CONTINUE_NULL NULL
 typedef int wait_result_t;
 #define NSEC_PER_SEC 1000000000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define EIO 5
+#define EINTR 4
+#define THREAD_INTERRUPTED 2
 #define makedev(a,b) (0)
 #define devfs_make_node(...) ((void *)1)
 #define cdevsw_add(...) 1
@@ -45,18 +49,26 @@ static unsigned ticks, enables, writes;
 static bool wrong_state;
 static int temp, scenario, locked, waiting;
 static jmp_buf end_of_run;
-static bool lit, broken, timer_cleared, cut;
+static bool lit, broken, timer_cleared, cut, service_running;
 static uint8_t timer_original;
-static uint32_t wanted, shown, milliamps=125, max_secs=30;
+static uint32_t wanted, shown, milliamps=125, max_secs=0, req_gen, ack_gen;
 static int torch_hv_lck;
 static bool fault;
 static void lck_mtx_lock(int *lock) { assert(!locked); locked = 1; }
 static void lck_mtx_unlock(int *lock) { assert(locked); locked = 0; }
 static void thread_wakeup(event_t event) { waiting = 0; }
 static void assert_wait(event_t event, int mode) { waiting = 1; }
+static void assert_wait_timeout(event_t event, int mode, uint32_t interval, uint32_t scale) {
+    (void)event; (void)mode; (void)interval; (void)scale;
+    waiting = 1;
+}
+static void assert_wait_deadline(event_t event, int mode, uint64_t deadline) {
+    (void)event; (void)mode; (void)deadline;
+    waiting = 1;
+}
 #define current_thread() NULL
 #define clear_wait(t,r) do { waiting = 0; step(); } while (0)
-static uint64_t mach_absolute_time(void) { return (uint64_t)ticks * 100000000; }
+static uint64_t mach_absolute_time(void) { return (uint64_t)ticks * 100000000ULL; }
 static bool bring_up_locked(void) { return true; }
 static bool may_light(void) { return true; }
 static bool flash_get(int reg, uint8_t *data, int length) {
@@ -79,7 +91,7 @@ static const char *spmi_write16(int reg, uint8_t value) { assert(locked); return
 static int annibale_battery_temperature(void) { return temp; }
 static void step(void);
 static void wait_ms(int ms) { step(); }
-static void thread_block(void *cont) { assert(waiting); waiting = 0; step(); }
+static int thread_block(void *cont) { assert(waiting); waiting = 0; step(); return 0; }
 """
 
 # The service is stepped at wait boundaries. A wakeup always releases the
@@ -88,6 +100,52 @@ CASES = r"""
 static void step(void) {
     assert(!locked);
     ++ticks;
+    if (scenario == 4) {
+        /* Default max_secs == 0: must stay lit past 30 s (run 40 s = 400 ticks), then obey off. */
+        if (ticks < 400) {
+            wrong_state |= !lit || shown != 500 || enables != 1 || cut;
+        } else if (ticks == 400) {
+            wrong_state |= !lit || shown != 500 || enables != 1 || cut;
+            request_level(0);
+        } else {
+            wrong_state |= lit || shown != 0 || enables != 1 || cut;
+            longjmp(end_of_run, 1);
+        }
+        return;
+    }
+    if (scenario == 5) {
+        /* Explicit torch_max_s=2: lit through 2.0 s (ticks 1..21), cut after tick 21 (seen at tick 22), rearms on 0. */
+        if (ticks <= 21) {
+            wrong_state |= !lit || shown != 500 || enables != 1;
+        } else if (ticks == 22) {
+            wrong_state |= lit || shown != 0 || !cut || enables != 1;
+            request_level(750);  /* Stays cut until explicit 0. */
+        } else if (ticks == 23) {
+            wrong_state |= lit || shown != 0 || !cut || enables != 1;
+            request_level(0);
+            request_level(500);
+        } else {
+            wrong_state |= !lit || shown != 500 || cut || enables != 2;
+            longjmp(end_of_run, 1);
+        }
+        return;
+    }
+    if (scenario == 6) {
+        /* Synchronous apply_level() error propagation: advance ack_gen as serve_thread would. */
+        ack_gen = req_gen;
+        if (wanted == 0) {
+            lit = false;
+            shown = 0;
+        } else if (cut || battery_too_hot()) {
+            lit = false;
+            shown = 0;
+            cut = true;
+        } else {
+            lit = true;
+            shown = wanted;
+        }
+        return;
+    }
     if (scenario == 0) {
         wrong_state |= lit || shown != 0 || writes != 0;
     } else if (ticks == 1) {
@@ -112,6 +170,20 @@ static void step(void) {
 
 int main(int argc, char **argv) {
     scenario = atoi(argv[1]);
+    if (scenario == 6) {
+        service_running = true;
+        temp = 46;
+        wrong_state |= (apply_level(500) != EIO);
+        temp = 40;
+        wrong_state |= (apply_level(500) != EIO);  /* Still cut until explicit 0. */
+        wrong_state |= (apply_level(0) != 0);
+        wrong_state |= (apply_level(500) != 0 || shown != 500);
+        wrong_state |= (apply_level(0) != 0 || shown != 0);
+        printf("case %d: apply_level sync error/rearm expected states=%s\n",
+            scenario, wrong_state ? "no" : "yes");
+        return wrong_state;
+    }
+    max_secs = scenario == 5 ? 2 : 0;
     temp = scenario == 0 ? 46 : 45;
     request_level(500);
     if (!setjmp(end_of_run)) serve_thread(NULL, 0);
@@ -131,16 +203,18 @@ def main():
               if args.revision else (ROOT / DRIVER).read_text())
     defines = "\n".join(re.findall(r"^#define (?:FLASH_|IRES_MA|TORCH_MAX_MA)[^\n]+", source, re.M))
     pieces = [function(source, name) for name in ("itarget_code", "battery_too_hot", "light_locked",
-              "retarget_locked", "dark_locked", "watch_locked", "request_level", "serve_thread")
+              "retarget_locked", "dark_locked", "watch_locked", "request_level", "apply_level", "serve_thread")
               if "\n" + name + "(" in source]
     if "\nrequest_level(" not in source:
-        pieces.insert(0, "static void request_level(uint32_t n) { wanted=n; thread_wakeup((event_t)&wanted); }")
+        pieces.insert(0, "static uint32_t request_level(uint32_t n) { wanted=n; thread_wakeup((event_t)&wanted); return ++req_gen; }")
+    if "\napply_level(" not in source:
+        pieces.append("static int apply_level(uint32_t n) { request_level(n); return 0; }\n")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "test.c"
         exe = src.with_suffix("")
         src.write_text(defines + "\n" + MOCK + "".join(pieces) + CASES)
         subprocess.run(["cc", "-std=c11", src, "-o", exe], check=True)
-        outcomes = [subprocess.run([exe, str(n)], timeout=5).returncode for n in range(4)]
+        outcomes = [subprocess.run([exe, str(n)], timeout=5).returncode for n in range(7)]
         return any(outcomes)
 
 

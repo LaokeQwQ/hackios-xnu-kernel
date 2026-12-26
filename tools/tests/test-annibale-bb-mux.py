@@ -841,11 +841,11 @@ int main() {
     bb_usage_arg = 0;
 
     /* preferences with Apple's TLVs only are answered here on both sub 0 and sub 1; mixed 0x33 strips Apple TLVs */
-    auto prefs = [&](const client &c, uint16_t txn, uint8_t type) {
+    auto prefs = [&](const client &c, uint16_t txn, uint8_t type, uint8_t nr = 1) {
         uint8_t q[BBQ_HDR + BBQ_SDU_HDR + 8];
         q[0] = 1; bbq_wr16(q + 1, sizeof(q) - 1); q[3] = 0; q[4] = 0x03; q[5] = c.cid;
         q[6] = BBQ_REQUEST; bbq_wr16(q + 7, txn); bbq_wr16(q + 9, 0x33); bbq_wr16(q + 11, 8);
-        q[13] = 0xa5; q[14] = 1; q[15] = 0; q[16] = 1;
+        q[13] = 0xa5; q[14] = 1; q[15] = 0; q[16] = nr;
         q[17] = type; q[18] = 1; q[19] = 0; q[20] = 0;
         host(c.channel, q, sizeof(q));
         annibale_bb_poll();
@@ -862,6 +862,37 @@ int main() {
     assert(prefs(second_sub, 49, 0x31) == 0 && sends == before_prefs + 2 && sent[before_prefs + 1].port == sub1_port);
     assert(sent[before_prefs + 1].len == BBQ_SDU_HDR + 4 && sent[before_prefs + 1].data[BBQ_SDU_HDR] == 0x31);
     assert(lines("stripped 1 Apple TLV(s)") == 2);
+
+    /* GH #7 Apple 5G switch (0xa5 -> per-sub 0x11 + 0x2e + 0x17=0 + TLV 0x11 bit-6 mask while off) */
+    {
+        unsigned sb = sends;
+        send_error = EAGAIN;
+        assert(prefs(after, 50, 0xa4, 0) == 1 && got[0].txn == 50 && sends == sb && lines("NAS mode preference sub 0") == 0);
+        send_error = 0;
+        annibale_bb_poll();
+        assert(sends == sb + 1 && sent[sb].len == BBQ_SDU_HDR + 16 && sent[sb].port != sent[28].port &&
+               bbq_rd16(sent[sb].data + 3) == 0x33 && sent[sb].data[7] == 0x11 && bbq_rd16(sent[sb].data + 10) == 0x003fu &&
+               sent[sb].data[12] == 0x17 && sent[sb].data[15] == 0u &&
+               sent[sb].data[16] == 0x2e && bbq_rd16(sent[sb].data + 17) == 4u && bbq_rd32(sent[sb].data + 19) == 3u &&
+               lines("NAS mode preference sub 0 without 5G") == 1 && prefs(after, 51, 0xa4, 0) == 1 && sends == sb + 1);
+        uint8_t std_mode[BBQ_HDR + BBQ_SDU_HDR + 5] = { 1, BBQ_HDR + BBQ_SDU_HDR + 4, 0, 0, 0x03, after.cid,
+            BBQ_REQUEST, 52, 0, 0x33, 0, 5, 0, 0x11, 2, 0, 0x7f, 0x00 };
+        host(after.channel, std_mode, sizeof(std_mode)); annibale_bb_poll();
+        assert(drain(got) == 0 && sends == sb + 2 && sent[sb + 1].port == sent[28].port && bbq_rd16(sent[sb + 1].data + 10) == 0x003fu);
+        std_mode[5] = second_sub.cid; std_mode[7] = 53;
+        host(second_sub.channel, std_mode, sizeof(std_mode)); annibale_bb_poll();
+        assert(drain(got) == 0 && sends == sb + 3 && sent[sb + 2].port == sub1_port && bbq_rd16(sent[sb + 2].data + 10) == 0x007fu);
+        assert(prefs(second_sub, 54, 0xa4, 0) == 1 && sends == sb + 4 && bbq_rd16(sent[sb + 3].data + 10) == 0x003fu &&
+               bbq_rd32(sent[sb + 3].data + 19) == 3u && lines("NAS mode preference sub 1 without 5G") == 1);
+        assert(prefs(after, 55, 0xa4, 1) == 1 && sends == sb + 5 && bbq_rd16(sent[sb + 4].data + 10) == 0x007fu &&
+               bbq_rd32(sent[sb + 4].data + 19) == 0u && lines("NAS mode preference sub 0 with 5G") == 1);
+        std_mode[5] = after.cid; std_mode[7] = 56;
+        host(after.channel, std_mode, sizeof(std_mode)); annibale_bb_poll();
+        assert(drain(got) == 0 && sends == sb + 6 && bbq_rd16(sent[sb + 5].data + 10) == 0x007fu);
+        uint8_t rat_rsp[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 3, 0, 0x33, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
+        sent[sb].port->receive(sent[sb].port->context, 0, 41, rat_rsp, sizeof(rat_rsp));
+        assert(lines("NAS mode preference sub 0 answer: error 0") == 1 && prefs(second_sub, 57, 0xa4, 1) == 1 && sends == sb + 7);
+    }
 
     /* Dual-slot BSP 0xb00c activation + UIM slot-isolated ICCID reads + 0x0032 card removal */
     {
@@ -1097,6 +1128,9 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "\t\tif (v[0] < BBQ_NAS_SUBS) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
     ("AnnibaleBaseband.cpp", "if (new_len != 0) {", "if (false && new_len != 0) {"),
+    ("AnnibaleBaseband.cpp", "(v[0] == 0) != bb_rat[sub].off", "true"),
+    ("AnnibaleBaseband.cpp", "bbq_wr32(mode + 19, rat_off ? BB_NR_DISABLE_SA_NSA : BB_NR_DISABLE_NONE);", "bbq_wr32(mode + 19, 0u);"),
+    ("AnnibaleBaseband.cpp", "bbq_wr16(tlvs + off + 3, mode & ~BB_MODE_NR5G_BIT);", "(void)mode;"),
     ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
 )
 

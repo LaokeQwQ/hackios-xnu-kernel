@@ -59,6 +59,7 @@ enum annibale_sta_phase { ANNIBALE_STA_OFF, ANNIBALE_STA_IDLE, ANNIBALE_STA_SCAN
 struct annibale_sta_state {
 	uint32_t tx_mbps;                       /* firmware peer transmit rate in Mbit/s, 0 if unknown */
 	enum annibale_sta_phase phase;
+	int security;                           /* ANNIBALE_STA_OPEN or ANNIBALE_STA_WPA2_PSK */
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
 };
