@@ -40,10 +40,15 @@
 #include <arm/caches_internal.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/cpu_internal.h>
+#include <arm/machine_cpu.h>
 #include <arm/machine_routines.h>
 #include <arm64/proc_reg.h>
 #include <arm64/psci_smp.h>
 #include <arm64/annibale_stuck_cpu.h>
+#include <console/serial_protos.h>
+#if CONFIG_CPU_COUNTERS
+#include <kern/monotonic.h>
+#endif
 #include <kern/processor.h>
 #include <kern/thread.h>
 #include <kern/task.h>
@@ -59,7 +64,9 @@
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_FEATURES           0x8400000Au
+#define PSCI_SYSTEM_SUSPEND     0xC400000Eu
 #define PSCI_SET_SUSPEND_MODE   0x8400000Fu
 #define PSCI_SUSPEND_MODE_OSI   1u
 #define PSCI_CPU_SUSPEND        0xC4000001u
@@ -121,6 +128,8 @@ static uint32_t psci_idle_depth = PSCI_DEPTH_WFI;       /* the deepest state in 
 static uint32_t psci_idle_limit = PSCI_DEPTH_SYSTEM;    /* lowered for good by an error that is no refusal */
 static int32_t  psci_stat_residency_feat = PSCI_RET_NOT_SUPPORTED;
 static int32_t  psci_stat_count_feat = PSCI_RET_NOT_SUPPORTED;
+static int32_t  psci_sys_suspend_feat = PSCI_RET_NOT_SUPPORTED;
+static int32_t  psci_sys_off_feat = PSCI_RET_NOT_SUPPORTED;
 static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
 extern int      setPop(uint64_t time);          /* osfmk/arm/rtclock.c: this processor's timer */
 static uint64_t psci_cl5_min_ticks, psci_ss3_min_ticks, psci_retry_ticks, psci_holdoff_ticks, psci_look_ticks;
@@ -236,6 +245,8 @@ psci_smp_init(void)
 	if (major >= 1) {
 		psci_stat_residency_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_RESIDENCY, 0, 0);
 		psci_stat_count_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_COUNT, 0, 0);
+		psci_sys_suspend_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SYSTEM_SUSPEND, 0, 0);
+		psci_sys_off_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SYSTEM_OFF, 0, 0);
 		feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		if ((int32_t)feat < 0) {
 			printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0\n",
@@ -631,6 +642,7 @@ psci_smp_start_cpu(int cpu)
 	 * Clean, not flush: the processors that are running keep using all of it.
 	 */
 	psci_smp_start_fault.valid = 0;
+	CleanPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
 	psci_smp_clean_segment("__TEXT");
 	psci_smp_clean_segment("__DATA_CONST");
 	psci_smp_clean_segment("__TEXT_EXEC");
@@ -656,7 +668,7 @@ psci_smp_start_cpu(int cpu)
 	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
 	do {
 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
-		if (stage >= PSCI_SMP_CPU_RUNNING) {
+		if (stage == PSCI_SMP_CPU_RUNNING) {
 			return KERN_SUCCESS;
 		}
 		/* memory, not this processor's copy of it */
@@ -1093,4 +1105,6 @@ out:
 	}
 	return (int)(n < size ? n : size);
 }
+
+#include "psci_smp_sleep.inc"
 #endif /* defined(GENERIC_PSCI_SMP) */

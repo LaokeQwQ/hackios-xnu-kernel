@@ -66,6 +66,8 @@ int psci_smp_report(char *buf, size_t size);                  /* osfmk/arm64/psc
 int psci_smp_idle_depth(void);
 int psci_smp_set_idle(int depth);
 int psci_smp_prof_report(char *buf, size_t size);             /* the same */
+int psci_smp_syssleep_report(char *buf, size_t size);         /* osfmk/arm64/psci_smp_sleep.inc */
+kern_return_t psci_smp_syssleep_arm(bool arm);                /* the same */
 void gic_v3_prof_control(bool on, int only_pid);              /* osfmk/arm64/gic_v3_irq.c */
 int gic_v3_lpi_report(char *text, size_t size);               /* the same */
 int gic_v3_spi_report(char *text, size_t size);               /* the same */
@@ -659,6 +661,36 @@ annibale_cpu_idle_depth_sysctl(__unused struct sysctl_oid *oidp, __unused void *
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, cpu_idle_depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, annibale_cpu_idle_depth_sysctl, "I", "idle processors: 0 WFI, 1 C4, 2 CL5, 3 SS3");
+
+static int
+annibale_sys_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[1024];
+	int n = psci_smp_syssleep_report(text, sizeof(text));
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1 <= sizeof(text) ? (size_t)n + 1 : sizeof(text));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sys_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_sys_sleep_sysctl, "A", "PSCI system sleep (syssleep=1) state and diagnostics");
+
+static int
+annibale_sys_sleep_arm_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int value = 0, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	kern_return_t kr = psci_smp_syssleep_arm(value != 0);
+	return kr == KERN_SUCCESS ? 0 : (kr == KERN_NOT_SUPPORTED ? ENOTSUP : EIO);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sys_sleep_arm, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, annibale_sys_sleep_arm_sysctl, "I", "1: arm one syssleep=1 cycle, 0: disarm");
 
 static int
 annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,

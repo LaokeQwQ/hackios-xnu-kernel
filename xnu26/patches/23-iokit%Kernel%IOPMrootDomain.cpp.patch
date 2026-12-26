@@ -1,8 +1,18 @@
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 4b421996b0a4..b15ae4b8102a 100644
+index 4b421996b0a4..7f7e2b08f433 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -564,7 +564,16 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+@@ -72,6 +72,9 @@
+ #include <os/log_private.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/protos.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ #include <AssertMacros.h>
+ 
+ #include <sys/time.h>
+@@ -564,7 +567,22 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
  #endif /* !defined(XNU_TARGET_OS_OSX) */
  
  static uint32_t         gNoIdleFlag = 0;
@@ -17,20 +27,44 @@ index 4b421996b0a4..b15ae4b8102a 100644
 + * Boot-arg syssleep=1 gives the old behaviour back.
 + */
 +static uint32_t         gSleepDisabledFlag = 1;
++#if defined(GENERIC_PSCI_SMP)
++extern "C" {
++extern bool psci_smp_syssleep_init(bool present, uint32_t mode);
++extern bool psci_smp_syssleep_allowed(void);
++}
++#endif
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -1762,6 +1771,13 @@ IOPMrootDomain::start( IOService * nub )
+@@ -1762,6 +1780,18 @@ IOPMrootDomain::start( IOService * nub )
  #endif /* DEVELOPMENT || DEBUG */
  
  	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
 +	{
 +		uint32_t syssleep = 0;
++		bool present = PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep));
 +
-+		if (PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) && syssleep) {
++#if defined(GENERIC_PSCI_SMP)
++		gSleepDisabledFlag = psci_smp_syssleep_init(present, syssleep) ? 0 : 1;
++#else
++		if (present && syssleep) {
 +			gSleepDisabledFlag = 0;
 +		}
++#endif
 +	}
  	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
  	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
  	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+@@ -7813,6 +7843,12 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
++#if defined(GENERIC_PSCI_SMP)
++		if (!psci_smp_syssleep_allowed()) {
++			err = kPMConfigPreventSystemSleep;
++			break;
++		}
++#endif
+ 
+ 		if (userDisabledAllSleep) {
+ 			err = kPMUserDisabledAllSleep; // 1. user-space sleep kill switch

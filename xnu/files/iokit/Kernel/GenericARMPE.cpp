@@ -32,6 +32,8 @@ void psci_smp_init(void);
 kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
+void psci_smp_cpu_sleep_off(void) __dead2;
+void psci_smp_note_start_result(int cpu, kern_return_t kr);
 void gic_v3_irq_signal(uint32_t phys_id);
 }
 
@@ -146,20 +148,35 @@ GenericARMCPU::initCPU(bool boot)
 	}
 }
 
-/* On the processor itself, at the end of processor_exit(): it is to stop for good. */
+/*
+ * On the processor itself, at the end of processor_offline_intstack(): during system sleep
+ * (ml_is_quiescing()), secondaries power off with their sleep token while preserving shared SPIs
+ * and the boot processor enters ml_arm_sleep(); outside quiescing, secondaries power off permanently.
+ */
 void
 GenericARMCPU::quiesceCPU(void)
 {
-	if (getCPUNumber() != (UInt32)master_cpu) {
-		setCPUState(kIOCPUStateStopped);
-		psci_smp_cpu_off();
+	setCPUState(kIOCPUStateStopped);
+	if (getCPUNumber() == (UInt32)master_cpu) {
+		if (ml_is_quiescing()) {
+			ml_arm_sleep();
+		}
+		return;
 	}
+	if (ml_is_quiescing()) {
+		psci_smp_cpu_sleep_off();
+	}
+	psci_smp_cpu_off();
 }
 
 kern_return_t
 GenericARMCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 {
-	return psci_smp_start_cpu((int)getCPUNumber());
+	int cpu = (int)getCPUNumber();
+	kern_return_t kr = psci_smp_start_cpu(cpu);
+
+	psci_smp_note_start_result(cpu, kr);
+	return kr;
 }
 
 void
@@ -481,6 +498,10 @@ GenericARMPE::start(IOService * provider)
 		}
 		if (count > 1) {
 			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
+		}
+		if (count == (unsigned int)(ml_get_topology_info()->max_cpu_id + 1)) {
+			ml_cpu_init_completed();
+			IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
 		}
 	}
 

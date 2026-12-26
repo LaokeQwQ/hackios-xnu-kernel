@@ -148,6 +148,7 @@ static vm_offset_t gicd_phys;
 static vm_size_t   gicr_size;
 static uint64_t    gicr_stride = GICR_FRAME_SIZE;
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+static bool        gicr_cpu_slept[MAX_CPUS]; /* true between gic_v3_irq_cpu_sleep() and resume init */
 
 /*
  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
@@ -197,6 +198,8 @@ int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsig
 int gic_v3_lpi_report(char *text, size_t size);
 int gic_v3_spi_report(char *text, size_t size);
 void gic_v3_irq_cpu_shutdown(void);
+void gic_v3_irq_cpu_sleep(void);
+uint32_t gic_v3_irq_non_master_spis(uint32_t master_phys_id);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
 extern void loader_log_line(const char *line);     /* loader_return.c: any context */
@@ -842,6 +845,53 @@ gic_v3_irq_quiesce(void)
 }
 
 /*
+ * Per-CPU quiesce for S2R sleep: completes any active interrupt on this CPU and masks/clears only
+ * this CPU's redistributor (PPI/SGI) and CPU interface. Shared SPIs in GICD remain untouched so
+ * the remaining online cores and the post-resume kernel keep device interrupts intact.
+ */
+void
+gic_v3_irq_cpu_sleep(void)
+{
+	int cpu;
+	vm_offset_t gicr;
+
+	if (gicd_base == 0) {
+		return;
+	}
+	cpu = cpu_number();
+	if (gic_active_iar[cpu] != 0) {
+		__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+		__builtin_arm_isb(ISB_SY);
+		gic_active_iar[cpu] = 0;
+	}
+	gicr = gicr_cpu_base[cpu];
+	if (gicr != 0) {
+		gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+		gic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
+		gic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
+	}
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+	__builtin_arm_isb(ISB_SY);
+	os_atomic_store(&gicr_cpu_slept[cpu], true, release);
+}
+
+/* Count attached SPIs whose GICD_IROUTER target differs from the boot processor's affinity. */
+uint32_t
+gic_v3_irq_non_master_spis(uint32_t master_phys_id)
+{
+	uint64_t master_route = (uint64_t)master_phys_id & 0x00ffffffull;
+	uint32_t count = 0;
+
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		if (os_atomic_load(&gic_spi[i].intid, acquire) != 0 &&
+		    os_atomic_load(&gic_spi[i].requested_route, relaxed) != master_route) {
+			count++;
+		}
+	}
+	return count;
+}
+
+/*
  * This processor is leaving for good: the firmware is about to be asked to switch it off
  * (psci_smp_cpu_off(), and the boot processor in the loader's stub when the kernel has a core of
  * its own). Nothing may be left that could interrupt it. The redistributor outlives the core, and
@@ -896,6 +946,7 @@ gic_v3_irq_cpu_init(void)
 	int cpu = cpu_number();
 	vm_offset_t gicr;
 	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	bool resuming = false;
 
 	if (gicd_base == 0) {
 		DTEntry entry;
@@ -929,14 +980,17 @@ gic_v3_irq_cpu_init(void)
 			panic("gic: cannot map the distributor/redistributor");
 		}
 	} else if (gicr_cpu_base[cpu] != 0) {
-		return;
+		if (!os_atomic_load(&gicr_cpu_slept[cpu], acquire)) {
+			return;
+		}
+		resuming = true;
 	}
 
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
 	__builtin_arm_isb(ISB_SY);
 
-	gicr = gicr_cpu_base[cpu] = gic_find_redistributor();
+	gicr = resuming ? gicr_cpu_base[cpu] : (gicr_cpu_base[cpu] = gic_find_redistributor());
 
 	uint32_t waker = gic_read32(gicr + GICR_WAKER);
 	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
@@ -988,9 +1042,18 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
 
-	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
-	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
-	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	if (resuming && os_atomic_load(&gic_its.state, acquire) == GIC_ITS_ON &&
+	    (os_atomic_load(&gic_its.lpi_cpus, relaxed) & (1u << cpu)) != 0 &&
+	    (gic_read32(gicr + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS) == 0) {
+		gic_its_cpu_lpis(NULL);
+	}
+	os_atomic_store(&gicr_cpu_slept[cpu], false, release);
+
+	if (!resuming) {
+		ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+		kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
+		    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	}
 }
 
 #endif /* GENERIC_GIC_V3_IRQ */
