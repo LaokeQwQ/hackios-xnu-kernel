@@ -174,20 +174,43 @@ def mutation(base, name, changes, scenario, diagnostic):
 
 
 def prepare_phase_control(folder, nonatomic):
-    """Make a separate, non-atomic negative control from the exact extracts."""
+    """Make a separate, deterministically racy control from the exact extracts."""
     nonatomic.mkdir()
     for path in folder.iterdir():
         if path.suffix in ['.m', '.inc', '.h']:
             shutil.copyfile(path, nonatomic / path.name)
-    # Some Darwin TSan runtimes omit mixed atomic/non-atomic conflicts.
-    # Mutate BOTH sides of this one protocol in the private negative copy.
-    # Keep the production reader/store checks above fully instrumented.
+    # Some Darwin TSan runtimes omit mixed atomic/non-atomic conflicts, and a
+    # free-running reader can finish before the writer is scheduled. Make both
+    # phase accesses plain in this private copy and rendezvous immediately
+    # after the first plain store. The relaxed control flags coordinate the
+    # test schedule but deliberately do not order the ordinary _phase access.
+    helper = '''
+static unsigned phase_race_store_ready, phase_race_read_done;
+static void fixture_phase_after_store(void) {
+    if (__atomic_load_n(&phase_race_store_ready, __ATOMIC_RELAXED) != 0) return;
+    __atomic_store_n(&phase_race_store_ready, 1, __ATOMIC_RELAXED);
+    uint64_t deadline = rw_now_us() + 2500000;
+    while (__atomic_load_n(&phase_race_read_done, __ATOMIC_RELAXED) == 0 &&
+           rw_now_us() < deadline) pause_ms(1);
+    if (__atomic_load_n(&phase_race_read_done, __ATOMIC_RELAXED) == 0) {
+        fputs("phase race control reader did not reach the ordinary load\\n", stderr);
+        abort();
+    }
+}
+'''
+    fixture = nonatomic / 'fixture.m'
+    fixture_text = fixture.read_text()
+    include = '#include "fixture-prefix.h"\n'
+    if fixture_text.count(include) != 1:
+        raise RuntimeError('the fixture prefix was not included exactly once')
+    fixture.write_text(fixture_text.replace(include, include + helper, 1))
+
     changed = {}
     for filename in ['fixture.m', 'completion-extract.inc', 'submit-extract.inc']:
         path = nonatomic / filename
         text = path.read_text()
         text, stores = re.subn(r'__atomic_store_n\(&(_phase), ([^\n;]+), __ATOMIC_RELEASE\);',
-                               r'\1 = \2;', text)
+                               r'\1 = \2; fixture_phase_after_store();', text)
         if filename == 'fixture.m':
             observer = '- (unsigned)fixturePhase { return __atomic_load_n(&_phase, __ATOMIC_ACQUIRE); }'
             if text.count(observer) != 1:
@@ -195,7 +218,25 @@ def prepare_phase_control(folder, nonatomic):
             text = text.replace(observer, '- (unsigned)fixturePhase { return _phase; }')
         changed[filename] = stores
         path.write_text(text)
-    if not all(changed.values()):
+    main = nonatomic / 'fixture-main.inc'
+    main_text = main.read_text()
+    observer = '''    __atomic_store_n(&phase_sampled, 1, __ATOMIC_RELAXED);
+    unsigned current;
+    do {
+        current = phase(buffer);
+    } while (current == RW_CB_PHASE_RECORDING);'''
+    controlled_observer = '''    __atomic_store_n(&phase_sampled, 1, __ATOMIC_RELAXED);
+    uint64_t deadline = rw_now_us() + 2500000;
+    while (__atomic_load_n(&phase_race_store_ready, __ATOMIC_RELAXED) == 0 &&
+           rw_now_us() < deadline) pause_ms(1);
+    require(__atomic_load_n(&phase_race_store_ready, __ATOMIC_RELAXED) != 0,
+            "negative control writer reached the ordinary phase store");
+    unsigned current = phase(buffer);
+    __atomic_store_n(&phase_race_read_done, 1, __ATOMIC_RELAXED);'''
+    if main_text.count(observer) != 1:
+        raise RuntimeError('the isolated phase observer was not extracted exactly once')
+    main.write_text(main_text.replace(observer, controlled_observer, 1))
+    if not changed['completion-extract.inc'] or not changed['submit-extract.inc']:
         raise RuntimeError('missing phase mutation: ' + str(changed))
     return changed
 

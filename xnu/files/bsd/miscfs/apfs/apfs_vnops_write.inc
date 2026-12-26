@@ -583,6 +583,8 @@ apfs_dirstat_enable(struct apfs_mount *am, uint64_t id)
  * Recursive directory statistics for APFS_IOC_GET_DIR_STATS.  Computed on demand without setting
  * on-disk APFS_INODE_MAINTAIN_DIR_STATS (which requires matching APFS_TYPE_DIR_STATS B-tree records
  * for fsck_apfs); child ids are collected before apfs_inode_get so apfs_readdir's cursor stays valid.
+ * The volume's lock is taken for one listing or one inode at a time: a tree of thousands of files takes
+ * seconds, and everything else on the volume waits for it. One that changes meanwhile is counted as found.
  */
 static int
 apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_dir_stats *out)
@@ -600,12 +602,15 @@ apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_
 	apfs_lock_shared(am);
 	if (!apfs_dirstat_enabled_locked(am, an)) {
 		error = ENOTSUP;
+		apfs_unlock_shared(am);
 		goto done;
 	}
 	error = apfs_inode_get(&am->am_vol, an->an_id, &ino);
 	if (error != 0) {
+		apfs_unlock_shared(am);
 		goto done;
 	}
+	apfs_unlock_shared(am);
 	bs = am->am_nx.block_size != 0 ? am->am_nx.block_size : 4096;
 	gen = 1 + (uint64_t)ino.write_gen;
 	wk->dirs[qtail++] = an->an_id;
@@ -615,17 +620,21 @@ apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_
 		uint64_t dir_id = wk->dirs[qhead++ % APFS_DIRSTAT_QUEUE_MAX];
 
 		wk->nchild = 0;
+		apfs_lock_shared(am);
 		error = apfs_readdir(&am->am_vol, dir_id, apfs_dirstat_collect, wk);
+		apfs_unlock_shared(am);
 		if (error != 0) {
 			goto done;
 		}
-		if (wk->nchild > APFS_DIRSTAT_NODES_MAX - num_children) {
+		if ((uint64_t)wk->nchild > (uint64_t)APFS_DIRSTAT_NODES_MAX - num_children) {
 			error = EOVERFLOW;
 			goto done;
 		}
 		num_children += wk->nchild;
 		for (uint32_t i = 0; i < wk->nchild; i++) {
+			apfs_lock_shared(am);
 			error = apfs_inode_get(&am->am_vol, wk->child_ids[i], &cino);
+			apfs_unlock_shared(am);
 			if (error != 0) {
 				goto done;
 			}
@@ -654,7 +663,6 @@ apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_
 		}
 	}
 done:
-	apfs_unlock_shared(am);
 	kfree_data(wk, sizeof(*wk));
 	if (error != 0) {
 		return error;

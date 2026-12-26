@@ -25,7 +25,7 @@ DEFAULT_MEMSIZE = "340000000"
 # which it then parks until they are needed (cpufreq_park).
 DEFAULT_CMDLINE = (
     "debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpumask=0x3f bootcpu=5 "
-    "battery=1 dl_max=1 pcie=10 wifi_awdl=1 ufs=2 ufs_native=1 cam=5 torch=1 "
+    "battery=1 dl_max=1 pcie=10 wifi=1 wifi_awdl=1 ufs=2 ufs_native=1 cam=5 torch=1 "
     "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2"
 )
 BOOT_DEFAULTS_HEADER = Path(__file__).resolve().parents[1] / "xnu/files/pexpert/gen/annibale_boot_defaults.h"

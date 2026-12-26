@@ -268,7 +268,7 @@ int main(void) {
     chain = APFS_DIRSTAT_QUEUE_MAX + 10;
     assert(apfs_vnop_ioctl(&ap) == 0 && ds.num_children == chain);
     chain = 0;
-    branches = 8;
+    branches = 16; /* Keep each branch within the bounded 2048-entry batch. */
     leaves = APFS_DIRSTAT_NODES_MAX / branches - 1;
     assert(apfs_vnop_ioctl(&ap) == 0 && ds.num_children == APFS_DIRSTAT_NODES_MAX);
     assert(ds.total_size == (APFS_DIRSTAT_NODES_MAX - branches) * 4096ULL);

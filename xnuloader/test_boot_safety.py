@@ -441,7 +441,7 @@ class TestStandalonePackager(unittest.TestCase):
             self.assertTrue(entries['cmdline'].endswith(b'\0'))
             args = entries['cmdline'][:-1].decode().split()
             for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1',
-                             'battery=1', 'pcie=10', 'wifi_awdl=1', 'dl_max=1', 'cam=5', 'torch=1',
+                             'battery=1', 'pcie=10', 'wifi=1', 'wifi_awdl=1', 'dl_max=1', 'cam=5', 'torch=1',
                              'modem=3', 'bb=1', 'ipa_data=1', 'modem_no_wds=0',
                              'bb_sim_activation=1', 'modem_nas_usage=2'):
                 key = expected.split('=', 1)[0]
