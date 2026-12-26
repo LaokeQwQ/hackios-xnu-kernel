@@ -53,7 +53,12 @@
 #define MCA_NOTIFY_OTG_CP_CONFIG        10u
 #define MCA_NOTIFY_SBU_LPD              11u
 
-#define MCA_TXN_TIMEOUT_NS      (250ULL * NSEC_PER_MSEC)
+/*
+ * Wave 2 K90 empirical telemetry (12377-w2a): 250 ms hit 4 late-reply timeouts
+ * paired 1:1 with bad_seq (e.g. 0x20004 IBUS); 500 ms stays bounded < 1 s while
+ * eliminating spurious late-reply drops.
+ */
+#define MCA_TXN_TIMEOUT_NS      (500ULL * NSEC_PER_MSEC)
 #define MCA_RECENT_NS           (12ULL * NSEC_PER_SEC)
 
 struct pmic_mca_request {
@@ -156,6 +161,7 @@ static struct {
 	struct mca_pdo_table pdos;
 	int      (*tx_fn)(const void *data, uint32_t len);
 	bool     notified;      /* a notification came since the battery thread last looked */
+	bool     chls_changed;  /* AppleSMC 'CHLS' updated; wake battery_wait immediately */
 	uint32_t notices;
 	uint32_t notice_op, notice_id;
 	int32_t  notice_value;
@@ -164,6 +170,22 @@ static struct {
 	struct charger_contract diag_contract;
 	struct cp_hw_status diag_cp;
 	bool     diag_temp_valid;
+	/* Stage 4 native iOS 'CHLS' charge-limit snapshot. */
+	uint8_t  diag_chls_written;
+	uint8_t  diag_chls_soc;
+	uint8_t  diag_chls_flags;
+	bool     diag_chls_hold;
+	uint32_t diag_chls_gen;
+	/* Stage 2 one-shot read-only BQ27Z561 MAC & CP probe snapshot. */
+	bool     diag_stage2_probed;
+	uint8_t  diag_cell_vendor;
+	char     diag_cell_name[12];
+	char     diag_dev_name[9];
+	uint8_t  diag_cp_probe_status;
+	bool     diag_cp_nlpm_high;
+	bool     diag_cp_int_high;
+	uint8_t  diag_cp_errorhl;
+	uint8_t  diag_cp_int_reg;
 } pmic_glink_state;
 
 static LCK_GRP_DECLARE(pmic_glink_lck_grp, "pmic-glink");
@@ -777,7 +799,7 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 
 /* Read-only charger state diagnostic sysctl (§9.2): no register writes, no private data. */
 #ifdef KERNEL
-#define CHARGER_STATE_REPORT_SIZE 1536
+#define CHARGER_STATE_REPORT_SIZE 2048
 
 static int
 charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -814,6 +836,24 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	bool target_valid = pmic_glink_state.target_valid;
 	bool stop_unconf = pmic_glink_state.stop_unconfirmed;
 	bool temp_valid = pmic_glink_state.diag_temp_valid;
+	uint8_t chls_w = pmic_glink_state.diag_chls_written;
+	uint8_t chls_soc = pmic_glink_state.diag_chls_soc;
+	uint8_t chls_flags = pmic_glink_state.diag_chls_flags;
+	bool chls_hold = pmic_glink_state.diag_chls_hold;
+	uint32_t chls_gen = pmic_glink_state.diag_chls_gen;
+	bool stage2_probed = pmic_glink_state.diag_stage2_probed;
+	uint8_t cell_vendor = pmic_glink_state.diag_cell_vendor;
+	char cell_name[12];
+	char dev_name[9];
+	memcpy(cell_name, pmic_glink_state.diag_cell_name, sizeof(cell_name));
+	memcpy(dev_name, pmic_glink_state.diag_dev_name, sizeof(dev_name));
+	cell_name[sizeof(cell_name) - 1] = '\0';
+	dev_name[sizeof(dev_name) - 1] = '\0';
+	uint8_t cp_probe_st = pmic_glink_state.diag_cp_probe_status;
+	bool cp_nlpm = pmic_glink_state.diag_cp_nlpm_high;
+	bool cp_int = pmic_glink_state.diag_cp_int_high;
+	uint8_t cp_errhl = pmic_glink_state.diag_cp_errorhl;
+	uint8_t cp_irq = pmic_glink_state.diag_cp_int_reg;
 	lck_mtx_unlock(&pmic_glink_lock);
 
 	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
@@ -822,9 +862,11 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	    "contract=%u src=%u mv=%u ma=%u\n"
 	    "target=%u en=%u susp=%u icl=%u ichg=%u fv=%u iterm=%u\n"
 	    "applied=%u en=%u susp=%u icl=%u ichg=%u fv=%u iterm=%u\n"
+	    "chls=%u soc=%u flags=%#x gen=%u hold=%u\n"
 	    "faults=%#x notice_mask=%#x notices=%u short_notices=%u\n"
 	    "stats ok=%u refused=%u timeout=%u dsp_err=%u short=%u bad_seq=%u dup=%u unmatch=%u last_fail=%#x/%u/%u\n"
-	    "cp present=%u en=%u id=%#x mode=%d shut_ok=%u\n"
+	    "stage2 probed=%u cell=%u(%s) dev=%s\n"
+	    "cp present=%u en=%u id=%#x mode=%d shut_ok=%u probe_st=%u nlpm=%u int=%u errhl=%u irq=%#x\n"
 	    "pdos=%u mal=%u",
 	    charger_fsm_name(fsm), glink_gen, supply_gen, tx_ready ? 1u : 0u,
 	    stop_unconf ? 1u : 0u, temp_valid ? 1u : 0u,
@@ -836,10 +878,13 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	    tgt.icl_ma, tgt.ichg_ma, tgt.fv_mv, tgt.iterm_ma,
 	    applied_set ? 1u : 0u, app.enable ? 1u : 0u, app.input_suspend ? 1u : 0u,
 	    app.icl_ma, app.ichg_ma, app.fv_mv, app.iterm_ma,
+	    chls_w, chls_soc, chls_flags, chls_gen, chls_hold ? 1u : 0u,
 	    fault_mask, notice_mask, notices, st.short_notices,
 	    st.ok, st.tx_refused, st.timeouts, st.dsp_err, st.short_resp, st.bad_seq, st.dup_resp, st.unmatched,
 	    fail_prop, fail_seq, fail_reason,
+	    stage2_probed ? 1u : 0u, cell_vendor, cell_name[0] ? cell_name : "unknown", dev_name[0] ? dev_name : "-",
 	    cp.present ? 1u : 0u, cp.enabled ? 1u : 0u, cp.chip_id, cp.mode, cp.shutdown_confirmed ? 1u : 0u,
+	    cp_probe_st, cp_nlpm ? 1u : 0u, cp_int ? 1u : 0u, cp_errhl, cp_irq,
 	    pdos.valid_count, pdos.malformed_count);
 
 	for (unsigned i = 0; i < MCA_PDO_MAX; i++) {

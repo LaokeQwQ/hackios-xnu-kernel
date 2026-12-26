@@ -249,6 +249,8 @@ spmi_read_reg(struct spmi_peripheral *mod, uint8_t reg, uint8_t *val)
 }
 
 #include "annibale_charger_policy.inc"
+#include "annibale_smc.h"
+#include "annibale_charger_probe.h"
 
 /* Forward declarations needed by annibale_charger_mca.inc before trace/power includes. */
 static int battery_trace;
@@ -566,9 +568,15 @@ sample(void)
 		pdo_ma = 0;
 	}
 	uint32_t faults = mca_fault_mask_snapshot();
+	struct annibale_smc_charge_limit chls = { 0 };
+	annibale_smc_get_charge_limit(&chls);
+	struct charger_chls_eval chls_eval;
+	charger_chls_evaluate(chls.written != 0u, chls.soc, chls.flags, percent, true, battery_only != 0,
+	    &chls_eval);
 	struct charge_policy_constraints policy_c = {
 		.fault_mask = faults,
 		.battery_only = battery_only != 0,
+		.force_stop = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT,
 	};
 	charge_limits_for_ex(state.temperature_hundredths, (int32_t)values[1], type, pdo_ma, &policy_c,
 	    &latch, &limits);
@@ -641,6 +649,11 @@ sample(void)
 	lck_mtx_lock(&pmic_glink_lock);
 	pmic_glink_state.diag_temp_valid = true;
 	pmic_glink_state.diag_contract = contract;
+	pmic_glink_state.diag_chls_written = chls.written;
+	pmic_glink_state.diag_chls_soc = chls.soc;
+	pmic_glink_state.diag_chls_flags = chls.flags;
+	pmic_glink_state.diag_chls_gen = chls.gen;
+	pmic_glink_state.diag_chls_hold = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT;
 	enum charger_fsm_state fsm = charger_fsm_evaluate(state.external != 0, true, cur_type_valid, cur_type,
 	    limits.enable, faults, &pmic_glink_state.diag_cp);
 	pmic_glink_state.diag_fsm = fsm;
@@ -739,6 +752,190 @@ bus_reinit(void)
 	delay_for_interval(100, NSEC_PER_MSEC);
 }
 
+/*
+ * Stage 2 read-only I2C helpers on QUP1 SE5 (GPIO52/53) and TLMM GPIO68/110.
+ * Strictly zero writes to Charge Pump registers, GPIO68/110, or BQ Data Flash.
+ */
+#define TLMM_BASE_PHYS          0x0f100000UL
+#define TLMM_PIN_PHYS(n)        (TLMM_BASE_PHYS + 0x1000UL * (unsigned long)(n))
+
+static bool
+i2c_read_reg_byte(uint8_t addr7, uint8_t reg, uint8_t *val)
+{
+	uint8_t b = 0;
+
+	bus_ok = true;
+	bool acknowledged = start() && send_byte((uint8_t)(addr7 << 1)) && send_byte(reg) &&
+	    start() && send_byte((uint8_t)((addr7 << 1) | 1u));
+	if (acknowledged) {
+		b = read_byte(false);
+	}
+	stop();
+	if (val != NULL) {
+		*val = b;
+	}
+	return acknowledged && bus_ok;
+}
+
+static bool
+se5_bus_acquire(void)
+{
+	for (unsigned pin = 0; pin < 2; pin++) {
+		saved_cfg[pin] = rd(pin, 0);
+		saved_io[pin] = rd(pin, 4) & 2;
+		input_cfg[pin] = (saved_cfg[pin] & ~(0x3fu | OUTPUT)) | 3;
+		wr(pin, 0, input_cfg[pin]);
+		wr(pin, 4, 0);
+	}
+	return (rd(SDA, 4) & 1) != 0 && (rd(SCL, 4) & 1) != 0;
+}
+
+static void
+se5_bus_release(void)
+{
+	line(SDA, true);
+	line(SCL, true);
+	for (unsigned pin = 0; pin < 2; pin++) {
+		wr(pin, 4, saved_io[pin]);
+		wr(pin, 0, saved_cfg[pin]);
+	}
+}
+
+/* Standard BQ27Z561 AltManufacturerAccess (0x3e) read-only block query (SLUUBO7). */
+static bool
+bq_mac_read_block(uint16_t subcmd, uint8_t raw[BQ27Z561_MAC_RAW_LEN])
+{
+	bool ok = false;
+
+	if (se5_bus_acquire()) {
+		bus_ok = true;
+		ok = start() && send_byte((uint8_t)(GAUGE_ADDRESS << 1)) &&
+		    send_byte(BQ27Z561_REG_ALT_MAC) &&
+		    send_byte((uint8_t)(subcmd & 0xffu)) &&
+		    send_byte((uint8_t)((subcmd >> 8) & 0xffu));
+		stop();
+		ok = ok && bus_ok;
+	}
+	se5_bus_release();
+	if (!ok) {
+		return false;
+	}
+	/* Release SE5 pins during the 4 ms gauge MAC preparation window. */
+	delay_for_interval(4, NSEC_PER_MSEC);
+
+	ok = false;
+	if (se5_bus_acquire()) {
+		bus_ok = true;
+		ok = start() && send_byte((uint8_t)(GAUGE_ADDRESS << 1)) &&
+		    send_byte(BQ27Z561_REG_ALT_MAC) &&
+		    start() && send_byte((uint8_t)((GAUGE_ADDRESS << 1) | 1u));
+		if (ok) {
+			for (unsigned i = 0; i < BQ27Z561_MAC_RAW_LEN; i++) {
+				raw[i] = read_byte(i + 1u < BQ27Z561_MAC_RAW_LEN);
+			}
+		}
+		stop();
+		ok = ok && bus_ok;
+	}
+	se5_bus_release();
+	return ok;
+}
+
+/*
+ * One-shot Stage 2 read-only hardware probe run once in battery_thread after
+ * the first valid BQ27Z561 sample: identifies cell vendor (ATL vs LWN) and
+ * reads Charge Pump 0x6e status without any CP or GPIO110/68 writes.
+ */
+static void
+stage2_probe_once(void)
+{
+	uint8_t raw[BQ27Z561_MAC_RAW_LEN];
+	struct bq_mac_block blk;
+	enum bq_cell_vendor vendor = BQ_CELL_UNKNOWN;
+	char dev_name[9];
+
+	memset(dev_name, 0, sizeof(dev_name));
+	if (bq_mac_read_block(BQ27Z561_MAC_CMD_CELL_VENDOR, raw) &&
+	    bq27z561_mac_validate(BQ27Z561_MAC_CMD_CELL_VENDOR, raw, &blk)) {
+		vendor = bq27z561_decode_cell_vendor(&blk);
+	}
+	if (bq_mac_read_block(BQ27Z561_MAC_CMD_DEVICE_NAME, raw) &&
+	    bq27z561_mac_validate(BQ27Z561_MAC_CMD_DEVICE_NAME, raw, &blk)) {
+		(void)bq27z561_decode_device_name(&blk, dev_name);
+	}
+
+	struct cp_readonly_raw cp_raw;
+	struct cp_probe_result cp_res;
+	uint8_t errhl_reg = 0, int_reg = 0;
+	enum cp_errorhl_stat errhl = CP_ERRORHL_NONE;
+
+	memset(&cp_raw, 0, sizeof(cp_raw));
+	cp_raw.i2c_addr = CP_I2C_ADDR_DEFAULT;
+
+	vm_offset_t gpio_nlpm = ml_io_map(TLMM_PIN_PHYS(CP_TLMM_GPIO_NLPM), 0x1000);
+	vm_offset_t gpio_int = ml_io_map(TLMM_PIN_PHYS(CP_TLMM_GPIO_INT), 0x1000);
+	if (gpio_nlpm != 0) {
+		cp_raw.nlpm_gpio110_known = true;
+		cp_raw.nlpm_gpio110_high = ((*(volatile uint32_t *)(gpio_nlpm + 4)) & 1u) != 0u;
+	}
+	if (gpio_int != 0) {
+		cp_raw.int_gpio68_known = true;
+		cp_raw.int_gpio68_high = ((*(volatile uint32_t *)(gpio_int + 4)) & 1u) != 0u;
+	}
+
+	if (se5_bus_acquire()) {
+		if (i2c_read_reg_byte(cp_raw.i2c_addr, CP_REG_DEVICE_ID, &cp_raw.reg_6e_id)) {
+			cp_raw.id_acked = true;
+			enum cp_chip_kind kind = cp_probe_classify_id(cp_raw.reg_6e_id);
+			if (kind != CP_CHIP_UNKNOWN) {
+				cp_raw.enable_reg_ok = i2c_read_reg_byte(cp_raw.i2c_addr,
+				    cp_enable_read_reg_for(kind), &cp_raw.enable_reg_val);
+				cp_raw.mode_reg_ok = i2c_read_reg_byte(cp_raw.i2c_addr,
+				    CP_REG_WORK_MODE, &cp_raw.mode_reg_val);
+				if (i2c_read_reg_byte(cp_raw.i2c_addr, CP_REG_ERRORHL_STAT, &errhl_reg)) {
+					errhl = cp_decode_errorhl_stat(errhl_reg);
+				}
+				(void)i2c_read_reg_byte(cp_raw.i2c_addr, CP_REG_INT_STAT, &int_reg);
+			}
+		}
+	}
+	se5_bus_release();
+	cp_probe_decode_readonly(&cp_raw, &cp_res);
+
+	const char *vname = bq27z561_cell_vendor_name(vendor);
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.diag_stage2_probed = true;
+	pmic_glink_state.diag_cell_vendor = (uint8_t)vendor;
+	strlcpy(pmic_glink_state.diag_cell_name, vname, sizeof(pmic_glink_state.diag_cell_name));
+	strlcpy(pmic_glink_state.diag_dev_name, dev_name, sizeof(pmic_glink_state.diag_dev_name));
+	pmic_glink_state.diag_cp_probe_status = (uint8_t)cp_res.status;
+	pmic_glink_state.diag_cp_nlpm_high = cp_res.nlpm_high;
+	pmic_glink_state.diag_cp_int_high = cp_res.int_high;
+	pmic_glink_state.diag_cp_errorhl = (uint8_t)errhl;
+	pmic_glink_state.diag_cp_int_reg = int_reg;
+	pmic_glink_state.diag_cp.present = (cp_res.status == CP_PROBE_READY_IDENTIFIED);
+	pmic_glink_state.diag_cp.enabled = cp_res.chg_enabled;
+	pmic_glink_state.diag_cp.chip_id = cp_res.chip_id;
+	pmic_glink_state.diag_cp.mode_valid = cp_res.work_mode_valid;
+	pmic_glink_state.diag_cp.mode = cp_res.work_mode_valid ? (int8_t)cp_res.work_mode : (int8_t)CP_MODE_UNKNOWN;
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	printf("battery: stage2 probe cell=%s dev=%s cp=%s(id=%#x st=%u en=%u mode=%u nlpm=%u int=%u errhl=%u irq=%#x)\n",
+	    vname, dev_name[0] ? dev_name : "-", cp_chip_name(cp_res.chip), cp_res.chip_id,
+	    (unsigned)cp_res.status, cp_res.chg_enabled ? 1u : 0u, (unsigned)cp_res.work_mode,
+	    cp_res.nlpm_high ? 1u : 0u, cp_res.int_high ? 1u : 0u, (unsigned)errhl, (unsigned)int_reg);
+}
+
+/* Invoked by AnnibaleSMC.cpp strictly outside its own fLock on 'CHLS' write. */
+static void
+battery_on_chls_write(__unused uint8_t soc, __unused uint8_t flags, __unused uint32_t gen)
+{
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.chls_changed = true;
+	thread_wakeup((event_t)&pmic_glink_state.notified);
+	lck_mtx_unlock(&pmic_glink_lock);
+}
+
 #include "annibale_battery_wait.inc"
 
 static void
@@ -751,6 +948,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	spmi_probe();
 	if (pins) {
 		bool woken = false;
+		bool stage2_done = false;
 
 		for (;;) {
 			bool sampled = sample();
@@ -758,6 +956,10 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			if (!sampled) {
 				bus_reinit();
 				sampled = sample();
+			}
+			if (sampled && !stage2_done) {
+				stage2_done = true;
+				stage2_probe_once();
 			}
 			woken = battery_wait(battery_power_interval(sampled && (battery_soon || woken) ? SAMPLE_SOON_MS : SAMPLE_MS));
 		}
@@ -784,6 +986,7 @@ annibale_battery_init(void)
 	/* batteryintelligenced aborts without an AppleSMC service to enumerate keys from, and again
 	 * when its first XPC activity finds no IOPMPowerSource (readings start seconds later) */
 	if (!AnnibaleSMCStart()) { printf("battery: the AppleSMC stub failed to register\n"); }
+	annibale_smc_set_chls_callback(battery_on_chls_write);
 	if (!AnnibaleSPUStart()) { printf("battery: the AppleSPUHIDDevice provider failed to register\n"); }
 	if (!AnnibaleBatteryStart()) { printf("battery: the power source service failed to register\n"); }
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) { return; }

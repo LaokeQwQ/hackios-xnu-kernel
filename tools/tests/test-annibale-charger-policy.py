@@ -470,11 +470,29 @@ static void test_mca_transactions_and_faults(void) {
     assert(charger_xm_to_usb_type(true, XM_UNKNOWN, true) == 0);
     assert(charger_xm_to_usb_type(false, XM_UNKNOWN, true) == 1);
 
-    /* Verify read-only kern.annibale.charger_state sysctl formatter */
+    /* Verify read-only kern.annibale.charger_state sysctl formatter (including Wave 3 CHLS & Stage 2 fields) */
+    assert(MCA_TXN_TIMEOUT_NS == 500ULL * NSEC_PER_MSEC);
+    pmic_glink_state.diag_chls_written = 1u;
+    pmic_glink_state.diag_chls_soc = 80u;
+    pmic_glink_state.diag_chls_flags = 0x02u;
+    pmic_glink_state.diag_chls_gen = 3u;
+    pmic_glink_state.diag_chls_hold = true;
+    pmic_glink_state.diag_stage2_probed = true;
+    pmic_glink_state.diag_cell_vendor = 6u;
+    strcpy(pmic_glink_state.diag_cell_name, "atl");
+    strcpy(pmic_glink_state.diag_dev_name, "NVT7100");
+    pmic_glink_state.diag_cp_probe_status = 1u;
+    pmic_glink_state.diag_cp_nlpm_high = true;
+    pmic_glink_state.diag_cp_int_high = true;
+    pmic_glink_state.diag_cp_errorhl = 0u;
+    pmic_glink_state.diag_cp_int_reg = 0x01u;
     struct sysctl_req req = { 0 };
     assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
     assert(strstr(req.text, "fsm=") != NULL && strstr(req.text, "stats ok=") != NULL &&
-           strstr(req.text, "pdos=") != NULL);
+           strstr(req.text, "pdos=") != NULL &&
+           strstr(req.text, "chls=1 soc=80 flags=0x2 gen=3 hold=1") != NULL &&
+           strstr(req.text, "stage2 probed=1 cell=6(atl) dev=NVT7100") != NULL &&
+           strstr(req.text, "probe_st=1 nlpm=1 int=1 errhl=0 irq=0x1") != NULL);
 }
 
 /* ---- Row 10: CP presence vs enabled, wrong mode, unknown shutdown blocks Buck ---- */

@@ -10,9 +10,11 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 POLICY = "xnu/files/bsd/dev/annibale/annibale_charger_policy.inc"
 MCA = "xnu/files/bsd/dev/annibale/annibale_charger_mca.inc"
+SMC_HDR = "xnu/files/bsd/dev/annibale/annibale_smc.h"
+PROBE_HDR = "xnu/files/bsd/dev/annibale/annibale_charger_probe.h"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 40
+CASES = 41
 
 
 def function(source, name):
@@ -38,6 +40,7 @@ def build(revision, work_dir):
     iokit = source(IOKIT, revision)
     header = (ROOT / "xnu/files/bsd/sys/annibale_input.h").read_text()
     split_mode = '#include "annibale_charger_policy.inc"' in battery
+    has_chls = '#include "annibale_smc.h"' in battery
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
     globals_ = re.findall(r"^static (?:int|uint64_t) battery_.*?;", state, re.M)
     defines = re.findall(r"^#define (?:MCA_PROP_|BATTMGR_|MCA_RECENT_NS|MCA_POLLED|VBUS_PRESENT_UV|SHOWN_|CHARGE_|"
@@ -45,6 +48,9 @@ def build(revision, work_dir):
     if split_mode:
         (work_dir / "annibale_charger_policy.inc").write_text(source(POLICY, revision))
         (work_dir / "annibale_charger_mca.inc").write_text(source(MCA, revision))
+        if has_chls:
+            (work_dir / "annibale_smc.h").write_text(source(SMC_HDR, revision))
+            (work_dir / "annibale_charger_probe.h").write_text(source(PROBE_HDR, revision))
     else:
         mca = [re.search(pattern, battery, re.S | re.M).group() for pattern in (
             r"^struct pmic_mca_request \{.*?\};", r"^enum \{\n\tMCA_VBUS.*?\};",
@@ -167,6 +173,8 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
         code += "\n#define HAS_POWER_CAPTURE 1\n"
     if split_mode:
         code += "\n#define SPLIT_CHARGER_STAGE1 1\n"
+    if has_chls:
+        code += "\n#define HAS_CHLS_STAGE4 1\n"
     code += r'''
 #define SDA 0
 #define SCL 1
@@ -208,7 +216,12 @@ static void battery_trace_sample(const uint16_t *, const uint16_t *, const annib
     uint32_t, uint32_t) {}
 ''' + "\n".join(defines)
     if split_mode:
-        code += '\n#include "annibale_charger_policy.inc"\n#include "annibale_charger_mca.inc"\n'
+        code += '\n#include "annibale_charger_policy.inc"\n'
+        if has_chls:
+            code += '#include "annibale_smc.h"\n#include "annibale_charger_probe.h"\n'
+            code += 'static struct annibale_smc_charge_limit fake_chls;\n'
+            code += 'extern "C" void annibale_smc_get_charge_limit(struct annibale_smc_charge_limit *out) { if (out) *out = fake_chls; }\n'
+        code += '#include "annibale_charger_mca.inc"\n'
     else:
         code += "\nstatic int pmic_glink_lock;\n" + "\n".join(mca) + "\n"
     code += r'''
@@ -897,6 +910,45 @@ int main(int argc, char **argv) {
         check_charger(0, 2, 62, false, 2500, 3000);
         fake_now += NSEC_PER_SEC; replies = {};
         check_charger(1, 3, 62, false);
+    } else if (which == 40) {
+        /* End-to-end Stage 4 AppleSMC 'CHLS' charge limit wiring through sample(). */
+#ifdef HAS_CHLS_STAGE4
+        const std::vector<std::pair<uint32_t, int32_t>> pd_chg = {{0x20002, 5000000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 3000}};
+        const std::vector<std::pair<uint32_t, int32_t>> pd_hold = {{0x20002, 5000000}, {0x2001, 0}, {0x2000c, 11}, {0x21011, 3000}};
+        fake_now = 1000; usb_link(false); replies = pd_chg;
+        fake_chls = {80u, ANNIBALE_SMC_CHLS_FLAG_NO_CHARGE_TO_FULL, 1u, 0u, 1u};
+        /* Shown 79% < 80% limit: charging allowed, not held. */
+        gauge(76, 1200, 4560, 6000); /* 4560*10000/6000=7600 -> ceil(7600/97)=79% */
+        check_charger(1, 1, 79, false);
+        assert(last_limits_given && last_limits.enable && !last_limits.input_suspend);
+        assert(pmic_glink_state.diag_fsm == CHG_STATE_BUCK && !pmic_glink_state.diag_chls_hold);
+        assert(pmic_glink_state.diag_chls_written == 1u && pmic_glink_state.diag_chls_soc == 80u);
+
+        /* Shown 80% >= 80% limit: CHG_ENABLE=0 with INPUT_SUSPEND=0 (AC passthrough), FSM=HOLD. */
+        fake_now += NSEC_PER_SEC; replies = pd_hold;
+        gauge(78, 0, 4656, 6000); /* 4656*10000/6000=7760 -> ceil(7760/97)=80% */
+        readings[3] = 2981; check_sample(2495, 25);
+        assert(published.external == 1 && published.status == 3 && published.percent_hundredths == 8000);
+        assert(last_limits_given && !last_limits.enable && !last_limits.input_suspend);
+        assert(pmic_glink_state.diag_fsm == CHG_STATE_HOLD && pmic_glink_state.diag_chls_hold);
+        assert(flags["ExternalConnected"] && !flags["IsCharging"] && !flags["FullyCharged"]);
+
+        /* Clearing CHLS ({0, 0}) resumes normal charging immediately. */
+        fake_now += NSEC_PER_SEC; replies = pd_chg;
+        fake_chls = {0u, 0u, 1u, 0u, 2u};
+        gauge(78, 800, 4656, 6000);
+        check_charger(1, 1, 80, false, 1600, 3000);
+        assert(last_limits_given && last_limits.enable && !last_limits.input_suspend);
+        assert(pmic_glink_state.diag_fsm == CHG_STATE_BUCK && !pmic_glink_state.diag_chls_hold);
+
+        /* Clearing CHLS must never override VBAT OVP (>4545 mV stays disabled). */
+        fake_now += NSEC_PER_SEC; replies = pd_hold;
+        readings[1] = 4560;
+        gauge(78, 0, 4656, 6000);
+        readings[3] = 2981; check_sample(2495, 25);
+        assert(published.external == 1 && published.status == 3);
+        assert(last_limits_given && !last_limits.enable && !pmic_glink_state.diag_chls_hold);
+#endif
     } else {
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);
         assert(shown_percent(6206, 6397, 97) == 100 && shown_percent(6397, 6397, 100) == 100);
