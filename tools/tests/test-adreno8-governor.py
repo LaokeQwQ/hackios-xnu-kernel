@@ -659,6 +659,124 @@ static void test_hfi_voluntary_down_drain_and_backoff(void) {
     assert(adreno8_speed_now == 1u && last_drain_us == SPEED_DRAIN_US && !strcmp(last_drain_what, "GPU speed"));
 }
 
+static void test_hfi_touch_wake_from_mid_speed_and_bus_rest_combine(void) {
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_tick(); /* prime baseline */
+
+    /* 1. Touch boost wakes immediately (< 100 ms) even when GPU is at speed 3 (342 MHz), not only speed 1. */
+    adreno8_speed_now = 3u;
+    clock_ticks += NS_TO_TICKS(10000000ull); /* 10 ms < 100 ms tick */
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 6u && vote_calls == 1u);
+
+    /* Respects warm battery cap (speed 3): touch boost at speed 3 does not vote above cap. */
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_tick();
+    batt_temp_c = 42;
+    clock_ticks += NS_TO_TICKS(100000000ull);
+    add_busy_ns(90000000ull);
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 3u && adreno8_speed_cap == 3u);
+    unsigned votes_at_cap = vote_calls;
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 3u && vote_calls == votes_at_cap);
+
+    /* 2. Waking from bus rest combines un-rest + target speed into ONE single HFI vote (not 160 MHz + 525 MHz). */
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_tick();
+    clock_ticks += NS_TO_TICKS(1100000000ull); /* > 1 s idle -> bus rest */
+    adreno8_speed_idle_tick();
+    assert(adreno8_bus_resting && adreno8_bus_rests == 1u);
+    unsigned votes_before_wake = vote_calls;
+    clock_ticks += NS_TO_TICKS(20000000ull);
+    touched_ticks = clock_ticks;
+    adreno8_speed_tick();
+    assert(!adreno8_bus_resting && adreno8_speed_now == 6u && vote_calls == votes_before_wake + 1u &&
+           last_voted_speed == 6u && last_voted_bus == adreno8_boot_speeds[5].bus);
+
+    /* When staying at speed 1 after bus rest (gov=0, no touch/load), still sends 1 un-rest vote. */
+    init_env();
+    adreno8_governor = 0u;
+    adreno8_speed_tick();
+    clock_ticks += NS_TO_TICKS(1100000000ull);
+    adreno8_speed_idle_tick();
+    assert(adreno8_bus_resting);
+    votes_before_wake = vote_calls;
+    clock_ticks += NS_TO_TICKS(20000000ull);
+    adreno8_speed_tick();
+    assert(!adreno8_bus_resting && adreno8_speed_now == 1u && vote_calls == votes_before_wake + 1u &&
+           last_voted_speed == 1u && last_voted_bus == adreno8_boot_speeds[0].bus);
+
+    /* 3. Legacy gov=0 voluntary downclock and gov=1 non-thermal idle drop both use 500 us SPEED_DOWN_DRAIN_US. */
+    init_env();
+    adreno8_governor = 0u;
+    adreno8_speed_now = 6u;
+    adreno8_speed_tick();
+    for (unsigned i = 0; i < 6; i++) {
+        clock_ticks += NS_TO_TICKS(100000000ull);
+        adreno8_speed_tick();
+    }
+    assert(adreno8_speed_now == 1u && last_drain_us == SPEED_DOWN_DRAIN_US &&
+           !strcmp(last_drain_what, "GPU speed down"));
+
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_now = 6u;
+    adreno8_speed_tick();
+    clock_ticks += NS_TO_TICKS(600000000ull);
+    adreno8_speed_idle_tick();
+    assert(adreno8_speed_now == 1u && last_drain_us == SPEED_DOWN_DRAIN_US &&
+           !strcmp(last_drain_what, "GPU speed down"));
+}
+
+static void test_hfi_prepare_lock_free_predrain(void) {
+    init_env();
+    adreno8_governor = 1u;
+    adreno8_speed_tick(); /* prime baseline */
+
+    /* Busy GPU with fence 42 in flight + touch boost -> prepare() defers without draining under lock. */
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    touched_ticks = clock_ticks;
+    uint32_t fence = adreno8_speed_prepare(42u);
+    assert(fence == 42u && drain_calls == 0u && vote_calls == 0u && adreno8_speed_now == 1u);
+
+    /* Concurrent prepare() while fence 42 still busy keeps returning 42u without re-running window. */
+    assert(adreno8_speed_prepare(42u) == 42u && drain_calls == 0u && vote_calls == 0u);
+
+    /* Once gpuWait() completes (in_flight_fence == 0), prepare() applies with short 500 us drain. */
+    assert(adreno8_speed_prepare(0u) == 0u && adreno8_speed_now == 6u &&
+           drain_calls == 1u && last_drain_us == SPEED_DOWN_DRAIN_US && vote_calls == 1u);
+
+    /* If gpuWait() timed out (fence still in flight), adreno8_speed_tick() uses short 500 us drain + 50 ms backoff. */
+    touched_ticks = 0;
+    clock_ticks += NS_TO_TICKS(100000000ull);
+    add_busy_ns(95000000ull); /* BusyFull -> wants speed 13 */
+    fence = adreno8_speed_prepare(99u);
+    assert(fence == 99u && adreno8_speed_now == 6u);
+    drain_ok = false;
+    adreno8_speed_tick();
+    assert(adreno8_speed_now == 6u && last_drain_us == SPEED_DOWN_DRAIN_US &&
+           adreno8_speed_drain_retry_at != 0);
+    /* Backoff blocks another pre-drain within 50 ms. */
+    drain_ok = true;
+    clock_ticks += NS_TO_TICKS(10000000ull);
+    touched_ticks = clock_ticks;
+    assert(adreno8_speed_prepare(100u) == 0u);
+
+    /* Recovery clears pending speed request cleanly. */
+    clock_ticks += NS_TO_TICKS(100000000ull);
+    add_busy_ns(95000000ull);
+    assert(adreno8_speed_prepare(101u) == 101u);
+    adreno8_hfi_reset_for_recovery();
+    assert(adreno8_speed_pending_want == 0u && !adreno8_speed_pending_urgent);
+}
+
 int main(void) {
     test_hurry_ignored_when_governor_on();
     test_hfi_frame_120hz_9ms_and_drop();
@@ -666,6 +784,8 @@ int main(void) {
     test_hfi_guardrails_under_governor();
     test_hfi_vote_fault_and_idle_batt_cap();
     test_hfi_voluntary_down_drain_and_backoff();
+    test_hfi_touch_wake_from_mid_speed_and_bus_rest_combine();
+    test_hfi_prepare_lock_free_predrain();
     puts("adreno8_hfi.c governor integration tests: PASS");
     return 0;
 }

@@ -208,6 +208,7 @@ bool adreno8_bo_release(uint64_t a, uint64_t s) { (void)a; (void)s; return true;
 bool adreno8_bo_map(uint64_t a, uint64_t p, bool ro) { (void)a; (void)p; (void)ro; return true; }
 bool adreno8_bo_commit(void) { return true; }
 bool adreno8_bo_unmap(uint64_t a, uint64_t s) { (void)a; (void)s; return true; }
+static uint32_t adreno8_speed_prepare(uint32_t f) { (void)f; return 0; }
 static void adreno8_speed_tick(void) {}
 static void adreno8_speed_idle_tick(void) {}
 static void adreno8_speed_state(uint32_t *m, uint32_t *c) { *m = 342; *c = 1; }

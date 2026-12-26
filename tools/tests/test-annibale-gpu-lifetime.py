@@ -288,6 +288,8 @@ static bool annibale_gpu_progress(uint64_t *sig) {
 }
 static uint32_t context_depth = 4;
 static uint32_t adreno8_context_depth() { return context_depth; }
+static uint32_t (*speed_prepare_hook)();
+static uint32_t annibale_gpu_speed_prepare() { return speed_prepare_hook ? speed_prepare_hook() : 0; }
 static uint32_t annibale_gpu_submit(const uint64_t *, const uint32_t *, uint32_t count) {
     assert(count); ++submit_calls; return submit_answer;
 }

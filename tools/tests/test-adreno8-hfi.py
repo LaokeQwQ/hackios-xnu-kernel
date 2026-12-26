@@ -377,7 +377,9 @@ static int adreno8_say(const char *format, ...) { return 0; }
 #define printf adreno8_say
 static bool adreno8_cx_ready(void) { return true; }
 static bool __attribute__((unused)) adreno8_context_drained(const char *what, uint32_t limit_us) {
-    assert((!strcmp(what, "GPU speed") && limit_us == 20000) || (!strcmp(what, "GPU rest") && limit_us == 1));
+    assert((!strcmp(what, "GPU speed") && limit_us == 20000) ||
+           (!strcmp(what, "GPU speed down") && limit_us == 500) ||
+           (!strcmp(what, "GPU rest") && limit_us == 1));
     wait_idle_calls++;
     gpu_idle_for_speed = context_idle_ok;
     return context_idle_ok;
@@ -673,7 +675,7 @@ speed_mutations = [
     ("missing reading kept at speed", "\n\tif (!annibale_gpu_temperature(&tenths) || tenths >= SPEED_CUT_TENTHS) {", "\n\tif ((annibale_gpu_temperature(&tenths), false) || tenths >= SPEED_CUT_TENTHS) {"),
     ("speed vote without rate limit", "since < SPEED_TICK_NS", "since < 0"),
     ("bus row of the slowest speed", "adreno8_speeds[speed - 1].bus", "adreno8_speeds[0].bus"),
-    ("speed change without pipeline idle drain", 'if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US))', "if (false)"),
+    ("speed change without pipeline idle drain", 'if (!adreno8_context_drained("GPU speed", limit_us))', "if (false)"),
 ]
 for label, before, after in vote_mutations + speed_mutations:
     assert STAGE_SOURCE.count(before) == 1, label

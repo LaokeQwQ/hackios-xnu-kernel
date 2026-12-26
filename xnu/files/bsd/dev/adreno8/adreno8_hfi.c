@@ -872,6 +872,8 @@ adreno8_hfi_reset_for_recovery(void)
 	adreno8_speed_light_since = 0;
 	__atomic_store_n(&adreno8_speed_level_since, 0ull, __ATOMIC_RELEASE);
 	adreno8_speed_frame_done = 0;
+	adreno8_speed_pending_want = 0;
+	adreno8_speed_pending_urgent = false;
 	adreno8_gov_paused = false;
 	adreno8_governor_reset(&adreno8_gov);
 }

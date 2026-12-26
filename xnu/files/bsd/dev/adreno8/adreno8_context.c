@@ -733,6 +733,30 @@ adreno8_context_wait_idle(const char *what)
 	return true;
 }
 
+/* Return an unretired fence across active slots, or 0 if all contexts are idle. */
+uint32_t
+adreno8_context_pending_fence(void)
+{
+	if (!context_tested || !context_health()) {
+		return 0u;
+	}
+	for (uint32_t i = 0; i < context_slot_count(); i++) {
+		struct adreno8_context_slot *s = &context_slots[i];
+
+		if (s->state == CONTEXT_COLD || (adreno8_gpu8_preempt && i >= 1u && s->state == CONTEXT_FAILED)) {
+			continue;
+		}
+		if (s->last != 0) {
+			uint32_t fence = context_encode_fence(i, s->last);
+
+			if (!adreno8_context_done(fence)) {
+				return fence;
+			}
+		}
+	}
+	return 0u;
+}
+
 /*
  * For a change that needs the pipeline empty and can be put off (the GPU's speed): waits at most
  * limit_us for what is outstanding, and false without closing anything when it is still running.

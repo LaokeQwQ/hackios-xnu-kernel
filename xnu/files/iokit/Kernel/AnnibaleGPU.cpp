@@ -93,6 +93,7 @@ uint32_t annibale_gpu_depth_target(int32_t slot, uint32_t depth);
 uint32_t adreno8_context_depth(void);
 void annibale_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
+uint32_t annibale_gpu_speed_prepare(void);
 void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
 bool annibale_gpu_recover(void);

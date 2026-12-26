@@ -221,6 +221,29 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			}
 		}
 	}
+	/*
+	 * Pre-drain in-flight GPU work for a pending non-voluntary speed transition via gpuWait(),
+	 * which releases gGPULock while sleeping on completion IRQs so MiniIOSurfaceDrawn() and
+	 * kMsmWaitFence do not stall behind a 20 ms speed drain.
+	 */
+	if (a830 && !gGPUReported && annibale_gpu_context_healthy(slot)) {
+		uint64_t drainLimit, drainBegan = mach_absolute_time();
+
+		nanoseconds_to_absolutetime(20ULL * NSEC_PER_MSEC, &drainLimit);
+		for (uint32_t tries = 0; tries < 16 && !gGPUReported && annibale_gpu_context_healthy(slot); tries++) {
+			uint32_t drainFence = annibale_gpu_speed_prepare();
+			uint64_t now = mach_absolute_time(), remNs = 0;
+
+			if (drainFence == 0 || now - drainBegan >= drainLimit) {
+				break;
+			}
+			absolutetime_to_nanoseconds(drainLimit - (now - drainBegan), &remNs);
+			uint64_t remMs = (remNs + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+			if (!gpuWait(drainFence, remMs > 0 ? remMs : 1)) {
+				break;
+			}
+		}
+	}
 	seg_room = mach_absolute_time();
 	if (gGPUReported || !annibale_gpu_context_healthy(slot)) {
 		ioUnlock(io, acq);

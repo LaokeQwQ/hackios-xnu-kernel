@@ -72,6 +72,7 @@ static void check(const char *name, bool ok) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
 }
 static void rw_print(const char *format, ...) { (void)format; }
+static bool rw_log_verbose;
 static bool rw_one_sample(void) { return false; }
 static unsigned rw_textures_alive;
 static const char *rw_shape_text(const void *s, char *out, size_t n) { (void)s; snprintf(out, n, "shape"); return out; }

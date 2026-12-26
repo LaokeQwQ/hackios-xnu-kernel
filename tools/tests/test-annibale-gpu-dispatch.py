@@ -48,6 +48,7 @@ static int adreno8_say(const char *format, ...) { (void)format; return 0; }
 static bool PE_parse_boot_argn(const char *key, void *value, unsigned size) {
     assert(!strcmp(key, "gpu_log") && size == 4); *(uint32_t *)value = 1; return true;
 }
+uint32_t adreno8_speed_prepare(uint32_t in_flight_fence);
 void adreno8_speed_tick(void);
 void adreno8_speed_idle_tick(void);
 extern uint64_t adreno8_retired_total;
@@ -99,6 +100,7 @@ uint32_t adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, c
     (void)slot; return adreno8_context_submit(addresses, words, count);
 }
 bool adreno8_context_done(uint32_t fence) { assert(bo_open && fence == 17); return true; }
+uint32_t adreno8_context_pending_fence(void) { return bo_open ? 17u : 0u; }
 uint32_t adreno8_context_last(void) { return 17; }
 uint32_t adreno8_context_last_slot(uint32_t slot) { return slot < 16u && last_by_slot[slot] ? last_by_slot[slot] : 17u; }
 uint32_t adreno8_context_retired(void) { return 17; }
@@ -139,6 +141,7 @@ uint32_t adreno8_hfi_irq_count(void) { return 0; }
 void adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us) { (void)seen; (void)poll_us; (void)longest_us; }
 bool adreno8_context_close(void) { assert(bo_open); close_calls++; return true; }
 bool adreno8_gpu_faulted(void) { return !bo_open; }
+uint32_t adreno8_speed_prepare(uint32_t f) { assert(bo_open); return f; }
 void adreno8_speed_tick(void) { assert(bo_open); speed_ticks++; }
 void adreno8_speed_idle_tick(void) { assert(bo_open); }
 uint64_t adreno8_retired_total = 1920;
@@ -398,6 +401,31 @@ static void a830_boundaries() {
     }
     reset();
     puts("IOKit A830 admission: 26 count, flags, syncobj, length and address cases before cache: PASS");
+    /* Verify submit() pre-drains a pending speed transition via gpuWait() with gGPULock unlocked. */
+    static unsigned pre_calls;
+    static bool fence42_done;
+    pre_calls = 0; fence42_done = false;
+    reset(); a830 = true; auto c = client(); auto *b = allocate(c, 8u << 20);
+    msm_gem_submit_bo bo{0, 1, 0}; msm_gem_submit_cmd cmd{};
+    cmd.type = MSM_SUBMIT_CMD_BUF; cmd.size = 4;
+    msm_gem_submit req{}; req.nr_bos = 1; req.nr_cmds = 1; req.flags = MSM_PIPE_3D0;
+    req.bos = reinterpret_cast<uint64_t>(&bo); req.cmds = reinterpret_cast<uint64_t>(&cmd);
+    speed_prepare_hook = []() -> uint32_t {
+        pre_calls++;
+        return fence42_done ? 0u : 42u;
+    };
+    done_hook = [](uint32_t f) -> bool {
+        if (f != 42u) return true;
+        bool was = fence42_done;
+        fence42_done = true;
+        return was;
+    };
+    struct gpu_io_stat io{};
+    assert(c.submit(&req, &io) == kIOReturnSuccess);
+    assert(pre_calls == 2u && fence42_done && submit_calls == 1u && gGPUStat.waits == 1u);
+    speed_prepare_hook = nullptr; done_hook = nullptr;
+    c.clientClose(); c.free(); reset();
+    puts("IOKit A830 speed pre-drain: gpuWait releases gGPULock before speed vote: PASS");
 }
 '''
 

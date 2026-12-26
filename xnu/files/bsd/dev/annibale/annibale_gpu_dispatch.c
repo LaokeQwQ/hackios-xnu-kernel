@@ -297,6 +297,15 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 	}
 }
 
+uint32_t
+annibale_gpu_speed_prepare(void)
+{
+	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
+		return 0u;
+	}
+	return adreno8_speed_prepare(adreno8_context_pending_fence());
+}
+
 void
 annibale_gpu_busy_total(uint64_t *microseconds)
 {

@@ -166,6 +166,7 @@ bool annibale_gpu_progress(uint64_t *sig);
 void annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 void annibale_gpu_busy_total(uint64_t *microseconds);          /* cumulative GPU-active time; does not reset */
 void annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);      /* the A830's speed and its changes; 0 and 0 elsewhere */
+uint32_t annibale_gpu_speed_prepare(void);                      /* non-zero in-flight fence to pre-drain lock-free */
 void annibale_gpu_report(const char *why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);

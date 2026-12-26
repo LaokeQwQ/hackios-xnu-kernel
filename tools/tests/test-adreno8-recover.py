@@ -300,6 +300,7 @@ vm_offset_t adreno8_space_new_table(struct adreno8_gpu_space *sp, unsigned l, ui
 uint64_t *adreno8_space_entry(struct adreno8_gpu_space *sp, uint64_t va) { (void)sp;(void)va; static uint64_t pte; return &pte; }
 bool adreno8_smmu_tlb_invalidate_range(struct adreno8_gpu_space *sp, uint64_t va, uint64_t sz) { (void)sp;(void)va;(void)sz; return true; }
 bool adreno8_clock_started(void) { return true; }
+uint32_t adreno8_speed_prepare(uint32_t f) { (void)f; return 0; }
 void adreno8_speed_tick(void) {}
 void adreno8_speed_idle_tick(void) {}
 void adreno8_speed_state(uint32_t *m, uint32_t *c) { *m = 160; *c = 0; }

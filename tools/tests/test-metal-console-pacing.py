@@ -27,9 +27,16 @@ def main() -> None:
     console_src = (DRV / "annibalemetal_console.inc").read_text()
     metal_src = (DRV / "annibalemetal.m").read_text()
     enc_src = (DRV / "annibalemetal_renderencoder.inc").read_text()
+    dev_src = (DRV / "annibalemetal_device.inc").read_text()
+    stitch_src = (DRV / "annibalemetal_stitch.inc").read_text()
 
     assert 'if (rw_log_verbose) {\n\t\trw_print("pipeline seen:' in metal_src
     assert 'if (rw_log_verbose) {\n\t\t\tstatic unsigned said_target;' in enc_src
+    assert 'if (configured > 0 && rw_log_verbose) {\n\t\t\trw_print("this pipeline\'s vertex descriptor configures %u "' in dev_src
+    assert 'if (!reused || rw_log_verbose) {\n\t\t\trw_print("render pipelines:' in dev_src
+    assert 'if (rw_log_verbose) {\n\t\tbool blend_is_new = false;' in dev_src
+    assert 'if (rw_log_verbose && shape.color_count > 0) {\n\t\trw_blend_result(' in dev_src
+    assert 'if (!rw_log_verbose || rw_stitch_dumps >= RW_STITCH_DUMPS) {' in stitch_src
 
     extracted = "\n".join([
         extract_function(console_src, "rw_env_flag_enabled(const char *name)"),

@@ -461,6 +461,8 @@ bool
 adreno8_step_tables(void);
 bool
 adreno8_step_gx_power(void);
+uint32_t
+adreno8_speed_prepare(uint32_t in_flight_fence);
 void
 adreno8_speed_tick(void);
 void
