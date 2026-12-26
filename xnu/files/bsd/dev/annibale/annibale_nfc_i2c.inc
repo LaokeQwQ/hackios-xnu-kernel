@@ -63,6 +63,7 @@
 #define NFC_I2C_IRQ_WAIT_RETRIES    5u    /* up to 5 x 3 ms pre-write IRQ wait */
 #define NFC_I2C_NACK_MAX_RETRIES    5u    /* up to 5 x 3 ms standby wake retry */
 #define NFC_I2C_RETRY_DELAY_MS      3u
+#define NFC_I2C_STAGE2_DELAY_US     50u   /* bus-free turnaround between 3B header and payload */
 
 #define NFC_VEN_HIGH_WAIT_MS        10u
 #define NFC_VEN_LOW_WAIT_MS         20u
@@ -566,7 +567,10 @@ nfc_i2c_release_pins_locked(void)
 	annibale_busy(ANNIBALE_BUSY_NFC, false);
 }
 
-/* Raw I2C read transaction (START -> 0x51 -> count bytes -> STOP). Caller holds pins. */
+/*
+ * Raw I2C read transaction (START -> 0x51 -> count bytes -> STOP). Caller holds pins.
+ * Returns: 0 = OK, EAGAIN = address 0x51 NACKed (zero bytes consumed), EIO = bus/stretch error.
+ */
 static int
 nfc_i2c_raw_recv(uint8_t *buf, size_t count)
 {
@@ -577,7 +581,7 @@ nfc_i2c_raw_recv(uint8_t *buf, size_t count)
 	int rc = nfc_i2c_write_byte(NFC_I2C_ADDR_READ);
 	if (rc != 0) {
 		(void)nfc_i2c_stop();
-		return EIO;
+		return rc;
 	}
 	for (size_t i = 0; i < count; i++) {
 		if (!nfc_i2c_read_byte(i + 1u < count, &buf[i])) {
@@ -670,7 +674,9 @@ nfc_i2c_write_packet_locked(const uint8_t *pkt, size_t len)
 
 /*
  * Must be called with nfc_lock held (temporarily dropped only during bounded IRQ sleep).
- * Reads 3-byte NCI header then immediately reads hdr[2] payload bytes without waiting for a second IRQ.
+ * Reads 3-byte NCI header then reads hdr[2] payload bytes without waiting for a second IRQ.
+ * Retries address-phase NACK (EAGAIN, zero bytes consumed) and re-waits on spurious IRQ drop;
+ * never replays after partial payload transfer.
  */
 static int
 nfc_i2c_read_packet_locked(uint8_t *buf, size_t cap, size_t *out_len,
@@ -685,58 +691,90 @@ nfc_i2c_read_packet_locked(uint8_t *buf, size_t cap, size_t *out_len,
 	*out_len = 0;
 
 	uint32_t start_gen = nfc_info.generation;
-	if (!nfc_irq_high()) {
-		if (nonblock || timeout_ms == 0) {
-			return nonblock ? EAGAIN : ETIMEDOUT;
-		}
+	bool has_deadline = (!nonblock && timeout_ms > 0);
+	uint64_t deadline = 0;
+	if (has_deadline) {
 		uint64_t now = mach_absolute_time(), span = 0;
 		nanoseconds_to_absolutetime((uint64_t)timeout_ms * NSEC_PER_MSEC, &span);
-		uint64_t deadline = now + span;
+		deadline = now + span;
+	}
 
-		while (!nfc_irq_high()) {
-			if ((nfc_stopping && !nfc_in_stop_preserve) || nfc_info.owner != ANNIBALE_NFC_OWNER_AP) {
-				return EACCES;
+	uint32_t stage1_nacks = 0;
+	uint32_t spurious_irqs = 0;
+	int err = 0;
+
+	for (;;) {
+		if (!nfc_irq_high()) {
+			if (!has_deadline) {
+				return nonblock ? EAGAIN : ETIMEDOUT;
 			}
-			if (nfc_info.generation != start_gen) {
-				return EIO;
-			}
-			now = mach_absolute_time();
-			if (now >= deadline) {
-				nfc_info.timeouts++;
-				return ETIMEDOUT;
-			}
-			uint64_t rem_ns = 0;
-			absolutetime_to_nanoseconds(deadline - now, &rem_ns);
-			if (rem_ns > 2ULL * NSEC_PER_MSEC) {
-				rem_ns = 2ULL * NSEC_PER_MSEC;
-			}
-			struct timespec ts;
-			ts.tv_sec = 0;
-			ts.tv_nsec = (long)(rem_ns > 0 ? rem_ns : 100000L);
-			int pri = interruptible ? (PZERO | PCATCH) : PZERO;
-			int merr = msleep(&nfc_rx_wait_chan, &nfc_lock, pri, "annibale-nfc-rx", &ts);
-			if (interruptible && (merr == EINTR || merr == ERESTART)) {
-				return EINTR;
+			while (!nfc_irq_high()) {
+				if ((nfc_stopping && !nfc_in_stop_preserve) || nfc_info.owner != ANNIBALE_NFC_OWNER_AP) {
+					return EACCES;
+				}
+				if (nfc_info.generation != start_gen) {
+					return EIO;
+				}
+				uint64_t now = mach_absolute_time();
+				if (now >= deadline) {
+					nfc_info.timeouts++;
+					return ETIMEDOUT;
+				}
+				uint64_t rem_ns = 0;
+				absolutetime_to_nanoseconds(deadline - now, &rem_ns);
+				if (rem_ns > 2ULL * NSEC_PER_MSEC) {
+					rem_ns = 2ULL * NSEC_PER_MSEC;
+				}
+				struct timespec ts;
+				ts.tv_sec = 0;
+				ts.tv_nsec = (long)(rem_ns > 0 ? rem_ns : 100000L);
+				int pri = interruptible ? (PZERO | PCATCH) : PZERO;
+				int merr = msleep(&nfc_rx_wait_chan, &nfc_lock, pri, "annibale-nfc-rx", &ts);
+				if (interruptible && (merr == EINTR || merr == ERESTART)) {
+					return EINTR;
+				}
 			}
 		}
-	}
 
-	if ((nfc_stopping && !nfc_in_stop_preserve) || nfc_info.owner != ANNIBALE_NFC_OWNER_AP) {
-		return EACCES;
-	}
-	if (nfc_info.generation != start_gen) {
-		return EIO;
-	}
+		if ((nfc_stopping && !nfc_in_stop_preserve) || nfc_info.owner != ANNIBALE_NFC_OWNER_AP) {
+			return EACCES;
+		}
+		if (nfc_info.generation != start_gen) {
+			return EIO;
+		}
 
-	int err = nfc_i2c_acquire_pins_locked();
-	if (err != 0) {
-		return err;
-	}
+		err = nfc_i2c_acquire_pins_locked();
+		if (err != 0) {
+			return err;
+		}
 
-	/* Stage 1: 3-byte NCI header. */
-	err = nfc_i2c_raw_recv(buf, ANNIBALE_NFC_NCI_HDR_LEN);
-	if (err != 0) {
+		/* Stage 1: 3-byte NCI header. */
+		err = nfc_i2c_raw_recv(buf, ANNIBALE_NFC_NCI_HDR_LEN);
+		if (err == 0) {
+			break;
+		}
 		nfc_i2c_release_pins_locked();
+		if (err == EAGAIN) {
+			if (!nfc_irq_high()) {
+				/* IRQ fell before address ACK (spurious/self-cleared wake): re-wait without desyncing. */
+				if (nonblock) {
+					return EAGAIN;
+				}
+				if (has_deadline && mach_absolute_time() >= deadline) {
+					nfc_info.timeouts++;
+					return ETIMEDOUT;
+				}
+				if (has_deadline && spurious_irqs < NFC_I2C_NACK_MAX_RETRIES) {
+					spurious_irqs++;
+					continue;
+				}
+			} else if (stage1_nacks < NFC_I2C_NACK_MAX_RETRIES) {
+				stage1_nacks++;
+				nfc_info.i2c_nack_retries++;
+				nfc_sleep_ms(NFC_I2C_RETRY_DELAY_MS);
+				continue;
+			}
+		}
 		if (nfc_pin_conflict(NFC_PIN_SDA) || nfc_pin_conflict(NFC_PIN_SCL)) {
 			nfc_note_egpio_fault_locked();
 			return EACCES;
@@ -746,11 +784,35 @@ nfc_i2c_read_packet_locked(uint8_t *buf, size_t cap, size_t *out_len,
 		return EIO;
 	}
 
-	/* Stage 2: payload (0..255 bytes) immediately without waiting for another IRQ. */
+	/* Stage 2: payload (0..255 bytes) after brief bus-free turnaround, retrying address-only NACKs. */
 	size_t plen = (size_t)buf[2];
 	if (plen > 0) {
-		err = nfc_i2c_raw_recv(buf + ANNIBALE_NFC_NCI_HDR_LEN, plen);
-		if (err != 0) {
+		delay_for_interval(NFC_I2C_STAGE2_DELAY_US, NSEC_PER_USEC);
+		for (uint32_t attempt = 0; attempt <= NFC_I2C_NACK_MAX_RETRIES; attempt++) {
+			err = nfc_i2c_raw_recv(buf + ANNIBALE_NFC_NCI_HDR_LEN, plen);
+			if (err == 0) {
+				break;
+			}
+			if (err == EAGAIN && attempt < NFC_I2C_NACK_MAX_RETRIES) {
+				nfc_info.i2c_nack_retries++;
+				nfc_i2c_release_pins_locked();
+				nfc_sleep_ms(NFC_I2C_RETRY_DELAY_MS);
+				if ((nfc_stopping && !nfc_in_stop_preserve) || nfc_info.owner != ANNIBALE_NFC_OWNER_AP) {
+					return EACCES;
+				}
+				if (nfc_info.generation != start_gen) {
+					return EIO;
+				}
+				err = nfc_i2c_acquire_pins_locked();
+				if (err != 0) {
+					if (err != EACCES) {
+						nfc_info.short_io++;
+						nfc_info.state = ANNIBALE_NFC_STATE_DESYNCED;
+					}
+					return err;
+				}
+				continue;
+			}
 			nfc_i2c_release_pins_locked();
 			if (nfc_pin_conflict(NFC_PIN_SDA) || nfc_pin_conflict(NFC_PIN_SCL)) {
 				nfc_note_egpio_fault_locked();

@@ -653,8 +653,20 @@ nfc_ce_stop_locked(void)
 	size_t rlen = 0;
 	int err = nfc_nci_cmd_rsp_locked(cmd_deact, sizeof(cmd_deact), rx, sizeof(rx), &rlen,
 	    NFC_CE_STEP_TIMEOUT_MS, 0, 0, NULL);
+	if (err == 0 && (rlen < 4u || (rx[3] != 0x00u && rx[3] != 0x06u))) {
+		printf("annibale-nfc: CE_STOP RF_DEACTIVATE failed len=%zu status=%#04x\n",
+		    rlen, rlen >= 4u ? rx[3] : 0xffu);
+		nfc_info.ce_errors++;
+		return EIO;
+	}
 	if (err == 0) {
 		(void)nfc_drain_pending_ntfs_locked(0, NULL, false, 4u);
+		if (nfc_info.ce_screen_state != ANNIBALE_NFC_SCREEN_ON_UNLOCKED &&
+		    nfc_info.ce_screen_state != ANNIBALE_NFC_SCREEN_UNKNOWN) {
+			/* Wake controller out of screen-off power sub-state so subsequent idle commands start awake. */
+			(void)nfc_ce_send_power_sub_state_locked(ANNIBALE_NFC_SCREEN_ON_UNLOCKED);
+			(void)nfc_drain_pending_ntfs_locked(0, NULL, false, 4u);
+		}
 		nfc_info.state = ANNIBALE_NFC_STATE_READY;
 		nfc_info.ce_screen_state = ANNIBALE_NFC_SCREEN_UNKNOWN;
 	}

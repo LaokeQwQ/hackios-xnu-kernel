@@ -88,7 +88,6 @@ static struct qtee_vfs_node qtee_vfs_nodes[1];
 static int qtee_vfs_find(const char *p) { (void)p; return -1; }
 struct qtee_dyn_region { struct { uint64_t pa; size_t size; } shm; uint32_t mem_map_handle; };
 static struct qtee_dyn_region *qtee_dyn_region_by_objid(uint16_t id) { (void)id; return NULL; }
-
 static uint8_t *alloc_slots[16];
 static size_t alloc_count;
 static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t size, vm_offset_t mask,
@@ -96,15 +95,11 @@ static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t siz
     (void)map; (void)mask; (void)top; (void)align; (void)flags; (void)tag;
     uint8_t *p = aligned_alloc(4096, size);
     assert(p != NULL && alloc_count < 16);
-    memset(p, 0, size);
-    alloc_slots[alloc_count++] = p;
-    *va = (vm_offset_t)p;
+    memset(p, 0, size); alloc_slots[alloc_count++] = p; *va = (vm_offset_t)p;
     return KERN_SUCCESS;
 }
 static void kmem_free(void *map, vm_offset_t va, vm_size_t size) { (void)map; (void)va; (void)size; }
 uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
-
-/* Minimal stub for annibale_qtee_fs.inc */
 static uint64_t qtee_rpmb_ops, qtee_fs_ops, qtee_time_ops;
 static unsigned vfs_seed_calls;
 static void qtee_vfs_seed_from_persist(void) { vfs_seed_calls++; }
@@ -115,25 +110,13 @@ static uint32_t qtee_rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); re
 static void qtee_wr_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void qtee_wr_i32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); }
 static void qtee_wr_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
-
-/* Configurable mock QTEE SMC responder */
 static struct {
-    int64_t open_sr;
-    int32_t open_res;
-    uint32_t open_handle;
-    int64_t inv_sr;
-    int32_t inv_res;
-    uint32_t inv_rlen;
+    int64_t open_sr, inv_sr;
+    int32_t open_res, inv_res;
+    uint32_t open_handle, inv_rlen, last_counts, last_dev_id, last_bo_wire_size;
     uint8_t inv_byte;
-    unsigned nfc_open_calls;
-    unsigned nfc_inv_calls;
-    unsigned nfc_rel_calls;
-    unsigned env_rel_calls;
-    uint32_t last_counts;
-    uint32_t last_dev_id;
-    uint32_t last_bo_wire_size;
+    unsigned nfc_open_calls, nfc_inv_calls, nfc_rel_calls, env_rel_calls;
 } mock_tz;
-
 static int64_t mock_qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1,
     uint64_t a2, uint64_t a3, uint64_t *r1, uint64_t *r2, uint64_t *r3);
 """
@@ -486,6 +469,8 @@ static struct {
     bool in_ack;
     bool master_nacked;
     int addr_nack_countdown;
+    int rx_addr_nack_countdown;
+    int rx_spurious_irq_nack;
     int fail_tx_byte_idx; /* -1 = never */
     int fail_rx_stage2_after_hdr;
     bool drop_irq_after_hdr;
@@ -511,7 +496,8 @@ static void sn_queue_rx(const uint8_t *pkt, size_t len) {
 static void sn_clear_queues(void) {
     i2c.tx_hist_count = 0; i2c.rx_q_head = 0; i2c.rx_q_tail = 0;
     i2c.rx_cur_off = 0; i2c.rx_stage2_pending = false;
-    i2c.addr_nack_countdown = 0; i2c.fail_tx_byte_idx = -1;
+    i2c.addr_nack_countdown = 0; i2c.rx_addr_nack_countdown = 0;
+    i2c.rx_spurious_irq_nack = 0; i2c.fail_tx_byte_idx = -1;
     i2c.fail_rx_stage2_after_hdr = 0; i2c.drop_irq_after_hdr = false;
     i2c.irq_prewait_ticks = 0;
 }
@@ -591,8 +577,12 @@ static void i2c_step(void) {
                     if (i2c.addr_nack_countdown > 0) { i2c.addr_nack_countdown--; ack = false; }
                     else { ack = true; i2c.next_phase = I2C_TX; }
                 } else if (i2c.shift == 0x51u) {
-                    if (i2c.rx_stage2_pending && i2c.fail_rx_stage2_after_hdr) {
-                        i2c.fail_rx_stage2_after_hdr = 0; ack = false;
+                    if (i2c.rx_stage2_pending && i2c.fail_rx_stage2_after_hdr > 0) {
+                        i2c.fail_rx_stage2_after_hdr--; ack = false;
+                    } else if (!i2c.rx_stage2_pending && i2c.rx_spurious_irq_nack > 0) {
+                        i2c.rx_spurious_irq_nack--; ack = false;
+                    } else if (!i2c.rx_stage2_pending && i2c.rx_addr_nack_countdown > 0) {
+                        i2c.rx_addr_nack_countdown--; ack = false;
                     } else if (sn_has_rx()) {
                         ack = true; i2c.next_phase = I2C_RX;
                     }
@@ -650,7 +640,8 @@ static uint32_t mock_mmio_rd(vm_offset_t a) {
     }
     if (a == IRQ_VA) return tlmm_cfg[4];
     if (a == IRQ_VA + 4u) {
-        bool irq = i2c.irq_prewait_ticks > 0 || (sn_has_rx() && !(i2c.drop_irq_after_hdr && i2c.rx_stage2_pending));
+        bool irq = i2c.irq_prewait_ticks > 0 || i2c.rx_spurious_irq_nack > 0 ||
+            (sn_has_rx() && !(i2c.drop_irq_after_hdr && i2c.rx_stage2_pending));
         return irq ? 1u : 0u;
     }
     assert(a >= BUS_VA && a < BUS_VA + 0x4000u);
@@ -747,6 +738,7 @@ static int call_read(uint8_t *buf, size_t cap, size_t *got, int ioflag) {
 }
 
 static bool responder_inject_a4, responder_inject_dl, responder_inject_bad_mt0, responder_inject_hci_data;
+static uint8_t responder_deact_status;
 static void sn220u_ce_responder(const uint8_t *pkt, size_t len) {
     if (len == 4 && pkt[0] == 0x20 && pkt[1] == 0x00) {
         assert(pkt[3] == 0x00); /* NEVER reset config (0x01)! */
@@ -846,7 +838,7 @@ static void sn220u_ce_responder(const uint8_t *pkt, size_t len) {
         return;
     }
     if (pkt[0] == 0x21 && pkt[1] == 0x06) {
-        static const uint8_t rsp[] = { 0x41, 0x06, 0x01, 0x00 };
+        uint8_t rsp[4] = { 0x41, 0x06, 0x01, responder_deact_status };
         sn_queue_rx(rsp, sizeof(rsp));
         return;
     }
@@ -981,9 +973,22 @@ int main(void)
     assert(call_read(rx, 258, &got, 0) == 0 && got == 8 && !memcmp(rx, pkt8, 8) && !nfc_busy_now);
     i2c.drop_irq_after_hdr = false;
 
-    /* Stage 2 short read -> DESYNCED + short_io++ */
+    /* Stage 1 transient 0x51 NACK retries cleanly; spurious IRQ drop re-waits without desyncing */
     sn_queue_rx(pkt8, sizeof(pkt8));
-    i2c.fail_rx_stage2_after_hdr = 1;
+    i2c.rx_addr_nack_countdown = 2;
+    assert(call_read(rx, 258, &got, 0) == 0 && got == 8 && !memcmp(rx, pkt8, 8) && !nfc_busy_now);
+    assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.i2c_nack_retries == 5 && info.state == ANNIBALE_NFC_STATE_READY);
+    i2c.rx_spurious_irq_nack = 1;
+    assert(call_read(rx, 258, &got, 0) == ETIMEDOUT);
+    assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.state == ANNIBALE_NFC_STATE_READY && info.short_io == 0);
+
+    /* Stage 2 transient 0x51 NACK recovers cleanly; exhausted Stage 2 NACK -> DESYNCED + short_io++ */
+    sn_queue_rx(pkt8, sizeof(pkt8));
+    i2c.fail_rx_stage2_after_hdr = 2;
+    assert(call_read(rx, 258, &got, 0) == 0 && got == 8 && !memcmp(rx, pkt8, 8) && !nfc_busy_now);
+    assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.i2c_nack_retries == 7 && info.state == ANNIBALE_NFC_STATE_READY);
+    sn_queue_rx(pkt8, sizeof(pkt8));
+    i2c.fail_rx_stage2_after_hdr = 10; /* > NFC_I2C_NACK_MAX_RETRIES */
     assert(call_read(rx, 258, &got, 0) == EIO);
     assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.state == ANNIBALE_NFC_STATE_DESYNCED && info.short_io == 1);
     assert(call_write(dummy_cmd, sizeof(dummy_cmd)) == EIO); /* blocked until RESET */
@@ -1071,10 +1076,19 @@ int main(void)
     assert(worker_clear_waits == 1 && worker_blocks == 1 && nfc_info.ce_screen_state == 3u && nfc_info.ce_power_updates == 4);
     nfc_worker_stop = false; stop_worker_on_block = false;
 
-    /* CE_STOP -> 21 06 01 00 -> READY, then re-enable CE for stop test */
+    /* CE_STOP from OFF_LOCKED: non-OK status faults cleanly; OK sends 21 06 01 00 + wakes 20 09 01 00 -> READY */
     assert(nfc_open(0, 0, 0, NULL) == 0);
+    responder_deact_status = 0x03u;
+    assert(call_ioctl(ANNIBALE_NFC_IOC_CE_STOP, NULL) == EIO);
+    responder_deact_status = 0x00u;
+    size_t tx_pre_stop = i2c.tx_hist_count;
     assert(call_ioctl(ANNIBALE_NFC_IOC_CE_STOP, NULL) == 0);
+    assert(i2c.tx_hist_count == tx_pre_stop + 2u && !memcmp(i2c.tx_history[tx_pre_stop], "\x21\x06\x01\x00", 4) &&
+           !memcmp(i2c.tx_history[tx_pre_stop + 1u], want_pwr_on, 4));
     assert(call_ioctl(ANNIBALE_NFC_IOC_GET_INFO, &info) == 0 && info.state == ANNIBALE_NFC_STATE_READY);
+    /* Post-CE_STOP RESET + CORE_RESET raw exchange succeeds cleanly */
+    assert(call_ioctl(ANNIBALE_NFC_IOC_RESET, NULL) == 0 && call_write(dummy_cmd, sizeof(dummy_cmd)) == 0);
+    assert(call_read(rx, 258, &got, 0) == 0 && got == 4 && call_read(rx, 258, &got, 0) == 0 && got == 12);
 
     /* 10c. Shutdown race: blocked userland nfc_read() aborts on generation bump even if nfc_in_stop_preserve==true */
     sn_clear_queues();
