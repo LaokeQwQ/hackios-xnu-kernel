@@ -46,7 +46,8 @@ static struct {
 	bool link;                              /* ASPM and the substates are on */
 	bool given;                             /* M2 was given, and M0 not seen since */
 	bool failed;
-	uint32_t sleeps, wakes, late, slowest_us;
+	bool clkref_gated;                      /* opt-in TCSR_PCIE_0_CLKREF_EN gated during L1.2 chip sleep */
+	uint32_t sleeps, wakes, late, slowest_us, clkref_gates;
 } card_sleep;
 
 /* the offset of capability ID in the config space at BASE, 0: none */
@@ -213,6 +214,15 @@ mhi_pcie_link_may_sleep(void)
 		annibale_wake_pin_disarm(&clkreq);
 		return false;
 	}
+	if ((annibale_rpmh_sleep_mode() & ANNIBALE_DDR_SLEEP_CLKREF_GATE) != 0 && mhi_pcie_clkref_set(false)) {
+		if (!annibale_wake_pin_high(&clkreq)) {
+			(void)mhi_pcie_clkref_set(true);
+			annibale_wake_pin_disarm(&clkreq);
+			return false;
+		}
+		card_sleep.clkref_gated = true;
+		card_sleep.clkref_gates++;
+	}
 	return true;
 }
 
@@ -220,6 +230,10 @@ mhi_pcie_link_may_sleep(void)
 void
 mhi_pcie_link_woken(void)
 {
+	if (card_sleep.clkref_gated) {
+		card_sleep.clkref_gated = false;
+		(void)mhi_pcie_clkref_set(true);
+	}
 	annibale_wake_pin_disarm(&clkreq);
 }
 
@@ -266,6 +280,10 @@ mhi_pcie_sleep_end(void)
 {
 	uint64_t began = mach_absolute_time(), ns = 0;
 
+	if (card_sleep.clkref_gated) {
+		card_sleep.clkref_gated = false;
+		(void)mhi_pcie_clkref_set(true);
+	}
 	if (!card_sleep.link) {
 		return;
 	}
@@ -280,10 +298,11 @@ mhi_pcie_sleep_end(void)
 static int
 card_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char text[160];
-	int length = scnprintf(text, sizeof(text), "link=%u asleep=%u votes=%u sleeps=%u wakes=%u late=%u slowest_us=%u failed=%u",
+	char text[192];
+	int length = scnprintf(text, sizeof(text),
+	    "link=%u asleep=%u votes=%u sleeps=%u wakes=%u late=%u slowest_us=%u failed=%u clkref_gates=%u",
 	    card_sleep.link, card_sleep.given, card_sleep.votes, card_sleep.sleeps, card_sleep.wakes, card_sleep.late,
-	    card_sleep.slowest_us, card_sleep.failed);
+	    card_sleep.slowest_us, card_sleep.failed, card_sleep.clkref_gates);
 
 	return SYSCTL_OUT(req, text, (size_t)length + 1);
 }

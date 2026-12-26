@@ -336,4 +336,4 @@ ddr_sleep_mode_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, ddr_sleep_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     ddr_sleep_mode_sysctl, "IU",
-    "Opt-in DDR sleep TCS diagnostic bitmask: 0 safe MC0/SH0 awake, 1 stock MC0/SH0 drop, 2 stock ldof1/ldog3 LPM");
+    "Opt-in DDR sleep diagnostic bitmask: 0 safe, 1 MC0/SH0 drop, 2 ldof1/ldog3 LPM, 4 keep SN4, 8 gate PCIe clkref");

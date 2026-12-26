@@ -44,8 +44,11 @@ bool annibale_rpmh_last(uint32_t address, uint32_t *value);
 bool annibale_rpmh_send_late(const uint32_t *addresses, const uint32_t *values, unsigned count);
 /* The votes that go with the sleep of the whole chip: made at boot; brought up to date by the last processor to sleep. */
 #define ANNIBALE_DDR_SLEEP_MC_SH_DROP   (1u << 0) /* stock MC0=BCM_GONE, SH0=0, SH0 WAKE unwaited */
-#define ANNIBALE_DDR_SLEEP_PHY_LDO      (1u << 1) /* stock ldof1/ldog3 SLEEP LPM/OFF -> WAKE HPM/ON */
-#define ANNIBALE_DDR_SLEEP_MASK         (ANNIBALE_DDR_SLEEP_MC_SH_DROP | ANNIBALE_DDR_SLEEP_PHY_LDO)
+#define ANNIBALE_DDR_SLEEP_PHY_LDO      (1u << 1) /* stock ldof1/ldog3 SLEEP mode=LPM, en=0 -> WAKE HPM/1 */
+#define ANNIBALE_DDR_SLEEP_KEEP_SN4     (1u << 2) /* keep SN4 (pcie_anoc) at active vote in SLEEP TCS */
+#define ANNIBALE_DDR_SLEEP_CLKREF_GATE  (1u << 3) /* gate TCSR_PCIE_0_CLKREF_EN while link sleeps in L1.2 */
+#define ANNIBALE_DDR_SLEEP_MASK         (ANNIBALE_DDR_SLEEP_MC_SH_DROP | ANNIBALE_DDR_SLEEP_PHY_LDO | \
+	ANNIBALE_DDR_SLEEP_KEEP_SN4 | ANNIBALE_DDR_SLEEP_CLKREF_GATE)
 bool annibale_rpmh_sleep_start(void);
 bool annibale_rpmh_sleep_ready(void);
 uint32_t annibale_rpmh_sleep_mode(void);

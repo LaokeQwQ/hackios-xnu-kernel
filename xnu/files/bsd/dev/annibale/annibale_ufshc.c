@@ -200,6 +200,8 @@ static uint32_t hc_free;                        /* bit i: hc_slots[i] free */
 static uint32_t hc_polled;                      /* the slot after them: ufshc_write_polled's, never in hc_free */
 static volatile uint32_t hc_active_slots;
 static volatile uint32_t hc_pending_slots;
+static uint32_t hc_watchdog_event;
+static volatile uint32_t hc_watchdog_parked;
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
 static bool hc_usable;
@@ -322,9 +324,11 @@ static void
 hc_off(void)
 {
 	hc_dead = true;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	lck_mtx_lock(&hc_lock);
 	wakeup(&hc_free);
 	lck_mtx_unlock(&hc_lock);
+	thread_wakeup((event_t)&hc_watchdog_event);
 }
 
 static inline void

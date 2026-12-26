@@ -192,10 +192,15 @@ __attribute__((unused)) static void ml_io_unmap(vm_offset_t a, vm_size_t s) {{ a
 typedef void *event_t;
 typedef unsigned wait_result_t;
 #define THREAD_UNINT 0
+#define THREAD_AWAKENED 0
 #define THREAD_CONTINUE_NULL 0
 #define TIMEOUT_MS 10000
 static unsigned hc_watchdog_event, hc_completion_event, watchdog_wakes;
+static volatile uint32_t hc_watchdog_parked;
 static uint32_t hc_active_slots, hc_pending_slots, doorbell, completion, hc_nslots = 1;
+static void *current_thread(void) {{ return NULL; }}
+static void assert_wait(event_t event, int mode) {{ assert(event == &hc_watchdog_event && mode == THREAD_UNINT); }}
+static void clear_wait(void *t, int r) {{ (void)t; (void)r; }}
 static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) {{
     assert(ms == 500 && off_ms == 1000);
     return now_us + ms * 1000ull;

@@ -116,6 +116,7 @@ static const struct {
 };
 static unsigned rpmh_mc0_idx = RSC_SLEEP_COMMANDS;
 static unsigned rpmh_sh0_idx = RSC_SLEEP_COMMANDS;
+static unsigned rpmh_sn4_idx = RSC_SLEEP_COMMANDS;
 _Static_assert(sizeof(rpmh_lasting_names) / sizeof(rpmh_lasting_names[0]) + 4u <= RSC_SLEEP_COMMANDS,
     "the slots hold base votes plus optional PHY LDO votes");
 
@@ -129,7 +130,7 @@ annibale_rpmh_sleep_start(void)
 	static const char *const phy_ldos[2] = { "ldof1", "ldog3" };
 	unsigned count = sizeof(rpmh_lasting_names) / sizeof(rpmh_lasting_names[0]);
 
-	rpmh_mc0_idx = rpmh_sh0_idx = RSC_SLEEP_COMMANDS;
+	rpmh_mc0_idx = rpmh_sh0_idx = rpmh_sn4_idx = RSC_SLEEP_COMMANDS;
 	for (unsigned i = 0; i < count; i++) {
 		rpmh_lasting[i].address = annibale_cmd_db_lookup(rpmh_lasting_names[i].name, NULL, NULL);
 		rpmh_lasting[i].asleep = rpmh_lasting_names[i].asleep;
@@ -138,6 +139,8 @@ annibale_rpmh_sleep_start(void)
 			rpmh_mc0_idx = i;
 		} else if (strcmp(rpmh_lasting_names[i].name, "SH0") == 0) {
 			rpmh_sh0_idx = i;
+		} else if (strcmp(rpmh_lasting_names[i].name, "SN4") == 0) {
+			rpmh_sn4_idx = i;
 		}
 		if (rpmh_lasting[i].address == 0) {
 			printf("rpmh: no resource %s: the chip does not sleep as a whole\n", rpmh_lasting_names[i].name);
@@ -224,22 +227,26 @@ annibale_rpmh_sleep_ready(void)
 			rpmh_lasting[rpmh_sh0_idx].wake_waited = false;
 		}
 	}
+	if ((mode & ANNIBALE_DDR_SLEEP_KEEP_SN4) != 0 && rpmh_sn4_idx < rpmh_lasting_base_count) {
+		rpmh_lasting[rpmh_sn4_idx].asleep = rpmh_lasting[rpmh_sn4_idx].awake;
+	}
 	if ((mode & ANNIBALE_DDR_SLEEP_PHY_LDO) != 0) {
+		/* Match stock APPS SLEEP/WAKE TCS order (2026-12-23 §3.3): VRM MODE (+8) before ENABLE (+4). */
 		for (unsigned i = 0; i < 2 && count + 2u <= RSC_SLEEP_COMMANDS; i++) {
 			uint32_t base = rpmh_phy_ldo_addr[i];
 			if (base == 0) {
 				continue;
 			}
 			rpmh_lasting[count++] = (struct rpmh_sleep_vote){
-				.address = base + RPMH_VRM_ENABLE_OFF,
-				.asleep = 0u,
-				.awake = rpmh_sleep_last_or(base + RPMH_VRM_ENABLE_OFF, 1u),
-				.wake_waited = true,
-			};
-			rpmh_lasting[count++] = (struct rpmh_sleep_vote){
 				.address = base + RPMH_VRM_MODE_OFF,
 				.asleep = ANNIBALE_RPMH_MODE_LPM,
 				.awake = rpmh_sleep_last_or(base + RPMH_VRM_MODE_OFF, ANNIBALE_RPMH_MODE_HPM),
+				.wake_waited = true,
+			};
+			rpmh_lasting[count++] = (struct rpmh_sleep_vote){
+				.address = base + RPMH_VRM_ENABLE_OFF,
+				.asleep = 0u,
+				.awake = rpmh_sleep_last_or(base + RPMH_VRM_ENABLE_OFF, 1u),
 				.wake_waited = true,
 			};
 		}

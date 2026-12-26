@@ -92,12 +92,28 @@ static void lck_mtx_unlock(int *l) { (void)l; }
 static uint64_t mach_absolute_time(void) { return now; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static bool PE_parse_boot_argn(const char *n, void *v, int s) { assert(!strcmp(n, "wifi_card_sleep") && s == 4); *(uint32_t *)v = option; return true; }
+#define KERNEL 1
 #include <sys/annibale_rest.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/annibale_wake_pin.h>
-/* ---- the CLKREQ pin, and what the link says to the chip's sleep */
-static bool pin_wakes = true, pin_high = true, busy_pcie;
-static unsigned armed, disarmed;
+/* ---- the CLKREQ pin, opt-in clkref gate, and what the link says to the chip's sleep */
+static bool pin_wakes = true, pin_high = true, busy_pcie, pin_drop_on_clkref_off;
+static bool clkref_on = true, clkref_avail = true;
+static uint32_t sleep_mode_bits;
+static unsigned armed, disarmed, clkref_off_calls, clkref_on_calls;
 void annibale_busy(enum annibale_busy who, bool busy) { assert(who == ANNIBALE_BUSY_PCIE); busy_pcie = busy; }
+uint32_t annibale_rpmh_sleep_mode(void) { return sleep_mode_bits; }
+bool mhi_pcie_clkref_set(bool on) {
+    if (!clkref_avail) return false;
+    clkref_on = on;
+    if (on) {
+        clkref_on_calls++;
+    } else {
+        clkref_off_calls++;
+        if (pin_drop_on_clkref_off) pin_high = false;
+    }
+    return true;
+}
 bool annibale_wake_pin_setup(struct annibale_wake_pin *p) { assert(p->gpio == 103 && p->pdc == 131 && p->intid == 750); if (pin_wakes) p->pin = 1; return pin_wakes; }
 void annibale_wake_pin_arm(struct annibale_wake_pin *p) { assert(p->pin); if (!p->armed) armed++; p->armed = true; }
 void annibale_wake_pin_disarm(struct annibale_wake_pin *p) { if (p->armed) disarmed++; p->armed = false; }
@@ -126,6 +142,8 @@ static void fresh(void)
     memset(&card_sleep, 0, sizeof(card_sleep));
     state = 2; bell = dead = false; said = bells = m2_given = 0; option = 1;
     clkreq.pin = 0; clkreq.armed = false; pin_wakes = pin_high = true; armed = disarmed = 0; busy_pcie = true;
+    sleep_mode_bits = 0; clkref_on = true; clkref_avail = true; pin_drop_on_clkref_off = false;
+    clkref_off_calls = clkref_on_calls = 0;
     mhi_pcie_wake();
     assert(bell && card_sleep.votes == 1);
 }
@@ -164,9 +182,25 @@ int main(void)
     /* the chip's sleep: not before the link's, only with CLKREQ let go, and the pin wakes for as long as it lasts */
     fresh(); assert(mhi_pcie_link_may_sleep() && !armed);           /* annibale_busy() speaks for it */
     mhi_pcie_may_sleep(true); assert(!busy_pcie);
-    assert(mhi_pcie_link_may_sleep() && armed == 1 && disarmed == 0);
-    mhi_pcie_link_woken(); assert(disarmed == 1 && !clkreq.armed);
+    assert(mhi_pcie_link_may_sleep() && armed == 1 && disarmed == 0 && clkref_on && clkref_off_calls == 0);
+    mhi_pcie_link_woken(); assert(disarmed == 1 && !clkreq.armed && clkref_on && clkref_on_calls == 0);
     pin_high = false; assert(!mhi_pcie_link_may_sleep() && !clkreq.armed); pin_high = true;
+
+    /* opt-in ANNIBALE_DDR_SLEEP_CLKREF_GATE: gates TCSR clkref on L1.2 sleep, restores on wake or CLKREQ drop race */
+    sleep_mode_bits = ANNIBALE_DDR_SLEEP_CLKREF_GATE;
+    assert(mhi_pcie_link_may_sleep() && !clkref_on && clkref_off_calls == 1 && card_sleep.clkref_gated && card_sleep.clkref_gates == 1);
+    mhi_pcie_link_woken();
+    assert(clkref_on && clkref_on_calls == 1 && !card_sleep.clkref_gated && !clkreq.armed);
+    /* CLKREQ falls right after gating clkref: must immediately restore clkref, disarm pin, and refuse sleep */
+    pin_drop_on_clkref_off = true;
+    assert(!mhi_pcie_link_may_sleep() && clkref_on && !card_sleep.clkref_gated && !clkreq.armed && clkref_off_calls == 2 && clkref_on_calls == 2);
+    pin_drop_on_clkref_off = false; pin_high = true;
+    /* sleep_end() restores clkref if left gated */
+    assert(mhi_pcie_link_may_sleep() && !clkref_on && card_sleep.clkref_gated);
+    mhi_pcie_sleep_end();
+    assert(clkref_on && !card_sleep.clkref_gated);
+    sleep_mode_bits = 0;
+    fresh(); mhi_pcie_may_sleep(true);
     mhi_pcie_may_sleep(false); assert(busy_pcie && !mhi_pcie_link_may_sleep());
     fresh(); pin_wakes = false; mhi_pcie_may_sleep(true); assert(l1(root) && busy_pcie);    /* a pin that cannot wake */
 

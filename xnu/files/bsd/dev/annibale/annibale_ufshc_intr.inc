@@ -66,7 +66,6 @@ ufshc_intr_set_ah8_watch(bool on)
 #define UTRIACR_IATOVAL(t)  ((t) & 0xffu)          /* Timeout value (80 us, 2 ticks of 40 us) */
 
 static uint32_t hc_completion_event;
-static uint32_t hc_watchdog_event;
 static thread_t hc_completion_thread_ref = THREAD_NULL;
 #define HC_ASYNC_ERR_LOG_CAP 16u
 static uint32_t hc_async_err_logs;
@@ -331,15 +330,48 @@ ufshc_intr_quiesce(void)
 	hc_write(UFSHC_IE, 0);
 	hc_write(UFSHC_UTRIACR, UTRIACR_IAPWEN | UTRIACR_CTR);
 	gic_v3_spi_mask(UFSHC_SPI_INTID);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	thread_wakeup((event_t)&hc_completion_event);
 	thread_wakeup((event_t)&hc_sync_event);
+	thread_wakeup((event_t)&hc_watchdog_event);
 }
 
 static void
 hc_watchdog(__unused void *parm, __unused wait_result_t wr)
 {
+	bool prev_idle = false;
+
 	for (;;) {
+		if (hc_dead || hc_closed) {
+			break;
+		}
+		/* Park event-driven after one idle tick so dark standby has zero periodic UFS watchdog wakeups. */
+		if (prev_idle && os_atomic_load(&hc_active_slots, acquire) == 0) {
+			assert_wait((event_t)&hc_watchdog_event, THREAD_UNINT);
+			os_atomic_store(&hc_watchdog_parked, 1u, release);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (hc_dead || hc_closed || os_atomic_load(&hc_active_slots, acquire) != 0 ||
+			    os_atomic_load(&hc_watchdog_parked, acquire) == 0) {
+				os_atomic_store(&hc_watchdog_parked, 0u, release);
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+				os_atomic_store(&hc_watchdog_parked, 0u, release);
+			}
+			prev_idle = false;
+			if (hc_dead || hc_closed) {
+				break;
+			}
+			if (os_atomic_load(&hc_active_slots, acquire) == 0) {
+				continue;
+			}
+		}
+
 		assert_wait_deadline((event_t)&hc_watchdog_event, THREAD_UNINT, annibale_rest_deadline(500, 1000));
+		if (hc_dead || hc_closed) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			break;
+		}
 		thread_block(THREAD_CONTINUE_NULL);
 
 		if (hc_dead || hc_closed) {
@@ -347,8 +379,10 @@ hc_watchdog(__unused void *parm, __unused wait_result_t wr)
 		}
 		uint32_t active = os_atomic_load(&hc_active_slots, acquire);
 		if (active == 0) {
+			prev_idle = true;
 			continue;
 		}
+		prev_idle = false;
 
 		uint32_t cnr = hc_read(UFSHC_UTRLCNR);
 		uint32_t db = hc_read(UFSHC_UTRLDBR);

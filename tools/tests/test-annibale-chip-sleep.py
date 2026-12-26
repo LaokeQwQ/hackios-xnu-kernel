@@ -238,46 +238,63 @@ int main(void)
 {
     uint32_t mc0_addr = annibale_cmd_db_lookup("MC0", NULL, NULL);
     uint32_t sh0_addr = annibale_cmd_db_lookup("SH0", NULL, NULL);
+    uint32_t sn4_addr = annibale_cmd_db_lookup("SN4", NULL, NULL);
 
     assert(annibale_rpmh_sleep_start());
-    /* Mode 0 (safe default): 17 commands, MC0/SH0 stay BCM_LEAST, all WAKE waited. */
+    /* Mode 0 (safe default): 17 commands, MC0/SH0 stay BCM_LEAST, SN4 drops to BCM_GONE, all WAKE waited. */
     assert(annibale_rpmh_sleep_mode() == 0 && annibale_rpmh_sleep_ready());
     assert(rpmh_rd(rsc_va + RSC_TCS(3) + rpmh_layout_v3.enable) == 0xffffu);
     assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1u);
     assert(tcs_word(3, 4, 4) == mc0_addr && tcs_word(3, 4, 8) == BCM_LEAST);
     assert(tcs_word(3, 5, 4) == sh0_addr && tcs_word(3, 5, 8) == BCM_LEAST);
+    assert(tcs_word(3, 15, 4) == sn4_addr && tcs_word(3, 15, 8) == BCM_GONE && tcs_word(5, 15, 8) == 0x60004001u);
     assert(tcs_word(5, 5, 0) == MSGID_WRITE_WAITED);
 
-    /* Invalid mode bits rejected without changing state. */
-    assert(!annibale_rpmh_set_sleep_mode(0x4u) && annibale_rpmh_sleep_mode() == 0);
+    /* Invalid mode bits (> 0xf) rejected without changing state. */
+    assert(!annibale_rpmh_set_sleep_mode(0x10u) && annibale_rpmh_sleep_mode() == 0);
 
     /* Mode 1: stock MC0=BCM_GONE, SH0=0, SH0 WAKE unwaited (MSGID_WRITE). */
     assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_MC_SH_DROP));
     assert(annibale_rpmh_sleep_ready());
     assert(tcs_word(3, 4, 8) == BCM_GONE && tcs_word(3, 5, 8) == 0u);
+    assert(tcs_word(3, 15, 8) == BCM_GONE);
     assert(tcs_word(5, 4, 0) == MSGID_WRITE_WAITED && tcs_word(5, 5, 0) == MSGID_WRITE);
 
-    /* Mode 3: adds stock ldof1/ldog3 SLEEP LPM/OFF -> WAKE HPM/ON (21 entries total). */
+    /* Mode 5 (MC_SH_DROP | KEEP_SN4): keeps SN4 at active vote (0x60004001) in SLEEP TCS. */
+    assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_MC_SH_DROP | ANNIBALE_DDR_SLEEP_KEEP_SN4));
+    assert(annibale_rpmh_sleep_ready());
+    assert(tcs_word(3, 4, 8) == BCM_GONE && tcs_word(3, 5, 8) == 0u);
+    assert(tcs_word(3, 15, 8) == 0x60004001u && tcs_word(5, 15, 8) == 0x60004001u);
+
+    /* Mode 0xf (all bits): adds stock ldof1/ldog3 in stock MODE (+8) then ENABLE (+4) order (21 entries total). */
     rpmh_sent[0].address = 0x41004u; rpmh_sent[0].value = 1u;
     rpmh_sent[1].address = 0x42008u; rpmh_sent[1].value = ANNIBALE_RPMH_MODE_AUTO;
     assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_MASK));
     assert(annibale_rpmh_sleep_ready());
     assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1fu);
     assert(rpmh_rd(rsc_va + RSC_TCS(6) + rpmh_layout_v3.enable) == 0x1fu);
-    assert(tcs_word(4, 1, 4) == 0x41004u && tcs_word(4, 1, 8) == 0u && tcs_word(6, 1, 8) == 1u);
-    assert(tcs_word(4, 2, 4) == 0x41008u && tcs_word(4, 2, 8) == ANNIBALE_RPMH_MODE_LPM && tcs_word(6, 2, 8) == ANNIBALE_RPMH_MODE_HPM);
-    assert(tcs_word(4, 3, 4) == 0x42004u && tcs_word(4, 3, 8) == 0u && tcs_word(6, 3, 8) == 1u);
-    assert(tcs_word(4, 4, 4) == 0x42008u && tcs_word(4, 4, 8) == ANNIBALE_RPMH_MODE_LPM && tcs_word(6, 4, 8) == ANNIBALE_RPMH_MODE_AUTO);
+    assert(tcs_word(3, 15, 8) == 0x60004001u);
+    assert(tcs_word(4, 1, 4) == 0x41008u && tcs_word(4, 1, 8) == ANNIBALE_RPMH_MODE_LPM && tcs_word(6, 1, 8) == ANNIBALE_RPMH_MODE_HPM);
+    assert(tcs_word(4, 2, 4) == 0x41004u && tcs_word(4, 2, 8) == 0u && tcs_word(6, 2, 8) == 1u);
+    assert(tcs_word(4, 3, 4) == 0x42008u && tcs_word(4, 3, 8) == ANNIBALE_RPMH_MODE_LPM && tcs_word(6, 3, 8) == ANNIBALE_RPMH_MODE_AUTO);
+    assert(tcs_word(4, 4, 4) == 0x42004u && tcs_word(4, 4, 8) == 0u && tcs_word(6, 4, 8) == 1u);
+
+    /* Mode 8 (CLKREF_GATE alone): keeps base 17 TCS commands untouched (clkref handled in mhi_pcie_sleep.inc). */
+    assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_CLKREF_GATE) && annibale_rpmh_sleep_ready());
+    assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1u);
+    assert(tcs_word(3, 4, 8) == BCM_LEAST && tcs_word(3, 5, 8) == BCM_LEAST && tcs_word(3, 15, 8) == BCM_GONE);
 
     /* Reverting to mode 0 restores exact 17-entry safe table and clears extra TCS4/6 enable bits. */
     assert(annibale_rpmh_set_sleep_mode(0u) && annibale_rpmh_sleep_ready());
     assert(rpmh_rd(rsc_va + RSC_TCS(4) + rpmh_layout_v3.enable) == 0x1u);
-    assert(tcs_word(3, 4, 8) == BCM_LEAST && tcs_word(3, 5, 8) == BCM_LEAST && tcs_word(5, 5, 0) == MSGID_WRITE_WAITED);
+    assert(tcs_word(3, 4, 8) == BCM_LEAST && tcs_word(3, 5, 8) == BCM_LEAST && tcs_word(3, 15, 8) == BCM_GONE);
+    assert(tcs_word(5, 5, 0) == MSGID_WRITE_WAITED);
 
-    /* Missing PHY LDOs in CMD_DB rejects mode 2 cleanly. */
+    /* Missing PHY LDOs in CMD_DB rejects mode 2 cleanly, while KEEP_SN4 and CLKREF_GATE still work. */
     have_phy_ldos = false;
     assert(annibale_rpmh_sleep_start());
     assert(!annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_PHY_LDO));
+    assert(annibale_rpmh_set_sleep_mode(ANNIBALE_DDR_SLEEP_KEEP_SN4 | ANNIBALE_DDR_SLEEP_CLKREF_GATE));
     return 0;
 }
 """

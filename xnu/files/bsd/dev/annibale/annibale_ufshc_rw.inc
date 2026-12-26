@@ -613,6 +613,13 @@ hc_ring_for_link_state(struct hc_slot *s, bool link_probe)
 	}
 	ml_set_interrupts_enabled(istate);
 	lck_mtx_unlock(&hc_lock);
+	if (ok && s->is_async) {
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__builtin_expect(os_atomic_load(&hc_watchdog_parked, acquire) != 0, 0) &&
+		    os_atomic_cmpxchg(&hc_watchdog_parked, 1u, 0u, acq_rel)) {
+			thread_wakeup((event_t)&hc_watchdog_event);
+		}
+	}
 	return ok ? 0 : ENXIO;
 }
 

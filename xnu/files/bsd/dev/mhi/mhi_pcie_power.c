@@ -588,6 +588,22 @@ clocks_on(void)
 	return true;
 }
 
+/* Interrupts-off safe TCSR_PCIE_0_CLKREF_EN toggle used by opt-in ANNIBALE_DDR_SLEEP_CLKREF_GATE. */
+bool
+mhi_pcie_clkref_set(bool on)
+{
+	if (tcsr == 0) {
+		return false;
+	}
+	uint32_t v = rd(tcsr + TCSR_CLKREF_EN);
+	wr(tcsr + TCSR_CLKREF_EN, on ? (v | 1u) : (v & ~1u));
+	(void)rd(tcsr + TCSR_CLKREF_EN);
+	if (on) {
+		delay(10);
+	}
+	return true;
+}
+
 static void
 resets_pulse(void)
 {

@@ -76,6 +76,7 @@ static uint64_t adsp_fastrpc_intent_req_us;
 static uint32_t adsp_fastrpc_intent_reqs;
 static volatile bool adsp_fastrpc_sns_pd_up;
 static bool adsp_fastrpc_sns_wait_logged;
+static volatile uint32_t adsp_fastrpc_kick_gen;
 
 #ifdef ADSP_FASTRPC_HOST_TEST
 static uint64_t (*adsp_fastrpc_test_now_us)(void);
@@ -83,7 +84,11 @@ static uint32_t adsp_fastrpc_test_kicks;
 static uint64_t adsp_fastrpc_now_us(void) { return adsp_fastrpc_test_now_us ? adsp_fastrpc_test_now_us() : 0ULL; }
 static void adsp_fastrpc_svc_lock(void) {}
 static void adsp_fastrpc_svc_unlock(void) {}
-static void adsp_fastrpc_kick(void) { adsp_fastrpc_test_kicks++; }
+static void adsp_fastrpc_kick(void)
+{
+	__atomic_add_fetch(&adsp_fastrpc_kick_gen, 1u, __ATOMIC_RELEASE);
+	adsp_fastrpc_test_kicks++;
+}
 #else
 #include <kern/sched_prim.h>
 
@@ -94,16 +99,24 @@ static uint64_t adsp_fastrpc_now_us(void) { return now_us(); }
 static void adsp_fastrpc_svc_lock(void) { lck_mtx_lock(&adsp_fastrpc_svc_mtx); }
 static void adsp_fastrpc_svc_unlock(void) { lck_mtx_unlock(&adsp_fastrpc_svc_mtx); }
 /* From the receive path: never blocks. */
-static void adsp_fastrpc_kick(void) { thread_wakeup((event_t)&adsp_fastrpc_wake); }
+static void adsp_fastrpc_kick(void)
+{
+	__atomic_add_fetch(&adsp_fastrpc_kick_gen, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&adsp_fastrpc_wake);
+}
 #endif
 
 static void
 adsp_fastrpc_note_sns_pd(bool up, uint32_t srv_node, uint32_t srv_port)
 {
-	if (up != adsp_fastrpc_sns_pd_up) {
+	bool was_up = adsp_fastrpc_sns_pd_up;
+	if (up != was_up) {
 		say("fastrpc: sensors PD %s (SNS_CLIENT at node %u port %u)\n", up ? "up" : "gone", srv_node, srv_port);
 	}
 	adsp_fastrpc_sns_pd_up = up;
+	if (up && !was_up) {
+		adsp_fastrpc_kick();
+	}
 }
 
 #ifndef ADSP_FASTRPC_HOST_TEST
@@ -230,6 +243,7 @@ adsp_fastrpc_reset(void)
 	adsp_fastrpc_free_buf();
 	adsp_fastrpc_smmu_teardown();
 	adsp_fastrpc_svc_unlock();
+	adsp_fastrpc_kick();
 }
 
 
@@ -251,6 +265,7 @@ adsp_fastrpc_note_ready(void)
 		say("fastrpc: channel %s up (lcid=%u rcid=%u, intents=%ux%uB)\n",
 		    ADSP_FASTRPC_CHAN, adsp_fastrpc_our_cid, adsp_fastrpc_their_cid,
 		    ADSP_FASTRPC_INTENT_COUNT, ADSP_FASTRPC_INTENT_SIZE);
+		adsp_fastrpc_kick();
 	}
 }
 
@@ -290,6 +305,7 @@ adsp_fastrpc_on_intent(uint16_t their_cid, uint32_t iid, uint32_t sz)
 			adsp_fastrpc_intent_logs++;
 			say("fastrpc: remote intent #%u id=%u size=%u\n", adsp_fastrpc_intent_logs, iid, sz);
 		}
+		adsp_fastrpc_kick();
 	}
 }
 
@@ -445,10 +461,10 @@ adsp_fastrpc_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_s
 			adsp_fastrpc_log_msg(adsp_fastrpc_rx.buf, adsp_fastrpc_rx.total_len, false,
 			    adsp_fastrpc_rx.total_len);
 			struct adsp_fastrpc_rx_slot *slot = &adsp_fastrpc_rx_ring[adsp_fastrpc_rx_tail];
-			if (!slot->used) {
+			if (!__atomic_load_n(&slot->used, __ATOMIC_ACQUIRE)) {
 				memcpy(slot->buf, adsp_fastrpc_rx.buf, adsp_fastrpc_rx.total_len);
 				slot->len = adsp_fastrpc_rx.total_len;
-				slot->used = true;
+				__atomic_store_n(&slot->used, true, __ATOMIC_RELEASE);
 				adsp_fastrpc_rx_tail = (adsp_fastrpc_rx_tail + 1u) % ADSP_FASTRPC_RX_RING_SZ;
 			} else {
 				say("fastrpc: rx ring full, message of %u B dropped\n", adsp_fastrpc_rx.total_len);
@@ -464,13 +480,13 @@ adsp_fastrpc_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_s
 static bool
 adsp_fastrpc_has_pending(void)
 {
-	return adsp_fastrpc_rx_ring[adsp_fastrpc_rx_head].used;
+	return __atomic_load_n(&adsp_fastrpc_rx_ring[adsp_fastrpc_rx_head].used, __ATOMIC_ACQUIRE);
 }
 
 static bool
 adsp_fastrpc_rx_has_space(void)
 {
-	return !adsp_fastrpc_rx_ring[adsp_fastrpc_rx_tail].used;
+	return !__atomic_load_n(&adsp_fastrpc_rx_ring[adsp_fastrpc_rx_tail].used, __ATOMIC_ACQUIRE);
 }
 
 /*
@@ -749,11 +765,11 @@ adsp_fastrpc_pop_rx(struct fastrpc_wire_rsp *rsp, uint32_t *len_out)
 	lck_mtx_lock(&glink_rx_lock);
 #endif
 	struct adsp_fastrpc_rx_slot *slot = &adsp_fastrpc_rx_ring[adsp_fastrpc_rx_head];
-	if (slot->used) {
+	if (__atomic_load_n(&slot->used, __ATOMIC_ACQUIRE)) {
 		memset(rsp, 0, sizeof(*rsp));
 		memcpy(rsp, slot->buf, slot->len < sizeof(*rsp) ? slot->len : sizeof(*rsp));
 		*len_out = slot->len;
-		slot->used = false;
+		__atomic_store_n(&slot->used, false, __ATOMIC_RELEASE);
 		adsp_fastrpc_rx_head = (adsp_fastrpc_rx_head + 1u) % ADSP_FASTRPC_RX_RING_SZ;
 		got = true;
 	}
@@ -862,37 +878,6 @@ adsp_fastrpc_sns_start(uint64_t now)
 	adsp_fastrpc_queue_tx(s, FASTRPC_TX_ATTACH_ROOT);
 }
 
-/* The service thread's work: replies in arrival order, then timeouts and session starts. */
-static void
-adsp_fastrpc_service(void)
-{
-	struct fastrpc_wire_rsp rsp;
-	uint32_t rsp_len = 0;
-	uint64_t now;
-
-	adsp_fastrpc_svc_lock();
-	while (adsp_fastrpc_pop_rx(&rsp, &rsp_len)) {
-		if (rsp_len >= 12u) {
-			adsp_fastrpc_handle_rsp(&rsp);
-		}
-	}
-
-	if (!adsp_fastrpc_ready) {
-		adsp_fastrpc_svc_unlock();
-		return;
-	}
-	now = adsp_fastrpc_now_us();
-	if (!adsp_fastrpc_sess_tick(&adsp_fastrpc_root, now) && adsp_fastrpc_root.stage == FASTRPC_STAGE_IDLE) {
-		adsp_fastrpc_root_start(now);
-	}
-	if (!adsp_fastrpc_sess_tick(&adsp_fastrpc_sns, now) && adsp_fastrpc_sns.stage == FASTRPC_STAGE_IDLE &&
-	    adsp_fastrpc_sns.pending_tx == FASTRPC_TX_NONE) {
-		adsp_fastrpc_sns_start(now);
-	}
-	adsp_fastrpc_svc_unlock();
-}
-
-#ifndef ADSP_FASTRPC_HOST_TEST
 /* Is either session within a step that has a time limit or is tried again? At rest both wait for the DSP's next call. */
 static bool
 adsp_fastrpc_timed(void)
@@ -908,14 +893,61 @@ adsp_fastrpc_timed(void)
 	return false;
 }
 
+/* The service thread's work: replies in arrival order, then timeouts and session starts. Returns whether a retry/timeout timer is needed. */
+static bool
+adsp_fastrpc_service_step(void)
+{
+	struct fastrpc_wire_rsp rsp;
+	uint32_t rsp_len = 0;
+	uint64_t now;
+	bool timed;
+
+	adsp_fastrpc_svc_lock();
+	while (adsp_fastrpc_pop_rx(&rsp, &rsp_len)) {
+		if (rsp_len >= 12u) {
+			adsp_fastrpc_handle_rsp(&rsp);
+		}
+	}
+
+	if (!adsp_fastrpc_ready) {
+		timed = adsp_fastrpc_timed();
+		adsp_fastrpc_svc_unlock();
+		return timed;
+	}
+	now = adsp_fastrpc_now_us();
+	if (!adsp_fastrpc_sess_tick(&adsp_fastrpc_root, now) && adsp_fastrpc_root.stage == FASTRPC_STAGE_IDLE) {
+		adsp_fastrpc_root_start(now);
+	}
+	if (!adsp_fastrpc_sess_tick(&adsp_fastrpc_sns, now) && adsp_fastrpc_sns.stage == FASTRPC_STAGE_IDLE &&
+	    adsp_fastrpc_sns.pending_tx == FASTRPC_TX_NONE) {
+		adsp_fastrpc_sns_start(now);
+	}
+	timed = adsp_fastrpc_timed();
+	adsp_fastrpc_svc_unlock();
+	return timed;
+}
+
+#ifdef ADSP_FASTRPC_HOST_TEST
+static void
+adsp_fastrpc_service(void)
+{
+	(void)adsp_fastrpc_service_step();
+}
+#else
 __dead2 static void
 adsp_fastrpc_thread_main(void *param __unused, wait_result_t wr __unused)
 {
 	for (;;) {
-		adsp_fastrpc_service();
-		/* A reply queued after the pass above clears the wait; otherwise wake for the time limits. */
-		assert_wait_timeout((event_t)&adsp_fastrpc_wake, THREAD_UNINT, adsp_fastrpc_timed() ? 10 : 1000, NSEC_PER_MSEC);
-		if (adsp_fastrpc_has_pending()) {
+		uint32_t gen = __atomic_load_n(&adsp_fastrpc_kick_gen, __ATOMIC_ACQUIRE);
+		bool timed = adsp_fastrpc_service_step();
+
+		/* At rest both sessions block on DSP reverse calls; sleep event-driven with zero periodic wakeups. */
+		if (timed) {
+			assert_wait_timeout((event_t)&adsp_fastrpc_wake, THREAD_UNINT, 10, NSEC_PER_MSEC);
+		} else {
+			assert_wait((event_t)&adsp_fastrpc_wake, THREAD_UNINT);
+		}
+		if (__atomic_load_n(&adsp_fastrpc_kick_gen, __ATOMIC_ACQUIRE) != gen || adsp_fastrpc_has_pending()) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
