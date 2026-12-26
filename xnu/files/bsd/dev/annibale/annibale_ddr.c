@@ -97,19 +97,38 @@ stats_word(uint32_t offset)
 #define SOC_SLEEP_RECORDS       3u
 #define SOC_SLEEP_RECORD        32u     /* name, count, entered, left, total (the last three two words each) */
 
-/* How long the chip has slept with its crystal off since boot. */
-uint64_t
-annibale_soc_slept_ms(void)
+/* AOP crystal-off ("aosd") residency and entry count since boot. */
+void
+annibale_soc_sleep_aosd(uint64_t *ms_out, uint32_t *entries_out)
 {
-	uint64_t total;
+	uint64_t ticks = 0;
+	uint32_t count = 0;
 
 	lck_mtx_lock(&ddr_lock);
 	if (rpmh_stats == 0) {
 		rpmh_stats = ml_io_map(RPMH_STATS_PHYS, RPMH_STATS_SIZE);
 	}
-	total = rpmh_stats == 0 ? 0 : stats_word(SOC_SLEEP_AT + 24u) | (uint64_t) stats_word(SOC_SLEEP_AT + 28u) << 32;
+	if (rpmh_stats != 0) {
+		count = stats_word(SOC_SLEEP_AT + 4u);
+		ticks = stats_word(SOC_SLEEP_AT + 24u) | (uint64_t) stats_word(SOC_SLEEP_AT + 28u) << 32;
+	}
 	lck_mtx_unlock(&ddr_lock);
-	return total / 19200u;
+	if (ms_out != NULL) {
+		*ms_out = ticks / 19200u;
+	}
+	if (entries_out != NULL) {
+		*entries_out = count;
+	}
+}
+
+/* How long the chip has slept with its crystal off since boot. */
+uint64_t
+annibale_soc_slept_ms(void)
+{
+	uint64_t ms = 0;
+
+	annibale_soc_sleep_aosd(&ms, NULL);
+	return ms;
 }
 
 static int

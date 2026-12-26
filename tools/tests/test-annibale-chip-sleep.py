@@ -44,6 +44,11 @@ struct sysctl_req { char text[600]; };
 static uint64_t now = 1000000007;
 static uint64_t mach_absolute_time(void) { return now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static uint64_t fake_aosd_ms;
+static uint32_t fake_aosd_entries;
+void annibale_soc_sleep_aosd(uint64_t *ms_out, uint32_t *entries_out)
+{ if (ms_out) *ms_out = fake_aosd_ms; if (entries_out) *entries_out = fake_aosd_entries; }
 static unsigned waits, clears, blocks, wakeups;
 static uint64_t deadline;
 static bool on_meanwhile;
@@ -99,15 +104,36 @@ int main(void)
     chip_sleep_sysctl(NULL, NULL, 0, &req);
     assert(!strcmp(req.text, "slept 15; kept awake display 2 gpu 3 camera 1 video 1 pcie 2 speaker* 2 microphone 1 ipa 1 bluetooth 1 soccp 4 modem 1 infrared 1 nfc 1 storage 1 cable 1 votes 1; woken by 27:3"));
 
-    /* the loops: their own time with the panel on; with it off the common beat, and the panel ends the wait */
+    /* the loops: their own time with the panel on; with it off hierarchical phase-locked grid, and panel ends wait */
     annibale_panel_power(true); assert(annibale_rest_deadline(20, 1000) == now + 20 * NSEC_PER_MSEC);
     assert(nfc_panel_calls == 1 && nfc_panel_last == true && fp_panel_calls == 1 && fp_panel_last == true);
     annibale_panel_power(false); uint64_t d = annibale_rest_deadline(20, 1000);
     assert(nfc_panel_calls == 2 && nfc_panel_last == false && fp_panel_calls == 2 && fp_panel_last == false);
-    assert(d % (250 * NSEC_PER_MSEC) == 0 && d >= now + 1000 * NSEC_PER_MSEC && d < now + 1250 * NSEC_PER_MSEC);
+    assert(d == 2000 * NSEC_PER_MSEC);
+    assert(annibale_rest_deadline(20, 500) == 1500 * NSEC_PER_MSEC);
+    assert(annibale_rest_deadline(20, 100) == 1250 * NSEC_PER_MSEC);
     annibale_rest(20, 1000); assert(waits == 1 && blocks == 1 && deadline == d);
     on_meanwhile = true; annibale_rest(20, 1000); assert(clears == 1 && blocks == 1);
     assert(wakeups == 1); annibale_panel_power(true); assert(wakeups == 2);
+
+    /* HUD lock-free sleep snapshot: < 3 s flicker ignored, SS3 fallback when aosd == 0, AOSD preferred when > 0. */
+    struct annibale_sleep_hud hud = { .size = sizeof(hud) };
+    assert(annibale_soc_sleep_hud(&hud) && hud.flags == ANNIBALE_SLEEP_HUD_SUPPORTED && hud.sessions == 0);
+    annibale_busy(ANNIBALE_BUSY_SPEAKER, false);
+    now = 10000 * NSEC_PER_MSEC; annibale_panel_power(false);
+    now = 12000 * NSEC_PER_MSEC; assert(may());
+    now = 17000 * NSEC_PER_MSEC; woken();
+    now = 20000 * NSEC_PER_MSEC; annibale_panel_power(true);
+    hud.size = sizeof(hud);
+    assert(annibale_soc_sleep_hud(&hud) && hud.sessions == 1 && hud.last_dark_ms == 10000 && hud.last_slept_ms == 5000);
+    assert(hud.flags == (ANNIBALE_SLEEP_HUD_SUPPORTED | ANNIBALE_SLEEP_HUD_LAST_VALID | ANNIBALE_SLEEP_HUD_SRC_SS3));
+    now = 30000 * NSEC_PER_MSEC; annibale_panel_power(false);
+    fake_aosd_ms = 7200; fake_aosd_entries = 14;
+    now = 40000 * NSEC_PER_MSEC; annibale_panel_power(true);
+    hud.size = sizeof(hud);
+    assert(annibale_soc_sleep_hud(&hud) && hud.sessions == 2 && hud.last_slept_ms == 7200 && hud.last_aosd_entries == 14);
+    assert(hud.flags == (ANNIBALE_SLEEP_HUD_SUPPORTED | ANNIBALE_SLEEP_HUD_LAST_VALID | ANNIBALE_SLEEP_HUD_SRC_AOSD));
+    assert(hud.total_slept_ms == 12200);
     return 0;
 }
 """

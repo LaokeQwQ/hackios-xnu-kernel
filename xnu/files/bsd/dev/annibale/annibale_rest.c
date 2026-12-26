@@ -18,8 +18,9 @@
 #include <sys/annibale_rpmh.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include "annibale_rest_hud.h"
 
-#define BEAT_MS         250u
+extern void annibale_soc_sleep_aosd(uint64_t *ms_out, uint32_t *entries_out); /* annibale_ddr.c */
 
 extern void annibale_haptic_panel(void);        /* annibale_haptic.c */
 extern void annibale_nfc_panel(bool on);        /* annibale_nfc.c */
@@ -33,10 +34,24 @@ extern void mhi_pcie_link_woken(void);
 extern size_t psci_smp_wakers(char *text, size_t size);
 
 static bool panel_off;
+static struct annibale_sleep_hud_state sleep_hud = {
+	.snap = { .size = (uint32_t)sizeof(struct annibale_sleep_hud) },
+};
+static struct annibale_ss3_tracker ss3_tracker;
+static uint64_t ss3_ticks_per_ms;
 
 void
 annibale_panel_power(bool on)
 {
+	if (sleep_hud.supported) {
+		uint64_t now_ns = 0, aosd_ms = 0;
+		uint32_t aosd_entries = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		annibale_soc_sleep_aosd(&aosd_ms, &aosd_entries);
+		annibale_sleep_hud_on_panel(&sleep_hud, on, now_ns / NSEC_PER_MSEC,
+		    aosd_ms, aosd_entries, annibale_ss3_tracker_total_ms(&ss3_tracker, ss3_ticks_per_ms));
+	}
 	os_atomic_store(&panel_off, !on, release);
 	if (on) {
 		thread_wakeup((event_t)&panel_off);
@@ -44,6 +59,12 @@ annibale_panel_power(bool on)
 	annibale_haptic_panel();
 	annibale_nfc_panel(on);
 	annibale_fp_panel(on);
+}
+
+bool
+annibale_soc_sleep_hud(struct annibale_sleep_hud *out)
+{
+	return annibale_sleep_hud_read(&sleep_hud, out, 0u);
 }
 
 bool
@@ -61,9 +82,9 @@ annibale_rest_deadline(uint32_t ms, uint32_t off_ms)
 		nanoseconds_to_absolutetime(ms * (uint64_t)NSEC_PER_MSEC, &rest);
 		return now + rest;
 	}
-	nanoseconds_to_absolutetime(BEAT_MS * (uint64_t)NSEC_PER_MSEC, &beat);
+	nanoseconds_to_absolutetime(annibale_rest_beat_ms_for(off_ms) * (uint64_t)NSEC_PER_MSEC, &beat);
 	nanoseconds_to_absolutetime(off_ms * (uint64_t)NSEC_PER_MSEC, &rest);
-	return (now + rest + beat - 1) / beat * beat;
+	return annibale_rest_grid_deadline(now, rest, beat);
 }
 
 void
@@ -131,14 +152,28 @@ chip_may_sleep(bool *soon)
 		busy_kept[i] += busy >> i & 1u;
 	}
 	busy_none += busy == 0;
-	return busy == 0;
+	if (busy == 0) {
+		annibale_ss3_tracker_enter(&ss3_tracker, mach_absolute_time());
+		return true;
+	}
+	return false;
+}
+
+static void
+chip_woken(void)
+{
+	annibale_ss3_tracker_exit(&ss3_tracker, mach_absolute_time());
+	mhi_pcie_link_woken();
 }
 
 void
 annibale_rest_start(void)
 {
 	if (annibale_rpmh_sleep_start()) {
-		psci_smp_let_system_sleep(chip_may_sleep, mhi_pcie_link_woken);
+		nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ss3_ticks_per_ms);
+		annibale_ss3_tracker_init(&ss3_tracker);
+		annibale_sleep_hud_init(&sleep_hud, true);
+		psci_smp_let_system_sleep(chip_may_sleep, chip_woken);
 	}
 }
 

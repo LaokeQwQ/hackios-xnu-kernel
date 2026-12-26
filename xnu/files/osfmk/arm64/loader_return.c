@@ -156,13 +156,19 @@ static uint32_t loader_log_lock;
 
 static void loader_log_put_locked(char c);
 
+/*
+ * Append a buffer under one IRQ-off lock acquisition. console_write() calls this once per
+ * message instead of acquiring loader_log_lock byte-by-byte under multi-CPU log bursts (#62).
+ */
+void loader_log_write(const char *str, size_t size);
+
 void
-loader_log_putc(char c)
+loader_log_write(const char *str, size_t size)
 {
 	uint64_t daif;
 	bool locked = false;
 
-	if (c == '\r') {
+	if (str == NULL || size == 0) {
 		return;
 	}
 	daif = __builtin_arm_rsr64("DAIF");
@@ -170,11 +176,23 @@ loader_log_putc(char c)
 	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
 		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
 	}
-	loader_log_put_locked(c);
+	for (size_t i = 0; i < size; i++) {
+		if (str[i] != '\r') {
+			loader_log_put_locked(str[i]);
+		}
+	}
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
 	__builtin_arm_wsr64("DAIF", daif);
+}
+
+void
+loader_log_putc(char c)
+{
+	if (c != '\r') {
+		loader_log_write(&c, 1);
+	}
 }
 
 /*
@@ -186,23 +204,15 @@ void loader_log_line(const char *line);
 void
 loader_log_line(const char *line)
 {
-	uint64_t daif;
-	bool locked = false;
+	size_t len = 0;
 
-	daif = __builtin_arm_rsr64("DAIF");
-	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
+	if (line == NULL) {
+		return;
 	}
-	for (; *line != 0; line++) {
-		if (*line != '\r') {
-			loader_log_put_locked(*line);
-		}
+	while (line[len] != '\0') {
+		len++;
 	}
-	if (locked) {
-		os_atomic_store(&loader_log_lock, 0, release);
-	}
-	__builtin_arm_wsr64("DAIF", daif);
+	loader_log_write(line, len);
 }
 
 static void

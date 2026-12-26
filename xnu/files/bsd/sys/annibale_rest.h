@@ -15,13 +15,34 @@ void annibale_panel_power(bool on);
 bool annibale_panel_is_off(void);
 
 /*
- * When a loop that only looks shall look again: in ms milliseconds, or, with the panel off, on the first
- * common beat (every quarter of a second) that is off_ms or more away.
+ * When a loop that only looks shall look again: in ms milliseconds, or, with the panel off, on a
+ * hierarchical phase-locked beat (1000 ms for >= 1 s loops, 500 ms for 500..999 ms, 250 ms below).
  */
 uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms);
 
 /* The same as a pause. The panel coming on ends it. */
 void annibale_rest(uint32_t ms, uint32_t off_ms);
+
+#ifndef _ANNIBALE_SLEEP_HUD_ABI_
+#define _ANNIBALE_SLEEP_HUD_ABI_
+#define ANNIBALE_SLEEP_HUD_SUPPORTED    (1u << 0)
+#define ANNIBALE_SLEEP_HUD_LAST_VALID   (1u << 1)
+#define ANNIBALE_SLEEP_HUD_SRC_AOSD     (1u << 2)
+#define ANNIBALE_SLEEP_HUD_SRC_SS3      (1u << 3)
+
+struct annibale_sleep_hud {
+	uint32_t size;                  /* caller sets sizeof(*out); kernel writes 32 */
+	uint32_t sessions;              /* completed dark sessions >= 3000 ms */
+	uint32_t last_dark_ms;          /* wall duration of last qualifying dark session (ms) */
+	uint32_t last_slept_ms;         /* chip-sleep duration in last session (<= last_dark_ms) */
+	uint32_t last_aosd_entries;     /* delta of AOP aosd entry count in last session */
+	uint32_t flags;                 /* ANNIBALE_SLEEP_HUD_* */
+	uint64_t total_slept_ms;        /* cumulative slept ms across qualifying sessions */
+};
+#endif /* _ANNIBALE_SLEEP_HUD_ABI_ */
+
+/* Lock-free snapshot of the last >= 3 s dark-standby sleep session for the HUD overlay. */
+bool annibale_soc_sleep_hud(struct annibale_sleep_hud *out);
 
 /*
  * What needs the memory, the rails or the crystal while the processors sleep. Without any the chip sleeps as a whole
