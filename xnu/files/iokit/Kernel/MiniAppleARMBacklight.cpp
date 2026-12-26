@@ -33,7 +33,7 @@
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
-#include <sys/annibale_spmi_adc5.h>
+#include "../../bsd/sys/annibale_spmi_adc5.h"
 
 #include "MiniDrivers.h"
 
