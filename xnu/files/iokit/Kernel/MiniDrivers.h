@@ -18,6 +18,7 @@
 void MiniIOSurfaceStart(IOService * provider);
 void MiniM2ScalerStart(IOService * provider);
 void MiniAppleJPEGStart(IOService * provider);
+void MiniIOHIDResourceStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
 void MiniAppleARMBacklightStart(IOService * provider);
 void MiniAppleKeyStoreStart(void);

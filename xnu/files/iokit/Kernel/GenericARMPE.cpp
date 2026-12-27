@@ -550,6 +550,7 @@ GenericARMPE::start(IOService * provider)
 	MiniIOSurfaceStart(this);
 	MiniM2ScalerStart(this);
 	MiniAppleJPEGStart(this);
+	MiniIOHIDResourceStart(this);
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleARMBacklightStart(this);
 	MiniAppleKeyStoreStart();
