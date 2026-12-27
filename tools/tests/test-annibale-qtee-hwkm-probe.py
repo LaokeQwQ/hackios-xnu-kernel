@@ -61,6 +61,16 @@ static bool mock_shm_fail;
 static uint8_t mock_shm_backing[PAGE_SIZE];
 static const uint64_t MOCK_SHM_PA = 0x91000000ULL;
 
+/* Mock Phase 0C VFS backing store (asserts all VFS I/O happens strictly outside qtee_lock). */
+static bool mock_p0c_file_present;
+static uint8_t mock_p0c_file_data[100];
+static int mock_p0c_write_err;
+static int mock_p0c_read_err;
+static int mock_p0c_unlink_err;
+static uint32_t mock_p0c_write_calls;
+static uint32_t mock_p0c_read_calls;
+static uint32_t mock_p0c_unlink_calls;
+
 static void lck_mtx_lock(lck_mtx_t *m) {
     assert(m == &qtee_lock && qtee_lock_depth == 0);
     qtee_lock_depth++;
@@ -84,6 +94,38 @@ static void read_random(void *buf, unsigned int len) {
     for (unsigned int i = 0; i < len; i++) {
         p[i] = (uint8_t)(0xa5u ^ (i * 19u + 7u));
     }
+}
+static int qtee_hwkm_p0c_write_blob(const uint8_t blob[100]) {
+    assert(qtee_lock_depth == 0);
+    mock_p0c_write_calls++;
+    if (mock_p0c_write_err != 0) {
+        return mock_p0c_write_err;
+    }
+    memcpy(mock_p0c_file_data, blob, 100u);
+    mock_p0c_file_present = true;
+    return 0;
+}
+static int qtee_hwkm_p0c_read_blob(uint8_t blob_out[100]) {
+    assert(qtee_lock_depth == 0);
+    mock_p0c_read_calls++;
+    if (mock_p0c_read_err != 0) {
+        return mock_p0c_read_err;
+    }
+    if (!mock_p0c_file_present) {
+        return ENOENT;
+    }
+    memcpy(blob_out, mock_p0c_file_data, 100u);
+    return 0;
+}
+static int qtee_hwkm_p0c_unlink_blob(void) {
+    assert(qtee_lock_depth == 0);
+    mock_p0c_unlink_calls++;
+    if (mock_p0c_unlink_err != 0) {
+        return mock_p0c_unlink_err;
+    }
+    memset(mock_p0c_file_data, 0, sizeof(mock_p0c_file_data));
+    mock_p0c_file_present = false;
+    return 0;
 }
 static void qtee_shm_enable(void) {
     assert(qtee_lock_depth == 1);
@@ -276,6 +318,14 @@ reset_state(int scenario)
     mock_prep_seq = 0;
     mock_drv_seq = 0;
     mock_fail_mode = 0;
+    mock_p0c_file_present = false;
+    memset(mock_p0c_file_data, 0, sizeof(mock_p0c_file_data));
+    mock_p0c_write_err = 0;
+    mock_p0c_read_err = 0;
+    mock_p0c_unlink_err = 0;
+    mock_p0c_write_calls = 0;
+    mock_p0c_read_calls = 0;
+    mock_p0c_unlink_calls = 0;
     qtee_lock_acquires = 0;
     qtee_shm_enabled = true;
     qtee_shm_mode = 1;
@@ -383,7 +433,7 @@ static void
 test_phase0b(void)
 {
     char out[512];
-    uint8_t is_reset = 0u;
+    enum qtee_hwkm_st_cmd parsed_cmd = QTEE_HWKM_CMD_RUN;
     uint8_t parsed_salt[QTEE_HWKM_MAX_SALT_BYTES];
     size_t parsed_len = 0u;
 
@@ -396,24 +446,35 @@ test_phase0b(void)
     assert(strcmp(out, "state=idle runs=0") == 0);
 
     /* 2. Command parser accepts valid forms and rejects malformed inputs cleanly. */
-    assert(qtee_hwkm_parse_selftest_cmd("run", &is_reset, parsed_salt, &parsed_len) == 0);
-    assert(is_reset == 0u && parsed_len == 0u);
-    assert(qtee_hwkm_parse_selftest_cmd("run\n", &is_reset, parsed_salt, &parsed_len) == 0);
-    assert(is_reset == 0u && parsed_len == 0u);
-    assert(qtee_hwkm_parse_selftest_cmd("reset  ", &is_reset, parsed_salt, &parsed_len) == 0);
-    assert(is_reset == 1u && parsed_len == 0u);
-    assert(qtee_hwkm_parse_selftest_cmd("run:01aBff", &is_reset, parsed_salt, &parsed_len) == 0);
-    assert(is_reset == 0u && parsed_len == 3u &&
+    assert(qtee_hwkm_parse_selftest_cmd("run", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_RUN && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("run\n", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_RUN && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("reset  ", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_RESET && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("persist_clean", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_PERSIST_CLEAN && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("run:01aBff", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_RUN && parsed_len == 3u &&
            parsed_salt[0] == 0x01u && parsed_salt[1] == 0xabu && parsed_salt[2] == 0xffu);
-    assert(qtee_hwkm_parse_selftest_cmd("", &is_reset, parsed_salt, &parsed_len) == EINVAL);
-    assert(qtee_hwkm_parse_selftest_cmd("bogus", &is_reset, parsed_salt, &parsed_len) == EINVAL);
-    assert(qtee_hwkm_parse_selftest_cmd("run:", &is_reset, parsed_salt, &parsed_len) == EINVAL);
-    assert(qtee_hwkm_parse_selftest_cmd("run:abc", &is_reset, parsed_salt, &parsed_len) == EINVAL);
-    assert(qtee_hwkm_parse_selftest_cmd("run:zz", &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("persist_init:deadbeef", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_PERSIST_INIT && parsed_len == 4u);
+    assert(qtee_hwkm_parse_selftest_cmd("persist_check:deadbeef", &parsed_cmd, parsed_salt, &parsed_len) == 0);
+    assert(parsed_cmd == QTEE_HWKM_CMD_PERSIST_CHECK && parsed_len == 4u);
+    /* Reject persist_init / persist_check without an explicit batch hex salt. */
+    assert(qtee_hwkm_parse_selftest_cmd("persist_init", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("persist_init:", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("persist_check", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("persist_check:", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("bogus", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("run:", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("run:abc", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("run:zz", &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
     /* 33 bytes (66 hex chars) exceeds QTEE_HWKM_MAX_SALT_BYTES (32). */
     assert(qtee_hwkm_parse_selftest_cmd(
         "run:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00",
-        &is_reset, parsed_salt, &parsed_len) == EINVAL);
+        &parsed_cmd, parsed_salt, &parsed_len) == EINVAL);
     assert(smc_log_count == 0u && mock_shm_alloc_calls == 0u);
 
     /* 3. Full ephemeral generate -> prepare -> derive x2 with caller salt + busy retries. */
@@ -448,7 +509,7 @@ test_phase0b(void)
     char exp_sw_tag[33], exp_lt_tag[33];
     compute_expected_tag_hex(custom_salt, sizeof(custom_salt), "s23-hwkm-p0b-sw", mock_raw_sw, 32u, exp_sw_tag);
     compute_expected_tag_hex(custom_salt, sizeof(custom_salt), "s23-hwkm-p0b-lt", mock_raw_lt, 100u, exp_lt_tag);
-    assert(strstr(out, "state=pass runs=1 shm_reg=1 key_sz=100 sec_sz=32") != NULL);
+    assert(strstr(out, "state=pass mode=run runs=1 vfs_err=0 shm_reg=1 key_sz=100 sec_sz=32") != NULL);
     assert(strstr(out, "sw_eq=1 eph_eq=0 salt=caller") != NULL);
     assert(strstr(out, exp_sw_tag) != NULL);
     assert(strstr(out, exp_lt_tag) != NULL);
@@ -504,12 +565,80 @@ test_phase0b(void)
     }
 }
 
+static void
+test_phase0c_cross_reboot(void)
+{
+    char out1[512], out2[512];
+    const uint8_t batch_salt[8] = { 0x10, 0x22, 0x34, 0x46, 0x58, 0x6a, 0x7c, 0x8e };
+
+    /* 1. Boot 1: persist_init generates lt_key, verifies prepare->derive x2, writes 100 B blob off-lock. */
+    reset_state(0);
+    struct qtee_hwkm_selftest_snapshot s1 = qtee_hwkm_selftest_exec(
+        QTEE_HWKM_CMD_PERSIST_INIT, batch_salt, sizeof(batch_salt));
+    assert(qtee_lock_depth == 0);
+    assert(s1.state == QTEE_HWKM_ST_PASS && s1.mode == QTEE_HWKM_CMD_PERSIST_INIT);
+    assert(s1.gen.ran == 1u && s1.sw_eq == 1u && s1.vfs_err == 0);
+    assert(mock_p0c_write_calls == 1u && mock_p0c_file_present);
+    assert(memcmp(mock_p0c_file_data, mock_raw_lt, 100u) == 0);
+    assert_shm_scratch_zeroed();
+    qtee_hwkm_format_selftest(&s1, out1, sizeof(out1));
+    assert(strstr(out1, "state=pass mode=p0c_init") != NULL);
+    assert(strstr(out1, "c0c1c2c3") == NULL && strstr(out1, "31323334") == NULL);
+
+    /* 2. Simulate full reboot: wipe all kernel RAM state while preserving the 100 B file. */
+    memset(&qtee_hwkm_cache, 0, sizeof(qtee_hwkm_cache));
+    memset(&qtee_hwkm_shm, 0, sizeof(qtee_hwkm_shm));
+    memset(&qtee_hwkm_st_cache, 0, sizeof(qtee_hwkm_st_cache));
+    memset(smc_log, 0, sizeof(smc_log));
+    smc_log_count = 0;
+    mock_prep_seq = 100u; /* simulate different per-boot ephemeral wrapping key */
+    mock_drv_seq = 0;
+
+    /* Boot 2: persist_check reads blob off-lock, skips generate, derives identical salted tags. */
+    struct qtee_hwkm_selftest_snapshot s2 = qtee_hwkm_selftest_exec(
+        QTEE_HWKM_CMD_PERSIST_CHECK, batch_salt, sizeof(batch_salt));
+    assert(qtee_lock_depth == 0);
+    assert(s2.state == QTEE_HWKM_ST_PASS && s2.mode == QTEE_HWKM_CMD_PERSIST_CHECK);
+    assert(s2.gen.ran == 0u && s2.prep1.ran == 1u && s2.drv1.ran == 1u && s2.sw_eq == 1u);
+    assert(smc_log_count == 4u); /* prep1, drv1, prep2, drv2 (zero generate SMCs) */
+    assert(mock_p0c_read_calls == 1u);
+    assert(memcmp(s1.sw_tag, s2.sw_tag, QTEE_HWKM_TAG_BYTES) == 0);
+    assert(memcmp(s1.lt_tag, s2.lt_tag, QTEE_HWKM_TAG_BYTES) == 0);
+    assert_shm_scratch_zeroed();
+    qtee_hwkm_format_selftest(&s2, out2, sizeof(out2));
+    assert(strstr(out2, "state=pass mode=p0c_check") != NULL);
+
+    /* 3. persist_clean deletes file off-lock, resets cache, and is idempotent on ENOENT. */
+    int cerr = -1;
+    struct qtee_hwkm_selftest_snapshot s3 = qtee_hwkm_selftest_persist_clean(&cerr);
+    assert(cerr == 0 && !mock_p0c_file_present && s3.state == QTEE_HWKM_ST_IDLE && s3.runs == 0u);
+    assert(mock_p0c_unlink_calls == 1u);
+    s3 = qtee_hwkm_selftest_persist_clean(&cerr);
+    assert(cerr == 0 && s3.state == QTEE_HWKM_ST_IDLE);
+
+    /* 4. persist_check with missing blob fails closed (vfs_rd, 0 SMCs). */
+    smc_log_count = 0;
+    s2 = qtee_hwkm_selftest_exec(QTEE_HWKM_CMD_PERSIST_CHECK, batch_salt, sizeof(batch_salt));
+    assert(s2.state == QTEE_HWKM_ST_FAIL && strcmp(s2.fail_step, "vfs_rd") == 0 && s2.vfs_err == ENOENT);
+    assert(smc_log_count == 0u);
+
+    /* 5. persist_init with VFS write error fails closed (vfs_wr, clears tags, wipes ShmBridge). */
+    reset_state(0);
+    mock_p0c_write_err = EROFS;
+    s1 = qtee_hwkm_selftest_exec(QTEE_HWKM_CMD_PERSIST_INIT, batch_salt, sizeof(batch_salt));
+    assert(s1.state == QTEE_HWKM_ST_FAIL && strcmp(s1.fail_step, "vfs_wr") == 0 && s1.vfs_err == EROFS);
+    assert_shm_scratch_zeroed();
+    qtee_hwkm_format_selftest(&s1, out1, sizeof(out1));
+    assert(strstr(out1, "sw_tag=none lt_tag=none") != NULL);
+}
+
 int
 main(void)
 {
     test_phase0a();
     test_phase0b();
-    puts("S23 Phase 0A+0B QTEE HWKM probe & ephemeral selftest ASan+UBSan checks passed");
+    test_phase0c_cross_reboot();
+    puts("S23 Phase 0A+0B+0C QTEE HWKM probe & cross-reboot selftest ASan+UBSan checks passed");
     return 0;
 }
 """

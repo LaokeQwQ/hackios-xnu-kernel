@@ -5,7 +5,7 @@ iris_encoder_sizes(const struct iris_session *s, uint32_t sizes[6])
 	uint32_t w = iris_align(s->width, 16u), h = iris_align(s->height, 16u);
 	uint32_t mb = w * h / 256u;
 	/* VPU35 uses the VPU33 four-pipe layout. Stage 1 has a single BIN set.
-	 * Reserve the NON_COMV and LINE upper bounds for both orientations at 1080p. */
+	 * Reserve the NON_COMV and LINE upper bounds for both orientations up to 1920x1440. */
 	uint32_t sao = 64u * ((w + 32u) * (h + 32u) / 1024u) + 384u;
 	sizes[0] = 4u * iris_align(iris_align(w * h * 3u / 2u, 256u) + sao, 256u) + 512u;
 	sizes[1] = 4u * iris_align(48u * (mb + 32u), 256u) +

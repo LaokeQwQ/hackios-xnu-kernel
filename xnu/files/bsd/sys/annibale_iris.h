@@ -68,7 +68,7 @@ struct iris_decode_frame {
 /* Low-latency AVC: one NV12 frame in, one Annex B access unit out. */
 #define IRIS_MIN_DIM 64
 #define IRIS_MAX_BITSTREAM_BYTES (4u * 1024u * 1024u)
-#define IRIS_AVC_MAX_PIXELS (1920 * 1080)
+#define IRIS_AVC_MAX_PIXELS (1920 * 1440)
 #define IRIS_AVC_MIN_BITRATE 64000
 #define IRIS_AVC_MAX_INTERVAL 600
 

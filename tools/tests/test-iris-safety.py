@@ -159,6 +159,16 @@ int main(void) {
 	struct iris_encoder_params enc = { .session = {IRIS_CODEC_H264, 1920, 1920, 0},
 	    .bitrate = 4000000, .fps = 30, .key_interval = 60 };
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
+	/* 4:3 Live Photo companion video (1920x1440 and portrait 1440x1920) passes cap validation. */
+	struct iris_encoder_params enc43 = { .session = {IRIS_CODEC_H264, 1920, 1440, 0},
+	    .bitrate = 12000000, .fps = 30, .key_interval = 30 };
+	assert(iris_validate_open_caps(&enc43.session, &enc43, NULL) == 0);
+	enc43.session.width = 1440;
+	enc43.session.height = 1920;
+	assert(iris_validate_open_caps(&enc43.session, &enc43, NULL) == 0);
+	enc43.session.width = 1920;
+	enc43.session.height = 1442;
+	assert(iris_validate_open_caps(&enc43.session, &enc43, NULL) == EINVAL);
 	enc.session.height = 1080;
 	enc.fps = 0;
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);

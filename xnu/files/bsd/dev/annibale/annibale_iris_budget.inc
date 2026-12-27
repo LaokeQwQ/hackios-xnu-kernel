@@ -30,7 +30,7 @@ static const struct iris_codec_caps g_iris_codec_caps[] = {
 	{ IRIS_CODEC_AV1,  false, IRIS_MIN_DIM, IRIS_MIN_DIM, IRIS_MAX_WIDTH, IRIS_MAX_HEIGHT,
 	  139264u, IRIS_MAX_SESSIONS, 11u },
 	{ IRIS_CODEC_H264, true,  IRIS_MIN_DIM, IRIS_MIN_DIM, 1920u,          1920u,
-	  (1920u * 1088u) / 256u, IRIS_MAX_SESSIONS, 1u },
+	  (1920u * 1440u) / 256u, IRIS_MAX_SESSIONS, 1u },
 };
 
 static const struct iris_codec_caps *
