@@ -23,7 +23,7 @@ index 067f5e359436..c7de8da4fbac 100644
  	tmp.tcurnext = os_atomic_load(&lck->tu.tcurnext, relaxed);
 +#if defined(GENERIC_PSCI_SMP)
 +	if (lsti != NULL && lsti->owner_cpu >= 0 && lsti->owner_cpu < 32) {
-+		annibale_stuck_cpu_dump("lck_ticket_timeout", 1u << lsti->owner_cpu, false);
++		annibale_stuck_cpu_dump("lck_ticket_timeout", 1u << lsti->owner_cpu, true);
 +	}
 +#endif
  

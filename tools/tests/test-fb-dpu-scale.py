@@ -165,14 +165,10 @@ static void test_bgra_and_l10r_programming(void) {
 
     uint32_t expected_step_h = (uint32_t)(((uint64_t)1206 << 21) / 1156); /* 2187859 */
     uint32_t expected_step_v = (uint32_t)(((uint64_t)2622 << 21) / 2510); /* 2190730 */
-    int64_t init_x0 = (int64_t)(expected_step_h - (1u << 21)) / 2;
-    int64_t seam_pos = init_x0 + 578LL * (int64_t)expected_step_h;
-    assert((seam_pos >> 21) == 603);
-    uint32_t expected_init_x0 = (uint32_t)init_x0;
-    uint32_t expected_init_x1 = (uint32_t)(seam_pos - (603LL << 21));
-    uint32_t expected_init_y = (uint32_t)((int64_t)(expected_step_v - (1u << 21)) / 2);
 
-    /* Verify vig0 (left 603 -> 578) and vig1 (right 603 -> 578) */
+    /* Verify vig0 (left 603 -> 578) and vig1 (right 603 -> 578):
+     * 1206 -> 603+603 matches mainline dpu_plane.c / Qualcomm sde_plane.c with init_phase=0
+     * on both pipes, and vig1 sets SSPP_OP_MODE BIT(4) (MDSS_MDP_OP_SPLIT_ORDER). */
     for (unsigned p = 0; p < 2; p++) {
         uint32_t b = FLIP_MDP + flipPipe[p].base;
         uint32_t q = b + FLIP_QSEED3_OFFSET;
@@ -185,23 +181,28 @@ static void test_bgra_and_l10r_programming(void) {
         assert(flip_rd(b + FLIP_SSPP_YSTRIDE0) == stride);
         assert(flip_rd(b + FLIP_SSPP_SRC_FORMAT) == 0x000237ffu);
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
+        assert(flip_rd(b + FLIP_SSPP_OP_MODE) == (p == 0 ? 0x80000000u : 0x80000010u));
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) == exp_src_sz);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ) == exp_src_sz);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ) == exp_src_sz);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H) == expected_step_h);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_V) == expected_step_v);
-        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H) == (p == 0 ? expected_init_x0 : expected_init_x1));
-        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_V) == expected_init_y);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H) == 0u);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_V) == 0u);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_H) == 0u);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_V) == 0u);
         assert(flip_rd(q + FLIP_QSEED3_PRELOAD) == 0x02040204u);
         assert(flip_rd(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) == exp_src_sz);
         assert(flip_rd(q + FLIP_QSEED3_DST_SIZE) == exp_dst_sz);
         assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0034401u);
     }
 
-    /* Verify seam step continuity: (603 + init_x1/2^21) - (init_x0/2^21 + 577*step_h/2^21) == step_h */
-    int64_t left_last = (int64_t)expected_init_x0 + 577LL * (int64_t)expected_step_h;
-    int64_t right_first = (603LL << 21) + (int64_t)expected_init_x1;
-    assert(right_first - left_last == (int64_t)expected_step_h);
+    /* Verify seam step continuity across x=577 -> x=578 within 1/1024 pixel and zero right-edge clamp */
+    int64_t left_last = 577LL * (int64_t)expected_step_h;
+    int64_t right_first = 603LL << 21;
+    int64_t seam_delta = right_first - left_last - (int64_t)expected_step_h;
+    assert(seam_delta >= -2048 && seam_delta <= 2048);
+    assert(((left_last + (1LL << 21) - 1) >> 21) == 602);
 
     /* 2) Repeat identical config must be a 0-MMIO-write no-op */
     assert(flip_config_scale(1206, 2622, stride, FLIP_FOURCC_BGRA));
@@ -369,27 +370,49 @@ static void test_scanout_mode_and_striped_copy(void) {
     printf("  [PASS] live scanout metadata + striped dpu_scale_copy_rows + fallback\n");
 }
 
-/* Compare both pipes with one full-width scaler, including the two taps at
- * their inner edges. Remote capture reads the source before this step. */
+/* Compare both pipes with one full-width scaler under QSEED3 S5.15 init_phase
+ * decoding, including inner-edge taps, even/odd widths, and asymmetric splits. */
 static void test_center_sampling(void) {
-    const unsigned widths[] = {1156, 1205, 1206, 1207}, heights[] = {2510, 2622};
+    const unsigned widths[] = {1156, 1204, 1205, 1206, 1207, 1208, 1280, 1440};
+    const unsigned heights[] = {2510, 2622};
+    const unsigned splits[][2] = {{578, 578}, {577, 579}};
     const uint64_t unit = 1ull << 21;
-    for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
-        for (unsigned j = 0; j < 2; ++j) {
-            struct dpu_scale_plan_t plan = {0};
-            assert(dpu_scale_plan(widths[i], heights[j], 578, 578, 2510,
-                widths[i] * 4, FLIP_FOURCC_BGRA, 0, 0, &plan));
-            assert(plan.scale_enable == (i || j));
-            uint64_t step = widths[i] * unit / 1156;
-            for (unsigned x = 0; x < 1156; ++x) {
-                unsigned pipe = x >= 578;
-                uint64_t local = plan.init_phase_x[pipe] + (uint64_t)(x - plan.dst_x[pipe]) * plan.phase_step_h;
-                assert(plan.src_x[pipe] * unit + local == (step - unit) / 2 + x * step);
-                assert((local + unit - 1) / unit < plan.src_w[pipe]);
+    for (unsigned s = 0; s < sizeof(splits) / sizeof(splits[0]); ++s) {
+        const unsigned dw0 = splits[s][0], dw1 = splits[s][1];
+        for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            for (unsigned j = 0; j < 2; ++j) {
+                struct dpu_scale_plan_t plan = {0};
+                assert(dpu_scale_plan(widths[i], heights[j], dw0, dw1, 2510,
+                    widths[i] * 4, FLIP_FOURCC_BGRA, 0, 0, 0x80000010u, 0x80000000u, &plan));
+                assert(plan.scale_enable == (i != 0 || j != 0));
+                assert(plan.op_mode[0] == 0x80000000u);
+                assert(plan.op_mode[1] == 0x80000010u);
+                assert(plan.init_phase_x[0] == 0u && plan.init_phase_y == 0u);
+                assert((plan.init_phase_x[1] & 0x100000u) == 0u);
+                assert(plan.init_phase_x[1] < (1u << FLIP_QSEED3_PHASE_INIT_SHIFT));
+                if (((uint64_t)widths[i] * dw0) % (dw0 + dw1) == 0) {
+                    assert(plan.init_phase_x[1] == 0u);
+                }
+                uint64_t step = (uint64_t)widths[i] * unit / (dw0 + dw1);
+                for (unsigned x = 0; x < dw0 + dw1; ++x) {
+                    unsigned pipe = x >= dw0;
+                    uint64_t init_q21 = (uint64_t)plan.init_phase_x[pipe] << FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT;
+                    uint64_t local = init_q21 + (uint64_t)(x - plan.dst_x[pipe]) * plan.phase_step_h;
+                    uint64_t global = (uint64_t)plan.src_x[pipe] * unit + local;
+                    uint64_t ideal = (uint64_t)x * step;
+                    int64_t diff = (int64_t)global - (int64_t)ideal;
+                    assert(diff >= -2048 && diff <= 2048); /* <= 1/1024 pixel across all 1156 columns */
+                    assert((local + unit - 1) / unit < plan.src_w[pipe]);
+                }
             }
         }
     }
-    puts("  [PASS] dual-pipe horizontal sampling across even and odd source widths");
+    /* Regression proof for #78: writing Q21 (45353) into S5.15 shifted vig0 x=576..577 past col 602 */
+    uint64_t step_1206 = (1206ull << 21) / 1156ull;
+    uint64_t legacy_q21_init = (step_1206 - unit) / 2ull; /* 45353 */
+    uint64_t legacy_s515_pos_577 = (legacy_q21_init << 6) + 577ull * step_1206;
+    assert((legacy_s515_pos_577 >> 21) == 603); /* exceeded vig0 src_w=603 (max index 602) */
+    puts("  [PASS] dual-pipe S5.15 phase continuity, split order, and tap bounds across even/odd widths");
 }
 
 int main(void) {

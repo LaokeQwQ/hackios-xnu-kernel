@@ -96,7 +96,6 @@
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
 extern void loader_return(void);
-extern void loader_log_putc(char c);
 extern void loader_log_line(const char *line);
 extern void loader_live_let_system_sleep(bool may);     /* loader_return.c */
 extern unsigned long gVirtBase, gPhysBase;
@@ -719,15 +718,10 @@ psci_smp_cpu_off(void)
 static void
 psci_smp_note(const char *what, int cpu)
 {
-	static const char prefix[] = "\npsci: cpu ";
+	char line[128];
 
-	for (const char *c = prefix; *c; c++) {
-		loader_log_putc(*c);
-	}
-	loader_log_putc((char)('0' + cpu));
-	for (const char *c = what; *c; c++) {
-		loader_log_putc(*c);
-	}
+	snprintf(line, sizeof(line), "\npsci: cpu %d%s", cpu, what);
+	loader_log_line(line);
 }
 
 /* Tell every core but this one to switch itself off (psci_smp_stop_here() is where they hear it). */
@@ -875,9 +869,10 @@ annibale_stuck_cpu_dump(const char *who, uint32_t mask, bool poke)
 		};
 		const int32_t affinity = (int32_t)psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
 		snprintf(line, sizeof(line),
-		    "annibale-stuck: cpu%d verdict=%s idle_state=%#x idle_in=%lldus idle_out=%lldus psci=%d "
+		    "annibale-stuck: cpu%d verdict=%s poke=%d idle_state=%#x idle_in=%lldus idle_out=%lldus psci=%d "
 		    "affinity=%d sig=%#x ast=%#x\n",
-		    cpu, annibale_stuck_verdict_name(annibale_stuck_verdict(&v)), cr->idle_state,
+		    cpu, annibale_stuck_verdict_name(annibale_stuck_verdict(&v)),
+		    v.poked ? (int)v.poke_irqs : -1, cr->idle_state,
 		    annibale_stuck_ago_us(now, v.idle_in, frq),
 		    v.idle_out >= v.idle_in ? annibale_stuck_ago_us(now, v.idle_out, frq) : -1LL,
 		    cr->idle_ret, affinity, (unsigned)cdp->cpu_signal, (unsigned)cdp->cpu_pending_ast);

@@ -953,6 +953,7 @@ static void test_island(void)
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0xc0u << 8) | 0x42u));
     assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0x70000u); /* vig0,1,2 only */
     assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) != 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) == 0);
+    assert(flip_rd(left + FLIP_SSPP_OP_MODE) == 0x80000000u);
 
     /* right-only strictly right of seam (panel x >= 578) */
     assert(fb_island_parse_rect("800,44,200,80,20", &gFBIslandCfg));
@@ -961,6 +962,7 @@ static void test_island(void)
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0xc0u));
     assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xb0000u); /* vig0,1,3 only */
     assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) == 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) != 0);
+    assert(flip_rd(right + FLIP_SSPP_OP_MODE) == 0x80000000u); /* solo pipe on stage: SPLIT_ORDER clear */
 
     /* restore factory default dual-pipe */
     assert(fb_island_parse_rect("default", &gFBIslandCfg));
@@ -968,6 +970,8 @@ static void test_island(void)
     assert(fbd.islandX0 == 397 && fbd.islandY0 == 42 && fbd.islandW == 362 && fbd.islandH == 103);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0x42u));
     assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xf0000u);
+    assert(flip_rd(left + FLIP_SSPP_OP_MODE) == 0x80000000u);
+    assert(flip_rd(right + FLIP_SSPP_OP_MODE) == 0x80000010u); /* dual-pipe right SSPP sets SPLIT_ORDER */
 
     /* starting direct mode with island disabled succeeds cleanly without failing direct scanout */
     reset_all();

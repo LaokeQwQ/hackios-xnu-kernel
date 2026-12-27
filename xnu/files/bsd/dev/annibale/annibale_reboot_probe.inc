@@ -10,11 +10,12 @@ extern void loader_return(void);
 static const char *
 reboot_write_byte(vm_offset_t channel, uint8_t value)
 {
-	uint64_t start = mach_absolute_time(), interval;
+	uint64_t start, interval;
 	uint32_t status;
 
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	annibale_spmi_lock();
+	start = mach_absolute_time();
 	wr(channel + 0x10, value); /* CH_WDATA0 */
 	/* Extended Write Long, one byte at offset 0x48; matches annibale_torch.c. */
 	wr(channel + CH_CMD, CMD_OPC(0) | CMD_REG(0x48));

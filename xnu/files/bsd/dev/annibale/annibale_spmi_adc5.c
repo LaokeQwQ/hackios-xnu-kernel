@@ -57,12 +57,15 @@ extern bool disable_kprintf_output;
 #define STATUS_FAILURE          0x2u
 #define STATUS_DENIED           0x4u
 #define STATUS_DROPPED          0x8u
+#define STATUS_TERM_MASK        (STATUS_DONE | STATUS_FAILURE | STATUS_DENIED | STATUS_DROPPED)
 #define CMD_OPC(opc)            ((uint32_t)(opc) << 27)
 #define CMD_REG(reg)            (((uint32_t)(reg) & 0xffu) << 4)
 #define OPC_EXT_WRITEL          0u
 #define OPC_EXT_READL           1u
 #define OPC_EXT_READ            13u
 #define TRANSACT_TIMEOUT_US     2000u
+#define SPMI_DROPPED_RETRIES    8u
+#define SPMI_DROPPED_DELAY_US   100u
 
 static LCK_GRP_DECLARE(adc5_lck_grp, "annibale-spmi-adc5");
 static LCK_MTX_DECLARE(adc5_sdam_mtx, &adc5_lck_grp);
@@ -71,6 +74,7 @@ static vm_offset_t adc5_arb_core, adc5_arb_cnfg, adc5_arb_obsrvr, adc5_sdam0_wr;
 static struct annibale_pmic_adc5_probe_snapshot adc5_probe_snap;
 static struct annibale_adc5_slot adc5_sdam0_slot;
 static bool adc5_active_ready;
+static uint32_t adc5_spmi_drops, adc5_spmi_retries;
 
 static void
 adc5_log(const char *fmt, ...) __printflike(1, 2);
@@ -125,33 +129,36 @@ adc5_spmi_find_ppid(uint16_t ppid, uint32_t channels, struct annibale_spmi_probe
 	return entry->found;
 }
 
-/* Single observer read (1..8 bytes) holding annibale_spmi_lock() strictly for the bus transfer. */
+/* Single observer read (1..8 bytes) holding annibale_spmi_lock() strictly for the bus transfer.
+ * Retries transient SPMI v7 STATUS_DROPPED outside the spinlock; never retries DENIED/FAILURE. */
 static int
-adc5_spmi_obsrv_read(uint16_t apid, uint8_t reg, uint8_t *buf, uint32_t len)
+adc5_spmi_obsrv_read_once(vm_offset_t chnl, uint8_t reg, uint8_t *buf, uint32_t len, uint32_t *status_out)
 {
-	vm_offset_t chnl;
 	uint64_t start, now, timeout;
 	uint32_t status = 0, data[2] = { 0, 0 };
 
-	if (adc5_arb_obsrvr == 0 || buf == NULL || len == 0u || len > 8u) {
-		return -1;
-	}
 	nanoseconds_to_absolutetime((uint64_t)TRANSACT_TIMEOUT_US * NSEC_PER_USEC, &timeout);
-	chnl = adc5_arb_obsrvr + 0x8000UL * ARB_SYSTEM + 0x20UL * apid;
 
 	annibale_spmi_lock();
+	start = mach_absolute_time();
+	while ((adc5_rd32(chnl + CH_STATUS) & STATUS_TERM_MASK) == 0u &&
+	    adc5_rd32(chnl + CH_STATUS) != 0u && mach_absolute_time() - start < timeout) {
+	}
 	adc5_wr32(chnl + CH_CMD, CMD_OPC(len > 4u ? OPC_EXT_READL : OPC_EXT_READ) | CMD_REG(reg) | (len - 1u));
 	start = mach_absolute_time();
 	do {
 		status = adc5_rd32(chnl + CH_STATUS);
 		now = mach_absolute_time();
-	} while ((status & STATUS_DONE) == 0u && now - start < timeout);
-	if ((status & STATUS_DONE) != 0u) {
+	} while ((status & STATUS_TERM_MASK) == 0u && now - start < timeout);
+	if ((status & STATUS_DONE) != 0u && (status & (STATUS_FAILURE | STATUS_DENIED | STATUS_DROPPED)) == 0u) {
 		data[0] = adc5_rd32(chnl + CH_RDATA0);
 		data[1] = len > 4u ? adc5_rd32(chnl + CH_RDATA1) : 0u;
 	}
 	annibale_spmi_unlock();
 
+	if (status_out != NULL) {
+		*status_out = status;
+	}
 	if ((status & STATUS_DONE) == 0u || (status & (STATUS_FAILURE | STATUS_DENIED | STATUS_DROPPED)) != 0u) {
 		return -1;
 	}
@@ -161,23 +168,52 @@ adc5_spmi_obsrv_read(uint16_t apid, uint8_t reg, uint8_t *buf, uint32_t len)
 	return 0;
 }
 
-/* Single owner-checked write (1..8 bytes) holding annibale_spmi_lock() strictly for the transfer. */
 static int
-adc5_spmi_sdam0_write(uint8_t reg, const uint8_t *buf, uint32_t len)
+adc5_spmi_obsrv_read(uint16_t apid, uint8_t reg, uint8_t *buf, uint32_t len)
+{
+	vm_offset_t chnl;
+
+	if (adc5_arb_obsrvr == 0 || buf == NULL || len == 0u || len > 8u) {
+		return -1;
+	}
+	chnl = adc5_arb_obsrvr + 0x8000UL * ARB_SYSTEM + 0x20UL * apid;
+	for (uint32_t attempt = 0; attempt <= SPMI_DROPPED_RETRIES; attempt++) {
+		uint32_t status = 0;
+
+		if (adc5_spmi_obsrv_read_once(chnl, reg, buf, len, &status) == 0) {
+			return 0;
+		}
+		if ((status & STATUS_DROPPED) == 0u || (status & (STATUS_FAILURE | STATUS_DENIED)) != 0u) {
+			return -1;
+		}
+		__atomic_fetch_add(&adc5_spmi_drops, 1u, __ATOMIC_RELAXED);
+		if (attempt == SPMI_DROPPED_RETRIES) {
+			return -1;
+		}
+		__atomic_fetch_add(&adc5_spmi_retries, 1u, __ATOMIC_RELAXED);
+		delay_for_interval(SPMI_DROPPED_DELAY_US, NSEC_PER_USEC);
+	}
+	return -1;
+}
+
+/* Single owner-checked write (1..8 bytes) holding annibale_spmi_lock() strictly for the transfer.
+ * Retries transient SPMI v7 STATUS_DROPPED outside the spinlock; never retries DENIED/FAILURE. */
+static int
+adc5_spmi_sdam0_write_once(uint8_t reg, const uint8_t *buf, uint32_t len, uint32_t *status_out)
 {
 	uint64_t start, now, timeout;
 	uint32_t status = 0, data[2] = { 0, 0 };
 
-	if (adc5_sdam0_wr == 0 || adc5_sdam0_slot.sdam_owner != ARB_SYSTEM ||
-	    buf == NULL || len == 0u || len > 8u) {
-		return -1;
-	}
 	for (uint32_t i = 0; i < len; i++) {
 		data[i / 4u] |= (uint32_t)buf[i] << (8u * (i % 4u));
 	}
 	nanoseconds_to_absolutetime((uint64_t)TRANSACT_TIMEOUT_US * NSEC_PER_USEC, &timeout);
 
 	annibale_spmi_lock();
+	start = mach_absolute_time();
+	while ((adc5_rd32(adc5_sdam0_wr + CH_STATUS) & STATUS_TERM_MASK) == 0u &&
+	    adc5_rd32(adc5_sdam0_wr + CH_STATUS) != 0u && mach_absolute_time() - start < timeout) {
+	}
 	adc5_wr32(adc5_sdam0_wr + CH_WDATA0, data[0]);
 	if (len > 4u) {
 		adc5_wr32(adc5_sdam0_wr + CH_WDATA1, data[1]);
@@ -187,13 +223,42 @@ adc5_spmi_sdam0_write(uint8_t reg, const uint8_t *buf, uint32_t len)
 	do {
 		status = adc5_rd32(adc5_sdam0_wr + CH_STATUS);
 		now = mach_absolute_time();
-	} while ((status & STATUS_DONE) == 0u && now - start < timeout);
+	} while ((status & STATUS_TERM_MASK) == 0u && now - start < timeout);
 	annibale_spmi_unlock();
 
+	if (status_out != NULL) {
+		*status_out = status;
+	}
 	if ((status & STATUS_DONE) == 0u || (status & (STATUS_FAILURE | STATUS_DENIED | STATUS_DROPPED)) != 0u) {
 		return -1;
 	}
 	return 0;
+}
+
+static int
+adc5_spmi_sdam0_write(uint8_t reg, const uint8_t *buf, uint32_t len)
+{
+	if (adc5_sdam0_wr == 0 || adc5_sdam0_slot.sdam_owner != ARB_SYSTEM ||
+	    buf == NULL || len == 0u || len > 8u) {
+		return -1;
+	}
+	for (uint32_t attempt = 0; attempt <= SPMI_DROPPED_RETRIES; attempt++) {
+		uint32_t status = 0;
+
+		if (adc5_spmi_sdam0_write_once(reg, buf, len, &status) == 0) {
+			return 0;
+		}
+		if ((status & STATUS_DROPPED) == 0u || (status & (STATUS_FAILURE | STATUS_DENIED)) != 0u) {
+			return -1;
+		}
+		__atomic_fetch_add(&adc5_spmi_drops, 1u, __ATOMIC_RELAXED);
+		if (attempt == SPMI_DROPPED_RETRIES) {
+			return -1;
+		}
+		__atomic_fetch_add(&adc5_spmi_retries, 1u, __ATOMIC_RELAXED);
+		delay_for_interval(SPMI_DROPPED_DELAY_US, NSEC_PER_USEC);
+	}
+	return -1;
 }
 
 static int
@@ -252,6 +317,8 @@ annibale_spmi_adc5_init(void)
 		lck_mtx_lock(&adc5_sdam_mtx);
 		adc5_probe_snap = snap;
 		adc5_active_ready = false;
+		__atomic_store_n(&adc5_spmi_drops, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&adc5_spmi_retries, 0u, __ATOMIC_RELAXED);
 		lck_mtx_unlock(&adc5_sdam_mtx);
 		return;
 	}
@@ -310,6 +377,8 @@ annibale_spmi_adc5_init(void)
 	bzero(&adc5_sdam0_slot, sizeof(adc5_sdam0_slot));
 	adc5_sdam0_slot.sdam_owner = snap.sdam0_spmi.found ? snap.sdam0_spmi.owner : 0xffu;
 	adc5_active_ready = false;
+	__atomic_store_n(&adc5_spmi_drops, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&adc5_spmi_retries, 0u, __ATOMIC_RELAXED);
 	if (mode >= 2u && snap.sdam0_spmi.found && snap.sdam0_spmi.owner == ARB_SYSTEM) {
 		adc5_sdam0_wr = ml_io_map(ARB_CHNLS_PHYS + ARB_CHANNEL_SIZE * snap.sdam0_spmi.apid, ARB_CHANNEL_SIZE);
 		adc5_active_ready = (adc5_sdam0_wr != 0);
@@ -383,12 +452,45 @@ annibale_spmi_adc5_probe_snapshot(struct annibale_pmic_adc5_probe_snapshot *out)
 	return out->probed;
 }
 
+bool
+annibale_spmi_pmic_lite_read(struct annibale_pmic_lite_state *out)
+{
+	struct annibale_pmic_lite_regs r;
+	bool found = false;
+	uint16_t apid = 0;
+
+	if (out == NULL) {
+		return false;
+	}
+	bzero(out, sizeof(*out));
+	bzero(&r, sizeof(r));
+
+	lck_mtx_lock(&adc5_sdam_mtx);
+	found = adc5_probe_snap.probed && adc5_probe_snap.lite_spmi.found;
+	apid = adc5_probe_snap.lite_spmi.apid;
+	lck_mtx_unlock(&adc5_sdam_mtx);
+	if (!found) {
+		return false;
+	}
+	if (adc5_spmi_obsrv_read(apid, ANN_PMIC_LITE_REG_TYPE, &r.type, 1) != 0 ||
+	    adc5_spmi_obsrv_read(apid, ANN_PMIC_LITE_REG_SUBTYPE, &r.subtype, 1) != 0 ||
+	    adc5_spmi_obsrv_read(apid, ANN_PMIC_LITE_REG_IRQ_STATUS, &r.irq_status, 1) != 0 ||
+	    adc5_spmi_obsrv_read(apid, ANN_PMIC_LITE_REG_ALARM_CTRL, &r.alarm_ctrl, 1) != 0 ||
+	    adc5_spmi_obsrv_read(apid, ANN_PMIC_LITE_REG_CFG1, &r.temp_cfg1, 1) != 0 ||
+	    adc5_spmi_obsrv_read(apid, ANN_PMIC_LITE_REG_CFG2, &r.temp_cfg2, 1) != 0) {
+		return false;
+	}
+	return annibale_pmic_lite_decode(&r, out);
+}
+
 static int
 pmic_adc5_probe_sysctl SYSCTL_HANDLER_ARGS
 {
 	struct annibale_pmic_adc5_probe_snapshot s;
+	struct annibale_pmic_lite_state live_lite;
 	struct annibale_adc5_slot slot;
 	bool active;
+	uint32_t drops, retries;
 	char text[512];
 	int n;
 
@@ -401,13 +503,18 @@ pmic_adc5_probe_sysctl SYSCTL_HANDLER_ARGS
 	if (!s.probed) {
 		return SYSCTL_OUT(req, "disabled", sizeof("disabled"));
 	}
+	if (annibale_spmi_pmic_lite_read(&live_lite)) {
+		s.lite = live_lite;
+	}
+	drops = __atomic_load_n(&adc5_spmi_drops, __ATOMIC_RELAXED);
+	retries = __atomic_load_n(&adc5_spmi_retries, __ATOMIC_RELAXED);
 	n = snprintf(text, sizeof(text),
-	    "mode=%u active=%u quar=%u conv=%u flt=%u to=%u "
+	    "mode=%u active=%u quar=%u conv=%u flt=%u to=%u drop=%u retry=%u "
 	    "lite(apid=%u own=%u v=%u irq=%u fe=%u warn=%dC shut=%dC) "
 	    "sdam0(apid=%u own=%u id=%#x hs=%#x st=%#x eoc=%#x req=%#x) "
 	    "sdam1(apid=%u own=%u id=%#x hs=%#x st=%#x eoc=%#x req=%#x) "
 	    "gpio9(apid=%u own=%u st=%#x mode=%#x en=%#x)",
-	    s.mode, active, slot.quarantined, slot.conversions, slot.faults, slot.timeouts,
+	    s.mode, active, slot.quarantined, slot.conversions, slot.faults, slot.timeouts, drops, retries,
 	    s.lite_spmi.apid, s.lite_spmi.owner, s.lite.valid, s.lite.irq_active, s.lite.force_enable,
 	    s.lite.warn_mc / 1000, s.lite.shutdown_mc / 1000,
 	    s.sdam0_spmi.apid, s.sdam0_spmi.owner, s.sdam0_id, s.sdam0_hs, s.sdam0_status1, s.sdam0_eoc, s.sdam0_conv_req,

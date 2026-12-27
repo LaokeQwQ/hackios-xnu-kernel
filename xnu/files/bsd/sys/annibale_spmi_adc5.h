@@ -66,6 +66,9 @@ const struct annibale_adc5_channel *annibale_adc5_lookup_vchan(uint16_t vchan);
 
 /* Copy cached boot probe snapshot without live MMIO. */
 bool annibale_spmi_adc5_probe_snapshot(struct annibale_pmic_adc5_probe_snapshot *out);
+
+/* Read live PMIC TEMP_ALARM_LITE (0x70c) over read-only APPS observer channel (mode >= 1). */
+bool annibale_spmi_pmic_lite_read(struct annibale_pmic_lite_state *out);
 #endif
 
 #ifdef __cplusplus

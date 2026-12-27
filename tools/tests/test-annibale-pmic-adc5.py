@@ -399,6 +399,9 @@ static uint32_t mock_chnl_wr[0x1000 / 4];
 static uint32_t wr_map_count;
 static uint8_t periph_regs[8][256]; /* indexed by APID 0..7 */
 static uint16_t sdam0_next_code = 0x2000u;
+static uint32_t inject_obsrv_drops, inject_wr_drops;
+static uint32_t inject_obsrv_status, inject_wr_status;
+static uint32_t obsrv_cmd_count, wr_cmd_count;
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size)
 {
@@ -429,6 +432,16 @@ static void mock_wr32(vm_offset_t addr, uint32_t val)
 		size_t rel = addr - obs_base;
 		uint32_t apid = (uint32_t)(rel / 0x20u);
 		if ((rel % 0x20u) == 0x00u && apid < 8u) {
+			obsrv_cmd_count++;
+			if (inject_obsrv_status != 0u) {
+				mock_obsrvr[(rel + 0x08u) / 4u] = inject_obsrv_status;
+				return;
+			}
+			if (inject_obsrv_drops > 0u) {
+				inject_obsrv_drops--;
+				mock_obsrvr[(rel + 0x08u) / 4u] = 0x8u; /* STATUS_DROPPED without DONE */
+				return;
+			}
 			uint8_t reg = (uint8_t)((val >> 4) & 0xffu);
 			uint32_t len = (val & 7u) + 1u;
 			uint32_t d[2] = { 0, 0 };
@@ -442,6 +455,16 @@ static void mock_wr32(vm_offset_t addr, uint32_t val)
 	} else if (addr >= wr_base && addr < wr_base + sizeof(mock_chnl_wr)) {
 		size_t rel = addr - wr_base;
 		if (rel == 0x00u) {
+			wr_cmd_count++;
+			if (inject_wr_status != 0u) {
+				mock_chnl_wr[0x08u / 4u] = inject_wr_status;
+				return;
+			}
+			if (inject_wr_drops > 0u) {
+				inject_wr_drops--;
+				mock_chnl_wr[0x08u / 4u] = 0x8u; /* STATUS_DROPPED without DONE */
+				return;
+			}
 			uint8_t reg = (uint8_t)((val >> 4) & 0xffu);
 			uint32_t len = (val & 7u) + 1u;
 			uint32_t d[2] = { mock_chnl_wr[0x10u / 4u], mock_chnl_wr[0x14u / 4u] };
@@ -476,6 +499,9 @@ setup_arbiter(uint8_t sdam0_owner)
 	memset(periph_regs, 0, sizeof(periph_regs));
 	wr_map_count = 0;
 	sleep_calls = 0;
+	inject_obsrv_drops = inject_wr_drops = 0;
+	inject_obsrv_status = inject_wr_status = 0;
+	obsrv_cmd_count = wr_cmd_count = 0;
 	adc5_sdam0_wr = 0;
 	adc5_active_ready = false;
 
@@ -563,7 +589,58 @@ main(void)
 	assert(!rd.valid && rd.completed_at == 0);
 	assert(spin_depth == 0 && mtx_depth == 0);
 
-	puts("PASS: annibale_spmi_adc5.c runtime SPMI v7 probe, GPIO9, ownership gate & completed_at (ASan+UBSan)");
+	/* 5. Transient SPMI v7 STATUS_DROPPED on both observer read and SDAM0 write retries outside
+	 *    annibale_spmi_lock() (verified by spin_depth == 0 in delay_for_interval) without quarantining. */
+	sdam0_next_code = 0x2000u;
+	inject_obsrv_drops = 2u;
+	inject_wr_drops = 3u;
+	uint32_t sleeps_before = sleep_calls;
+	assert(annibale_adc5_read(ANN_ADC5_DISPLAY_THERM, &rd) == ANN_ADC5_OK);
+	assert(rd.valid && rd.temp_mc == 25000 && !adc5_sdam0_slot.quarantined);
+	assert(sleep_calls >= sleeps_before + 5u);
+	assert(adc5_spmi_drops == 5u && adc5_spmi_retries == 5u);
+
+	/* 6. Live PMIC TEMP_ALARM_LITE (0x70c) read-only refresh detects runtime IRQ assertion
+	 *    in pmic_adc5=2 and pmic_adc5=1 (with zero write channels mapped in mode=1). */
+	struct annibale_pmic_lite_state live_lite;
+	periph_regs[1][0x10] = 0x01u; /* runtime over-temp IRQ asserted */
+	assert(annibale_spmi_pmic_lite_read(&live_lite) && live_lite.valid && live_lite.irq_active);
+	assert(pmic_adc5_probe_sysctl(NULL, NULL, 0, &req) == 0);
+	assert(strstr(req.out, "drop=5 retry=5") != NULL);
+	assert(strstr(req.out, "irq=1 fe=1 warn=125C shut=145C") != NULL);
+
+	setup_arbiter(0);
+	cfg_pmic_adc5 = 1;
+	annibale_spmi_adc5_init();
+	assert(wr_map_count == 0);
+	periph_regs[1][0x10] = 0x01u;
+	assert(annibale_spmi_pmic_lite_read(&live_lite) && live_lite.valid && live_lite.irq_active);
+	assert(wr_map_count == 0);
+
+	/* 7. STATUS_DENIED must NEVER retry (exits immediately and quarantines on write fault). */
+	setup_arbiter(0);
+	cfg_pmic_adc5 = 2;
+	annibale_spmi_adc5_init();
+	inject_wr_status = 0x4u; /* STATUS_DENIED without DONE */
+	wr_cmd_count = 0;
+	sleeps_before = sleep_calls;
+	assert(annibale_adc5_read(ANN_ADC5_DISPLAY_THERM, &rd) == ANN_ADC5_ERR_BUS);
+	assert(wr_cmd_count == 1u && adc5_spmi_retries == 0u && sleep_calls == sleeps_before);
+	assert(adc5_sdam0_slot.quarantined);
+
+	/* 8. Exhausted STATUS_DROPPED bounds retries to SPMI_DROPPED_RETRIES and fails closed. */
+	setup_arbiter(0);
+	cfg_pmic_adc5 = 2;
+	annibale_spmi_adc5_init();
+	inject_wr_drops = 100u;
+	wr_cmd_count = 0;
+	assert(annibale_adc5_read(ANN_ADC5_DISPLAY_THERM, &rd) == ANN_ADC5_ERR_BUS);
+	assert(wr_cmd_count == SPMI_DROPPED_RETRIES + 1u);
+	assert(adc5_spmi_drops == SPMI_DROPPED_RETRIES + 1u && adc5_spmi_retries == SPMI_DROPPED_RETRIES);
+	assert(adc5_sdam0_slot.quarantined);
+	assert(spin_depth == 0 && mtx_depth == 0);
+
+	puts("PASS: annibale_spmi_adc5.c runtime SPMI v7 probe, retry, live LITE, GPIO9 & completed_at (ASan+UBSan)");
 	return 0;
 }
 '''

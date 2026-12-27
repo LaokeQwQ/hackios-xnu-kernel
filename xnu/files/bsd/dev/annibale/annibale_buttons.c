@@ -77,6 +77,8 @@ extern kern_return_t thread_terminate(thread_t thread);
  */
 extern void loader_log_putc(char c);
 extern void loader_log_line(const char *line);
+extern bool loader_return_quiescing(void);
+extern unsigned int kernel_debugger_entry_count;
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 
@@ -161,18 +163,38 @@ static vm_offset_t arb_core, arb_cnfg, arb_chnls, arb_obsrvr;
  * annibale_haptic.c with its private lock should join it once the three are proven on hardware.
  */
 static LCK_GRP_DECLARE(spmi_hv_lck_grp, "annibale-spmi-hv");
-static LCK_SPIN_DECLARE(spmi_hv_lock, &spmi_hv_lck_grp);
+static LCK_MTX_DECLARE(spmi_hv_lock, &spmi_hv_lck_grp);
+static thread_t spmi_mtx_owner;
+
+/*
+ * All SPMI bus callers run in thread context; a sleeping mutex keeps 2..4 ms arbiter polls from
+ * disabling preemption or triggering spinlock timeouts (#62). During panic or loader_return()
+ * quiesce (single CPU, IRQs masked, or debugger active), bypass locking so quiesce never
+ * deadlocks on a stopped CPU's held mutex.
+ */
+static bool
+spmi_lock_bypass(void)
+{
+	return !ml_get_interrupts_enabled() || kernel_debugger_entry_count != 0 || loader_return_quiescing();
+}
 
 void
 annibale_spmi_lock(void)
 {
-	lck_spin_lock(&spmi_hv_lock);
+	if (spmi_lock_bypass()) {
+		return;
+	}
+	lck_mtx_lock(&spmi_hv_lock);
+	os_atomic_store(&spmi_mtx_owner, current_thread(), relaxed);
 }
 
 void
 annibale_spmi_unlock(void)
 {
-	lck_spin_unlock(&spmi_hv_lock);
+	if (!spmi_lock_bypass() && os_atomic_load(&spmi_mtx_owner, relaxed) == current_thread()) {
+		os_atomic_store(&spmi_mtx_owner, THREAD_NULL, relaxed);
+		lck_mtx_unlock(&spmi_hv_lock);
+	}
 }
 
 struct peripheral {
@@ -200,12 +222,13 @@ static const char *
 spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
 	vm_offset_t channel = arb_obsrvr + 0x8000UL * ARB_SYSTEM + 0x20UL * p->channel;
-	uint64_t start = mach_absolute_time(), now, interval, taken;
+	uint64_t start, now, interval, taken;
 	uint32_t status = 0, data[2] = { 0, 0 };
 	const char *problem = NULL;
 
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	annibale_spmi_lock();
+	start = mach_absolute_time();
 	wr(channel + CH_CMD, CMD_OPC(count > 4 ? OPC_EXT_READL : OPC_EXT_READ) | CMD_REG(reg) | (count - 1));
 	do {
 		status = rd(channel + CH_STATUS);

@@ -1,0 +1,32 @@
+diff --git a/osfmk/kern/locks.c b/osfmk/kern/locks.c
+index 000000000000..111111111111 100644
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -71,9 +71,15 @@
+ #include <i386/tsc.h>
+ #include <i386/machine_routines.h>
+ #endif
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ #include <machine/atomic.h>
+ #include <machine/machine_cpu.h>
+ #include <string.h>
+ #include <vm/pmap.h>
++#if defined(GENERIC_PSCI_SMP)
++extern void annibale_stuck_cpu_dump(const char *who, uint32_t mask, bool poke);
++#endif
+ 
+ #include <sys/kdebug.h>
+@@ -784,6 +790,11 @@ hw_spin_timeout_panic(void *_lock, hw_spin_timeout_t to, hw_spin_state_t st)
+ 	// Capture the actual time spent blocked, which may be higher than the timeout
+ 	// if a misbehaving interrupt stole this thread's CPU time.
+ 	lsti = lck_spinlock_timeout_hit(lock, owner);
++#if defined(GENERIC_PSCI_SMP)
++	if (lsti != NULL && lsti->owner_cpu >= 0 && lsti->owner_cpu < 32) {
++		annibale_stuck_cpu_dump("hw_spin_timeout", 1u << lsti->owner_cpu, true);
++	}
++#endif
+ 	panic("Spinlock[%p] " HW_SPIN_TIMEOUT_FMT "; "
+ 	    "current owner: %p (on cpu %d), "
+ #if DEBUG || DEVELOPMENT

@@ -514,13 +514,15 @@ fbd_island_stage(void)
 	uint32_t fetch_bits = (use_left ? FBD_CTL_FETCH_BIT(2) : 0u) | (use_right ? FBD_CTL_FETCH_BIT(3) : 0u);
 	fbd.islandFlush |= (use_left ? flipPipe[2].flush : 0u) | (use_right ? flipPipe[3].flush : 0u);
 	fbd_ctl_save_base();
+	uint32_t left_op = boot_op & ~FLIP_SSPP_OP_SPLIT_ORDER;
+	uint32_t right_op = use_left ? (boot_op | FLIP_SSPP_OP_SPLIT_ORDER) : left_op;
 	if (use_left) {
 		uint32_t lw = (right < seam ? right : seam) - left;
-		fbd_island_pipe(2, 0, lw, left, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
+		fbd_island_pipe(2, 0, lw, left, FBD_IOVA_ISLAND, boot_format, boot_unpack, left_op);
 	}
 	if (use_right) {
 		uint32_t rx = left > seam ? left : seam;
-		fbd_island_pipe(3, rx - left, right - rx, rx, FBD_IOVA_ISLAND, boot_format, boot_unpack, boot_op);
+		fbd_island_pipe(3, rx - left, right - rx, rx, FBD_IOVA_ISLAND, boot_format, boot_unpack, right_op);
 	}
 	for (unsigned i = 0; i < fbd.islandMixers; i++) {
 		flip_wr(fbd.islandStage[i] + DIM_STAGE_CONST_ALPHA, FBD_BLEND_ALPHA_FULL);
