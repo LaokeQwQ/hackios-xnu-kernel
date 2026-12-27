@@ -365,9 +365,11 @@ annibale_usb_smmu_arm(struct annibale_usb_smmu_ctx *ctx,
 	}
 	uint32_t num_smrs = idr0 & 0xffU;
 	uint32_t num_cbs = idr1 & 0xffU;
+	uint32_t first_s1 = (idr1 >> 16) & 0xffU;
 	uint32_t page_size = (idr1 & (1U << 31)) != 0U ? 0x10000U : 0x1000U;
 	uint32_t num_pages = 1U << (((idr1 >> 28) & 0x7U) + 1U);
-	if (num_smrs == 0U || num_smrs > 128U || num_cbs < 4U || num_cbs > 128U) {
+	if (num_smrs == 0U || num_smrs > 128U || num_cbs < 4U || num_cbs > 128U ||
+	    first_s1 >= num_cbs) {
 		return USB_SMMU_ERR_BAD_IDR;
 	}
 	ctx->page_size = page_size;
@@ -421,7 +423,8 @@ annibale_usb_smmu_arm(struct annibale_usb_smmu_ctx *ctx,
 	int chosen_cb = -1;
 	for (uint32_t idx = num_cbs - 1U; idx > 1U; idx--) {
 		uint32_t cb = idx - 1U;
-		if (cb >= 128U || (used_cbs[cb >> 6] & (1ULL << (cb & 63U))) != 0ULL) {
+		if (cb < first_s1 || cb >= 128U ||
+		    (used_cbs[cb >> 6] & (1ULL << (cb & 63U))) != 0ULL) {
 			continue;
 		}
 		if (ops->is_bank_retained != NULL && ops->is_bank_retained(ops->opaque, cb)) {

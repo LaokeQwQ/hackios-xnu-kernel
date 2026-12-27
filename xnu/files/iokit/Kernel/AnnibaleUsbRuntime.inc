@@ -356,10 +356,13 @@ annibale_usb_run_d0_survey(void)
 	struct annibale_smmu_audit audit;
 	bzero(&audit, sizeof(audit));
 	int arc = SMMU_AUDIT_ERR_NULL;
+	uint32_t smmu_idr0 = 0U, smmu_idr1 = 0U;
 	if (snap != NULL) {
 		annibale_apps_smmu_lock();
 		snap->idr0 = usb_smmu_rd32(NULL, ANNIBALE_USB_SMMU_GR0_IDR0);
 		snap->idr1 = usb_smmu_rd32(NULL, ANNIBALE_USB_SMMU_GR0_IDR1);
+		smmu_idr0 = snap->idr0;
+		smmu_idr1 = snap->idr1;
 		uint32_t n_smr = (snap->idr0 != 0xffffffffU) ? (snap->idr0 & 0xffU) : 0U;
 		uint32_t n_cb = (snap->idr1 != 0xffffffffU) ? (snap->idr1 & 0xffU) : 0U;
 		uint32_t gr1 = (snap->idr1 & (1U << 31)) != 0U ? 0x10000U : 0x1000U;
@@ -383,11 +386,11 @@ annibale_usb_run_d0_survey(void)
 	gUsbRt.smmu_cb = audit.first_free_bank;
 
 	IOLog("annibale_usb: D0 survey drc=%d gsnpsid=%#x tcsr=%#x prtcap=%u pwrdn=%u nump=%u "
-	    "run=%u hlt=%u vbus=%u eud=%u smmu_arc=%d exist=%u slot=%u free_cb=%u/%u\n",
+	    "run=%u hlt=%u vbus=%u eud=%u smmu_arc=%d idr0=%#x idr1=%#x exist=%u slot=%u s2cr=%#x free_cb=%u/%u\n",
 	    drc, raw.gsnpsid, raw.tcsr_dyn, dec.prtcap, dec.pwrdn_scale, dec.rx_nump,
 	    dec.run_stop ? 1U : 0U, dec.devctrlhlt ? 1U : 0U, dec.vbus_valid ? 1U : 0U,
-	    dec.eud_active ? 1U : 0U, arc, audit.existing_route ? 1U : 0U,
-	    gUsbRt.smmu_slot, audit.first_free_bank, audit.free_bank_count);
+	    dec.eud_active ? 1U : 0U, arc, smmu_idr0, smmu_idr1, audit.existing_route ? 1U : 0U,
+	    gUsbRt.smmu_slot, audit.matched_s2cr, audit.first_free_bank, audit.free_bank_count);
 }
 
 /* ---- AnnibaleUsbNub : IOService (zero file-scope __mod_init_func) ---- */

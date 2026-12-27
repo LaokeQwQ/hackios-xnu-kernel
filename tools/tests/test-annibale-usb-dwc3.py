@@ -179,6 +179,26 @@ static int test_smmu_sid40_audit(void)
 	CHECK(annibale_dwc3_smmu_audit_sid40(&snap, ANNIBALE_USB_SMMU_SID, &out) == SMMU_AUDIT_OK);
 	CHECK(out.existing_route && out.matched_slot == 2U && out.first_free_bank == 4U);
 
+	/* Gunyah placeholder S2CR (TYPE_TRANS, cb=0x18 >= banks=6) on INVALID slot 5 MUST pass. */
+	snap.smr[5] = 0U;
+	snap.s2cr[5] = 0x03000018U;
+	CHECK(annibale_dwc3_smmu_audit_sid40(&snap, ANNIBALE_USB_SMMU_SID, &out) == SMMU_AUDIT_OK);
+	CHECK(out.existing_route && out.matched_slot == 2U && out.first_free_bank == 4U);
+
+	/* Same out-of-range cb=0x18 on a VALID slot MUST still fail closed with BAD_GEOMETRY. */
+	snap.smr[5] = ANNIBALE_SMMU_SMR_VALID | 0x1a00U;
+	CHECK(annibale_dwc3_smmu_audit_sid40(&snap, ANNIBALE_USB_SMMU_SID, &out) == SMMU_AUDIT_ERR_BAD_GEOMETRY);
+	snap.smr[5] = 0U;
+	snap.s2cr[5] = (2U << 16);
+
+	/* Stage-2-only banks (< first_s1 in IDR1[23:16]) MUST be excluded from free Stage-1 banks. */
+	snap.idr1 = 6U | (5U << 16) | (1U << 31); /* banks=6, first_s1=5 (only bank 5 >= first_s1, reserved for LPASS) */
+	CHECK(annibale_dwc3_smmu_audit_sid40(&snap, ANNIBALE_USB_SMMU_SID, &out) == SMMU_AUDIT_ERR_NO_FREE_BANK);
+	snap.idr1 = 6U | (4U << 16) | (1U << 31); /* first_s1=4 -> bank 4 is valid Stage-1 */
+	CHECK(annibale_dwc3_smmu_audit_sid40(&snap, ANNIBALE_USB_SMMU_SID, &out) == SMMU_AUDIT_OK);
+	CHECK(out.first_free_bank == 4U && out.free_bank_count == 1U);
+	snap.idr1 = 6U | (1U << 31);
+
 	/* Multi-hit rejected */
 	snap.smr[3] = ANNIBALE_SMMU_SMR_VALID | ANNIBALE_USB_SMMU_SID;
 	CHECK(annibale_dwc3_smmu_audit_sid40(&snap, ANNIBALE_USB_SMMU_SID, &out) == SMMU_AUDIT_ERR_MULTI_HIT);

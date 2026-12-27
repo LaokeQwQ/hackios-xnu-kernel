@@ -253,9 +253,11 @@ setup_sim_smmu(struct sim_smmu *s)
     s->s2cr[10] = (3U << 8) | 61U;
     s->smr[15] = 0U; /* invalid SMR, yet TYPE_TRANS S2CR reserves CB 57 per S8 §6.3 #2 */
     s->s2cr[15] = (3U << 8) | 57U;
+    s->smr[16] = 0U; /* invalid SMR with Gunyah placeholder cb=0x50 >= num_cbs=64 */
+    s->s2cr[16] = 0x03000050U;
     /* Set all remaining unused S2CR slots to FAULT so CB 0 isn't falsely treated as TYPE_TRANS. */
     for (uint32_t i = 0U; i < 128U; i++) {
-        if (i != 7U && i != 10U && i != 15U) {
+        if (i != 7U && i != 10U && i != 15U && i != 16U) {
             s->s2cr[i] = ANNIBALE_USB_SMMU_S2CR_FAULT;
         }
     }
@@ -294,6 +296,13 @@ test_smmu_programmer(void)
     setup_sim_smmu(&sim);
     sim.s2cr[20] = 0xffffffffU;
     assert(annibale_usb_smmu_arm(&ctx, &pt, &ops, true) == USB_SMMU_ERR_BAD_IDR);
+    setup_sim_smmu(&sim);
+
+    /* 2c. Respects IDR1 first_s1 (NUMS2CB): rejects first_s1 >= num_cbs and skips cb < first_s1. */
+    sim.idr1 = (5U << 28) | (64U << 16) | 64U;
+    assert(annibale_usb_smmu_arm(&ctx, &pt, &ops, true) == USB_SMMU_ERR_BAD_IDR);
+    sim.idr1 = (5U << 28) | (57U << 16) | 64U; /* CBs 57..63 all unavailable -> NO_CB */
+    assert(annibale_usb_smmu_arm(&ctx, &pt, &ops, true) == USB_SMMU_ERR_NO_CB);
     setup_sim_smmu(&sim);
 
     /* 3. Happy path picks CB 56 (skipping 63 bypass, 62 retained, 61 Iris, 60 S1+S2,

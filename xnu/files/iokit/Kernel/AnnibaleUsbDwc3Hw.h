@@ -441,8 +441,10 @@ annibale_dwc3_smmu_audit_sid40(const struct annibale_smmu_snapshot *snap,
 	}
 	uint32_t slots = snap->idr0 & 0xffU;
 	uint32_t banks = snap->idr1 & 0xffU;
+	uint32_t first_s1 = (snap->idr1 >> 16) & 0xffU;
 	if (slots == 0U || slots > ANNIBALE_SMMU_MAX_SLOTS ||
-	    banks == 0U || banks > ANNIBALE_SMMU_MAX_BANKS) {
+	    banks == 0U || banks > ANNIBALE_SMMU_MAX_BANKS ||
+	    first_s1 >= banks) {
 		return SMMU_AUDIT_ERR_BAD_GEOMETRY;
 	}
 
@@ -469,18 +471,30 @@ annibale_dwc3_smmu_audit_sid40(const struct annibale_smmu_snapshot *snap,
 		if (smr == 0xffffffffU || s2cr == 0xffffffffU) {
 			return SMMU_AUDIT_ERR_BUS_FAULT;
 		}
+		if ((smr & ANNIBALE_SMMU_SMR_VALID) == 0U) {
+			if (out->first_free_slot == UINT32_MAX) {
+				out->first_free_slot = i;
+			}
+			/*
+			 * On SM8750 Gunyah SMMUs, unused (SMR_VALID == 0) slots can hold a
+			 * placeholder TYPE_TRANS S2CR with cb >= banks (e.g. 0x03000018).
+			 * Conservatively mark in-range banks busy, and ignore out-of-range
+			 * Gunyah placeholders on invalid slots.
+			 */
+			if ((s2cr & ANNIBALE_SMMU_S2CR_TYPE_MASK) == ANNIBALE_SMMU_S2CR_TYPE_TRANS) {
+				uint32_t cb = s2cr & 0xffU;
+				if (cb < banks) {
+					bank_busy[cb] = true;
+				}
+			}
+			continue;
+		}
 		if ((s2cr & ANNIBALE_SMMU_S2CR_TYPE_MASK) == ANNIBALE_SMMU_S2CR_TYPE_TRANS) {
 			uint32_t cb = s2cr & 0xffU;
 			if (cb >= banks) {
 				return SMMU_AUDIT_ERR_BAD_GEOMETRY;
 			}
 			bank_busy[cb] = true;
-		}
-		if ((smr & ANNIBALE_SMMU_SMR_VALID) == 0U) {
-			if (out->first_free_slot == UINT32_MAX) {
-				out->first_free_slot = i;
-			}
-			continue;
 		}
 		uint32_t mask = (smr >> 16) & 0x7fffU;
 		if ((((smr ^ (uint32_t)target_sid) & 0xffffU) & ~mask) == 0U) {
@@ -501,7 +515,7 @@ annibale_dwc3_smmu_audit_sid40(const struct annibale_smmu_snapshot *snap,
 	/* Reserve highest bank (LPASS shared bypass convention in annibale_audio_smmu.inc). */
 	bank_busy[banks - 1U] = true;
 
-	for (uint32_t b = 0; b < banks; b++) {
+	for (uint32_t b = first_s1; b < banks; b++) {
 		if (snap->cbar[b] == 0xffffffffU || snap->cba2r[b] == 0xffffffffU) {
 			return SMMU_AUDIT_ERR_BUS_FAULT;
 		}
