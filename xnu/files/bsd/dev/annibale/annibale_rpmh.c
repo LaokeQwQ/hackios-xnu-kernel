@@ -507,6 +507,7 @@ struct rpmh_ipa_vote {
 static struct rpmh_request {
 	uint32_t addr;                          /* 0: free */
 	bool     keepalive;
+	bool     mask;                          /* QCOM_ICC_BCM_TYPE_MASK / enable_mask bitmask BCM */
 	uint32_t level[ANNIBALE_RPMH_CLIENTS];  /* ARC */
 	uint32_t x[ANNIBALE_RPMH_CLIENTS], y[ANNIBALE_RPMH_CLIENTS];    /* BCM */
 	struct rpmh_ipa_vote ipa;
@@ -613,11 +614,20 @@ annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 	return result == RPMH_TCS_COMPLETED;
 }
 
+/* SM8750 sun.c mask-type BCMs (QCOM_ICC_BCM_TYPE_MASK or enable_mask) aggregate VOTE_Y by bitwise OR. */
+static bool
+rpmh_bcm_is_mask(const char *name)
+{
+	return strcmp(name, "ACV") == 0 || strcmp(name, "SH1") == 0 ||
+	    strcmp(name, "MM1") == 0 || strcmp(name, "CN0") == 0;
+}
+
 static uint32_t
 rpmh_bcm_value(const struct rpmh_request *request)
 {
 	uint32_t x = 0, y = request->ipa.y;
-	bool mask = request->ipa.kind == RPMH_IPA_MASK || request->ipa.kind == RPMH_IPA_MASK_FLOOR;
+	bool mask = request->mask ||
+	    request->ipa.kind == RPMH_IPA_MASK || request->ipa.kind == RPMH_IPA_MASK_FLOOR;
 
 	for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
 		x += request->x[c];
@@ -659,6 +669,7 @@ annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, ui
 		request.x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
 		request.y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
 		request.keepalive = request.keepalive || keepalive;
+		request.mask = request.mask || rpmh_bcm_is_mask(name);
 		/* A request of nothing carries COMMIT without VALID, so that RPMh retires this DRV's vote. */
 		cmd = BCM_CMD_COMMIT | rpmh_bcm_value(&request);
 		enum rpmh_tcs_result result = rpmh_tcs_send(&addr, &cmd, 1u);

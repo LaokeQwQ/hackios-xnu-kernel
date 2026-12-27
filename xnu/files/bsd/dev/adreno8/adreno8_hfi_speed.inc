@@ -126,7 +126,7 @@ adreno8_speed_batt_limit(uint32_t step_floor)
 static bool
 adreno8_speed_vote(uint32_t speed, bool rest, const char *what)
 {
-	uint32_t msg[3] = { 1, speed, rest ? 0 : adreno8_speeds[speed - 1].bus };
+	uint32_t msg[3] = { 1, speed, adreno8_bw_vote_word(adreno8_speeds[speed - 1].bus, rest) };
 
 	if (!adreno8_hfi_send(30, msg, 3, what)) {
 		adreno8_speed_vote_fails++;

@@ -194,8 +194,12 @@ static int retire_lines = -1;
 #define LONG_SUBMISSION_US      250000
 #define SLOW_TL_SUBMISSION_US   8000
 
+#ifndef ADRENO8_GPU_TL_SAMPLES
+#define ADRENO8_GPU_TL_SAMPLES 14u
+#endif
+
 static struct {
-	uint64_t val[8];
+	uint64_t val[ADRENO8_GPU_TL_SAMPLES];
 	uint64_t eop_us;
 	bool valid;
 	bool gx_valid;
@@ -204,7 +208,7 @@ static struct {
 static void
 adreno8_retire_tl_counters(uint32_t ts, uint64_t dur_us, uint64_t eop_us)
 {
-	uint64_t cur[8];
+	uint64_t cur[ADRENO8_GPU_TL_SAMPLES];
 	bool gx_valid = false;
 
 	if (!adreno8_gpu_tl_sample(cur, &gx_valid)) {
@@ -219,6 +223,14 @@ adreno8_retire_tl_counters(uint32_t ts, uint64_t dur_us, uint64_t eop_us)
 		uint64_t ram0_d = (same_gen && cur[3] >= adreno8_tl_prev.val[3]) ? (cur[3] - adreno8_tl_prev.val[3]) : 0;
 		uint64_t ram1_d = (same_gen && cur[4] >= adreno8_tl_prev.val[4]) ? (cur[4] - adreno8_tl_prev.val[4]) : 0;
 		uint64_t beats_d = (same_gen && cur[5] >= adreno8_tl_prev.val[5]) ? (cur[5] - adreno8_tl_prev.val[5]) : 0;
+		uint64_t ho_rd_d = (same_gen && cur[8] >= adreno8_tl_prev.val[8]) ? (cur[8] - adreno8_tl_prev.val[8]) : 0;
+		uint64_t ho_wr_d = (same_gen && cur[9] >= adreno8_tl_prev.val[9]) ? (cur[9] - adreno8_tl_prev.val[9]) : 0;
+		uint64_t smmu_cyc_d = (same_gen && cur[10] >= adreno8_tl_prev.val[10]) ? (cur[10] - adreno8_tl_prev.val[10]) : 0;
+		uint64_t rbuf_cyc_d = (same_gen && cur[11] >= adreno8_tl_prev.val[11]) ? (cur[11] - adreno8_tl_prev.val[11]) : 0;
+		uint64_t smmu_smp_d = (same_gen && cur[12] >= adreno8_tl_prev.val[12]) ? (cur[12] - adreno8_tl_prev.val[12]) : 0;
+		uint64_t rbuf_smp_d = (same_gen && cur[13] >= adreno8_tl_prev.val[13]) ? (cur[13] - adreno8_tl_prev.val[13]) : 0;
+		uint64_t smmu_lat = smmu_smp_d != 0 ? (smmu_cyc_d / smmu_smp_d) : smmu_cyc_d;
+		uint64_t rbuf_lat = rbuf_smp_d != 0 ? (rbuf_cyc_d / rbuf_smp_d) : rbuf_cyc_d;
 		uint64_t xo_busy_us = xo_busy_d * 10 / 192;
 		uint64_t xo_thr_us = xo_thr_d * 10 / 192;
 		uint32_t mhz = 0, changes = 0, eff_mhz = 0;
@@ -241,10 +253,11 @@ adreno8_retire_tl_counters(uint32_t ts, uint64_t dur_us, uint64_t eop_us)
 				gx_mode = 'r';
 			}
 		}
-		annibale_tl("tl: Rs %u dur %llu span %llu spd %u mhz %u rest %u gx %c:%llu eff %u xo %llu thr %llu ifpc %llu ram %llu/%llu beats %llu\n",
+		annibale_tl("tl: Rs %u dur %llu span %llu spd %u mhz %u rest %u gx %c:%llu eff %u xo %llu thr %llu ifpc %llu ram %llu/%llu beats %llu ho %llu/%llu sr %llu/%llu\n",
 		    ts, dur_us, span_us, __atomic_load_n(&adreno8_speed_now, __ATOMIC_ACQUIRE), mhz,
 		    adreno8_bus_resting ? 1u : 0u, gx_mode, gx_cyc, eff_mhz,
-		    xo_busy_us, xo_thr_us, ifpc_d, ram0_d, ram1_d, beats_d);
+		    xo_busy_us, xo_thr_us, ifpc_d, ram0_d, ram1_d, beats_d,
+		    ho_rd_d, ho_wr_d, smmu_lat, rbuf_lat);
 	}
 	memcpy(adreno8_tl_prev.val, cur, sizeof(cur));
 	adreno8_tl_prev.eop_us = eop_us;
@@ -391,7 +404,7 @@ adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 /* The ACK waiter and EOP polling use the same message handling. A bounded drain
  * keeps a producer that fills a queue continuously from extending a timeout. */
 static bool
-adreno8_hfi_pump(uint32_t request, bool *ack, unsigned *notices)
+adreno8_hfi_pump(uint32_t request, bool *ack, uint32_t *ack_val, uint32_t *ack_err, unsigned *notices)
 {
 	uint32_t resp[ADRENO8_HFI_MAX_DWORDS], id = request & 0xff;
 
@@ -417,6 +430,17 @@ adreno8_hfi_pump(uint32_t request, bool *ack, unsigned *notices)
 				if (!request || queue != 1 || (resp[1] & ~(1u << 19)) != request) {
 					if ((*notices)++ < 8)
 						printf("adreno8: %u: unrelated HFI ACK %#x; waiting for %#x\n", adreno8_step, resp[1], request);
+					continue;
+				}
+				/* GET_VALUE (12) returns v5 data in resp[2] and status in resp[3]. */
+				if (id == 12 && ack_val != NULL && ack_err != NULL) {
+					if (words <= 3) {
+						printf("adreno8: %u: short GET_VALUE ACK (%d words)\n", adreno8_step, words);
+						return false;
+					}
+					*ack_val = resp[2];
+					*ack_err = resp[3];
+					*ack = true;
 					continue;
 				}
 				/* FEATURE_CTRL uses the v5 data/error ACK; startup requires both to be zero. */
@@ -500,12 +524,48 @@ adreno8_hfi_poll(void)
 		return adreno8_hfi_failed();
 	if (adreno8_gmu.base == 0 || adreno8_hfi_view_table == 0 ||
 	    adreno8_hfi_view_resp == 0 || adreno8_hfi_view_debug == 0 ||
-	    !adreno8_hfi_pump(0, &ack, &notices)) {
+	    !adreno8_hfi_pump(0, &ack, NULL, NULL, &notices)) {
 		adreno8_hfi_failed();
 		adreno8_gmu_post_mortem();
 		return false;
 	}
 	return true;
+}
+
+static bool
+adreno8_hfi_get_value(uint32_t type, uint32_t subtype, uint32_t *val_out, uint32_t *err_out)
+{
+	uint32_t msg[3];
+	uint64_t start, elapsed = 0;
+	unsigned notices = 0;
+
+	if (val_out == NULL || err_out == NULL) {
+		return false;
+	}
+	*val_out = 0;
+	*err_out = 0xffffffffu;
+	adreno8_hfi_seq = (adreno8_hfi_seq + 1) & 0xfff;
+	msg[0] = (adreno8_hfi_seq << 20) | (3u << 8) | 12u;
+	msg[1] = type;
+	msg[2] = subtype;
+	if (!adreno8_queue_write(msg, 3u)) {
+		return false;
+	}
+	start = mach_absolute_time();
+	for (;;) {
+		bool ack = false;
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+		if (elapsed >= 1000000000ULL) {
+			return false;
+		}
+		if (!adreno8_hfi_pump(msg[0], &ack, val_out, err_out, &notices)) {
+			return false;
+		}
+		if (ack) {
+			return *err_out == 0;
+		}
+		adreno8_sleep_us(100);
+	}
 }
 
 bool
@@ -538,7 +598,7 @@ adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, const cha
 			printf("adreno8: %u: HFI %u (%s) sequence %u timed out\n", adreno8_step, id, what, msg[0] >> 20);
 			break;
 		}
-		if (!adreno8_hfi_pump(msg[0], &ack, &notices)) break;
+		if (!adreno8_hfi_pump(msg[0], &ack, NULL, NULL, &notices)) break;
 		if (ack) return true;
 		adreno8_sleep_us(100);
 	}
@@ -549,10 +609,13 @@ adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, const cha
 
 /* ---- step 12: the queues ----------------------------------------------------------------------------------- */
 
+static bool adreno8_gmu_ab_active;
+
 bool
 adreno8_step_queues(void)
 {
 	adreno8_hfi_tables_sent = false;
+	adreno8_gmu_ab_active = false;
 	if (!adreno8_cx_ready()) {
 		return false;
 	}
@@ -604,6 +667,26 @@ adreno8_step_queues(void)
  */
 
 static uint32_t adreno8_bw_votes[BW_COUNT][BCM_COUNT];
+
+#define HFI_VALUE_GMU_AB_VOTE   122u
+#define ADRENO8_MAX_AB_VALUE    0xfffeu
+
+/* Match OnePlusOSS adreno.c adreno_gmu_bus_ab_quantize(): 0xABAB01IB when GMU AB is active. */
+static uint32_t
+adreno8_bw_vote_word(uint32_t bus_idx, bool rest)
+{
+	uint32_t ib = rest ? 0u : bus_idx;
+
+	if (!adreno8_gmu_ab_active) {
+		return ib;
+	}
+	if (ib == 0u || ib >= BW_COUNT || adreno8_bw_kb[BW_COUNT - 1] == 0u) {
+		return (1u << 8) | ib;
+	}
+	uint64_t q = ((uint64_t)adreno8_bw_kb[ib] << 16) / adreno8_bw_kb[BW_COUNT - 1];
+	uint32_t ab = q == 0u ? 1u : (q >= ADRENO8_MAX_AB_VALUE ? ADRENO8_MAX_AB_VALUE : (uint32_t)q);
+	return (ab << 16) | (1u << 8) | ib;
+}
 
 static bool
 adreno8_fill_votes(void)
@@ -670,8 +753,8 @@ adreno8_fill_bw_votes(void)
 			peak *= 1000;
 			peak /= aux[i]->unit;
 			vote = peak < 1 ? 1 : peak > 0x3fff ? 0x3fff : (uint32_t)peak;
-			/* AB stays zero until GMU_AB_VOTE support is queried and the table is rebuilt. */
-			adreno8_bw_votes[bw_index][i] = BCM_TCS_CMD(commit, true, 0, vote);
+			/* Populate vote_x (AB) only when adreno8_gmu_ab=1 and GMU confirms HFI_VALUE_GMU_AB_VOTE. */
+			adreno8_bw_votes[bw_index][i] = BCM_TCS_CMD(commit, true, adreno8_gmu_ab_active ? vote : 0u, vote);
 		}
 	}
 	printf("adreno8: %u: %u bandwidth rows for %u monitors: %u KB/s votes %#x %#x %#x ... %u KB/s votes %#x %#x %#x\n",
@@ -687,6 +770,7 @@ adreno8_step_tables(void)
 	uint32_t ddr_addr[BCM_COUNT];
 
 	adreno8_hfi_tables_sent = false;
+	adreno8_gmu_ab_active = false;
 	if (!adreno8_cx_ready()) {
 		return false;
 	}
@@ -723,6 +807,17 @@ adreno8_step_tables(void)
 		return false;
 	}
 	printf("adreno8: %u: the speed table is in (%u words)\n", adreno8_step, n);
+
+	if (adreno8_gmu_ab_asked && !adreno8_direct_ring) {
+		uint32_t ab_val = 0, ab_err = 0;
+		if (adreno8_hfi_get_value(HFI_VALUE_GMU_AB_VOTE, 0u, &ab_val, &ab_err) && ab_val == 1u) {
+			adreno8_gmu_ab_active = true;
+			printf("adreno8: %u: GMU AB vote enabled (HFI_VALUE_GMU_AB_VOTE=1)\n", adreno8_step);
+		} else {
+			printf("adreno8: %u: GMU AB vote unavailable (val=%#x err=%#x); keeping AB=0\n",
+			    adreno8_step, ab_val, ab_err);
+		}
+	}
 
 	adreno8_announce("and the bandwidth table: %u rows of the three memory monitors' RPMh words, the CN0 gate on and off, and the wait bits (Linux: a6xx_generate_bw_table, verbatim in shape)", BW_COUNT);
 	if (!adreno8_fill_bw_votes()) {
@@ -781,7 +876,7 @@ adreno8_step_tables(void)
 bool
 adreno8_step_gx_power(void)
 {
-	uint32_t msg[3] = {1, 1, 2}; /* Blocking ACK, 160 MHz, DDR index 2; AB=0. adreno8_speed_tick() raises it later. */
+	uint32_t msg[3] = {1, 1, adreno8_bw_vote_word(2u, false)}; /* Blocking ACK, 160 MHz, DDR index 2. adreno8_speed_tick() raises it later. */
 	uint32_t power;
 
 	if (!adreno8_cx_ready() || !adreno8_gmu_talks ||
@@ -919,6 +1014,7 @@ adreno8_hfi_reset_for_recovery(void)
 {
 	adreno8_gmu_talks = false;
 	adreno8_hfi_tables_sent = false;
+	adreno8_gmu_ab_active = false;
 	adreno8_hfi_seq = 0;
 	__atomic_store_n(&adreno8_speed_now, 1u, __ATOMIC_RELEASE);
 	adreno8_bus_resting = false;
@@ -970,7 +1066,7 @@ adreno8_hfi_send_quiesce(uint32_t id, const uint32_t *payload, uint32_t count,
 			printf("adreno8: quiesce: HFI %u (%s) sequence %u timed out\n", id, what, msg[0] >> 20);
 			return false;
 		}
-		if (!adreno8_hfi_pump(msg[0], &ack, &notices)) {
+		if (!adreno8_hfi_pump(msg[0], &ack, NULL, NULL, &notices)) {
 			return false;
 		}
 		if (ack) {
@@ -983,7 +1079,7 @@ adreno8_hfi_send_quiesce(uint32_t id, const uint32_t *payload, uint32_t count,
 bool
 adreno8_hfi_quiesce(void)
 {
-	const uint32_t dcvs_zero[3] = { 1u, 1u, 0u };   /* minimum GX OPP + DDR bandwidth row 0 / CN0 off */
+	const uint32_t dcvs_zero[3] = { 1u, 1u, adreno8_bw_vote_word(0u, true) };   /* minimum GX OPP + DDR bandwidth row 0 / CN0 off */
 	const uint32_t slumber[2] = { 0u, 0u };         /* struct a6xx_hfi_prep_slumber_cmd: bw=0, freq=0 */
 
 	if (adreno8_gmu.base == 0 || !adreno8_gmu_runs || !adreno8_gmu_talks ||

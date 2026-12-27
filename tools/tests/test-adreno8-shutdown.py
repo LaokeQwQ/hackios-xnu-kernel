@@ -143,6 +143,7 @@ static uint8_t g_vrb_backing[4096] __attribute__((aligned(4096)));
 static unsigned adreno8_hfi_seq;
 static uint32_t adreno8_speed_now = 3;
 static bool adreno8_bus_resting;
+static uint32_t adreno8_bw_vote_word(uint32_t bus_idx, bool rest) { return rest ? 0u : bus_idx; }
 static uint32_t hfi_irqs;
 static bool hfi_irq_on = true;
 static uint32_t hfi_irq_in_window;
@@ -309,7 +310,8 @@ static bool adreno8_queue_write(const uint32_t *msg, uint32_t dwords) {
     return true;
 }
 
-static bool adreno8_hfi_pump(uint32_t request, bool *ack, unsigned *notices) {
+static bool adreno8_hfi_pump(uint32_t request, bool *ack, uint32_t *ack_val, uint32_t *ack_err, unsigned *notices) {
+    (void)ack_val; (void)ack_err;
     (void)notices;
     uint32_t id = request & 0xffu;
     if (id == 30u) {

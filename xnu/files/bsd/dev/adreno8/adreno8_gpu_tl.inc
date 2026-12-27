@@ -7,6 +7,10 @@
  * Mesa a8xx_perfcntrs.xml.
  */
 
+#ifndef ADRENO8_GPU_TL_SAMPLES
+#define ADRENO8_GPU_TL_SAMPLES 14u
+#endif
+
 static bool
 gpu_tl_perf_enabled(void)
 {
@@ -65,16 +69,20 @@ gpu_tl_config_counters(void)
 	uint32_t xoclk0 = gpu_gmu_read(GMU(GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_0));
 	gpu_gmu_write(GMU(GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_0),
 	    (xoclk0 & ~0xffffu) | A8_XOCLK_GPU_BUSY | (A8_XOCLK_TOTAL_THROTTLED << 8));
-	/* GBIF CX-domain counters: PWR_CNT 0..1 (M0/M1 DDR stall) + PERF_CNT 0..3 (AXI0/1 RD+WR beats). */
-	const uint32_t mask = 0x0fu | (0x3u << 16);
+	/* GBIF CX-domain counters: PWR_CNT 0..1 (M0/M1 DDR stall) + PERF_CNT 0..6 (all-ch beats,
+	 * CH0 RD/WR hold-off, SMMU/RBUF CH0 read cycles & sample counts; Mesa a8xx_perfcntrs.xml). */
+	const uint32_t mask = 0x7fu | (0x3u << 16);
 	uint32_t en = gpu_read(GEN8_GBIF_PERF_PWR_CNT_EN);
 	uint32_t clr = gpu_read(GEN8_GBIF_PERF_PWR_CNT_CLR);
 	gpu_write(GEN8_GBIF_PERF_PWR_CNT_CLR, clr | mask);
 	gpu_write(GEN8_GBIF_PERF_PWR_CNT_CLR, clr & ~mask);
 	gpu_write(GEN8_GBIF_PWR_CNT_SEL, A8_GBIF_PWR_M0_STALL | (A8_GBIF_PWR_M1_STALL << 8));
 	gpu_write(GEN8_GBIF_PERF_CNT_SEL_0,
-	    A8_GBIF_AXI0_RD_BEATS | (A8_GBIF_AXI1_RD_BEATS << 8) |
-	    (A8_GBIF_AXI0_WR_BEATS << 16) | (A8_GBIF_AXI1_WR_BEATS << 24));
+	    A8_GBIF_RW_BEATS_ALL | (A8_GBIF_CH0_HELD_OFF_RD << 8) |
+	    (A8_GBIF_CH0_HELD_OFF_WR << 16) | (A8_GBIF_SMMU_RD_CYC_CH0 << 24));
+	gpu_write(GEN8_GBIF_PERF_CNT_SEL_1,
+	    A8_GBIF_RBUF_RD_CYC_CH0 | (A8_GBIF_SMMU_RD_SMP_CH0 << 8) |
+	    (A8_GBIF_RBUF_RD_SMP_CH0 << 16));
 	gpu_write(GEN8_GBIF_PERF_PWR_CNT_EN, en | mask);
 	/* GX-domain CP0 cycle counter (A8XX_PERF_CP_ALWAYS_COUNT = 1). */
 	gpu_write(GEN8_CP_PERFCTR_CP_SEL_0, A8_PERF_CP_ALWAYS_COUNT);
@@ -102,12 +110,12 @@ gpu_tl_flush_rbbm_perfcntrs(void)
  * never calls gpu_fail().
  */
 bool
-adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid)
+adreno8_gpu_tl_sample(uint64_t out[ADRENO8_GPU_TL_SAMPLES], bool *gx_valid)
 {
 	bool temp_oob = false;
 	if (out == NULL || gx_valid == NULL)
 		return false;
-	memset(out, 0, sizeof(uint64_t) * 8u);
+	memset(out, 0, sizeof(uint64_t) * ADRENO8_GPU_TL_SAMPLES);
 	*gx_valid = false;
 	if (gpu_quiesced || gpu_state != GPU_TESTED || adreno8_direct_ring ||
 	    !adreno8_gpu.base || !adreno8_gmu.base ||
@@ -122,10 +130,13 @@ adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid)
 	if (4u * (GEN8_GBIF_PWR_CNT_HI_1 + 1u) <= adreno8_gpu.size) {
 		out[3] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PWR_CNT_HI_0, 4u * GEN8_GBIF_PWR_CNT_LO_0);
 		out[4] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PWR_CNT_HI_1, 4u * GEN8_GBIF_PWR_CNT_LO_1);
-		out[5] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_0, 4u * GEN8_GBIF_PERF_CNT_LO_0) +
-		    gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_1, 4u * GEN8_GBIF_PERF_CNT_LO_1) +
-		    gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_2, 4u * GEN8_GBIF_PERF_CNT_LO_2) +
-		    gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_3, 4u * GEN8_GBIF_PERF_CNT_LO_3);
+		out[5] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_0, 4u * GEN8_GBIF_PERF_CNT_LO_0);
+		out[8] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_1, 4u * GEN8_GBIF_PERF_CNT_LO_1);
+		out[9] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_2, 4u * GEN8_GBIF_PERF_CNT_LO_2);
+		out[10] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_3, 4u * GEN8_GBIF_PERF_CNT_LO_3);
+		out[11] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_4, 4u * GEN8_GBIF_PERF_CNT_LO_4);
+		out[12] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_5, 4u * GEN8_GBIF_PERF_CNT_LO_5);
+		out[13] = gpu_tl_read64(adreno8_gpu.base, 4u * GEN8_GBIF_PERF_CNT_HI_6, 4u * GEN8_GBIF_PERF_CNT_LO_6);
 	}
 	if (4u * (GEN8_RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD + 1u) > adreno8_gpu.size ||
 	    !GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS)))

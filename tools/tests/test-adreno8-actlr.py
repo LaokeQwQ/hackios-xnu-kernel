@@ -15,7 +15,7 @@ stub = stub.replace("static unsigned writes, translations, ats_requests;", r'''
 static unsigned writes, translations, ats_requests;
 static unsigned actlr_writes, actlr_reads, enabled, routed, actlr_barrier, invalidated, synced;
 static bool actlr_allowed, actlr_bad_read, cleanup_fail;
-static uint32_t actlr_answer;
+static uint32_t actlr_answer, actlr_expected = 0x303;
 ''', 1)
 stub = stub.replace("    reads[offset / 4]++;", r'''
     reads[offset / 4]++;
@@ -31,9 +31,9 @@ stub = stub.replace("    reads[offset / 4]++;", r'''
 stub = stub.replace("    writes++;", r'''
     writes++;
     if (offset >= 0x20000 && (offset & 0xfff) == 4) {
-        assert(actlr_allowed && adreno8_direct_ring && offset == 0x20004);
+        assert(actlr_allowed && (adreno8_direct_ring || adreno8_cb0_actlr) && offset == 0x20004);
         assert(regs[0xc00 / 4] == 0x20300 && regs[0x800 / 4] == 0x80000000);
-        assert(regs[0x20000 / 4] == 0 && value == 0x303);
+        assert(regs[0x20000 / 4] == 0 && value == actlr_expected);
         unsigned disabled = 0;
         for (unsigned i = 0; i + 1 < write_log_count; i++)
             disabled += write_log[i].offset == 0x20000 && write_log[i].value == 0;
@@ -48,7 +48,7 @@ stub = stub.replace("    writes++;", r'''
     if (actlr_allowed && offset == 0x20000 && (value & 1)) {
         assert(actlr_writes == 1 && actlr_reads && barriers > actlr_barrier);
         assert(invalidated == 1 && synced == 1);
-        assert(regs[0x20004 / 4] == 0x303 && !actlr_bad_read);
+        assert(regs[0x20004 / 4] == actlr_expected && !actlr_bad_read);
         enabled++;
     }
     if (actlr_allowed && offset == 0xc00 && value == 0x300) {
@@ -63,6 +63,8 @@ static void prepare_actlr(struct adreno8_gpu_space *space, uint32_t context, boo
     reset(space, false);
     space->context = context;
     adreno8_direct_ring = direct;
+    adreno8_cb0_actlr = false;
+    actlr_expected = 0x303;
     actlr_allowed = space == &adreno8_gpu_space && context == 0 && direct;
     actlr_writes = actlr_reads = enabled = routed = barriers = invalidated = synced = 0;
     actlr_bad_read = cleanup_fail = false;
@@ -131,8 +133,31 @@ int main(void)
     prepare_actlr(&adreno8_gpu_space, 2, true);
     assert(adreno8_space_on(&adreno8_gpu_space, 5, 1));
     assert(!actlr_writes && regs[0x22004 / 4] == 0x123);
+    /* Opt-in HWSCHED adreno8_cb0_actlr=1 writes DT value 0x32b to CB0, verifies readback & active check, and leaves other banks untouched. */
+    prepare_actlr(&adreno8_gpu_space, 0, false);
+    adreno8_cb0_actlr = true;
+    actlr_expected = 0x32b;
+    actlr_allowed = true;
+    assert(adreno8_space_on(&adreno8_gpu_space, 0, 0));
+    assert(actlr_writes == 1 && enabled == 1 && routed == 1 && regs[0x20004 / 4] == 0x32b);
+    assert(adreno8_space_check(&adreno8_gpu_space, 0, 0));
+    regs[0x20004 / 4] = 0x303;
+    assert(!adreno8_space_check(&adreno8_gpu_space, 0, 0));
+    regs[0x20004 / 4] = 0x3;
+    assert(!adreno8_space_check(&adreno8_gpu_space, 0, 0));
+    prepare_actlr(&adreno8_gpu_space, 0, false);
+    adreno8_cb0_actlr = true;
+    actlr_expected = 0x32b;
+    actlr_allowed = true;
+    actlr_bad_read = true; actlr_answer = 0x3;
+    assert(!adreno8_space_on(&adreno8_gpu_space, 0, 0));
+    retained_failure();
+    prepare_actlr(&other, 2, false);
+    adreno8_cb0_actlr = true;
+    assert(adreno8_space_on(&other, 5, 1));
+    assert(!actlr_writes && regs[0x22004 / 4] == 0x123);
     release_all();
-    puts("ordinary CB0 ACTLR: full 303, fault route/SCTLR-off ordering, strict readback/check, retained failures and other paths unchanged passed");
+    puts("ordinary CB0 ACTLR (0x303) + opt-in HWSCHED CB0 ACTLR (0x32b): ordering, strict readback/check, retained failures and other paths unchanged passed");
 }
 '''
 production = fixture["driver"]

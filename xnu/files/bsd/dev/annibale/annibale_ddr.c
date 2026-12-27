@@ -15,6 +15,7 @@
  */
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <sys/annibale_ddr.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/param.h>
@@ -28,6 +29,8 @@ SYSCTL_DECL(_kern_annibale);
 
 #define DDR_BUS_BYTES           4u
 #define LLCC_BUS_BYTES          16u
+/* SM8750 sun.c bcm_acv.perf_mode_mask (0x2, HLOS DCVS_DDRQOS in dcvs_icc.c), carried in vote_y by bcm-voter.c. */
+#define DDR_ACV_HLOS_MASK       0x2u
 
 static const struct {
 	uint32_t ddr_khz, llcc_khz;
@@ -41,12 +44,26 @@ static LCK_GRP_DECLARE(ddr_lck_grp, "annibale-ddr");
 static LCK_MTX_DECLARE(ddr_lock, &ddr_lck_grp);
 static uint32_t ddr_asked_mhz;          /* the rate RPMh has of us; 0: none */
 static uint32_t ddr_requests, ddr_refused;
+static int ddr_acv_mode = -1;           /* opt-in boot-arg ddr_acv=1; default 0 leaves ACV untouched */
+static uint32_t ddr_acv_voted, ddr_acv_requests, ddr_acv_refused;
+
+/* Caller holds ddr_lock. */
+static bool
+ddr_acv_enabled_locked(void)
+{
+	if (ddr_acv_mode < 0) {
+		uint32_t wanted = 0;
+
+		ddr_acv_mode = (PE_parse_boot_argn("ddr_acv", &wanted, sizeof(wanted)) && wanted == 1u) ? 1 : 0;
+	}
+	return ddr_acv_mode != 0;
+}
 
 /* The processors want DDR at MHZ or faster from now on (0: no wish). Sleeps for the RPMh's answer. */
 bool
 annibale_ddr_request(uint32_t mhz)
 {
-	uint32_t ddr = 0, llcc = 0;
+	uint32_t ddr = 0, llcc = 0, want_mhz, want_acv;
 	bool ok = true;
 
 	for (unsigned i = 0; mhz != 0 && i < DDR_RATES; i++) {
@@ -56,18 +73,31 @@ annibale_ddr_request(uint32_t mhz)
 			break;
 		}
 	}
+	want_mhz = ddr / 1000u;
 	lck_mtx_lock(&ddr_lock);
-	if (ddr / 1000u != ddr_asked_mhz) {
+	want_acv = (ddr_acv_enabled_locked() && want_mhz != 0u) ? DDR_ACV_HLOS_MASK : 0u;
+	if (want_mhz != ddr_asked_mhz) {
 		uint32_t mc0 = annibale_rpmh_bcm_kbps("MC0", (uint64_t) ddr * DDR_BUS_BYTES, DDR_BUS_BYTES);
 		uint32_t sh0 = annibale_rpmh_bcm_kbps("SH0", (uint64_t) llcc * LLCC_BUS_BYTES, LLCC_BUS_BYTES);
 
 		ok = annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "SH0", 0, sh0, true) &&
 		    annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "MC0", 0, mc0, true);
 		if (ok) {
-			ddr_asked_mhz = ddr / 1000u;
+			ddr_asked_mhz = want_mhz;
 			ddr_requests++;
 		} else {
 			ddr_refused++;
+		}
+	}
+	/* Withdraw ACV even if SH0/MC0 withdraw failed so idle/sleep never retains an ACV vote;
+	 * acquire ACV only when SH0/MC0 are active. */
+	if (want_acv != ddr_acv_voted && (want_acv == 0u || (ok && ddr_asked_mhz != 0u))) {
+		if (annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "ACV", 0u, want_acv, false)) {
+			ddr_acv_voted = want_acv;
+			ddr_acv_requests++;
+		} else {
+			ddr_acv_refused++;
+			ok = false;
 		}
 	}
 	lck_mtx_unlock(&ddr_lock);
@@ -176,6 +206,10 @@ ddr_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 	modes = MIN(MIN(stats_word(at + 4u), DDR_STATS_MODES), (RPMH_STATS_SIZE - at - 8u) / (4u * DDR_STATS_ENTRY_WORDS));
 	length = (size_t) scnprintf(text, sizeof(text), "asked=%u requests=%u refused=%u synced=%u", ddr_asked_mhz,
 	    ddr_requests, ddr_refused, synced);
+	if (ddr_acv_enabled_locked()) {
+		length += (size_t) scnprintf(text + length, sizeof(text) - length, " acv=%#x/%u/%u",
+		    ddr_acv_voted, ddr_acv_requests, ddr_acv_refused);
+	}
 	for (unsigned i = 0; i < modes; i++) {
 		uint32_t entry = at + 8u + i * 4u * DDR_STATS_ENTRY_WORDS;
 		uint32_t name = stats_word(entry), count = stats_word(entry + 4u);

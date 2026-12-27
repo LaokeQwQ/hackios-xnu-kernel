@@ -322,7 +322,9 @@ static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_aske
 static uint32_t adreno8_gx_count = 15, adreno8_gx_hz[17];
 static uint32_t adreno8_bus_rests;
 static bool adreno8_bus_resting;
+static bool adreno8_gmu_ab_active;
 static bool adreno8_gpu8_ifpc = true;
+static uint32_t adreno8_bw_vote_word(uint32_t bus_idx, bool rest) { return rest ? 0u : bus_idx; }
 static uint64_t adreno8_retired_total, touched_ticks;
 static int32_t gpu_temp_tenths = 450;
 static bool gpu_temp_ok = true;

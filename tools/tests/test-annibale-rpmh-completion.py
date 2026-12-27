@@ -529,6 +529,40 @@ static void test_ipa_icc(void)
 }
 #endif
 
+static void test_acv_mask_aggregation(void)
+{
+#if HAS_IPA_ICC
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    memset(rpmh_inflight, 0, sizeof(rpmh_inflight));
+    memset(regs, 0, sizeof(regs));
+    regs[0] = 3u << 16;
+    for (unsigned i = 0; i < RSC_ACTIVE_SLOTS; i++)
+        regs[(RSC_TCS(i) + STATUS) / 4u] = 1;
+    complete = true;
+    provide_command_status = true;
+    trigger_count = 0;
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "ACV", 0u, 0x2u, false));
+    assert(submitted_addr[0] == board_bcms[ACV].address && submitted_value[0] == 0x60000002u);
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_VIDEO, "ACV", 0u, 0x8u, false));
+    assert(submitted_addr[0] == board_bcms[ACV].address && submitted_value[0] == 0x6000000au);
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_VIDEO, "ACV", 0u, 0u, false));
+    assert(submitted_addr[0] == board_bcms[ACV].address && submitted_value[0] == 0x60000002u);
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_VIDEO, "ACV", 0u, 0x8u, false));
+    assert(submitted_addr[0] == board_bcms[ACV].address && submitted_value[0] == 0x6000000au);
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "ACV", 0u, 0u, false));
+    assert(submitted_addr[0] == board_bcms[ACV].address && submitted_value[0] == 0x60000008u);
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_VIDEO, "ACV", 0u, 0u, false));
+    assert(submitted_addr[0] == board_bcms[ACV].address && submitted_value[0] == 0x40000000u);
+    assert(lock_depth == 0);
+#endif
+}
+
 int main(void)
 {
 #if HAS_IPA_ICC
@@ -631,6 +665,7 @@ int main(void)
     assert(submitted_slot == 2 && submitted_addr[0] == mx && submitted_value[0] == 3u);
     assert(trigger_count == 7 && regs[RSC_IRQ_ENABLE / 4u] == 0xa7u);
     test_diagnostic_completion_wait();
+    test_acv_mask_aggregation();
     puts("ok  test-annibale-rpmh-completion (late IRQ, fixed slots, ARC retention, BCM and VRM aliases)");
     return 0;
 }

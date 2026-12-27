@@ -198,8 +198,9 @@ int main(void) {
     gpu_tl_config_counters();
     assert((g_gmu_mmio[GMU(GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_0) / 4u] & 0xffffu) == ((0x0fu << 8) | 0x20u));
     assert(g_gpu_mmio[GEN8_GBIF_PWR_CNT_SEL] == 0x0100u);
-    assert(g_gpu_mmio[GEN8_GBIF_PERF_CNT_SEL_0] == ((47u << 24) | (46u << 16) | (35u << 8) | 34u));
-    assert(g_gpu_mmio[GEN8_GBIF_PERF_PWR_CNT_EN] == (0x0fu | (0x3u << 16)));
+    assert(g_gpu_mmio[GEN8_GBIF_PERF_CNT_SEL_0] == ((173u << 24) | (70u << 16) | (68u << 8) | 152u));
+    assert(g_gpu_mmio[GEN8_GBIF_PERF_CNT_SEL_1] == ((174u << 16) | (172u << 8) | 175u));
+    assert(g_gpu_mmio[GEN8_GBIF_PERF_PWR_CNT_EN] == (0x7fu | (0x3u << 16)));
     assert(g_gpu_mmio[GEN8_CP_PERFCTR_CP_SEL_0] == 1u);
     assert(g_gpu_mmio[GEN8_RBBM_PERFCTR_CNTL] == 1u);
     assert(g_gpu_mmio[GEN8_RBBM_SLICE_PERFCTR_CNTL] == 1u);
@@ -222,18 +223,23 @@ int main(void) {
     g_gmu_mmio[GMU(GEN8_GMUCX_POWER_COUNTER_XOCLK_L_4) / 4u] = 12u;
     g_gpu_mmio[GEN8_GBIF_PWR_CNT_LO_0] = 50000u;
     g_gpu_mmio[GEN8_GBIF_PWR_CNT_LO_1] = 60000u;
-    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_0] = 1000u;
-    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_1] = 2000u;
-    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_2] = 3000u;
-    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_3] = 4000u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_0] = 10000u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_1] = 41000u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_2] = 9000u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_3] = 240000u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_4] = 960000u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_5] = 400u;
+    g_gpu_mmio[GEN8_GBIF_PERF_CNT_LO_6] = 800u;
     g_gx_accesses = 0; g_oob_set_writes = 0; g_oob_clr_writes = 0; g_printf_calls = 0;
-    uint64_t sample[8];
+    uint64_t sample[14];
     bool gx_valid = true;
     assert(adreno8_gpu_tl_sample(sample, &gx_valid));
     assert(!gx_valid && sample[6] == 0u);
     assert(g_gx_accesses == 0u && g_oob_set_writes == 0u && g_oob_clr_writes == 0u);
     assert(sample[0] == 192000u && sample[1] == 9600u && sample[2] == 12u);
     assert(sample[3] == 50000u && sample[4] == 60000u && sample[5] == 10000u);
+    assert(sample[8] == 41000u && sample[9] == 9000u && sample[10] == 240000u);
+    assert(sample[11] == 960000u && sample[12] == 400u && sample[13] == 800u);
 
     /* 4. GX up + IFPC active: quiet temporary OOB, RBBM flush, 64-bit hi/lo/hi rollover retry. */
     g_gmu_mmio[GMU_PWR_CLK_STATUS / 4u] = 0u;
@@ -316,7 +322,7 @@ static bool adreno8_direct_ring;
 
 static uint32_t g_gpu_tl_arg = 0;
 static uint32_t g_mock_mhz = 525;
-static uint64_t g_mock_sample[8];
+static uint64_t g_mock_sample[14];
 static bool g_mock_gx_valid = true;
 static bool g_mock_sample_ok = true;
 static unsigned g_sample_calls = 0;
@@ -364,7 +370,7 @@ static bool PE_parse_boot_argn(const char *name, void *out, int size) {
     }
     return false;
 }
-static bool adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid) {
+static bool adreno8_gpu_tl_sample(uint64_t out[14], bool *gx_valid) {
     g_sample_calls++;
     if (!g_mock_sample_ok)
         return false;
@@ -404,7 +410,7 @@ int main(void) {
     retire_lines = -1;
     adreno8_speed_now = 6;
     g_mock_mhz = 525;
-    uint64_t base[8] = { 100000, 0, 5, 1000, 2000, 5000, 10000000, 0 };
+    uint64_t base[14] = { 100000, 0, 5, 1000, 2000, 5000, 10000000, 0, 100, 200, 300, 400, 10, 20 };
     memcpy(g_mock_sample, base, sizeof(base));
     g_mock_gx_valid = true;
     send_retire(10, 200000, 2000);  /* eop=202000 us, dur=2000 us < 8000 */
@@ -413,80 +419,90 @@ int main(void) {
     assert(strncmp(g_tl_lines[1], "tl: R 10 ctx 1 ", 15) == 0);
 
     /* 3. >= 8 ms GX clock droop: voted 525 MHz, actual gx_cyc = 2.56M over 16000 us -> eff 160, thr 12000 us. */
-    uint64_t droop[8] = {
+    uint64_t droop[14] = {
         100000 + (16000ull * 192ull) / 10ull,
         (12000ull * 192ull) / 10ull,
         5, 1000, 2000, 5000,
-        10000000 + 2560000, 0
+        10000000 + 2560000, 0,
+        100, 200, 300, 400, 10, 20
     };
     memcpy(g_mock_sample, droop, sizeof(droop));
     g_tl_count = 0;
     send_retire(11, 202000, 16000); /* eop=218000 us, span=16000 us */
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 11 dur 16000 span 16000 spd 6 mhz 525 rest 0 gx d:2560000 eff 160 xo 16000 thr 12000 ifpc 0 ram 0/0 beats 0\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 11 dur 16000 span 16000 spd 6 mhz 525 rest 0 gx d:2560000 eff 160 xo 16000 thr 12000 ifpc 0 ram 0/0 beats 0 ho 0/0 sr 0/0\n") != NULL);
 
-    /* 4. >= 8 ms Memory/NoC stall: voted 525 MHz, full gx_cyc = 8.40M -> eff 525, high ram_stall & beats. */
-    uint64_t stall[8] = {
+    /* 4. >= 8 ms Memory/NoC stall: splits CH0 RD/WR hold-off and SMMU vs RBUF mean read latency. */
+    uint64_t stall[14] = {
         droop[0] + (16000ull * 192ull) / 10ull,
         droop[1],
         5, 1000 + 4000000, 2000 + 3800000, 5000 + 120000,
-        droop[6] + 8400000, 0
+        droop[6] + 8400000, 0,
+        droop[8] + 3900000, droop[9] + 50000,
+        droop[10] + 120000, droop[11] + 9600000,
+        droop[12] + 1000, droop[13] + 1000
     };
     memcpy(g_mock_sample, stall, sizeof(stall));
     g_tl_count = 0;
     send_retire(12, 218000, 16000); /* eop=234000 us, span=16000 us */
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 12 dur 16000 span 16000 spd 6 mhz 525 rest 0 gx d:8400000 eff 525 xo 16000 thr 0 ifpc 0 ram 4000000/3800000 beats 120000\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 12 dur 16000 span 16000 spd 6 mhz 525 rest 0 gx d:8400000 eff 525 xo 16000 thr 0 ifpc 0 ram 4000000/3800000 beats 120000 ho 3900000/50000 sr 120/9600\n") != NULL);
 
-    /* 5. Post-IFPC wake (ifpc_d=562 XO switch cycles, cumulative CP0 preserved on A8XX):
-     *    emits true delta gx w:<cur-prev> divided by xo_busy_us (NOT raw cumulative total). */
-    uint64_t wake[8] = {
+    /* 5. Post-IFPC wake (ifpc_d=562 XO switch cycles, cumulative CP0 preserved on A8XX) + zero-sample raw fallback. */
+    uint64_t wake[14] = {
         stall[0] + (10000ull * 192ull) / 10ull,
         stall[1],
         stall[2] + 562, stall[3] + 100, stall[4] + 200, stall[5] + 300,
-        stall[6] + 5250000, 0
+        stall[6] + 5250000, 0,
+        stall[8] + 40, stall[9] + 50,
+        stall[10] + 77, stall[11] + 88,
+        stall[12], stall[13]
     };
     memcpy(g_mock_sample, wake, sizeof(wake));
     g_tl_count = 0;
     send_retire(13, 250000, 10000); /* eop=260000 us, span=26000 us, xo=10000 us */
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 13 dur 10000 span 26000 spd 6 mhz 525 rest 0 gx w:5250000 eff 525 xo 10000 thr 0 ifpc 562 ram 100/200 beats 300\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 13 dur 10000 span 26000 spd 6 mhz 525 rest 0 gx w:5250000 eff 525 xo 10000 thr 0 ifpc 562 ram 100/200 beats 300 ho 40/50 sr 77/88\n") != NULL);
 
     /* 5b. Genuine counter backwards wrap/reset across IFPC: emits gx r:0 eff 0 (no underflow or raw cumulative leak). */
-    uint64_t wrapped[8] = {
+    uint64_t wrapped[14] = {
         wake[0] + (10000ull * 192ull) / 10ull,
         wake[1],
         wake[2] + 562, wake[3] + 10, wake[4] + 20, wake[5] + 30,
-        123456, 0
+        123456, 0,
+        wake[8] + 1, wake[9] + 2, wake[10] + 30, wake[11] + 40, wake[12] + 3, wake[13] + 4
     };
     memcpy(g_mock_sample, wrapped, sizeof(wrapped));
     g_tl_count = 0;
     send_retire(130, 260000, 10000);
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 130 dur 10000 span 10000 spd 6 mhz 525 rest 0 gx r:0 eff 0 xo 10000 thr 0 ifpc 562 ram 10/20 beats 30\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 130 dur 10000 span 10000 spd 6 mhz 525 rest 0 gx r:0 eff 0 xo 10000 thr 0 ifpc 562 ram 10/20 beats 30 ho 1/2 sr 10/10\n") != NULL);
 
-    /* 6. GX already collapsed at retire: gx x:0 eff 0, CX counters still reported. */
-    uint64_t gxoff[8] = {
-        wrapped[0] + (9000ull * 192ull) / 10ull,
-        wrapped[1],
-        wrapped[2] + 562, wrapped[3] + 50, wrapped[4] + 60, wrapped[5] + 70,
-        0, 0
+    /* 6. GX already collapsed at retire + worst-case 8-digit fields fit strictly < 191 chars. */
+    uint64_t gxoff[14] = {
+        wrapped[0] + (19000ull * 192ull) / 10ull,
+        wrapped[1] + (12000ull * 192ull) / 10ull,
+        wrapped[2] + 562, wrapped[3] + 25000000, wrapped[4] + 25000000, wrapped[5] + 9999999,
+        0, 0,
+        wrapped[8] + 25000000, wrapped[9] + 25000000,
+        wrapped[10] + 500000000ull, wrapped[11] + 1200000000ull,
+        wrapped[12] + 1000, wrapped[13] + 1000
     };
     memcpy(g_mock_sample, gxoff, sizeof(gxoff));
     g_mock_gx_valid = false;
     g_tl_count = 0;
-    send_retire(14, 270000, 9000);
+    send_retire(99999, 270000, 19000);
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 14 dur 9000 span 9000 spd 6 mhz 525 rest 0 gx x:0 eff 0 xo 9000 thr 0 ifpc 562 ram 50/60 beats 70\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 99999 dur 19000 span 19000 spd 6 mhz 525 rest 0 gx x:0 eff 0 xo 19000 thr 12000 ifpc 562 ram 25000000/25000000 beats 9999999 ho 25000000/25000000 sr 500000/1200000\n") != NULL);
 
     /* 7. Recovery generation bump (or missing prev gx_valid): gx r:0 eff 0, zero stale delta or cumulative leak. */
-    uint64_t rec[8] = { 100, 0, 1, 10, 20, 30, 4200000, 1 };
+    uint64_t rec[14] = { 100, 0, 1, 10, 20, 30, 4200000, 1, 1, 2, 3, 4, 5, 6 };
     memcpy(g_mock_sample, rec, sizeof(rec));
     g_mock_gx_valid = true;
     g_tl_count = 0;
     send_retire(15, 280000, 8000);
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 15 dur 8000 span 0 spd 6 mhz 525 rest 0 gx r:0 eff 0 xo 0 thr 0 ifpc 0 ram 0/0 beats 0\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 15 dur 8000 span 0 spd 6 mhz 525 rest 0 gx r:0 eff 0 xo 0 thr 0 ifpc 0 ram 0/0 beats 0 ho 0/0 sr 0/0\n") != NULL);
 
     puts("adreno8_hfi.c gpu_tl=1 discriminator tests: PASS");
     return 0;

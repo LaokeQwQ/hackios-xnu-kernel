@@ -123,6 +123,9 @@ static void adreno8_wr(vm_offset_t address, uint32_t value) {
     case 20: feature_ack(1, sent_header | (1u << 19), 0, 0); break;
     case 21: feature_ack(1, sent_header, 0, 0x1234); break;
     case 22: ack(1, sent_header ^ (1u << 20), 3, 0); break;
+    case 23: feature_ack(1, sent_header, 1, 0); break;
+    case 24: feature_ack(1, sent_header, 0, 6); break;
+    case 25: ack(1, sent_header, 3, 0); break;
     }
 }
 static void adreno8_settle(void) { barriers++; }
@@ -170,7 +173,7 @@ static void thread_block(int continuation) { (void)continuation; assert(false); 
 #define NSEC_PER_MSEC 1000000ull
 static bool PE_parse_boot_argn(const char *name, void *out, int size) { return false; }
 void adreno8_gpu_hang_dump(void) {}
-static bool adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid) { (void)out; *gx_valid = false; return false; }
+static bool adreno8_gpu_tl_sample(uint64_t out[14], bool *gx_valid) { (void)out; *gx_valid = false; return false; }
 static void adreno8_speed_state(uint32_t *mhz, uint32_t *changes) { *mhz = 0; *changes = 0; }
 static bool adreno8_context_record_fault(uint32_t ctx, uint32_t ts, uint32_t err) {
     fault_calls++; fault_ctx = ctx; fault_ts = ts; fault_err = err;
@@ -248,6 +251,17 @@ int main(void) {
     assert(!adreno8_hfi_send(14, msg, 255, "test"));
     reset(1); assert(adreno8_hfi_send(131, msg, 2, "RAW diagnostic pauses"));
     assert(clock_ns == 2000000000ULL && diagnostic_calls == 1 && sleeps == 0);
+    /* GET_VALUE (HFI 12): returns v5 data in resp[2] and status in resp[3] without poisoning HFI on decline. */
+    {
+        uint32_t gval = 0, gerr = 0;
+        reset(23);
+        assert(adreno8_hfi_get_value(122, 0, &gval, &gerr) && gval == 1 && gerr == 0 && failures == 0);
+        assert((sent_header & 0xffffu) == ((3u << 8) | 12u) && command[1] == 122 && command[2] == 0);
+        reset(24);
+        assert(!adreno8_hfi_get_value(122, 0, &gval, &gerr) && gval == 0 && gerr == 6 && failures == 0);
+        reset(25);
+        assert(!adreno8_hfi_get_value(122, 0, &gval, &gerr) && failures == 0);
+    }
     reset(0); assert(!adreno8_hfi_send(131, msg, 2, "RAW timeout after pauses"));
     assert(clock_ns == 3000000000ULL && diagnostic_calls == 1 && sleeps == 10000);
     const uint32_t feature[3] = {1, 1, 0};
@@ -352,6 +366,18 @@ static uint32_t adreno8_step, adreno8_gx_count = 2;
 static uint32_t adreno8_speed_asked;
 static bool adreno8_gpu8_keep, adreno8_gpu8_return, adreno8_reset_required;
 static bool adreno8_direct_ring;
+static bool adreno8_gmu_ab_asked;
+static bool adreno8_gmu_ab_active;
+static unsigned get_value_calls;
+static uint32_t get_value_ans, get_value_err;
+static bool get_value_ok = true;
+static bool adreno8_hfi_get_value(uint32_t type, uint32_t subtype, uint32_t *val_out, uint32_t *err_out) {
+    assert(type == 122u && subtype == 0u);
+    get_value_calls++;
+    *val_out = get_value_ans;
+    *err_out = get_value_err;
+    return get_value_ok && get_value_err == 0u;
+}
 static bool ordinary_ready;
 static bool adreno8_ordinary_ready(void) { return ordinary_ready; }
 static bool adreno8_hfi_tables_sent, hwsched_ready = true;
@@ -633,7 +659,31 @@ int main(void) {
     adreno8_speed_idle_tick(); assert(send_count == 1 && unit_sleep_calls == 1);
     send_count = 0; clock_now += 100000000; adreno8_speed_tick();
     assert(send_count >= 1 && sent[0][1] == 1 && sent[0][2] == adreno8_speeds[0].bus);
-    puts("HFI version, perf/BW payloads, ACV threshold, AB=0, minimum DCVS and the load, touch and temperature speed rules: PASS");
+    /* Opt-in adreno8_gmu_ab=1: default off never queries GET_VALUE; decline keeps AB=0; support enables vote_x + 0xABAB01IB. */
+    assert(get_value_calls == 0);
+    adreno8_gmu_ab_asked = true;
+    get_value_ok = false; get_value_ans = 0; get_value_err = 6;
+    send_count = 0;
+    assert(adreno8_step_tables() && get_value_calls == 1 && !adreno8_gmu_ab_active);
+    assert(((sent[1][31 + 8] >> 14) & 0x3fff) == 0);
+    assert(adreno8_bw_vote_word(2, false) == 2 && adreno8_bw_vote_word(2, true) == 0);
+    get_value_ok = true; get_value_ans = 1; get_value_err = 0;
+    adreno8_bw_kb[1] = 781250; adreno8_bw_kb[2] = 2136718; adreno8_bw_kb[6] = 8171875;
+    adreno8_bw_kb[7] = 10687500; adreno8_bw_kb[8] = 12449218;
+    send_count = 0;
+    assert(adreno8_step_tables() && get_value_calls == 2 && adreno8_gmu_ab_active);
+    for (unsigned i = 1; i < BW_COUNT; i++) {
+        assert(((sent[1][31 + i * 8] >> 14) & 0x3fff) == (sent[1][31 + i * 8] & 0x3fff));
+        assert(((sent[1][32 + i * 8] >> 14) & 0x3fff) == (sent[1][32 + i * 8] & 0x3fff));
+        assert(((sent[1][33 + i * 8] >> 14) & 0x3fff) == 0);
+    }
+    assert(adreno8_bw_vote_word(0, true) == 0x00000100u);
+    assert(adreno8_bw_vote_word(11, false) == 0xfffe010bu);
+    uint32_t expected_row2 = ((uint32_t)(((uint64_t)adreno8_bw_kb[2] << 16) / adreno8_bw_kb[BW_COUNT - 1]) << 16) | 0x0102u;
+    assert(adreno8_bw_vote_word(2, false) == expected_row2);
+    adreno8_gmu_ab_asked = false;
+    adreno8_gmu_ab_active = false;
+    puts("HFI version, perf/BW payloads, ACV threshold, AB=0/GMU_AB=1, minimum DCVS and the load, touch and temperature speed rules: PASS");
 }
 '''
 

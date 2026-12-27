@@ -59,6 +59,11 @@
  *                  are non-coherent and no LLCC slices are allocated
  * adreno8_gpu_stall=1  diagnostic only: stall faults in GPU contexts 0 and 3; poll fault
  *                  registers with context fault interrupts disabled; GMU context 2 is unchanged
+ * adreno8_cb0_actlr=1  opt-in HWSCHED diagnostic: program GPU CB0 ACTLR (0x3dc0004) to the DT
+ *                  value 0x32b before enabling CB0 translation (default 0: keep inherited value)
+ * adreno8_gmu_ab=1     opt-in GMU diagnostic: query HFI_VALUE_GMU_AB_VOTE (122) and, when
+ *                  supported, populate BCM average-bandwidth votes and quantized AB in HFI 30
+ *                  DCVS votes (default 0: AB stays zero)
  * adreno8_arc_read=1  stage-1 diagnostic: Apps DRV2 cx.lvl then mx.lvl reads; requires explicit
  *                  touchscreen=0 and a host cold reset after any register write
  * adreno8_speed=N     fastest GX speed: 1 (160 MHz) stays at 160 MHz; 2 (222 MHz) or 3 (342 MHz)
@@ -119,6 +124,8 @@ uint32_t adreno8_gmu_from_pll = 1;             /* adreno8_gmuclk */
 bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT diagnostic */
 bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
 bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
+bool adreno8_cb0_actlr;                        /* adreno8_cb0_actlr=1 */
+bool adreno8_gmu_ab_asked;                     /* adreno8_gmu_ab=1 */
 bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
 bool adreno8_tlb_by_address = true;            /* adreno8_tlbiva=0 invalidates the whole context instead */
 
@@ -443,6 +450,10 @@ adreno8_init(void)
 	adreno8_gpu_stall = PE_parse_boot_argn("adreno8_gpu_stall", &one, sizeof(one)) && one == 1;
 	one = 0;
 	adreno8_gpu_coherent = PE_parse_boot_argn("gpu_coherent", &one, sizeof(one)) && one == 1;
+	one = 0;
+	adreno8_cb0_actlr = PE_parse_boot_argn("adreno8_cb0_actlr", &one, sizeof(one)) && one == 1;
+	one = 0;
+	adreno8_gmu_ab_asked = PE_parse_boot_argn("adreno8_gmu_ab", &one, sizeof(one)) && one == 1;
 	one = 0;
 	adreno8_gpu_recover_enabled = PE_parse_boot_argn("gpu_recover", &one, sizeof(one)) && one == 1;
 	one = 1;
