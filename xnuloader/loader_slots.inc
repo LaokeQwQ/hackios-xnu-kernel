@@ -77,13 +77,48 @@ gpt_write_slot_entries(efi_block_io *bio, uint8_t *header, uint64_t num_blocks,
 	    !EFI_ERROR(bio->write_blocks(bio, media_id, 1, bs, header));
 }
 
+/* Snapshot the two boot attributes only. USB can run while XNU owns the UFS controller. */
+static struct {
+	uint8_t attr[2];
+	int valid;
+} slot_snapshot;
+
+/* The UFS device path names LUN4 on newer firmware. If it lacks the LUN node,
+ * require both boot partitions to identify the same raw unit. Enumeration order alone is insufficient. */
 static int
-gpt_apply_slot(efi_block_io *bio, char target_slot, int has_boot)
+slot_is_lun4(efi_block_io *bio)
 {
-	static uint8_t header[4096] __attribute__((aligned(4096)));
-	if (!bio || !bio->media) return 0;
+	if (!bio) return 0;
+	for (uint32_t i = 0; i < block_shared.parts; i++) {
+		if (!(block_shared.part[i].flags & BLOCK_PART_UNIT) || block_bios[i] != bio) continue;
+		if (block_shared.part[i].lun != 0xff) return block_shared.part[i].lun == 4;
+		uint16_t unit = block_shared.part[i].unit;
+		int found = 0;
+		for (uint32_t j = 0; j < block_shared.parts; j++) {
+			if (block_shared.part[j].unit != unit || (block_shared.part[j].flags & BLOCK_PART_UNIT)) continue;
+			if (str_eq(block_shared.part[j].name, "boot_a")) found |= 1;
+			if (str_eq(block_shared.part[j].name, "boot_b")) found |= 2;
+		}
+		return unit != 0xffff && found == 3;
+	}
+	return 0;
+}
+
+/* The header and ufs_buffer stay live only until the next table read. */
+static uint8_t slot_header[4096] __attribute__((aligned(4096)));
+struct slot_table {
+	uint32_t count, size;
+	uint64_t bytes, blocks;
+	int verified;
+};
+
+static int
+gpt_read_slot_table(efi_block_io *bio, struct slot_table *table, int snapshot_only)
+{
+	uint8_t *header = slot_header;
+	if (!bio || !bio->media || !bio->read_blocks) return 0;
 	uint32_t bs = bio->media->block_size;
-	if (bs < 512 || bs > sizeof(header) ||
+	if (bs < 512 || bs > sizeof(slot_header) || bio->media->last_block < 2 ||
 	    EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, 1, bs, header)) ||
 	    memcmp(header, "EFI PART", 8) != 0) return 0;
 
@@ -102,9 +137,100 @@ gpt_apply_slot(efi_block_io *bio, char target_slot, int has_boot)
 	if (num_blocks * bs > sizeof(ufs_buffer) || entries_lba < 2 ||
 	    entries_lba > first_usable || first_usable - entries_lba < num_blocks ||
 	    last_usable < first_usable || backup_lba > bio->media->last_block ||
-	    backup_lba <= last_usable || backup_lba - last_usable <= num_blocks ||
-	    EFI_ERROR(safe_read_blocks(bio, entries_lba, num_blocks, bs, ufs_buffer))) return 0;
+	    backup_lba <= last_usable || backup_lba - last_usable <= num_blocks) return 0;
 
+	/* A torn slot update is handled by the existing synchronization path. Its
+	 * input must never be published as a verified fastboot snapshot. */
+	uint32_t saved_crc = *(uint32_t *)(header + 16);
+	*(uint32_t *)(header + 16) = 0;
+	int valid = ufs_crc32(header, header_size) == saved_crc && *(uint64_t *)(header + 24) == 1 &&
+	    *(uint32_t *)(header + 8) == 0x10000u && !(entry_size & (entry_size - 1)) && !(bs & (bs - 1));
+	*(uint32_t *)(header + 16) = saved_crc;
+	if (snapshot_only) {
+		/* Limit startup to one header and one array request. */
+		if (!valid || EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, entries_lba,
+		    num_blocks * bs, ufs_buffer))) return 0;
+	} else if (EFI_ERROR(safe_read_blocks(bio, entries_lba, num_blocks, bs, ufs_buffer))) {
+		return 0;
+	}
+	table->count = num_entries;
+	table->size = entry_size;
+	table->bytes = total_bytes;
+	table->blocks = num_blocks;
+	table->verified = valid && ufs_crc32(ufs_buffer, total_bytes) == *(uint32_t *)(header + 88);
+	return 1;
+}
+
+static void
+slot_publish(const struct slot_table *table)
+{
+	static const uint8_t unused[16] = { 0 };
+	uint8_t *boot[2] = { NULL, NULL };
+	uint64_t first = *(uint64_t *)(slot_header + 40), last = *(uint64_t *)(slot_header + 48);
+
+	if (!table->verified) return;
+	for (uint32_t i = 0; i < table->count; i++) {
+		uint8_t *entry = ufs_buffer + i * table->size;
+		int slot = gpt_match_name(entry, "boot_a") ? 0 : gpt_match_name(entry, "boot_b") ? 1 : -1;
+		if (slot < 0) continue;
+		uint64_t start = *(uint64_t *)(entry + 32), end = *(uint64_t *)(entry + 40);
+		if (boot[slot] || !memcmp(entry, unused, 16) || start < first || end < start || end > last) return;
+		boot[slot] = entry;
+	}
+	if (!boot[0] || !boot[1] || (*(uint64_t *)(boot[0] + 32) <= *(uint64_t *)(boot[1] + 40) &&
+	    *(uint64_t *)(boot[1] + 32) <= *(uint64_t *)(boot[0] + 40))) return;
+	/* Qualcomm PartitionTableUpdate.h: GPT bits 48..49 priority, 50 active,
+	 * 51..53 retries, 54 successful, 55 unbootable. */
+	slot_snapshot.attr[0] = boot[0][54];
+	slot_snapshot.attr[1] = boot[1][54];
+	slot_snapshot.valid = 1;
+}
+
+static void
+slot_snapshot_start(void)
+{
+	struct slot_table table;
+	slot_snapshot.valid = 0;
+	if (running_live || kernel_resources_held || firmware_fault || held_irq_masked) return;
+	efi_block_io *bio = lun4_get_bio();
+	if (slot_is_lun4(bio) && gpt_read_slot_table(bio, &table, 1)) slot_publish(&table);
+}
+
+/* A recognized key with a NULL value must receive FAIL. The active GPT slot can
+ * differ from loader_slot when LK launched the loader in RAM. */
+static int
+slot_getvar(const char *name, const char **value)
+{
+	static const char retry[8][2] = { "0", "1", "2", "3", "4", "5", "6", "7" };
+	*value = NULL;
+	if (str_eq(name, "current-slot")) {
+		uint8_t a = slot_snapshot.attr[0], b = slot_snapshot.attr[1];
+		unsigned pa = (a & 4) ? a & 3 : 0;
+		unsigned pb = (b & 4) ? b & 3 : 0;
+		if (slot_snapshot.valid && pa != pb) *value = pa > pb ? "a" : "b";
+		return 1;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t attr = slot_snapshot.attr[i];
+		const char *answer;
+		if (str_eq(name, i ? "slot-retry-count:b" : "slot-retry-count:a")) answer = retry[(attr >> 3) & 7];
+		else if (str_eq(name, i ? "slot-successful:b" : "slot-successful:a")) answer = (attr & 0x40) ? "yes" : "no";
+		else if (str_eq(name, i ? "slot-unbootable:b" : "slot-unbootable:a")) answer = (attr & 0x80) ? "yes" : "no";
+		else continue;
+		if (slot_snapshot.valid) *value = answer;
+		return 1;
+	}
+	return 0;
+}
+
+static int
+gpt_apply_slot(efi_block_io *bio, char target_slot, int has_boot)
+{
+	struct slot_table table;
+	if (has_boot) slot_snapshot.valid = 0;
+	if (!gpt_read_slot_table(bio, &table, 0)) return 0;
+	uint32_t num_entries = table.count, entry_size = table.size;
+	uint8_t *header = slot_header;
 	uint32_t swapped = gpt_swap_ab_type_guids(ufs_buffer, num_entries, entry_size, target_slot);
 	if (has_boot) {
 		uint8_t *boot_a = gpt_find_entry(ufs_buffer, num_entries, entry_size, "boot_a");
@@ -114,10 +240,11 @@ gpt_apply_slot(efi_block_io *bio, char target_slot, int has_boot)
 		*(uint64_t *)(boot_b + 48) = target_slot == 'b' ? 0x006f000000000000ULL : 0x006a000000000000ULL;
 	}
 
-	uint32_t entries_crc = ufs_crc32(ufs_buffer, total_bytes);
+	uint32_t entries_crc = ufs_crc32(ufs_buffer, table.bytes);
 	if (entries_crc != *(uint32_t *)(header + 88) &&
-	    !gpt_write_slot_entries(bio, header, num_blocks, entries_crc)) return 0;
+	    !gpt_write_slot_entries(bio, header, table.blocks, entries_crc)) return 0;
 	if (EFI_ERROR(bio->flush_blocks(bio))) return 0;
+	if (has_boot && slot_is_lun4(bio)) slot_publish(&table);
 	print("slot: LUN %d Slot %s GPT synchronized (swapped=%d)\n",
 	    (uint64_t)(has_boot ? 4 : 0), target_slot == 'a' ? "a" : "b", (uint64_t)swapped);
 	return 1;
@@ -127,8 +254,10 @@ static int
 slot_apply_active(char target_slot)
 {
 	if (target_slot != 'a' && target_slot != 'b') return 0;
-	return gpt_apply_slot(lun4_get_bio(), target_slot, 1) &&
+	int ok = gpt_apply_slot(lun4_get_bio(), target_slot, 1) &&
 	    gpt_apply_slot(lun_get_bio(0, "super"), target_slot, 0);
+	if (!ok) slot_snapshot.valid = 0;
+	return ok;
 }
 
 static void

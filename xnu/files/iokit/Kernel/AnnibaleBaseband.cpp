@@ -39,6 +39,7 @@ void annibale_bb_poll(void);
 int annibale_bb_pending(void);
 void annibale_modem_kick(void);         /* bsd/dev/annibale/annibale_modem.c: the worker calls the two above now */
 void annibale_bb_modem_reset(void);
+void annibale_bb_modem_sync(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
@@ -85,7 +86,7 @@ struct bb_channel {
 	uint32_t reads_posted, rd_notopen, rd_badarg, rd_nores, rd_vm, rd_aborted, start_calls;
 };
 struct bb_tx {
-	uint32_t slot, node, port, len, tries;
+	uint32_t slot, node, port, len, tries, dms_epoch;
 	uint8_t cid, service;
 	int8_t mux;
 	uint64_t generation;
@@ -207,11 +208,6 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 		}
 		hex[3 * k] = 0;
 		IOLog("annibale-bb: %s svc 0x%x msg 0x%x cid %u type %u txn %u:%s\n", dir, service, msg, cid, sdu[0], bbq_rd16(sdu + 1), hex);
-	}
-	if (service == 0x02u && dir[0] == 'h' && sdu[0] == BBQ_REQUEST && bbq_rd16(sdu + 3) == 0x2eu &&
-	    (v = bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x01, &vlen)) != NULL && vlen >= 1u) {
-		bb_dms_mode = v[0];
-		bb_dms_sets++;
 	}
 	if (bb_trace_lines >= BB_TRACE_BUDGET) {
 		return;
@@ -385,7 +381,7 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 	}
 	memcpy(copy, sdu, r.len);
 	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
-		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service,
+		(uint32_t)r.slot, r.node, r.port, r.len, 0, bb_dms_sets, r.cid, r.service,
 		(int8_t)bbq_mux_client_index(&bb_qmux.client[r.slot]), bb_qmux.client[r.slot].generation, copy,
 	};
 	annibale_modem_kick();
@@ -448,6 +444,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 		}
 	}
 	r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
+	bb_dms_request(data, len);
 
 	if (len >= BBQ_HDR) {
 		bb_trace("host", qmux + 1u, data[4], data[5], data + BBQ_HDR, len - BBQ_HDR);
@@ -596,10 +593,11 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	}
 	IOLockLock(bb_lock);
 	r = bbq_modem(&bb_qmux, slot, node, port, sdu, (uint32_t)length, bb_out, sizeof(bb_out));
-	if (r.action == BBQ_REPLY && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(sdu + 1))) {
+	if (r.action == BBQ_REPLY && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bb_pending_answered(r.slot, sdu, (uint32_t)length)) {
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
+		bb_dms_report(r, sdu, (uint32_t)length);
 		if (bb_wds_selftest_arg && r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;
@@ -636,7 +634,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		if (r.action != BBQ_REPLY) {
 			break;
 		}
-		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(bb_out + BBQ_HDR + 1))) {
+		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bb_out + BBQ_HDR, r.len - BBQ_HDR)) {
 			continue;
 		}
 		if (copies == 0) {
@@ -678,6 +676,23 @@ annibale_bb_pending(void)
 	pending = bb_tx_count != 0 || bbq_next_closing(&bb_qmux) >= 0 || bb_policy_pending();
 	IOLockUnlock(bb_lock);
 	return pending;
+}
+
+/* The modem worker alone owns this indication. ABM requests new clients on receipt. */
+static uint8_t bb_sync_frame[BBQ_HDR + BBQ_CTL_HDR];
+static uint32_t bb_sync_len;
+
+void
+annibale_bb_modem_sync(void)
+{
+	if (bb_sync_len != 0) {
+		IOLockLock(bb_lock);
+		bb_push(BBB_QMUX1, bb_sync_frame, bb_sync_len);
+		bb_push(BBB_QMUX2, bb_sync_frame, bb_sync_len);
+		bb_sync_len = 0;
+		IOLockUnlock(bb_lock);
+		IOLog("annibale-bb: QMUX CTL Sync sent after MPSS withdrawal\n");
+	}
 }
 
 void
@@ -859,14 +874,18 @@ annibale_bb_poll(void)
 	IOLockUnlock(bb_lock);
 	bb_wds_format_step();
 	bb_pds_reconcile_modem();
+	/* Old ports are closed. Wait for radio control, registration and card services on MPSS. */
+	uint32_t node, port;
+	if (bb_sync_len && bb_find_server(NULL, BBQ_SERVICE_DMS, &node, &port) &&
+	    bb_find_server(NULL, BBQ_SERVICE_NAS, &node, &port) && bb_find_server(NULL, BBQ_SERVICE_UIM, &node, &port)) {
+		annibale_bb_modem_sync();
+	}
 }
 
-/* The MPSS has stopped or restarted: every client is released and ABM is told with CTL Sync on both channels. */
+/* Invalidate the previous generation immediately, before MPSS can reuse its port numbers. */
 void
 annibale_bb_modem_reset(void)
 {
-	uint32_t n;
-
 	if (!bb_published) {
 		return;
 	}
@@ -883,16 +902,13 @@ annibale_bb_modem_reset(void)
 		bb_usage[sub].close = true;
 	}
 	bb_mpss_stops++;
+	bb_dms_reset();
 	bb_ctl_fail_logged = 0;
 	bb_recent_dump();
-	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));
-	if (n != 0) {
-		bb_push(BBB_QMUX1, bb_out, n);
-		bb_push(BBB_QMUX2, bb_out, n);
-	}
+	bb_sync_len = bbq_restart(&bb_qmux, bb_sync_frame, sizeof(bb_sync_frame));
 	IOLockUnlock(bb_lock);
 	bb_wds_modem_reset();
-	IOLog("annibale-bb: modem restarted, QMUX clients released\n");
+	IOLog("annibale-bb: QMUX clients released, CTL Sync pending\n");
 }
 
 void
@@ -1164,7 +1180,8 @@ annibale_bb_sahara_status(char *text, unsigned size)
 	    "starts=%u start_errors=%u async_reads=%u sync_reads=%u completed=%u waiting=%u "
 	    "queued=%u rx_frames=%u rx_bytes=%u tx_frames=%u tx_bytes=%u dropped=%u read_errors=%u "
 	    "private=%u bsp_answers=%u bsp_last=0x%x unsupported=%u mux_dropped=%u mux_evicted=%u "
-	    "nas_reg=%d nas_radio=%u nas2_reg=%d nas2_radio=%u nas_changes=%u usage_requests=%u answered_here=%u mpss_stops=%u dms_mode=%d dms_sets=%u",
+	    "nas_reg=%d nas_radio=%u nas2_reg=%d nas2_radio=%u nas_changes=%u usage_requests=%u answered_here=%u mpss_stops=%u dms_mode=%d dms_sets=%u "
+	    "dms_ack=%d dms_seen=%d dms_prev=%d",
 	    bb_exec_stage, (unsigned)bb_sahara.state, ch->opens, ch->openers, ch->peak_openers,
 	    ch->start_calls, ch->start_errors, ch->reads_posted, ch->sync_reads, ch->reads_completed, ch->reads_waiting,
 	    ch->count, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->dropped,
@@ -1172,7 +1189,7 @@ annibale_bb_sahara_status(char *text, unsigned size)
 	    bb_qmux.private_requests, bb_bsp_answers, bb_bsp_last, bb_private_unsupported, mux_dropped, mux_evicted,
 	    bb_serving[0].known ? (int)bb_serving[0].reg : -1, bb_serving[0].rat,
 	    bb_serving[1].known ? (int)bb_serving[1].reg : -1, bb_serving[1].rat, bb_serving_changes, bb_usage_requests,
-	    bb_answered_here, bb_mpss_stops, bb_dms_mode, bb_dms_sets);
+	    bb_answered_here, bb_mpss_stops, bb_dms_mode, bb_dms_sets, bb_dms.ack, bb_dms.seen, bb_dms.previous);
 	IOLockUnlock(bb_lock);
 	return n;
 }

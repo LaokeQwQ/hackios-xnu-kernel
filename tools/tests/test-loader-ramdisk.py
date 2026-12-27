@@ -124,6 +124,7 @@ static void fb_reply(const char *status, const char *message)
 { snprintf(answer, 64, "%s%s", status, message); }
 static void fb_reply_data(uint64_t size) { assert(size && size <= 0xffffffffULL); data_replies++; }
 static int fb_getvar_identity(const char *var) { (void)var; return 0; }
+static int slot_getvar(const char *var, const char **value) { (void)var; *value = NULL; return 0; }
 static int parse_payload(struct payload_info *pi, int verbose) { (void)verbose; memset(pi, 0, sizeof(*pi)); return 1; }
 enum { LC_STOP_HELD, LC_STOP_NOTIFY, LC_STOP_IDLE };
 static int lc_stop_action(int hold, int live) { return live ? LC_STOP_NOTIFY : hold ? LC_STOP_HELD : LC_STOP_IDLE; }

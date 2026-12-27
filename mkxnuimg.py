@@ -194,8 +194,10 @@ def main():
     kernel = args.output + '.kernel~'
     open(kernel, 'wb').write(gzip.compress(blob, 6) + dtb)
     try:
+        # Match the K90 Android header metadata in tools/reseal-loader-img.py.
+        version = ['--os_version', '15.0.0', '--os_patch_level', '2026-02'] if target == 'annibale' else []
         subprocess.check_call([sys.executable, parts['mkbootimg'], '--kernel', kernel, '--ramdisk', parts['ramdisk'],
-                               '--header_version', '1', '-o', args.output])
+                               '--header_version', '1', *version, '-o', args.output])
     finally:
         os.unlink(kernel)
     print(f'{args.output}: {os.path.getsize(args.output)} bytes (shim {len(shim)}, uncompressed {len(blob)})')

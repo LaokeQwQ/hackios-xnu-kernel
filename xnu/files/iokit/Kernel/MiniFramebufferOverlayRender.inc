@@ -13,6 +13,7 @@
 #define FB_OVERLAY_RENDER_FRAMES  FB_OVERLAY_FRAMES
 
 struct fb_overlay_render_input {
+	uint32_t items;
 	uint32_t fps_x100;
 	uint32_t refresh_hz;
 	uint32_t p95_us;
@@ -40,60 +41,7 @@ struct fb_overlay_render_input {
 	uint32_t chart_count;
 };
 
-/* Positions are in the panel-native scanout. landscapeRight content reaches that scanout turned
- * clockwise; its visual top-right corner is the scanout's lower-right. landscapeLeft is the
- * mirror case in the upper-left. Unrotated bitmaps are 440x180 (full) or 440x36 (compact). */
-static inline struct fb_overlay_layout
-fb_overlay_layout_for(uint32_t panel_width, uint32_t panel_height, uint32_t island_bottom,
-    uint32_t orientation, uint32_t mode)
-{
-	uint32_t src_h = fb_overlay_mode_height(mode);
-	struct fb_overlay_layout layout = { 0, 0, FB_OVERLAY_WIDTH, src_h, FB_OVERLAY_ROTATE_NONE };
-	const uint32_t margin = 24;
-
-	if (orientation == FB_OVERLAY_ORIENTATION_LANDSCAPE_RIGHT) {
-		layout.width = src_h;
-		layout.height = FB_OVERLAY_WIDTH;
-		layout.rotation = FB_OVERLAY_ROTATE_CW;
-		layout.x0 = panel_width > margin + layout.width ? panel_width - margin - layout.width : 0;
-		layout.y0 = panel_height > margin + layout.height ? panel_height - margin - layout.height : 0;
-		return layout;
-	}
-	if (orientation == FB_OVERLAY_ORIENTATION_LANDSCAPE_LEFT) {
-		layout.width = src_h;
-		layout.height = FB_OVERLAY_WIDTH;
-		layout.rotation = FB_OVERLAY_ROTATE_CCW;
-		layout.x0 = margin;
-		layout.y0 = margin;
-		return layout;
-	}
-
-	layout.x0 = panel_width > margin + layout.width ? panel_width - margin - layout.width : 0;
-	layout.y0 = island_bottom != 0 ? island_bottom + 14 : 112;
-	if (layout.y0 < 96) {
-		layout.y0 = 96;
-	}
-	if (panel_height > margin + layout.height && layout.y0 + layout.height > panel_height - margin) {
-		layout.y0 = panel_height - margin - layout.height;
-	}
-	return layout;
-}
-
-static inline void
-fb_overlay_source_coords(uint32_t rotation, uint32_t src_w, uint32_t src_h,
-    uint32_t x, uint32_t y, uint32_t *sx, uint32_t *sy)
-{
-	if (rotation == FB_OVERLAY_ROTATE_CCW) {
-		*sx = src_w - 1 - y;
-		*sy = x;
-	} else if (rotation == FB_OVERLAY_ROTATE_CW) {
-		*sx = y;
-		*sy = src_h - 1 - x;
-	} else {
-		*sx = x;
-		*sy = y;
-	}
-}
+#include "MiniFramebufferOverlayLayout.inc"
 
 static inline uint32_t
 fb_overlay_premultiply(uint32_t rgb, uint32_t alpha)
@@ -947,132 +895,216 @@ fb_overlay_render_compact_temps(uint32_t *out, uint32_t width, uint32_t height,
 }
 
 static void
+fb_overlay_battery_watts(const struct fb_overlay_power_view *power, char *text, size_t size, uint32_t *rgb)
+{
+	char watts[12];
+	if (!power->show_batt_w) {
+		snprintf(text, size, "PWR --");
+		*rgb = 0x8da0b5;
+		return;
+	}
+	fb_overlay_format_watts(watts, sizeof(watts), power->batt_mw, true);
+	snprintf(text, size, "PWR %s", watts);
+	*rgb = fb_overlay_discharge_rgb(power->batt_mw);
+}
+
+static void
 fb_overlay_render_compact(uint32_t *out, uint32_t width, uint32_t height,
     const struct fb_overlay_render_input *input)
 {
-	char fps_text[12], pwr_text[24];
-	uint32_t fps_rgb, pwr_rgb;
-
-	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_COMPACT_HEIGHT) {
+	struct fb_overlay_strip strip = fb_overlay_strip_for(input->items);
+	if (width != strip.width || height != strip.height) {
 		return;
 	}
 	fb_overlay_render_card_bg(out, width, height, 12);
-
-	if (input->fps_x100 == 0u) {
-		snprintf(fps_text, sizeof(fps_text), "--F");
-		fps_rgb = 0x8da0b5;
-	} else {
-		snprintf(fps_text, sizeof(fps_text), "%uF", (input->fps_x100 + 50u) / 100u);
-		if (input->jank_1s >= 3u) {
-			fps_rgb = 0xff6b5f;
-		} else if (input->jank_1s > 0u) {
-			fps_rgb = 0xffc95c;
-		} else {
-			fps_rgb = fb_overlay_fps_rgb(input->fps_x100);
+	for (uint32_t i = 0; i < strip.count; i++) {
+		const struct fb_overlay_cell *cell = &strip.cells[i];
+		char text[24];
+		uint32_t rgb = 0x8da0b5;
+		switch (cell->item) {
+		case FB_OVERLAY_FPS:
+			if (input->fps_x100 == 0u) {
+				snprintf(text, sizeof(text), "--F");
+			} else {
+				snprintf(text, sizeof(text), "%uF", (input->fps_x100 + 50u) / 100u);
+				rgb = fb_overlay_fps_rgb(input->fps_x100);
+				if (!input->items && input->jank_1s) {
+					rgb = input->jank_1s >= 3u ? 0xff6b5f : 0xffc95c;
+				}
+			}
+			break;
+		case FB_OVERLAY_TIMING: {
+			char ms[12];
+			uint32_t tail = input->p99_us ? input->p99_us : input->p95_us;
+			fb_overlay_format_ms(ms, sizeof(ms), tail);
+			snprintf(text, sizeof(text), "P99 %sMS J%u", ms, input->jank_1s > 99u ? 99u : input->jank_1s);
+			rgb = fb_overlay_time_rgb(tail, input->budget_us);
+			break;
 		}
+		case FB_OVERLAY_TEMP:
+			fb_overlay_render_compact_temps(out, width, height, input, cell->x + cell->width, cell->y);
+			continue;
+		case FB_OVERLAY_CPU:
+		case FB_OVERLAY_GPU:
+		case FB_OVERLAY_MEMORY: {
+			bool cpu = cell->item == FB_OVERLAY_CPU;
+			bool gpu = cell->item == FB_OVERLAY_GPU;
+			uint32_t pct = cpu ? input->cpu_pct : gpu ? input->gpu_pct : input->mem_pct;
+			snprintf(text, sizeof(text), "%s %u%%", cpu ? "CPU" : gpu ? "GPU" : "MEM", pct);
+			rgb = fb_overlay_load_rgb(pct);
+			break;
+		}
+		case FB_OVERLAY_POWER:
+			fb_overlay_battery_watts(&input->power, text, sizeof(text), &rgb);
+			break;
+		case FB_OVERLAY_CHARGE: {
+			struct fb_overlay_power_view charge = input->power;
+			charge.show_batt_w = false;
+			charge.in_valid = false;
+			fb_overlay_format_compact_power(&charge, text, sizeof(text), &rgb);
+			if (charge.mode == FB_OVERLAY_PWR_UNAVAIL) {
+				snprintf(text, sizeof(text), "BAT --");
+			}
+			break;
+		}
+		default:
+			fb_overlay_format_compact_power(&input->power, text, sizeof(text), &rgb);
+			break;
+		}
+		fb_overlay_text(out, width, height, cell->x, cell->y, 2, text, rgb, 245);
 	}
-	fb_overlay_text(out, width, height, 14, 11, 2, fps_text, fps_rgb, 245);
+}
 
-	fb_overlay_format_compact_power(&input->power, pwr_text, sizeof(pwr_text), &pwr_rgb);
-	fb_overlay_text(out, width, height, 72, 11, 2, pwr_text, pwr_rgb, 245);
-
-	fb_overlay_render_compact_temps(out, width, height, input, 426, 11);
+static void
+fb_overlay_render_loads(uint32_t *out, uint32_t width, uint32_t height,
+    const struct fb_overlay_render_input *input, const struct fb_overlay_card *card, uint32_t items)
+{
+	static const char *const labels[] = { "CPU", "GPU", "MEM" };
+	const uint32_t loads[] = { input->cpu_pct, input->gpu_pct, input->mem_pct };
+	int32_t x = 18, y = card->load_y;
+	int32_t step = ((int32_t)width - 14) / card->columns;
+	for (unsigned i = 0; i < 3; i++) {
+		if (!(items & (FB_OVERLAY_CPU << i))) {
+			continue;
+		}
+		char line[16], detail[16];
+		bool parked = false;
+		snprintf(line, sizeof(line), "%s %u%%", labels[i], loads[i]);
+		fb_overlay_text(out, width, height, x, y, 2, line, 0xdce6f2, 240);
+		fb_overlay_bar(out, width, height, x, y + 20, step - 30, loads[i]);
+		if (i == 0) {
+			if (input->cpu0_mhz && input->cpu1_mhz && !input->cpu1_parked) {
+				uint32_t c0 = (input->cpu0_mhz + 50u) / 100u;
+				uint32_t c1 = (input->cpu1_mhz + 50u) / 100u;
+				snprintf(detail, sizeof(detail), "%u.%u/%u.%uG", c0 / 10u, c0 % 10u, c1 / 10u, c1 % 10u);
+			} else {
+				parked = input->cpu0_mhz && input->cpu1_mhz && input->cpu1_parked;
+				fb_overlay_format_freq(detail, sizeof(detail), parked || input->cpu0_mhz > input->cpu1_mhz ?
+				    input->cpu0_mhz : input->cpu1_mhz);
+			}
+		} else if (i == 1) {
+			fb_overlay_format_freq(detail, sizeof(detail), input->gpu_mhz);
+		} else {
+			fb_overlay_format_mem(detail, sizeof(detail), input->mem_used_mb, input->mem_total_mb);
+		}
+		fb_overlay_text(out, width, height, x, y + 34, 2, detail, 0xaebdcd, 225);
+		if (parked) {
+			fb_overlay_text(out, width, height, x + (int32_t)(strlen(detail) * 12u), y + 34, 2, "/P", 0x7c8fa3, 215);
+		}
+		x += step;
+	}
 }
 
 static void
 fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
     const struct fb_overlay_render_input *input)
 {
-	char fps_text[12], hz_text[12], p99_num[12], p99_text[20], jank_text[8];
-	char slp_text[20], ca_num[12], fb_num[12], split_text[24], line[16], detail[16];
-	char pwr_left[16], pwr_mid[16], pwr_right[24];
-	uint32_t slp_rgb, pwr_left_rgb, pwr_mid_rgb, pwr_right_rgb;
-	static const int32_t columns[3] = { 18, 160, 302 };
-	uint32_t budget_us = input->budget_us != 0 ? input->budget_us : FB_OVERLAY_DEFAULT_BUDGET_US;
-	uint32_t hz = input->refresh_hz != 0 ? input->refresh_hz : FB_OVERLAY_DEFAULT_HZ;
-	uint32_t tail_us = input->p99_us != 0 ? input->p99_us : input->p95_us;
-
-	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_HEIGHT) {
+	uint32_t items = input->items ? input->items : FB_OVERLAY_ALL;
+	struct fb_overlay_card card = fb_overlay_card_for(items);
+	bool fps = (items & FB_OVERLAY_FPS) != 0;
+	bool power = (items & FB_OVERLAY_POWER) != 0;
+	bool charge = (items & FB_OVERLAY_CHARGE) != 0;
+	if (width != card.width || height != card.height) {
 		return;
 	}
 	fb_overlay_render_card_bg(out, width, height, 16);
-
-	if (input->fps_x100 == 0) {
-		snprintf(fps_text, sizeof(fps_text), "--");
-	} else {
-		snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50u) / 100u);
-	}
-	fb_overlay_format_ms(p99_num, sizeof(p99_num), tail_us);
-	snprintf(p99_text, sizeof(p99_text), "P99 %sMS", p99_num);
-	fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);
-	fb_overlay_text(out, width, height, 64, 9, 2, p99_text,
-	    tail_us > budget_us ? fb_overlay_time_rgb(tail_us, budget_us) : 0xaebdcd, 230);
-	if (input->jank_1s > 0u) {
-		uint32_t j = input->jank_1s > 99u ? 99u : input->jank_1s;
-		snprintf(jank_text, sizeof(jank_text), "J%u", j);
-		fb_overlay_text(out, width, height, 192, 9, 2, jank_text,
-		    j >= 3u ? 0xff6b5f : 0xffc95c, 240);
-	}
-
-	fb_overlay_text(out, width, height, 18, 27, 5, fps_text, 0xf4f8fc, 255);
-	snprintf(hz_text, sizeof(hz_text), "/%u", hz);
-	int32_t hz_x = 18 + (int32_t)(strlen(fps_text) * 30u) + 6;
-	if (hz_x > 118) {
-		hz_x = 118;
-	}
-	fb_overlay_text(out, width, height, hz_x, 41, 3, hz_text, 0x8da0b5, 225);
-
-	fb_overlay_format_ms(ca_num, sizeof(ca_num), input->ca_us);
-	fb_overlay_format_ms(fb_num, sizeof(fb_num), input->fb_us);
-	snprintf(split_text, sizeof(split_text), "CA%s FB%s", ca_num, fb_num);
-	fb_overlay_text(out, width, height, 18, 65, 2, split_text, 0xaebdcd, 225);
-
-	fb_overlay_format_sleep_tag(&input->sleep, slp_text, sizeof(slp_text), &slp_rgb);
-	fb_overlay_text(out, width, height, 238, 9, 2, slp_text, slp_rgb, 235);
-	fb_overlay_render_chart(out, width, height, input, 238, 26, 184, 33);
-	fb_overlay_render_temps(out, width, height, input, 238, 65);
-
-	snprintf(line, sizeof(line), "CPU %u%%", input->cpu_pct);
-	fb_overlay_text(out, width, height, columns[0], 85, 2, line, 0xdce6f2, 240);
-	snprintf(line, sizeof(line), "GPU %u%%", input->gpu_pct);
-	fb_overlay_text(out, width, height, columns[1], 85, 2, line, 0xdce6f2, 240);
-	snprintf(line, sizeof(line), "MEM %u%%", input->mem_pct);
-	fb_overlay_text(out, width, height, columns[2], 85, 2, line, 0xdce6f2, 240);
-	fb_overlay_bar(out, width, height, columns[0], 105, 112, input->cpu_pct);
-	fb_overlay_bar(out, width, height, columns[1], 105, 112, input->gpu_pct);
-	fb_overlay_bar(out, width, height, columns[2], 105, 112, input->mem_pct);
-
-	if (input->cpu0_mhz != 0 && input->cpu1_mhz != 0) {
-		if (input->cpu1_parked) {
-			fb_overlay_format_freq(detail, sizeof(detail), input->cpu0_mhz);
-			fb_overlay_text(out, width, height, columns[0], 119, 2, detail, 0xaebdcd, 225);
-			fb_overlay_text(out, width, height,
-			    columns[0] + (int32_t)(strlen(detail) * 12u), 119, 2, "/P", 0x7c8fa3, 215);
+	if (fps) {
+		char fps_text[12], hz_text[12];
+		uint32_t hz = input->refresh_hz ? input->refresh_hz : FB_OVERLAY_DEFAULT_HZ;
+		if (!input->fps_x100) {
+			snprintf(fps_text, sizeof(fps_text), "--");
 		} else {
-			uint32_t c0 = (input->cpu0_mhz + 50u) / 100u;
-			uint32_t c1 = (input->cpu1_mhz + 50u) / 100u;
-			snprintf(detail, sizeof(detail), "%u.%u/%u.%uG", c0 / 10u, c0 % 10u, c1 / 10u, c1 % 10u);
-			fb_overlay_text(out, width, height, columns[0], 119, 2, detail, 0xaebdcd, 225);
+			snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50u) / 100u);
 		}
-	} else {
-		fb_overlay_format_freq(detail, sizeof(detail),
-		    input->cpu0_mhz > input->cpu1_mhz ? input->cpu0_mhz : input->cpu1_mhz);
-		fb_overlay_text(out, width, height, columns[0], 119, 2, detail, 0xaebdcd, 225);
+		fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);
+		fb_overlay_text(out, width, height, 18, 27, 5, fps_text, 0xf4f8fc, 255);
+		snprintf(hz_text, sizeof(hz_text), "/%u", hz);
+		int32_t hz_x = 24 + (int32_t)(strlen(fps_text) * 30u);
+		fb_overlay_text(out, width, height, hz_x > 118 ? 118 : hz_x, 41, 3, hz_text, 0x8da0b5, 225);
+		fb_overlay_render_chart(out, width, height, input, 238, power ? 26 : 9, 184, power ? 33 : 50);
 	}
-	fb_overlay_format_freq(detail, sizeof(detail), input->gpu_mhz);
-	fb_overlay_text(out, width, height, columns[1], 119, 2, detail, 0xaebdcd, 225);
-	fb_overlay_format_mem(detail, sizeof(detail), input->mem_used_mb, input->mem_total_mb);
-	fb_overlay_text(out, width, height, columns[2], 119, 2, detail, 0xaebdcd, 225);
-
-	/* Subtle separator and dedicated bottom power/battery strip. */
-	fb_overlay_fill_rect(out, width, height, 18, 141, 404, 1, fb_overlay_premultiply(0x91a8bf, 55));
-	fb_overlay_format_power_strip(&input->power,
-	    pwr_left, sizeof(pwr_left), &pwr_left_rgb,
-	    pwr_mid, sizeof(pwr_mid), &pwr_mid_rgb,
-	    pwr_right, sizeof(pwr_right), &pwr_right_rgb);
-	fb_overlay_text(out, width, height, 18, 152, 2, pwr_left, pwr_left_rgb, 240);
-	fb_overlay_text(out, width, height, 136, 152, 2, pwr_mid, pwr_mid_rgb, 250);
-	fb_overlay_text(out, width, height, 238, 152, 2, pwr_right, pwr_right_rgb, 230);
+	if (items & FB_OVERLAY_TIMING) {
+		char p99[12], ca[12], fb[12], text[24];
+		uint32_t budget = input->budget_us ? input->budget_us : FB_OVERLAY_DEFAULT_BUDGET_US;
+		uint32_t tail = input->p99_us ? input->p99_us : input->p95_us;
+		fb_overlay_format_ms(p99, sizeof(p99), tail);
+		snprintf(text, sizeof(text), "P99 %sMS", p99);
+		fb_overlay_text(out, width, height, fps ? 64 : 18, 9, 2, text,
+		    tail > budget ? fb_overlay_time_rgb(tail, budget) : 0xaebdcd, 230);
+		if (input->jank_1s) {
+			uint32_t j = input->jank_1s > 99u ? 99u : input->jank_1s;
+			snprintf(text, sizeof(text), "J%u", j);
+			fb_overlay_text(out, width, height, fps ? 192 : 146, 9, 2, text,
+			    j >= 3u ? 0xff6b5f : 0xffc95c, 240);
+		}
+		fb_overlay_format_ms(ca, sizeof(ca), input->ca_us);
+		fb_overlay_format_ms(fb, sizeof(fb), input->fb_us);
+		snprintf(text, sizeof(text), "CA%s FB%s", ca, fb);
+		fb_overlay_text(out, width, height, fps ? 18 : 224, card.split_y, 2, text, 0xaebdcd, 225);
+	}
+	if (items & FB_OVERLAY_TEMP) {
+		int32_t x = (fps && (items & FB_OVERLAY_TIMING)) || (!fps && power) ? 238 : 18;
+		fb_overlay_render_temps(out, width, height, input, x, card.temp_y);
+	}
+	if (card.columns) {
+		fb_overlay_render_loads(out, width, height, input, &card, items);
+	}
+	if (!power && !charge) {
+		return;
+	}
+	int32_t y = card.power_y;
+	if (y != 11) {
+		fb_overlay_fill_rect(out, width, height, 18, y - 11, (int32_t)width - 36, 1, fb_overlay_premultiply(0x91a8bf, 55));
+	}
+	if (power) {
+		char sleep[20];
+		uint32_t rgb;
+		fb_overlay_format_sleep_tag(&input->sleep, sleep, sizeof(sleep), &rgb);
+		fb_overlay_text(out, width, height, fps ? 238 : card.sleep_y ? 18 : 166,
+		    card.sleep_y ? card.sleep_y : y, 2, sleep, rgb, 235);
+	}
+	if (!charge) {
+		char watts[16];
+		uint32_t rgb;
+		fb_overlay_battery_watts(&input->power, watts, sizeof(watts), &rgb);
+		fb_overlay_text(out, width, height, 18, y, 2, watts, rgb, 250);
+		return;
+	}
+	char left[16], mid[16], right[24];
+	uint32_t lrgb, mrgb, rrgb;
+	struct fb_overlay_power_view p = input->power;
+	if (!power) {
+		p.in_valid = false;
+	}
+	fb_overlay_format_power_strip(&p, left, sizeof(left), &lrgb, mid, sizeof(mid), &mrgb, right, sizeof(right), &rrgb);
+	if (!power && p.mode == FB_OVERLAY_PWR_UNAVAIL) {
+		snprintf(left, sizeof(left), "BAT --");
+	}
+	fb_overlay_text(out, width, height, 18, y, 2, left, lrgb, 240);
+	if (power) {
+		fb_overlay_text(out, width, height, 136, y, 2, mid, mrgb, 250);
+	}
+	fb_overlay_text(out, width, height, power ? 238 : 152, y, 2, right, rrgb, 230);
 }
 
 static void

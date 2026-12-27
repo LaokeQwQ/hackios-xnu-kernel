@@ -178,7 +178,7 @@ ipa_rx_post_initial(struct ipa_rx_ring *r)
  */
 struct ipa_evt_dispatch {
 	unsigned tx_chid;
-	void (*tx_complete)(void *ctx, uint64_t xfer_ptr);
+	void (*tx_complete)(void *ctx, uint64_t xfer_ptr, uint8_t code);
 	void *tx_ctx;
 };
 
@@ -224,7 +224,7 @@ ipa_gsi_evt_poll_mode(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t
 		}
 		if (disp != NULL && chid == disp->tx_chid) {
 			if (disp->tx_complete != NULL) {
-				disp->tx_complete(disp->tx_ctx, xfer_ptr);
+				disp->tx_complete(disp->tx_ctx, xfer_ptr, code);
 			}
 			if (!replenish_rx) {
 				consumed++;

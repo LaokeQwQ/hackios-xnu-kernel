@@ -241,6 +241,15 @@ static void test_ee0_preflight_and_teardown(void)
     assert(regs[GSI_REG_CNTXT_MSI_BASE_LSB / 4] == 0u && regs[GSI_REG_CNTXT_MSI_BASE_MSB / 4] == 0u);
     assert(regs[GSI_REG_ERROR_LOG / 4] == 0u);
 
+    assert(ipa_gsi_lan_preflight(ver) == 0);
+    assert(ipa_gsi_lan_preflight((27u << 16) | 14u) == EIO);
+    set_state(GSI_REG_EV_CNTXT_0(1), GSI_STATE_ALLOCATED);
+    assert(ipa_gsi_lan_preflight(ver) == EBUSY);
+    set_state(GSI_REG_EV_CNTXT_0(1), GSI_STATE_NOT_ALLOCATED);
+    set_state(GSI_REG_CH_CNTXT_0(14), GSI_STATE_STARTED);
+    assert(ipa_gsi_lan_preflight(ver) == EBUSY);
+    set_state(GSI_REG_CH_CNTXT_0(14), GSI_STATE_NOT_ALLOCATED);
+
     /* A pre-occupied WAN/CMD channel causes EE0 preflight to fail with EBUSY. */
     set_state(GSI_REG_CH_CNTXT_0(IPA_GSI_CMD_TX_CH), GSI_STATE_ALLOCATED);
     assert(annibale_gsi_ee0_preflight(NULL) == EBUSY);

@@ -467,6 +467,13 @@ static struct { bool paused; uint64_t busy; } still;
 static void panel_rate(bool slow) { (void)slow; }
 static bool flip_restore_autorefresh(void) { still.paused = false; flip.probe_auto = 0; return true; }
 
+static bool PE_parse_boot_argn(const char *name, void *out, int bytes) {
+    if (strcmp(name, "annibale_safemode") && strcmp(name, "annibale_safe_gfx")) return false;
+    assert(bytes == sizeof(uint32_t));
+    *(uint32_t *)out = TEST_SAFE_GRAPHICS;
+    return true;
+}
+#include "../../bsd/sys/annibale_graphics_boot.h"
 #include "MiniFramebufferPCC.inc"
 
 struct IOMobileFramebuffer {
@@ -512,13 +519,15 @@ int main(void) {
     flip.ready = true;
     gMdss[(FB_DPU_CTL(0) + FB_DPU_CTL_LAYER_ACTIVE) / 4u] = 0x3u;
 
+    int expected = !TEST_SAFE_GRAPHICS && TEST_BOOT_FB_PCC <= 3u ? TEST_BOOT_FB_PCC : 0u;
+    assert((int)fb_pcc_mode_get() == expected);
     fb_pcc_attach(0u);
 
     /* Read initial boot default without writing read-only TUNABLE. */
     struct sysctl_req req;
     memset(&req, 0, sizeof(req));
     assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
-    assert(req.old_val == (int)(TEST_BOOT_FB_PCC <= 3u ? TEST_BOOT_FB_PCC : 0u));
+    assert(req.old_val == expected);
 
     /* Set a non-identity Night Shift matrix, then toggle sysctl fb_pcc=1, 2, 3, 0 live. */
     int64_t warm[FB_MATRIX_ELEMENTS] = {
@@ -720,12 +729,12 @@ def main():
         sysctl_src = os.path.join(tmp, "test_pcc_sysctl.cpp")
         with open(sysctl_src, "w", encoding="utf-8") as f:
             f.write(SYSCTL_HARNESS.replace("__SYSCTL_FUNCS__", sysctl_funcs))
-        for boot_val in (0, 2):
-            bin_path = os.path.join(tmp, f"test_pcc_sysctl_{boot_val}")
+        for boot_val, safe in ((0, 0), (2, 0), (2, 1)):
+            bin_path = os.path.join(tmp, f"test_pcc_sysctl_{boot_val}_{safe}")
             run_cmd([
                 "clang++", "-std=c++17", "-O2", "-fsanitize=address,undefined",
                 "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-                f"-DTEST_BOOT_FB_PCC={boot_val}u", f"-I{inc_dir}", sysctl_src, "-o", bin_path,
+                f"-DTEST_BOOT_FB_PCC={boot_val}u", f"-DTEST_SAFE_GRAPHICS={safe}", f"-I{inc_dir}", sysctl_src, "-o", bin_path,
             ], f"compile const-TUNABLE fb_pcc_control (boot={boot_val})")
             run_cmd([bin_path], f"run const-TUNABLE fb_pcc_control (boot={boot_val})")
         # Negative compile mutation: writing to read-only TUNABLE gFBPccBoot must fail to compile!
@@ -739,7 +748,7 @@ def main():
         with open(bad_src, "w", encoding="utf-8") as f:
             f.write(SYSCTL_HARNESS.replace("__SYSCTL_FUNCS__", bad_funcs))
         mut_res = subprocess.run([
-            "clang++", "-std=c++17", "-fsyntax-only", f"-I{inc_dir}", bad_src,
+            "clang++", "-std=c++17", "-DTEST_SAFE_GRAPHICS=0", "-fsyntax-only", f"-I{inc_dir}", bad_src,
         ], capture_output=True, text=True)
         if mut_res.returncode == 0:
             sys.stderr.write("FAIL [const-TUNABLE mutation compiled instead of failing!]\n")

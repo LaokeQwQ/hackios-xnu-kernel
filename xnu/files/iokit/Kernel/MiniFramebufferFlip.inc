@@ -412,6 +412,10 @@ static void
 flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 {
 	uint64_t b;
+	const bool safe_graphics = annibale_safe_graphics_boot();
+	if (safe_graphics) {
+		gStill = 0;
+	}
 
 	if ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||
 	    (flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
@@ -493,7 +497,9 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.stale1 = (int32_t) rows;
 	flip.band0 = INT32_MAX;
 	flip.band1 = INT32_MIN;
-	PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
+	if (!safe_graphics) {
+		PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
+	}
 	flip.ready = true;
 	fb_pcc_attach(flip.ctl);
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",

@@ -556,7 +556,7 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 static struct bb_pending {
 	uint64_t generation;                    /* the client's when the request left; 0: the entry is free */
 	uint64_t due;                           /* answer it here (or, once answered here, forget it) at this time */
-	uint32_t slot;
+	uint32_t slot, dms_epoch;
 	uint16_t txn, message;
 	uint8_t service, cid;
 	bool answered;
@@ -590,6 +590,12 @@ bb_pending_add(const bb_tx &tx)
 	e->txn = (uint16_t)bbq_rd16(tx.data + 1);
 	e->message = (uint16_t)bbq_rd16(tx.data + 3);
 	e->service = tx.service;
+	e->dms_epoch = tx.dms_epoch;
+	if (e->service == BBQ_SERVICE_DMS && e->message == 0x2eu && e->dms_epoch == bb_dms_sets &&
+	    bb_dms_mode_tlv(tx.data, tx.len, 0x01u) == bb_dms_mode) {
+		bb_dms.server = bb_qmux.client[e->slot].server_generation;
+		bb_dms.seen = -1;
+	}
 	e->cid = tx.cid;
 	e->answered = false;
 	return e;
@@ -597,13 +603,18 @@ bb_pending_add(const bb_tx &tx)
 
 /* The modem answered client `slot`'s transaction `txn`: true if that request was answered here already, so this answer goes. */
 static bool
-bb_pending_answered(int slot, uint32_t txn)
+bb_pending_answered(int slot, const uint8_t *sdu, uint32_t n)
 {
+	uint32_t txn = bbq_rd16(sdu + 1);
 	for (unsigned i = 0; slot >= 0 && i < BB_PENDING; i++) {
 		struct bb_pending *e = &bb_pending[i];
 		if (e->generation != 0 && e->slot == (uint32_t)slot && e->txn == txn &&
 		    e->generation == bb_qmux.client[slot].generation) {
 			bool late = e->answered;
+			if (!late && e->service == BBQ_SERVICE_DMS && e->dms_epoch == bb_dms_sets &&
+			    e->message == bbq_rd16(sdu + 3) && mach_absolute_time() < e->due) {
+				bb_dms_reply(e->slot, sdu, n);
+			}
 			e->generation = 0;
 			return late;
 		}

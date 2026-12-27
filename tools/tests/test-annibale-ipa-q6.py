@@ -173,25 +173,23 @@ static void reset_mock(void) {
 }
 
 int main(void) {
-    /* 1. Default ipa_q6_halt=0: disabled; pre_shutdown is no-op, halt_all returns -EOPNOTSUPP. */
+    /* 1. Default ipa_q6_halt=0: disabled; halt_all returns -EOPNOTSUPP. */
     reset_mock();
     ipa_q6_halt_arg = 0;
     ipa_power_started = true;
     ipa_reg_vbase = 0x1000u;
     ipa_gsi_vbase = 0x2000u;
     assert(!annibale_ipa_q6_halt_enabled());
-    annibale_ipa_q6_pre_shutdown();
     assert(ipa_wr_cnt == 0);
-    assert(annibale_ipa_q6_halt_all() == -EOPNOTSUPP && cmd_count == 0);
+    assert(ipa_q6_halt_all_locked() == -EOPNOTSUPP && cmd_count == 0);
 
-    /* 2. Enabled, IPA never powered: pre_shutdown no-op, halt_all returns 0 without MMIO. */
+    /* 2. Enabled, IPA never powered: halt_all returns 0 without MMIO. */
     reset_mock();
     ipa_q6_halt_arg = 1;
     ipa_power_started = false;
     assert(annibale_ipa_q6_halt_enabled());
-    annibale_ipa_q6_pre_shutdown();
     assert(ipa_wr_cnt == 0);
-    assert(annibale_ipa_q6_halt_all() == 0 && cmd_count == 0);
+    assert(ipa_q6_halt_all_locked() == 0 && cmd_count == 0);
 
     /* 3. Enabled, IPA powered but ipa_gsi_vbase == 0 (Guard 1): halt_all fails closed with -ENODEV. */
     reset_mock();
@@ -199,13 +197,13 @@ int main(void) {
     ipa_power_started = true;
     ipa_reg_vbase = 0x1000u;
     ipa_gsi_vbase = 0;
-    assert(annibale_ipa_q6_halt_all() == -ENODEV && cmd_count == 0 && ipa_bringup_lock == 0);
+    assert(ipa_q6_halt_all_locked() == -ENODEV && cmd_count == 0 && ipa_bringup_lock == 0);
 
     /* 4. Pre-shutdown HOLB: writes HOL_BLOCK_EN(18..22) = 1 twice each, plus final readback barrier. */
     reset_mock();
     ipa_reg_vbase = 0x1000u;
     ipa_gsi_vbase = 0x2000u;
-    annibale_ipa_q6_pre_shutdown();
+    ipa_q6_write_holb_locked();
     assert(ipa_wr_cnt == 10u && ipa_rd_cnt == 1u && ipa_bringup_lock == 0);
     const uint8_t eps[5] = { 18u, 19u, 20u, 21u, 22u };
     for (unsigned i = 0; i < 5u; i++) {
@@ -224,8 +222,8 @@ int main(void) {
     scripts[13] = (struct cmd_script){ 1u, 0u, false };
     for (unsigned k = 0; k < 5u; k++) scripts[14u + k] = (struct cmd_script){ (k & 1u) ? 2u : 1u, 0u, false };
     script_len = 19u;
-    assert(annibale_ipa_q6_halt_all() == 0 && ipa_bringup_lock == 0);
-    assert(ipa_wr_cnt == 10u && ipa_rd_cnt == 1u); /* post-shutdown HOLB re-applied before halt loop */
+    assert(ipa_q6_halt_all_locked() == 0 && ipa_bringup_lock == 0);
+    assert(ipa_wr_cnt == 10u && ipa_rd_cnt == 1u); /* HOLB re-applied before halt loop */
     assert(cmd_count == 19u);
     /* Verify exact command words: 1 | (ch << 5) | (1 << 13) */
     assert(cmd_log[0] == (1u | (0u << 5) | (1u << 13)));
@@ -244,7 +242,7 @@ int main(void) {
     scripts[0] = (struct cmd_script){ 1u, 0u, false };
     for (unsigned r = 0; r < 11u; r++) scripts[1u + r] = (struct cmd_script){ 6u, 0u, false };
     script_len = 12u;
-    assert(annibale_ipa_q6_halt_all() == -EAGAIN && cmd_count == 12u && gsi_glob_en == 0x10u && ipa_bringup_lock == 0);
+    assert(ipa_q6_halt_all_locked() == -EAGAIN && cmd_count == 12u && gsi_glob_en == 0x10u && ipa_bringup_lock == 0);
 
     /* 7. Unexpected firmware error status (3, 4, 5, 7) fails immediately with -EIO (no retries). */
     const uint8_t bad_st[4] = { 3u, 4u, 5u, 7u };
@@ -252,19 +250,28 @@ int main(void) {
         reset_mock();
         scripts[0] = (struct cmd_script){ bad_st[i], 0u, false };
         script_len = 1u;
-        assert(annibale_ipa_q6_halt_all() == -EIO && cmd_count == 1u && gsi_glob_en == 0x10u);
+        assert(ipa_q6_halt_all_locked() == -EIO && cmd_count == 1u && gsi_glob_en == 0x10u);
     }
 
     /* 8. Timeout with no GP_INT1 fails with -ETIMEDOUT after 1252 polls; GP_INT1 with stuck 0 fails with -EIO. */
     reset_mock();
     scripts[0] = (struct cmd_script){ 0u, 2000u, false };
     script_len = 1u;
-    assert(annibale_ipa_q6_halt_all() == -ETIMEDOUT && cmd_count == 1u && sleep_calls == 1252u && gsi_glob_en == 0x10u);
+    assert(ipa_q6_halt_all_locked() == -ETIMEDOUT && cmd_count == 1u && sleep_calls == 1252u && gsi_glob_en == 0x10u);
 
     reset_mock();
     scripts[0] = (struct cmd_script){ 0u, 0u, true };
     script_len = 1u;
-    assert(annibale_ipa_q6_halt_all() == -EIO && cmd_count == 1u && gsi_glob_en == 0x10u);
+    assert(ipa_q6_halt_all_locked() == -EIO && cmd_count == 1u && gsi_glob_en == 0x10u);
+
+    /* Flow enable extends the original command wait without reissuing it. */
+    reset_mock();
+    scripts[0] = (struct cmd_script){ 1u, 2600u, false };
+    scripts[1] = (struct cmd_script){ 6u, 0u, false };
+    script_len = 2u;
+    assert(ipa_q6_command(8u, IPA_Q6_CMD_ENABLE_FLOW, NULL, NULL, NULL) == 0);
+    assert(ipa_q6_command(8u, IPA_Q6_CMD_DISABLE_FLOW, NULL, NULL, NULL) == -EIO);
+    assert(cmd_count == 2 && cmd_log[0] == 0x2103 && cmd_log[1] == 0x2104);
 
     /* 9. AP-side SSR predicate: allows restart when ipa_power_started=true & DMA stopped, blocks on active DMA or FAILED. */
     ipa_power_started = true;
@@ -288,7 +295,7 @@ MUTATIONS = (
     ("retry budget", "attempt < IPA_Q6_HALT_RETRIES", "attempt < 5u"),
     ("gsi_vbase guard", "if (ipa_gsi_vbase == 0) {", "if (false) {"),
     ("holb double write", "ipa_device_ep_ops.wr(reg, 1u);\n\t\tipa_device_ep_ops.wr(reg, 1u);", "ipa_device_ep_ops.wr(reg, 1u);"),
-    ("post-shutdown holb", "\tipa_q6_write_holb_locked();\n\n\tuint8_t statuses", "\tuint8_t statuses"),
+    ("second holb", "\tipa_q6_write_holb_locked();\n\n\tuint8_t statuses", "\tuint8_t statuses"),
     ("glob_irq_en restore", "orig_en & ~GSI_GLOB_IRQ_GP_INT1", "orig_en | GSI_GLOB_IRQ_GP_INT1"),
 )
 

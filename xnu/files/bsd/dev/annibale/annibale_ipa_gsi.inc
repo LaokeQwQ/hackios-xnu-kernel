@@ -96,6 +96,8 @@
 #define IPA_GSI_WAN_TX_CH               11u
 #define IPA_GSI_WAN_RX_CH               1u
 #define IPA_GSI_CMD_TX_CH               12u
+#define IPA_GSI_LAN_RX_CH               14u     /* ipam.ko ipa3_ep_mapping[22], APPS_LAN_CONS */
+#define IPA_GSI_LAN_EVT_RING            1u
 #define IPA_GSI_MHI_EV_START            9u
 #define IPA_GSI_MHI_EV_END              11u
 #define IPA_GSI_RING_ALLOC_POLLS        2000u
@@ -129,6 +131,19 @@ static uint32_t
 annibale_gsi_chstate(uint32_t cntxt0_off)
 {
 	return (ipa_gsi_rd(cntxt0_off) >> GSI_CHSTATE_SHIFT) & GSI_CHSTATE_MASK;
+}
+
+static inline int
+ipa_gsi_lan_preflight(uint32_t hw_info)
+{
+	if ((hw_info & 0xffffu) <= IPA_GSI_LAN_RX_CH || (hw_info >> 16) <= IPA_GSI_LAN_EVT_RING) {
+		return EIO;
+	}
+	if (annibale_gsi_chstate(GSI_REG_CH_CNTXT_0(IPA_GSI_LAN_RX_CH)) != GSI_STATE_NOT_ALLOCATED ||
+	    annibale_gsi_chstate(GSI_REG_EV_CNTXT_0(IPA_GSI_LAN_EVT_RING)) != GSI_STATE_NOT_ALLOCATED) {
+		return EBUSY;
+	}
+	return 0;
 }
 
 /* GSI 5.5 aligns a ring to the next power of two and allows fewer than 64K elements. */

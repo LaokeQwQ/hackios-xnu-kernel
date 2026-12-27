@@ -528,6 +528,16 @@ def cli_tests(tmp):
             f'{len(calls)}): {r.stderr[:200]}')
     ok('cli: FD ending exactly at PAYLOAD_BASE is accepted (touching endpoints are disjoint)')
 
+    # Check the actual boot image header, independently of the command-line flags.
+    shutil.copy2(ROOT / 'prebuilt/uefi/mkbootimg.py', fx / 'Mu-Silicium/Resources/Scripts/mkbootimg.py')
+    r, calls = run({'UEFI_TARGET': 'annibale'}, good)
+    if r.returncode or len(calls) != 1:
+        die(f'cli: K90 temporary image build failed: {r.stderr[:240]}')
+    header = out.read_bytes()[:48]
+    if header[:8] != b'ANDROID!' or struct.unpack_from('<II', header, 40) != (1, 0x1e0001a2):
+        die('cli: K90 temporary image must carry the release header version and OS metadata')
+    ok('cli: K90 temporary image has the same OS metadata as the boot partition image')
+
 def static_tests(tmp, objs):
     d = subprocess.run([OBJDUMP, '-d', objs['ann']], capture_output=True, text=True).stdout
     labels = {}

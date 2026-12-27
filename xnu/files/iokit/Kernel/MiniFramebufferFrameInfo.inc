@@ -144,7 +144,7 @@ IOMobileFramebuffer::frameInfoStart(void)
 	PE_parse_boot_argn("fb_relbuf", &gFBRelbuf, sizeof(gFBRelbuf));
 	PE_parse_boot_argn("fb_relbuf_phase", &gRelbufPhase, sizeof(gRelbufPhase));
 	gFrameInfoLeadUs = MIN(gFrameInfoLeadUs, FRAME_INFO_LEAD_MAX_US);
-	gFramePhase = gFramePhase != 0 ? 1u : 0u;
+	gFramePhase = gFramePhase != 0 && !annibale_safe_graphics_boot() ? 1u : 0u;
 	fFrameInfoOffered = gFrameInfo != 0 && flip.ready && fFrameInfoLock != NULL;
 	fRelbufOffered = gFBRelbuf != 0 && flip.ready && fFrameInfoLock != NULL;
 	if (fFrameInfoOffered) {

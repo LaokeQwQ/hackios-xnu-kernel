@@ -1,4 +1,95 @@
 /* Radio diagnostics under bb_lock. Inspect only selected fields; other TLVs may contain subscriber data. */
+
+/* The response acknowledges the request. Only the separate mode indication or a
+ * matching GET from the same MPSS service reports what the radio actually did. */
+static struct bb_dms_observation {
+	uint64_t server;
+	int ack, seen, previous;
+} bb_dms = { 0, -1, -1, -1 };
+
+static int
+bb_dms_mode_tlv(const uint8_t *sdu, uint32_t n, uint8_t type)
+{
+	int mode = -1;
+	for (uint32_t i = BBQ_SDU_HDR; i < n;) {
+		if (n - i < 3u) {
+			return -1;
+		}
+		uint32_t len = bbq_rd16(sdu + i + 1);
+		if (len > n - i - 3u) {
+			return -1;
+		}
+		if (sdu[i] == type) {
+			if (mode != -1 || len != 1u) {
+				return -1;
+			}
+			mode = sdu[i + 3];
+		}
+		i += 3u + len;
+	}
+	return mode;
+}
+
+static void
+bb_dms_request(const uint8_t *data, uint32_t len)
+{
+	if (len < BBQ_HDR + BBQ_SDU_HDR || data[4] != BBQ_SERVICE_DMS ||
+	    data[BBQ_HDR] != BBQ_REQUEST || bbq_rd16(data + BBQ_HDR + 3) != 0x2eu) {
+		return;
+	}
+	/* An attempted change supersedes the previous confirmation even if no client is available. */
+	bb_dms = { 0, -1, -1, -1 };
+	uint32_t size = 0;
+	const uint8_t *v = bbq_tlv(data + BBQ_HDR + BBQ_SDU_HDR, len - BBQ_HDR - BBQ_SDU_HDR, 0x01u, &size);
+	if (v != NULL && size >= 1u) {
+		bb_dms_mode = v[0];
+		bb_dms_sets++;
+	}
+}
+
+static void
+bb_dms_observe(uint64_t server, int mode)
+{
+	if (bb_dms.server != server) {
+		bb_dms.ack = -1;
+	}
+	bb_dms.seen = mode;
+}
+
+static void
+bb_dms_reply(unsigned slot, const uint8_t *sdu, uint32_t n)
+{
+	uint32_t result, error;
+	if (!bbq_wds_result(sdu, n, &result, &error) || result != 0 || error != 0) {
+		return;
+	}
+	uint64_t server = bb_qmux.client[slot].server_generation;
+	if (bbq_rd16(sdu + 3) == 0x2eu && server && server == bb_dms.server) {
+		bb_dms.ack = bb_dms_mode;
+	} else if (bbq_rd16(sdu + 3) == 0x2du) {
+		bb_dms_observe(server, bb_dms_mode_tlv(sdu, n, 0x01u));
+	}
+}
+
+static void
+bb_dms_report(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
+{
+	if (r.service != BBQ_SERVICE_DMS || r.message != 1u || sdu[0] != BBQ_INDICATION) {
+		return;
+	}
+	int mode = bb_dms_mode_tlv(sdu, n, 0x14u);
+	if (mode >= 0) {
+		bb_dms_observe(bb_qmux.client[r.slot].server_generation, mode);
+	}
+}
+
+static void
+bb_dms_reset(void)
+{
+	bool confirmed = (bb_dms.ack == 0 || bb_dms.ack == 1) && bb_dms.ack == bb_dms.seen;
+	bb_dms = { 0, -1, -1, confirmed ? bb_dms.ack : -1 };
+}
+
 static void
 bb_radio_diag(uint32_t channel, uint32_t service, uint32_t cid, const uint8_t *sdu, uint32_t n)
 {

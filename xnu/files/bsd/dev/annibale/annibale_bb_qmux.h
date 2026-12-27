@@ -65,6 +65,7 @@
 #define BBQ_CTL_SET_DATA_FORMAT 0x0026u
 #define BBQ_CTL_SYNC            0x0027u
 #define BBQ_SERVICE_WDS         0x01u
+#define BBQ_SERVICE_DMS         0x02u
 #define BBQ_SERVICE_PDS         0x06u
 #define BBQ_SERVICE_NAS         0x03u
 #define BBQ_SERVICE_QOS         0x04u

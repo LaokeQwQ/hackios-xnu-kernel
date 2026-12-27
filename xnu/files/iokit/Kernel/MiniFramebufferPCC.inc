@@ -46,7 +46,7 @@ static uint32_t
 fb_pcc_mode_get(void)
 {
 	if (!__atomic_load_n(&gColorPCCInitialized, __ATOMIC_ACQUIRE)) {
-		return gFBPccBoot <= 3u ? gFBPccBoot : 0u;
+		return !annibale_safe_graphics_boot() && gFBPccBoot <= 3u ? gFBPccBoot : 0u;
 	}
 	uint32_t mode = __atomic_load_n(&gFBPccMode, __ATOMIC_ACQUIRE);
 	return mode <= 3u ? mode : 0u;
@@ -56,7 +56,7 @@ static void
 fb_pcc_ensure_init(void)
 {
 	if (!gColorPCCInitialized) {
-		uint32_t boot_mode = gFBPccBoot <= 3u ? gFBPccBoot : 0u;
+		uint32_t boot_mode = fb_pcc_mode_get();
 		fb_color_pcc_init(&gColorPCC);
 		__atomic_store_n(&gFBPccMode, boot_mode, __ATOMIC_RELEASE);
 		fb_pcc_apply_tunable_locked(boot_mode);

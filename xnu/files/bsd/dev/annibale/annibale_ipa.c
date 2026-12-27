@@ -166,6 +166,7 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKE
 void annibale_ipa_modem_step(void);
 bool annibale_ipa_modem_polls(void);
 void annibale_ipa_modem_stop(void);
+int annibale_ipa_modem_ssr_stop(void);
 bool annibale_ipa_return_safe(void);
 bool annibale_ipa_data_ready(void);
 int annibale_ipa_set_wan_format(uint8_t ul_hdr_len, uint8_t dl_hdr_len,

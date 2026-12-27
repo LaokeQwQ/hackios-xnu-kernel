@@ -122,6 +122,11 @@ static void firmware_packet(uint32_t sid, const uint8_t *p)
 	static uint32_t avc_start;
 	if (type == 0x01000005u && port == 1 && g_iris.sessions[0].bitrate) avc_start = id;
 	if (type == 0x01000006u && avc_start) id = avc_start;
+	if (avc_start && type == 0x01000009u && port == 2 && get32(p + 32) == 2) {
+		uint64_t timestamp;
+		memcpy(&timestamp, p + 64, sizeof(timestamp));
+		assert(timestamp == (uint64_t)get32(p + 36) * 1000000000u / g_iris.sessions[0].fps);
+	}
 #endif
 	if (type == 0x01000006u) reply(sid, type, id, port, port == stop_port ? stop_mode : 0);
 	if (type == 0x01000004u) {
@@ -905,18 +910,34 @@ static void input_return_order_check(struct iris_session *s, const char *name)
 #ifndef IRIS_LEGACY_WIRE
 static void encode_check(struct iris_session *s, const char *name)
 {
-	s->bitrate = 4000000; s->fps = 30; s->key_interval = 60;
+	uint32_t target = !strcmp(name, "encode-20m") ? 20000000 : 4000000;
+	s->bitrate = target; s->fps = 30; s->key_interval = 60;
 	assert(iris_hfi_session_open(s) == 0);
 	bool dpb = false, avc = false;
+	bool rate_control = false, bitrate = false, peak = false, output_started = false;
 	for (size_t j = 0; j < tx_size; j += get32(tx + j)) {
 		for (size_t i = j + 32; i < j + get32(tx + j); i += get32(tx + i)) {
 			const uint8_t *p = tx + i;
+			uint32_t type = get32(p + 4), port = get32(p + 16);
+			if (type == 0x0300012a && port == 1) rate_control = true;
+			if (type == 0x0300013b || type == 0x0300017c) {
+				assert(rate_control && !output_started && port == 1);
+				assert(get32(p) == 36 && get32(p + 12) == 1 && get32(p + 32) == target);
+				if (type == 0x0300013b) {
+					assert(!bitrate);
+					bitrate = true;
+				} else {
+					assert(bitrate && !peak);
+					peak = true;
+				}
+			}
+			if (type == 0x01000005 && port == 1) output_started = true;
 			if (get32(p + 4) == 0x03000100) avc = get32(p + 32) == 2;
 			if (get32(p + 4) == 0x01000009 && get32(p + 32) == 6)
 				dpb = get32(p + 16) == 1 && get32(p + 52) >= 4 * (640 * (480 + 256) + 8192) + 4096;
 		}
 	}
-	assert(avc && dpb);
+	assert(avc && dpb && peak && output_started);
 	uint8_t *pixels = calloc(480 + 240, 672);
 	uint8_t dest[16] = {0};
 	struct iris_encode_frame req = {1, 0, (uintptr_t)pixels, (uintptr_t)(pixels + 480 * 672),
@@ -929,6 +950,13 @@ static void encode_check(struct iris_session *s, const char *name)
 	emit_buffer(s->wire_session_id, 1, 1, 0, s->bitstream.iova + wrong, s->bitstream.size, 7, 0, 0);
 	emit_buffer(s->wire_session_id, 2, 2, 0, s->raw[0].iova, s->raw[0].size, 0, 0, 0);
 	int rc = iris_hfi_encode_frame(s, &req);
+	/* Frame zero has a zero timestamp in every timebase. Exercise the next RAW packet too. */
+	if (!strcmp(name, "encode-normal") || !strcmp(name, "encode-20m")) {
+		assert(rc == 0 && req.bytes == 7);
+		emit_buffer(s->wire_session_id, 1, 1, 1, s->bitstream.iova, s->bitstream.size, 7, 0, 0);
+		emit_buffer(s->wire_session_id, 2, 2, 1, s->raw[0].iova, s->raw[0].size, 0, 0, 0);
+		rc = iris_hfi_encode_frame(s, &req);
+	}
 	free(pixels);
 	assert(*(uint8_t *)(s->raw[0].kva + 480 * 640 - 1) == 101);
 	assert(*(uint8_t *)(s->raw[0].kva + 480 * 640) == 81);

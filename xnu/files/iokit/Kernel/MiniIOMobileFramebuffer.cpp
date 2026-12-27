@@ -35,6 +35,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+#include "../../bsd/sys/annibale_graphics_boot.h"
 #include "MiniIOSurface.h"
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferSwap.h"
@@ -919,7 +920,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
-	if (showDirect(swap, surfaces, began, ready, copy_began)) {
+	bool direct = showDirect(swap, surfaces, began, ready, copy_began);
+	if (direct) {
 		layers = 1;
 		recorded = surfaces[0];
 		drew_panel = true;
@@ -985,9 +987,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    micros(drawn));
 	}
 	if (layers != fLayersShown) {
-		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
-		    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
-		    swapWord(swap, SWAP_SURFACE(3)));
+		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u"
+		    " swap_id=%u set=0x%x clr=0x%x direct=%d drew=%d black=%d\n", fSwapsShown, layers, fLayersShown,
+		    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+		    swapWord(swap, SWAP_SURFACE(3)), swap_id, set, swapWord(swap, SWAP_LAYERS_CLEARED),
+		    direct, drew_panel, cleared_black);
 		fLayersShown = layers;
 	}
 

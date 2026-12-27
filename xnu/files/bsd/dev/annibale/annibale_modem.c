@@ -74,11 +74,10 @@ extern void annibale_ipa_set_pdp_family_up(uint8_t mux_id, uint8_t ip_ver, bool 
 extern void annibale_ipa_modem_step(void);
 extern bool annibale_ipa_modem_polls(void);
 extern void annibale_ipa_modem_stop(void);
+extern int annibale_ipa_modem_ssr_stop(void);
 extern bool annibale_ipa_return_safe(void);
 extern bool annibale_ipa_q6_halt_enabled(void);
 extern bool annibale_ipa_ssr_ap_stopped(void);
-extern void annibale_ipa_q6_pre_shutdown(void);
-extern int annibale_ipa_q6_halt_all(void);
 extern bool annibale_fw_exists(const char *name);
 extern bool annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id,
     uint64_t mem_phys, uint64_t region_size, uint32_t *initialized_pas_out);
@@ -246,7 +245,7 @@ extern int annibale_bb_sahara_status(char *text, unsigned size);
 static int
 modem_sahara_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char text[512];
+	char text[768];
 	int length = annibale_bb_sahara_status(text, sizeof(text));
 
 	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
@@ -476,6 +475,7 @@ extern void annibale_bb_start(void);
 extern void annibale_bb_poll(void);
 extern int annibale_bb_pending(void);
 extern void annibale_bb_modem_reset(void);
+extern void annibale_bb_modem_sync(void);
 extern void annibale_bb_report(void);
 extern void annibale_tftp_poll(void (*rx_poll)(void));
 static bool modem_wds_route_clear(void);

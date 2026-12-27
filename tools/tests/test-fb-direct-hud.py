@@ -16,8 +16,19 @@ def flip_function(name: str) -> str:
     return source[start : source.index("\n}", start) + 2]
 
 
+def overlay_functions() -> str:
+    # Reuse the actual presenter and sysctl code, leaving out the sensor sampling backend.
+    src = (INC_DIR / "MiniFramebufferOverlay.inc").read_text()
+    sysctl = (INC_DIR / "MiniFramebufferSysctls.inc").read_text()
+    return (src[src.index("static unsigned\nfb_overlay_target"):src.index("static uint32_t\nfb_overlay_motion_orientation")]
+            + src[src.index("static uint32_t\nfb_overlay_effective_orientation"):src.index("static void\nfb_overlay_prime_counters")]
+            + src[src.index("static void\nfb_overlay_make_input"):]
+            + sysctl[sysctl.index("static int\nfb_overlay_control"):sysctl.index("SYSCTL_PROC(")])
+
+
 HARNESS = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -242,6 +253,8 @@ static struct {
     uint64_t flips, late;
     uint32_t pending_swap;
     uint64_t due, taken;
+    uint64_t probe_deadline;
+    uint32_t probe_auto;
     uint32_t taken_frame;
     bool taken_valid;
 } flip;
@@ -394,6 +407,50 @@ static void flip_program(int which)
 #define PANEL_H 2510u
 #define DISPLAY_W 1206u
 #define DISPLAY_H 2622u
+
+struct IOMobileFramebuffer {
+    fb_overlay_state fOverlay;
+    struct { uint32_t y0, h; } fIsland;
+    uint32_t fPanelWidth = PANEL_W, fPanelHeight = PANEL_H, fRowBytes = PANEL_W * 4;
+    uint8_t *fBase;
+    bool fGraphics = true, fPowerOffRequested, fLastAllDirty;
+    int32_t fLastBy0, fLastBy1;
+    void *fLock, *fSwapLock, *fSwap;
+    void overlayStart();
+    void overlaySetEnabled(bool);
+    void overlaySetInterfaceOrientation(uint32_t);
+    void overlayPrepareMirror();
+    fb_pixel_mirror *overlayMirror();
+    void overlayMarkMirrorValid(int32_t, int32_t, int32_t, int32_t);
+    void overlayNoteSwapBegin(uint32_t, uint64_t);
+    void overlaySample(uint64_t) {}
+    bool overlaySyncDirect(bool);
+    void overlayRecordDirect(uint32_t, uint64_t, uint64_t, uint64_t);
+    void overlayAfterLayers(uint32_t, uint64_t, uint64_t, uint64_t);
+    uint32_t refreshHz() { return 120; }
+};
+
+static IOMobileFramebuffer *gFBInstance;
+static uint32_t gFBOverlay;
+static struct { void *lock; } dcs;
+static struct { bool paused; uint64_t busy; } still;
+static struct { bool dark; } panel;
+static uint64_t micros(uint64_t now) { return now / 1000; }
+static void IOLockLock(void *) {}
+static void IOLockUnlock(void *) {}
+static void IOLockWakeup(void *, void *, bool) {}
+static bool fb_pcc_mdss_awake_locked() { return true; }
+static void panel_rate(bool) {}
+static void flip_restore_autorefresh() {}
+
+#define SYSCTL_HANDLER_ARGS (int *req, int arg2)
+static int sysctl_io_number(int *req, int current, size_t, int *value, int *changed)
+{
+    *changed = req != NULL;
+    *value = req ? *req : current;
+    return 0;
+}
+''' + overlay_functions() + r'''
 
 static const int32_t whole_src[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H };
 static const int32_t whole_dst[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H };
@@ -666,12 +723,97 @@ static void test_failure_rollback_mirror_and_quiesce(void)
     printf("  [PASS] failure rollback, BGRA/L10R screenshot mirror blend, and quiesce\n");
 }
 
+static void test_overlay_switches(void)
+{
+    reset_all(false);
+    IOMobileFramebuffer owner = {};
+    gFBInstance = &owner;
+    owner.overlayStart();
+    auto &o = owner.fOverlay;
+    o.metrics.cpu_pct = 42;
+    o.metrics.gpu_pct = 81;
+    int mask = -1, mode = FB_OVERLAY_MODE_FULL;
+    assert(!o.enabled && o.items == 0);
+    assert(fb_overlay_control(&mask, FB_OVERLAY_ALL) == EINVAL);
+    mask = 256;
+    assert(fb_overlay_control(&mask, FB_OVERLAY_ALL) == EINVAL);
+    mask = FB_OVERLAY_CPU;
+    assert(!fb_overlay_control(&mask, FB_OVERLAY_ALL) && o.items == FB_OVERLAY_CPU && !o.enabled);
+
+    /* With DMA0 unavailable the two software targets each own an independent background. */
+    memset(gSplashA, 0x21, flip.bytes);
+    memset(gSplashB, 0x32, flip.bytes);
+    assert(!fb_overlay_control(&mode, FB_OVERLAY_MODE_COMPACT));
+    assert(o.drawn[0] && !o.drawn[1]);
+    uint32_t corner = ((o.layout.y0 + 8) * PANEL_W + o.layout.x0 + 8) * 4;
+    assert(gSplashA[corner] != 0x21);
+    owner.fBase = gSplashB;
+    owner.overlayPrepareMirror();
+    flip.drew = true;
+    owner.overlayAfterLayers(1, gNow, gNow, gNow);
+    assert(o.drawn[1] && gSplashB[corner] != 0x32);
+    mode = FB_OVERLAY_MODE_COMPACT;
+    assert(!fb_overlay_control(&mode, FB_OVERLAY_MODE_COMPACT));
+    assert(gSplashA[corner] == 0x21 && o.restore[1]);
+    owner.overlayPrepareMirror();
+    assert(gSplashB[corner] == 0x32 && !o.drawn[1]);
+    mode = 0;
+    assert(!fb_overlay_control(&mode, FB_OVERLAY_MODE_COMPACT));
+    assert(!o.enabled && o.items == FB_OVERLAY_CPU);
+    for (unsigned i = 0; i < flip.bytes; i++) assert(gSplashA[i] == 0x21 && gSplashB[i] == 0x32);
+
+    /* Same-size item changes must also refresh a rotated, static hardware overlay. */
+    assert(fbd_ensure_ready(DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H));
+    owner.overlaySetInterfaceOrientation(FB_OVERLAY_ORIENTATION_LANDSCAPE_RIGHT);
+    mode = FB_OVERLAY_MODE_COMPACT;
+    assert(!fb_overlay_control(&mode, FB_OVERLAY_MODE_COMPACT));
+    assert(fbd.hud && fbd.hudLayout.width == 36u && fbd.hudLayout.rotation == FB_OVERLAY_ROTATE_CW);
+    uint32_t prev = fbd.hudSlot;
+    mask = FB_OVERLAY_GPU;
+    assert(!fb_overlay_control(&mask, FB_OVERLAY_ALL) && fbd.hudSlot != prev);
+    assert(memcmp(fbd.hudBits, fbd.hudBits + FBD_HUD_SLOT_BYTES, fbd.hudStride * fbd.hudLayout.height) != 0);
+    for (unsigned y = 0; y < fbd.hudLayout.height; y++) {
+        const uint8_t *row = fbd.hudBits + fbd.hudSlot * FBD_HUD_SLOT_BYTES + y * fbd.hudStride;
+        assert(!memcmp(row, o.rotated + y * o.layout.width, o.layout.width * 4));
+    }
+    mask = FB_OVERLAY_ALL;
+    assert(!fb_overlay_control(&mask, FB_OVERLAY_ALL));
+    assert(fbd.hudLayout.width > 36u && fbd.hudLayout.height <= FB_OVERLAY_WIDTH);
+    owner.overlaySetInterfaceOrientation(FB_OVERLAY_ORIENTATION_PORTRAIT);
+    mask = 0;
+    assert(!fb_overlay_control(&mask, FB_OVERLAY_ALL));
+    assert(fbd.hudLayout.width == FB_OVERLAY_WIDTH && fbd.hudLayout.height == FB_OVERLAY_COMPACT_HEIGHT);
+    MiniIOSurface *s = make_surface(0, 1, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x200000000ull);
+    memset(s->pixels(), 0x20, (size_t)s->info.bytesPerRow * DISPLAY_H);
+    assert(fbd_show(s, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 22));
+    flip.pending = false;
+    unsigned waiting = 0;
+    auto mirror_row = [&]() {
+        fbd_mirror(&waiting);
+        uint32_t y = o.layout.y0 * DISPLAY_H / PANEL_H + 14;
+        return (uint32_t *)(void *)(flip.va[flip.shown] + (size_t)y * dpuScale.stride);
+    };
+    unsigned old_x = o.layout.x0 * DISPLAY_W / PANEL_W + 24;
+    assert(mirror_row()[old_x] != 0x20202020u);
+    mask = FB_OVERLAY_FPS;
+    assert(!fb_overlay_control(&mask, FB_OVERLAY_ALL));
+    unsigned new_x = o.layout.x0 * DISPLAY_W / PANEL_W + 24;
+    uint32_t *row = mirror_row();
+    assert(row[old_x] == 0x20202020u && row[new_x] != 0x20202020u);
+    owner.overlaySetEnabled(false);
+    assert(mirror_row()[new_x] == 0x20202020u);
+    assert(!fbd.hud && !o.enabled && !gDma0OobWrites);
+    gFBInstance = NULL;
+    puts("  [PASS] item bounds, idle updates, two shadow buffers and rotated DMA0 redraw");
+}
+
 int main(void)
 {
     gSplashA = (uint8_t *)calloc(1, FLIP_DPU_SCALE_SLOT_BYTES);
     gSplashB = (uint8_t *)calloc(1, FLIP_DPU_SCALE_SLOT_BYTES);
     test_stage_update_orientations_and_island_coexistence();
     test_failure_rollback_mirror_and_quiesce();
+    test_overlay_switches();
     printf("test-fb-direct-hud: PASS\n");
     return 0;
 }

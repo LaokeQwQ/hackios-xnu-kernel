@@ -1,5 +1,5 @@
 /*
- * fb_overlay=1 (full 440x180) / fb_overlay=2 (compact 440x36): a performance
+ * fb_overlay=1 (card) / fb_overlay=2 (strip): a performance
  * monitor drawn into the scanout after the frame's layers. The pixels under it
  * are kept in ordinary memory by MiniFramebufferMirror.h, because reading the
  * write-combined panel memory for every blended pixel would cost more than the
@@ -67,7 +67,7 @@ IOMobileFramebuffer::overlayStart(void)
 	bzero(&fOverlay, sizeof(fOverlay));
 	nanoseconds_to_absolutetime(FB_OVERLAY_SAMPLE_MS * NSEC_PER_MSEC, &fOverlay.sample_period);
 	nanoseconds_to_absolutetime(3ull * NSEC_PER_SEC, &fOverlay.orientation_timeout);
-	fOverlay.supported = fPanelWidth >= FB_OVERLAY_HEIGHT + 48 && fPanelHeight >= FB_OVERLAY_WIDTH + 48;
+	fOverlay.supported = fPanelWidth >= FB_OVERLAY_WIDTH + 48 && fPanelHeight >= FB_OVERLAY_WIDTH + 48;
 	if (!fOverlay.supported) {
 		return;
 	}
@@ -131,6 +131,15 @@ fb_overlay_effective_orientation(struct fb_overlay_state * overlay, uint64_t now
 	return overlay->motion_orientation;
 }
 
+static struct fb_overlay_layout
+fb_overlay_current_layout(IOMobileFramebuffer *fb, uint64_t now)
+{
+	struct fb_overlay_state *overlay = &fb->fOverlay;
+	return fb_overlay_layout_for(fb->fPanelWidth, fb->fPanelHeight,
+	    fb->fIsland.h != 0 ? (uint32_t)(fb->fIsland.y0 + fb->fIsland.h) : 0,
+	    fb_overlay_effective_orientation(overlay, now), overlay->mode, overlay->items);
+}
+
 /* Presenter only, before any drawing thread starts on a frame. */
 void
 IOMobileFramebuffer::overlayPrepareMirror(void)
@@ -143,9 +152,7 @@ IOMobileFramebuffer::overlayPrepareMirror(void)
 	}
 	target = fb_overlay_target();
 	now = mach_absolute_time();
-	fOverlay.layout = fb_overlay_layout_for(fPanelWidth, fPanelHeight,
-	    fIsland.h != 0 ? (uint32_t)(fIsland.y0 + fIsland.h) : 0,
-	    fb_overlay_effective_orientation(&fOverlay, now), fOverlay.mode);
+	fOverlay.layout = fb_overlay_current_layout(this, now);
 	if (fOverlay.drawn[target] &&
 	    (!fOverlay.enabled || !fb_overlay_layout_same(&fOverlay.target_layout[target], &fOverlay.layout))) {
 		fOverlay.restore[target] = true;
@@ -385,6 +392,7 @@ fb_overlay_make_input(IOMobileFramebuffer * fb, struct fb_overlay_render_input *
 	uint32_t hz = overlay->metrics.refresh_hz != 0 ? overlay->metrics.refresh_hz : FB_OVERLAY_DEFAULT_HZ;
 
 	bzero(input, sizeof(*input));
+	input->items = overlay->items;
 	input->fps_x100 = overlay->metrics.fps_x100;
 	input->refresh_hz = hz;
 	input->p95_us = overlay->metrics.p95_us;
@@ -419,8 +427,8 @@ fb_overlay_render_panel_pixels(IOMobileFramebuffer * fb, const struct fb_overlay
 {
 	struct fb_overlay_state * overlay = &fb->fOverlay;
 	struct fb_overlay_render_input input;
-	uint32_t src_w = FB_OVERLAY_WIDTH;
-	uint32_t src_h = fb_overlay_mode_height(overlay->mode);
+	uint32_t src_w = layout->rotation ? layout->height : layout->width;
+	uint32_t src_h = layout->rotation ? layout->width : layout->height;
 
 	if (overlay->rendered != overlay->generation || overlay->rendered_mode != overlay->mode) {
 		fb_overlay_make_input(fb, &input);
@@ -459,9 +467,7 @@ IOMobileFramebuffer::overlaySyncDirect(bool flush_now)
 	uint64_t now = mach_absolute_time();
 
 	overlaySample(now);
-	struct fb_overlay_layout layout = fb_overlay_layout_for(fPanelWidth, fPanelHeight,
-	    fIsland.h != 0 ? (uint32_t)(fIsland.y0 + fIsland.h) : 0,
-	    fb_overlay_effective_orientation(&fOverlay, now), fOverlay.mode);
+	struct fb_overlay_layout layout = fb_overlay_current_layout(this, now);
 
 	fOverlay.layout = layout;
 	if (fbd.hud && fbd.hudRenderedGen == fOverlay.generation &&
@@ -531,12 +537,31 @@ fb_overlay_hud_apply_locked(IOMobileFramebuffer * fb, bool enable)
 	}
 }
 
+static void
+fb_overlay_blend_target(IOMobileFramebuffer *fb, uint8_t *base, unsigned target)
+{
+	struct fb_overlay_state *overlay = &fb->fOverlay;
+	const struct fb_overlay_layout *layout = &overlay->layout;
+	const uint32_t *pixels = fb_overlay_render_panel_pixels(fb, layout);
+	uint32_t rowbuf[FB_OVERLAY_WIDTH];
+
+	for (uint32_t row = 0; row < layout->height; row++) {
+		uint32_t *scanout = (uint32_t *)(base + (size_t)(layout->y0 + row) * fb->fRowBytes) + layout->x0;
+		uint32_t *under = overlay->shadow[target] + row * layout->width;
+		if (!overlay->valid[target]) {
+			memcpy(under, scanout, layout->width * sizeof(uint32_t));
+		}
+		fb_pixel_src_over_opaque_row(rowbuf, under, pixels + row * layout->width, layout->width);
+		memcpy(scanout, rowbuf, layout->width * sizeof(uint32_t));
+	}
+	overlay->target_layout[target] = *layout;
+	overlay->valid[target] = true;
+	overlay->drawn[target] = true;
+}
+
 void
 IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began)
 {
-	const struct fb_overlay_layout *layout;
-	uint32_t rowbuf[FB_OVERLAY_WIDTH];
-	unsigned target;
 	uint64_t now;
 
 	if (!fOverlay.prepared || !fOverlay.enabled || dpuScale.active) {
@@ -546,7 +571,6 @@ IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64
 	if (flip.ready && !flip.drew) {
 		return;
 	}
-	target = fb_overlay_target();
 	now = mach_absolute_time();
 	bool large_area = fLastAllDirty || fLastBy1 <= fLastBy0 ||
 	    (uint32_t)(fLastBy1 - fLastBy0) * 3u >= fPanelHeight;
@@ -557,91 +581,68 @@ IOMobileFramebuffer::overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64
 		return;
 	}
 	overlaySample(now);
-	layout = &fOverlay.layout;
-	if (!fOverlay.valid[target]) {
-		for (uint32_t row = 0; row < layout->height; row++) {
-			const uint32_t * scanout = (const uint32_t *)(fBase + (layout->y0 + row) * fRowBytes) + layout->x0;
-
-			memcpy(fOverlay.shadow[target] + row * layout->width, scanout,
-			    layout->width * sizeof(uint32_t));
-		}
-		fOverlay.valid[target] = true;
-	}
-	const uint32_t *panel_pixels = fb_overlay_render_panel_pixels(this, layout);
-	for (uint32_t row = 0; row < layout->height; row++) {
-		uint32_t * scanout = (uint32_t *)(fBase + (layout->y0 + row) * fRowBytes) + layout->x0;
-		const uint32_t * under = fOverlay.shadow[target] + row * layout->width;
-		const uint32_t * over = panel_pixels + row * layout->width;
-
-		fb_pixel_src_over_opaque_row(rowbuf, under, over, layout->width);
-		memcpy(scanout, rowbuf, layout->width * sizeof(uint32_t));
-	}
-	fOverlay.target_layout[target] = *layout;
-	fOverlay.drawn[target] = true;
+	fb_overlay_blend_target(this, fBase, fb_overlay_target());
 }
 
-/* Called with fLock held. */
+/* fLock held. A settings change can arrive while no new frame is due. */
 static void
-fb_overlay_set_mode(IOMobileFramebuffer * fb, uint32_t mode)
+fb_overlay_refresh_locked(IOMobileFramebuffer *fb)
+{
+	struct fb_overlay_state *overlay = &fb->fOverlay;
+	unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
+	uint8_t *base = flip.ready ? flip.va[shown] : fb->fBase;
+	if (base && overlay->drawn[shown] && overlay->valid[shown]) {
+		fb_overlay_restore_buffer(base, fb->fRowBytes, &overlay->target_layout[shown], overlay->shadow[shown]);
+		overlay->drawn[shown] = false;
+		overlay->valid[shown] = false;
+		overlay->restore[shown] = false;
+	}
+	fb_overlay_hud_apply_locked(fb, overlay->enabled);
+	if (overlay->enabled && fb->fGraphics && base && !fbd_hud_active() && !fbd_active() && !dpuScale.active) {
+		uint64_t now = mach_absolute_time();
+		fb->overlaySample(now);
+		overlay->layout = fb_overlay_current_layout(fb, now);
+		fb_overlay_blend_target(fb, base, shown);
+	}
+}
+
+static void
+fb_overlay_configure(IOMobileFramebuffer *fb, uint32_t mode, uint32_t items)
 {
 	struct fb_overlay_state * overlay = &fb->fOverlay;
 	uint32_t target_mode = mode == FB_OVERLAY_MODE_OFF ? FB_OVERLAY_MODE_OFF :
 	    (mode == FB_OVERLAY_MODE_COMPACT ? FB_OVERLAY_MODE_COMPACT : FB_OVERLAY_MODE_FULL);
 	bool enabled = target_mode != FB_OVERLAY_MODE_OFF;
 
+	if (overlay->mode == target_mode && overlay->items == items) {
+		return;
+	}
+	__atomic_store_n(&overlay->items, items, __ATOMIC_RELEASE);
+	if (!enabled && !overlay->enabled) {
+		return;
+	}
 	if (enabled && !fb_overlay_allocate(fb)) {
 		__atomic_store_n(&overlay->mode, FB_OVERLAY_MODE_OFF, __ATOMIC_RELEASE);
 		__atomic_store_n(&overlay->enabled, false, __ATOMIC_RELEASE);
 		return;
 	}
-	if (overlay->mode == target_mode) {
-		return;
-	}
-	bool was_enabled = overlay->enabled;
 	__atomic_store_n(&overlay->mode, target_mode, __ATOMIC_RELEASE);
 	__atomic_store_n(&overlay->enabled, enabled, __ATOMIC_RELEASE);
-	if (enabled) {
-		if (!was_enabled) {
-			/* Keep valid shadows on any still-dirty off-screen buffer so overlayPrepareMirror restores it cleanly. */
-			for (unsigned i = 0; i < 2; i++) {
-				if (overlay->drawn[i]) {
-					overlay->restore[i] = true;
-				} else {
-					overlay->restore[i] = false;
-					overlay->valid[i] = false;
-				}
-			}
-		}
-		overlay->generation++;
-		fb_overlay_hud_apply_locked(fb, true);
-	} else {
-		fb_overlay_hud_apply_locked(fb, false);
-		unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
-		uint8_t *shown_base = flip.ready ? flip.va[shown] : fb->fBase;
-
-		/* Restore the currently scanned-out buffer in place so disabling takes effect immediately even when idle. */
-		if (shown_base != NULL && overlay->drawn[shown] && overlay->valid[shown]) {
-			fb_overlay_restore_buffer(shown_base, fb->fRowBytes, &overlay->target_layout[shown], overlay->shadow[shown]);
-			overlay->drawn[shown] = false;
-			overlay->valid[shown] = false;
-			overlay->restore[shown] = false;
-		} else {
-			overlay->restore[shown] = overlay->drawn[shown];
-		}
-		if (flip.ready) {
-			unsigned other = shown ^ 1;
-			overlay->restore[other] = overlay->drawn[other];
-		} else {
-			overlay->restore[1] = false;
+	for (unsigned i = 0; i < 2; i++) {
+		overlay->restore[i] = overlay->drawn[i];
+		if (!overlay->drawn[i]) {
+			overlay->valid[i] = false;
 		}
 	}
+	overlay->generation++;
+	fb_overlay_refresh_locked(fb);
 }
 
 /* Called with fLock held. */
 void
 IOMobileFramebuffer::overlaySetEnabled(bool enabled)
 {
-	fb_overlay_set_mode(this, enabled ? FB_OVERLAY_MODE_FULL : FB_OVERLAY_MODE_OFF);
+	fb_overlay_configure(this, enabled ? FB_OVERLAY_MODE_FULL : FB_OVERLAY_MODE_OFF, fOverlay.items);
 }
 
 
@@ -652,9 +653,10 @@ IOMobileFramebuffer::overlaySetInterfaceOrientation(uint32_t orientation)
 	if (orientation > FB_OVERLAY_ORIENTATION_LANDSCAPE_LEFT) {
 		return;
 	}
+	bool changed = fOverlay.interface_orientation != orientation;
 	fOverlay.interface_orientation = orientation;
 	fOverlay.interface_at = orientation != 0 ? mach_absolute_time() : 0;
-	if (fOverlay.enabled && fbd.hud) {
-		fb_overlay_hud_apply_locked(this, true);
+	if (fOverlay.enabled && fOverlay.prepared && (changed || fbd.hud)) {
+		fb_overlay_refresh_locked(this);
 	}
 }

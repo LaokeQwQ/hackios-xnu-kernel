@@ -82,16 +82,16 @@ typedef struct { int unused; } MiniIOSurface;
 typedef struct { int unused; } IOExternalMethodDispatch;
 typedef struct { int unused; } OSObject;
 
-typedef struct {
-    const uint64_t *scalarInput;
-    uint32_t scalarInputCount;
-    const void *structureInput;
-    uint32_t structureInputSize;
-    uint64_t *scalarOutput;
-    uint32_t scalarOutputCount;
-    void *structureOutput;
-    uint32_t structureOutputSize;
-} IOExternalMethodArguments;
+struct IOExternalMethodArguments {
+    const uint64_t *scalarInput = nullptr;
+    uint32_t scalarInputCount = 0;
+    const void *structureInput = nullptr;
+    uint32_t structureInputSize = 0;
+    uint64_t *scalarOutput = nullptr;
+    uint32_t scalarOutputCount = 0;
+    void *structureOutput = nullptr;
+    uint32_t structureOutputSize = 0;
+};
 
 static uint64_t gFBLogged[2];
 static uint8_t gFBCalls[128];
@@ -201,9 +201,14 @@ __EXTMETHOD__
 int
 main(void)
 {
-    FakeOwner owner = { .fWidth = 1206, .fHeight = 2622 };
+    FakeOwner owner{};
+    owner.fWidth = 1206;
+    owner.fHeight = 2622;
     IOLock lock = { 0 };
-    IOMobileFramebufferUserClient uc = { .fOwner = &owner, .fLock = &lock, .fDisplayType = 0xdead };
+    IOMobileFramebufferUserClient uc{};
+    uc.fOwner = &owner;
+    uc.fLock = &lock;
+    uc.fDisplayType = 0xdead;
 
     uint64_t sid = 0;
     IOExternalMethodArguments begin = { .scalarOutput = &sid, .scalarOutputCount = 1 };

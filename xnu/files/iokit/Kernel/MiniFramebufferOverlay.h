@@ -17,6 +17,17 @@
 #define FB_OVERLAY_MODE_FULL    1u
 #define FB_OVERLAY_MODE_COMPACT 2u
 
+#define FB_OVERLAY_FPS          (1u << 0)
+#define FB_OVERLAY_TIMING       (1u << 1)
+#define FB_OVERLAY_CPU          (1u << 2)
+#define FB_OVERLAY_GPU          (1u << 3)
+#define FB_OVERLAY_MEMORY       (1u << 4)
+#define FB_OVERLAY_TEMP         (1u << 5)
+#define FB_OVERLAY_POWER        (1u << 6)
+#define FB_OVERLAY_CHARGE       (1u << 7)
+#define FB_OVERLAY_ALL          255u
+#define FB_OVERLAY_STRIP        (FB_OVERLAY_FPS | FB_OVERLAY_TEMP | FB_OVERLAY_POWER | FB_OVERLAY_CHARGE)
+
 #define FB_OVERLAY_ORIENTATION_PORTRAIT         1u
 #define FB_OVERLAY_ORIENTATION_LANDSCAPE_RIGHT  3u
 #define FB_OVERLAY_ORIENTATION_LANDSCAPE_LEFT   4u
@@ -32,12 +43,6 @@
 #define FB_OVERLAY_SAMPLE_MS            125u
 #define FB_OVERLAY_DEFAULT_HZ           120u
 #define FB_OVERLAY_DEFAULT_BUDGET_US    8333u
-
-static inline uint32_t
-fb_overlay_mode_height(uint32_t mode)
-{
-	return mode == FB_OVERLAY_MODE_COMPACT ? FB_OVERLAY_COMPACT_HEIGHT : FB_OVERLAY_HEIGHT;
-}
 
 /* Must match ANNIBALE_SLEEP_HUD_* in bsd/sys/annibale_rest.h and annibale_rest_hud.h. */
 #define FB_OVERLAY_SLP_FLAG_SUPPORTED   (1u << 0)
@@ -597,6 +602,7 @@ struct fb_overlay_state {
 	bool supported;
 	bool enabled;
 	uint32_t mode;
+	uint32_t items;
 	bool prepared;
 	bool valid[2];
 	bool restore[2];

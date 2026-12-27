@@ -20,6 +20,10 @@
 
 #define IPA_Q6_EE                       1u
 #define IPA_Q6_CMD_HALT_CHANNEL         1u
+#define IPA_Q6_CMD_ENABLE_FLOW          3u
+#define IPA_Q6_CMD_DISABLE_FLOW         4u
+#define IPA_Q6_FLOW_POLL_MS             2500u
+#define IPA_Q6_FLOW_WINDOWS             6u
 #define IPA_Q6_SCRATCH_SHIFT            5u
 #define IPA_Q6_SCRATCH_MASK             (0x7u << IPA_Q6_SCRATCH_SHIFT)
 #define IPA_Q6_STATUS_SUCCESS           1u
@@ -52,17 +56,15 @@ ipa_q6_sleep_ms(uint32_t ms)
 #endif
 
 static inline uint32_t
-ipa_q6_make_halt_cmd(uint8_t ch)
+ipa_q6_make_cmd(uint8_t ch, unsigned op)
 {
 	/* gsireg_construct_gsi_ee_generic_cmd_v3_0 (gsim.ko 0x18f34):
-	 * opcode[4:0] = 1, ch[12:5], ee[16:13] = 1, params[31:24] = 0. */
-	return IPA_Q6_CMD_HALT_CHANNEL | (((uint32_t)ch & 0xffu) << 5) | (IPA_Q6_EE << 13);
+	 * opcode[4:0], ch[12:5], ee[16:13] = 1, params[31:24] = 0. */
+	return op | (((uint32_t)ch & 0xffu) << 5) | (IPA_Q6_EE << 13);
 }
 
 bool annibale_ipa_q6_halt_enabled(void);
 bool annibale_ipa_ssr_ap_stopped(void);
-void annibale_ipa_q6_pre_shutdown(void);
-int annibale_ipa_q6_halt_all(void);
 
 bool
 annibale_ipa_q6_halt_enabled(void)
@@ -95,30 +97,16 @@ ipa_q6_write_holb_locked(void)
 	(void)ipa_device_ep_ops.rd(IPA_EP_HOL_BLOCK_EN(ipa_q6_cons_endpoints[IPA_Q6_CONS_EP_COUNT - 1u]));
 }
 
-/* Pre-shutdown HOLB mitigation before PAS_SHUTDOWN(4). Caller does not hold ipa_bringup_lock. */
-void
-annibale_ipa_q6_pre_shutdown(void)
-{
-	if (!annibale_ipa_q6_halt_enabled()) {
-		return;
-	}
-	lck_mtx_lock(&ipa_bringup_lock);
-	if (!__atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) || ipa_reg_vbase == 0) {
-		lck_mtx_unlock(&ipa_bringup_lock);
-		return;
-	}
-	ipa_q6_write_holb_locked();
-	lck_mtx_unlock(&ipa_bringup_lock);
-	printf("annibale-ipa: Q6 pre-shutdown HOLB enabled on 5 CONS endpoints (18..22)\n");
-}
-
-/*
- * Issue GSI_GEN_EE_CMD_HALT_CHANNEL to one Q6 EE 1 channel via AP EE 0 registers.
- * Runs under ipa_bringup_lock with AP GSI IRQ masked to IEOB-only (no GLOB_EE ISR race).
- */
+/* AP EE0 sends both HALT and v2 primary flow control through GP_INT1. The K90
+ * driver waits 625 jiffies per flow window, up to six windows for enable. Use
+ * the full bound without polling the global SHRAM window outside EE0. */
 static int
-ipa_q6_halt_one(uint8_t ch, uint32_t *status_out, unsigned *attempts_out, uint32_t *stts_out)
+ipa_q6_command(uint8_t ch, unsigned op, uint32_t *status_out, unsigned *attempts_out, uint32_t *stts_out)
 {
+	unsigned poll_ms = op == IPA_Q6_CMD_HALT_CHANNEL ? IPA_Q6_HALT_POLL_MS : IPA_Q6_FLOW_POLL_MS;
+	if (op == IPA_Q6_CMD_ENABLE_FLOW) {
+		poll_ms *= IPA_Q6_FLOW_WINDOWS;
+	}
 	uint32_t orig_en = ipa_gsi_rd(GSI_REG_CNTXT_GLOB_IRQ_EN);
 	ipa_gsi_wr(GSI_REG_CNTXT_GLOB_IRQ_EN, orig_en | GSI_GLOB_IRQ_GP_INT1);
 
@@ -134,12 +122,12 @@ ipa_q6_halt_one(uint8_t ch, uint32_t *status_out, unsigned *attempts_out, uint32
 		ipa_gsi_wr(GSI_REG_CNTXT_SCRATCH_0, sc & ~IPA_Q6_SCRATCH_MASK);
 		(void)ipa_gsi_rd(GSI_REG_CNTXT_SCRATCH_0);
 
-		ipa_gsi_wr(GSI_REG_EE_GENERIC_CMD, ipa_q6_make_halt_cmd(ch));
+		ipa_gsi_wr(GSI_REG_EE_GENERIC_CMD, ipa_q6_make_cmd(ch, op));
 
 		status = 0;
 		last_stts = 0;
 		bool gp_seen = false;
-		for (unsigned ms = 0; ms < IPA_Q6_HALT_POLL_MS; ms++) {
+		for (unsigned ms = 0; ms < poll_ms; ms++) {
 			last_stts = ipa_gsi_rd(GSI_REG_CNTXT_GLOB_IRQ_STTS);
 			status = (ipa_gsi_rd(GSI_REG_CNTXT_SCRATCH_0) >> IPA_Q6_SCRATCH_SHIFT) & 0x7u;
 			if (status != 0u) {
@@ -163,7 +151,7 @@ ipa_q6_halt_one(uint8_t ch, uint32_t *status_out, unsigned *attempts_out, uint32
 			rc = 0;
 			break;
 		}
-		if (status == IPA_Q6_STATUS_AGAIN) {
+		if (op == IPA_Q6_CMD_HALT_CHANNEL && status == IPA_Q6_STATUS_AGAIN) {
 			if (attempt < IPA_Q6_HALT_RETRIES) {
 				ipa_q6_sleep_ms(IPA_Q6_HALT_RETRY_MS);
 				continue;
@@ -188,23 +176,17 @@ ipa_q6_halt_one(uint8_t ch, uint32_t *status_out, unsigned *attempts_out, uint32
 	return rc;
 }
 
-/*
- * Post-shutdown halt of all 9 Q6 EE 1 GSI channels after PAS_SHUTDOWN(4).
- * Returns 0 on success (or if IPA never powered on), negative errno on any failure.
- */
-int
-annibale_ipa_q6_halt_all(void)
+/* K90 runs ipa3_q6_post_shutdown_cleanup in BEFORE_SHUTDOWN, before PAS. */
+static int
+ipa_q6_halt_all_locked(void)
 {
 	if (!annibale_ipa_q6_halt_enabled()) {
 		return -EOPNOTSUPP;
 	}
-	lck_mtx_lock(&ipa_bringup_lock);
 	if (!__atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE)) {
-		lck_mtx_unlock(&ipa_bringup_lock);
 		return 0;
 	}
 	if (ipa_gsi_vbase == 0) {
-		lck_mtx_unlock(&ipa_bringup_lock);
 		printf("annibale-ipa: Q6 halt failed: GSI MMIO not mapped while IPA power started\n");
 		return -ENODEV;
 	}
@@ -217,19 +199,17 @@ annibale_ipa_q6_halt_all(void)
 		uint8_t ch = ipa_q6_gsi_channels[i];
 		uint32_t st = 0, stts = 0;
 		unsigned attempts = 0;
-		int rc = ipa_q6_halt_one(ch, &st, &attempts, &stts);
+		int rc = ipa_q6_command(ch, IPA_Q6_CMD_HALT_CHANNEL, &st, &attempts, &stts);
 		if (attempts > 1u) {
 			total_retries += attempts - 1u;
 		}
 		if (rc != 0) {
-			lck_mtx_unlock(&ipa_bringup_lock);
 			printf("annibale-ipa: Q6 halt failed ch=%u status=%u attempts=%u glob_stts=%#x rc=%d\n",
 			    ch, st, attempts, stts, rc);
 			return rc;
 		}
 		statuses[i] = (uint8_t)st;
 	}
-	lck_mtx_unlock(&ipa_bringup_lock);
 	printf("annibale-ipa: Q6 halt ok (9 ch): [%u,%u,%u,%u,%u,%u,%u,%u,%u] retries=%u\n",
 	    statuses[0], statuses[1], statuses[2], statuses[3], statuses[4],
 	    statuses[5], statuses[6], statuses[7], statuses[8], total_retries);

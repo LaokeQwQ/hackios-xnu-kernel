@@ -242,6 +242,7 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_PROP_FRAME_RATE             0x0300010cu
 #define HFI_PROP_RATE_CONTROL           0x0300012au
 #define HFI_PROP_TOTAL_BITRATE          0x0300013bu
+#define HFI_PROP_TOTAL_PEAK_BITRATE     0x0300017cu
 #define HFI_PROP_REQUEST_SYNC_FRAME     0x03000145u
 #define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
 #define HFI_PROP_MAX_B_FRAMES           0x03000147u

@@ -241,14 +241,16 @@ ipa_data_init_q6_smem(void)
 
 struct ipa_cmd_wait_ctx {
 	uint64_t expected_tre_pa;
-	bool done;
+	bool done, failed;
 };
 
 static void
-ipa_cmd_tx_complete(void *ctx, uint64_t xfer_ptr)
+ipa_cmd_tx_complete(void *ctx, uint64_t xfer_ptr, uint8_t code)
 {
 	struct ipa_cmd_wait_ctx *w = (struct ipa_cmd_wait_ctx *)ctx;
-	if (w != NULL && xfer_ptr == w->expected_tre_pa) {
+	if (code != IPA_GSI_EVT_EOT && code != IPA_GSI_EVT_SUCCESS) {
+		w->failed = true;
+	} else if (xfer_ptr == w->expected_tre_pa) {
 		w->done = true;
 	}
 }
@@ -289,6 +291,9 @@ ipa_data_exec_imm_cmd(uint32_t *slot_io, uint16_t opcode, const uint8_t *pyld, s
 	};
 	for (unsigned i = 0; i < 2000u; i++) {
 		(void)ipa_gsi_evt_drain(&ipa_rx_ring, &cmd_disp);
+		if (wait_ctx.failed) {
+			return EIO;
+		}
 		if (wait_ctx.done) {
 			return 0;
 		}
@@ -311,7 +316,7 @@ ipa_data_exec_imm_cmd(uint32_t *slot_io, uint16_t opcode, const uint8_t *pyld, s
 static bool ipa_core_inited;
 
 static int
-ipa_data_prep_hw_and_cmd_pipe(void)
+ipa_data_prep_hw_and_cmd_pipe(unsigned event_ring)
 {
 	if (!ipa_core_inited) {
 		int rc = ipa_hw_init_core_and_sram(&ipa_device_ep_ops, &ipa_sram_cfg);
@@ -334,7 +339,7 @@ ipa_data_prep_hw_and_cmd_pipe(void)
 	if (ipa_ep_apply(&ipa_device_ep_ops, &cmd_ep) != 0) {
 		return EIO;
 	}
-	if (annibale_gsi_channel_alloc(IPA_GSI_CMD_TX_CH, true, IPA_GSI_WAN_EVT_RING,
+	if (annibale_gsi_channel_alloc(IPA_GSI_CMD_TX_CH, true, event_ring,
 	    ipa_gsi_ring_pa + IPA_GSI_CMD_RING_OFF, IPA_GSI_CMD_RING_LEN) != 0) {
 		ipa_ep_hold(&ipa_device_ep_ops, IPA_EP_CMD_TX);
 		return EIO;
@@ -489,7 +494,7 @@ ipa_data_gsi_prep(void)
 		goto fail;
 	}
 	if (ipa_reg_vbase != 0) {
-		int hw_rc = ipa_data_prep_hw_and_cmd_pipe();
+		int hw_rc = ipa_data_prep_hw_and_cmd_pipe(IPA_GSI_WAN_EVT_RING);
 		if (hw_rc != 0) {
 			printf("annibale-ipa: IPA 5.5 core/cmd prep failed rc=%d\n", hw_rc);
 			goto fail;
@@ -500,7 +505,7 @@ ipa_data_gsi_prep(void)
 	return 0;
 
 fail:
-	ipa_data_gsi_teardown(false);
+	(void)ipa_data_gsi_teardown(false, false);
 	return EIO;
 }
 
@@ -517,6 +522,10 @@ ipa_data_gsi_imm_setup(void)
 		ipa_per_stats_smem_pa = ipa_data_init_q6_smem();
 		printf("annibale-ipa: IPA 5.5 SRAM tables initialized, Q6 SMEM stats_pa=%#x\n",
 		    ipa_per_stats_smem_pa);
+	}
+	if (annibale_ipa_q6_halt_enabled() && ipa_lan_start() != 0) {
+		printf("annibale-ipa: LAN/CMD setup failed\n");
+		goto fail;
 	}
 	if (annibale_gsi_channel_alloc(IPA_GSI_WAN_TX_CH, true, IPA_GSI_WAN_EVT_RING,
 	    ipa_gsi_ring_pa + IPA_GSI_TX_RING_OFF, IPA_GSI_XFER_RING_LEN) != 0 ||
@@ -546,7 +555,7 @@ ipa_data_gsi_imm_setup(void)
 	return 0;
 
 fail:
-	ipa_data_gsi_teardown(false);
+	(void)ipa_data_gsi_teardown(false, false);
 	return EIO;
 }
 

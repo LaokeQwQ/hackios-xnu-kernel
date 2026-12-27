@@ -450,10 +450,14 @@ static int fake_send(annibale_qrtr_port *port, uint32_t node, uint32_t to, const
 static int fake_lookup(annibale_qrtr_port *, uint32_t, uint32_t, uint32_t) { return 0; }
 static void fake_close(annibale_qrtr_port *port) { assert(!locked && port->open); port->open = false; ++closes; }
 extern "C" const struct annibale_qrtr_ops annibale_qrtr = { fake_open, fake_send, fake_lookup, fake_close };
-/* WDS, NAS and UIM of the MPSS */
+/* WDS, DMS, NAS and UIM of the MPSS */
 static uint64_t mpss_generation = 1;
+static unsigned missing_service;
 extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port) {
+    if (missing_service) assert(!locked);
+    if (service == missing_service) return 0;
     switch (service) {
+    case 0x02: *node = 0; *port = 46; return mpss_generation;
     case 0x01: *node = 0; *port = 40; return mpss_generation;
     case 0x03: *node = 0; *port = 41; return mpss_generation;
     case 0x0b: *node = 0; *port = 42; return mpss_generation;
@@ -555,7 +559,7 @@ static void deliver(annibale_qrtr_port *port, uint32_t from, uint8_t type, uint3
     port->receive(port->context, 0, from, s, n);
 }
 static std::string status() {
-    char text[512];
+    char text[768];
     int n = annibale_bb_sahara_status(text, sizeof(text));
     assert(n > 0 && (size_t)n < sizeof(text));
     return text;
@@ -759,24 +763,7 @@ int main() {
     bb_usage_arg = 0;
 
 
-    /* the MPSS restarts: Sync on both channels, nothing in flight; a client that registers again gets a new port */
-    annibale_bb_modem_reset();
-    /* the messages before the stop, oldest first, the last request sent (UIM's 14, 30 s ago) among them */
-    assert(lines("annibale-bb: before the stop: -") == 80 && lines("before the stop: -30000 ms t svc 0xb cid 1 type 0 msg 0x4d txn 14 ") == 1);
-    n = drain(got);
-    assert(n == 2 && got[0].message == BBQ_CTL_SYNC && got[1].message == BBQ_CTL_SYNC && got[0].channel != got[1].channel);
-    assert(bb_qmux.mux[0].waiting == 0 && bb_qmux.mux[0].reopen == 1);
-    client after = open_client(0, 0x03);
-    request(after, 12);
-    annibale_bb_poll();
-    assert(!second->open && !sent[19].port->open && !sent[20].port->open && !ports[4].open && closes == 5);
-    assert(opens == 6 && sends == 29 && sent[28].port != second && sent[28].port->open && bb_qmux.mux[0].reopen == 0);
-    assert(bbq_rd16(sent[28].data + 1) != before_restart);
-    deliver(sent[28].port, 41, BBQ_RESPONSE, before_restart);
-    assert(drain(got) == 0 && bb_qmux.mux[0].dropped == 2);
-    deliver(sent[28].port, 41, BBQ_RESPONSE, bbq_rd16(sent[28].data + 1));
-    n = drain(got);
-    assert(n == 1 && got[0].cid == after.cid && got[0].channel == 0 && got[0].txn == 12);
+    #include "annibale-bb-restart.inc"
 
     /* Apple's COEX extensions are answered here with success; COEX's own messages go to the modem */
     client coex = open_client(0, 0x22);
@@ -979,8 +966,8 @@ int main() {
     assert(sends == before + 5 && sent[before+4].to == 40 && bb_tx_count == 0);
     assert(sent[before+4].len == BBQ_SDU_HDR + 15 && bbq_rd16(sent[before+4].data + 1) == 51);
     annibale_bb_modem_reset();
-    drain(got);
     annibale_bb_poll();
+    drain(got);
     before = sends;
     queue_bind();
     answer(before, false, true);
@@ -1047,8 +1034,8 @@ int main() {
     /* WDS IPA readiness gate: Bind waits while IPA is not ready; Start is rejected locally if IPA is not ready */
     {
         annibale_bb_modem_reset();
-        drain(got);
         annibale_bb_poll();
+        drain(got);
         client data2 = open_client(0, BBQ_SERVICE_WDS);
         ipa_ready_stub = false;
         before = sends;
@@ -1093,6 +1080,7 @@ int main() {
         assert(drain(got) == 1 && got[0].service == 0xe1 && got[0].txn == 78 &&
                got[0].message == 0x0099u && got[0].err == BBQ_ERR_NOT_SUPPORTED);
     }
+    #include "annibale-bb-dms.inc"
     puts("bb shared port worker path: PASS");
     return 0;
 }
@@ -1155,7 +1143,7 @@ def build(tmp, dev, bridge, quiet=False):
     wsrc, wexe = Path(tmp) / "worker.cpp", Path(tmp) / "worker"
     wsrc.write_text(kernel)
     runs.append((["c++", "-std=c++17", *FLAGS, "-Wno-unused-variable", "-Wno-unused-const-variable",
-                  "-I", str(dev), "-I", str(SYS), str(wsrc), "-o", str(wexe)], wexe))
+                  "-I", str(dev), "-I", str(SYS), "-I", str(Path(__file__).parent), str(wsrc), "-o", str(wexe)], wexe))
     for cmd, binary in runs:
         subprocess.run(cmd, check=True)
         result = subprocess.run([str(binary)], capture_output=True, text=True)

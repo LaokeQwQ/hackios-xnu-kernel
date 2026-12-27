@@ -44,8 +44,8 @@ class TestBootSafetyGPT(unittest.TestCase):
         struct.pack_into("<I", header, 20, 0)           # Reserved
         struct.pack_into("<Q", header, 24, 1)           # MyLBA = 1
         struct.pack_into("<Q", header, 32, 1000)        # AlternateLBA = 1000
-        struct.pack_into("<Q", header, 40, 2)           # FirstUsableLBA = 2
-        struct.pack_into("<Q", header, 48, 999)         # LastUsableLBA = 999
+        struct.pack_into("<Q", header, 40, 6)           # Four blocks of primary entries after LBA 1
+        struct.pack_into("<Q", header, 48, 995)         # Four blocks of backup entries before LBA 1000
         # Disk GUID at offset 56 (16 bytes)
         struct.pack_into("<Q", header, 72, 2)           # PartitionEntryLBA = 2
         struct.pack_into("<I", header, 80, num_parts)   # NumberOfPartitionEntries
@@ -65,6 +65,7 @@ class TestBootSafetyGPT(unittest.TestCase):
         backup_header = bytearray(header)
         struct.pack_into("<Q", backup_header, 24, 1000)  # MyLBA = alt_lba
         struct.pack_into("<Q", backup_header, 32, 1)     # AlternateLBA = pri_lba
+        struct.pack_into("<Q", backup_header, 72, 996)   # Backup partition entry array
         struct.pack_into("<I", backup_header, 16, 0)     # Zero header CRC
         backup_crc = zlib.crc32(backup_header[:92]) & 0xFFFFFFFF
         struct.pack_into("<I", backup_header, 16, backup_crc)
@@ -72,6 +73,209 @@ class TestBootSafetyGPT(unittest.TestCase):
         # Verify backup header CRC
         struct.pack_into("<I", backup_header, 16, 0)
         self.assertEqual(zlib.crc32(backup_header[:92]) & 0xFFFFFFFF, backup_crc)
+
+    def test_gpt_slot_snapshot(self):
+        """Exercise the real LUN lookup, table reader, writer and getvar decoder on memory disks."""
+        ui = (HERE / "loader_06a_screen_ui.inc").read_text()
+        helpers = ui[ui.index("static efi_block_io *\nlun_get_bio("):ui.index("/* The system image can be replaced")]
+        harness = r"""
+#include "efi.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+
+#define BLOCK_PART_UNIT 1
+static struct {
+    uint32_t parts;
+    struct { uint16_t flags, lun, unit; char name[36]; } part[4];
+} block_shared;
+static efi_block_io *block_bios[4];
+static uint8_t ufs_buffer[65536];
+static char loader_slot;
+static int kernel_resources_held, firmware_fault, held_irq_masked;
+static void *running_live;
+static int str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+static void print(const char *fmt, ...) { (void)fmt; }
+static uint32_t ufs_crc32(const uint8_t *p, uint64_t n) { return crc32(0, p, n); }
+""" + helpers + r"""
+#include "loader_slots.inc"
+
+static efi_block_media media[2];
+static efi_block_io bios[2];
+static uint8_t disk[2][64 * 4096];
+static unsigned reads, writes, flushes;
+static int fail_read, fail_flush;
+
+static efi_status read_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t size, void *data) {
+    assert(!running_live && !kernel_resources_held && !firmware_fault && !held_irq_masked);
+    unsigned bs = bio->media->block_size;
+    assert(id < 2 && size % bs == 0 && lba < 64 && size / bs <= 64 - lba);
+    reads++;
+    if (fail_read == (int)lba) return EFI_ERROR_BIT;
+    memcpy(data, disk[id] + lba * bs, size);
+    return 0;
+}
+static efi_status write_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t size, void *data) {
+    unsigned bs = bio->media->block_size;
+    assert(id < 2 && size % bs == 0 && lba < 64 && size / bs <= 64 - lba);
+    writes++;
+    memcpy(disk[id] + lba * bs, data, size);
+    return 0;
+}
+static efi_status flush(efi_block_io *bio) {
+    (void)bio;
+    return ++flushes == (unsigned)fail_flush ? EFI_ERROR_BIT : 0;
+}
+static void seal(uint8_t *header) {
+    *(uint32_t *)(header + 16) = 0;
+    *(uint32_t *)(header + 16) = ufs_crc32(header, 92);
+}
+static uint8_t *fixture(unsigned bs, uint8_t a, uint8_t b) {
+    memset(disk, 0, sizeof(disk));
+    reads = writes = flushes = fail_read = fail_flush = 0;
+    block_shared.parts = 2;
+    for (unsigned i = 0; i < 2; i++) {
+        media[i] = (efi_block_media){.media_id=i, .block_size=bs, .last_block=63};
+        bios[i] = (efi_block_io){.media=&media[i], .read_blocks=read_disk, .write_blocks=write_disk, .flush_blocks=flush};
+        block_bios[i]=&bios[i];
+        block_shared.part[i].flags=BLOCK_PART_UNIT;
+        block_shared.part[i].unit=i;
+        block_shared.part[i].lun=i ? 4 : 0;
+        uint8_t *head = disk[i]+bs, *parts = head+bs;
+        memcpy(head,"EFI PART",8);
+        *(uint32_t *)(head+8) = 0x10000;
+        *(uint32_t *)(head+12) = 92;
+        *(uint64_t *)(head+24) = 1;
+        *(uint64_t *)(head+32) = 63;
+        *(uint64_t *)(head+40) = 4;
+        *(uint64_t *)(head+48) = 60;
+        *(uint64_t *)(head+72) = 2;
+        *(uint32_t *)(head+80) = 5;
+        *(uint32_t *)(head+84) = 128;
+        /* The final entry starts in the second 512-byte sector. Padding is outside the CRC. */
+        if (i) {
+            uint8_t *ea = parts+4*128, *eb = parts;
+            ea[0] = 1; eb[0] = 2;
+            ea[32] = 8; ea[40] = 15; eb[32] = 16; eb[40] = 23;
+            ea[54] = a; eb[54] = b;
+            memcpy(ea+56, u"boot_a", 14);
+            memcpy(eb+56, u"boot_b", 14);
+        }
+        parts[640] = 0x9d;
+        *(uint32_t *)(head+88) = ufs_crc32(parts, 640);
+        seal(head);
+    }
+    return disk[1]+bs;
+}
+static const char *query(const char *key) {
+    const char *value = NULL;
+    assert(slot_getvar(key, &value));
+    return value;
+}
+static void unavailable(void) {
+    slot_snapshot_start();
+    assert(!query("current-slot") && !query("slot-retry-count:b") && !query("slot-successful:a"));
+    assert(!writes && !flushes);
+}
+int main(void) {
+    const char *value = NULL;
+    assert(!slot_getvar("has-slot:boot", &value));
+    assert(!query("current-slot"));
+    loader_slot = 'a';
+    fixture(4096, 0xb2, 0x6f);
+    slot_snapshot_start();
+    assert(reads == 2 && !writes && !flushes);
+    running_live = disk;
+    kernel_resources_held = 1;
+    assert(str_eq(query("current-slot"), "b"));
+    assert(str_eq(query("slot-retry-count:a"), "6") && str_eq(query("slot-retry-count:b"), "5"));
+    assert(str_eq(query("slot-unbootable:a"), "yes") && str_eq(query("slot-unbootable:b"), "no"));
+    assert(str_eq(query("slot-successful:a"), "no") && str_eq(query("slot-successful:b"), "yes"));
+    slot_maintain_current();
+    assert(reads == 2 && !writes && !flushes);
+    unavailable();
+    running_live = NULL;
+    unavailable();
+    kernel_resources_held = 0;
+    assert(reads == 2);
+
+    fixture(512, 0x3f, 0x42);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "a"));
+    assert(str_eq(query("slot-retry-count:a"), "7") && str_eq(query("slot-retry-count:b"), "0"));
+    assert(slot_apply_active('b'));
+    assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
+    assert(disk[1][1024+54] == 0x6f && disk[1][1024+512+54] == 0x6a);
+    assert(!memcmp(disk[1]+1024,disk[1]+61*512,1024));
+    assert(reads == 6 && writes == 4 && flushes == 3);
+    slot_maintain_current();
+    assert(str_eq(query("current-slot"), "a") && str_eq(query("slot-successful:a"), "yes"));
+    assert(writes == 8);
+    unsigned before = writes;
+    slot_maintain_current();
+    assert(writes == before && str_eq(query("current-slot"), "a"));
+
+    for (int fail = 1; fail <= 3; fail++) {
+        fixture(512, 0x3f, 0x42);
+        slot_snapshot_start();
+        fail_flush = fail;
+        assert(!slot_apply_active('b'));
+        assert(!query("current-slot") && !query("slot-successful:b"));
+    }
+    uint8_t *head = fixture(512, 0x6f, 0x6a);
+    head[16] ^= 1;
+    unavailable();
+    assert(reads == 1);
+    head = fixture(512, 0x6f, 0x6a);
+    head[512+54] ^= 1;
+    unavailable();
+    assert(reads == 2);
+    head = fixture(512, 0x6f, 0x6a);
+    head[40] = 3;
+    seal(head);
+    unavailable();
+    assert(reads == 1);
+    head = fixture(512, 0x6f, 0x6a);
+    *(uint32_t *)(head+80) = UINT32_MAX;
+    seal(head);
+    unavailable();
+    assert(reads == 1);
+    head = fixture(512, 0x6f, 0x6a);
+    memcpy(head+512+128,head+512,128);
+    *(uint32_t *)(head+88) = ufs_crc32(head+512,640);
+    seal(head);
+    unavailable();
+    fixture(4096, 0x6f, 0x6a);
+    fail_read = 2;
+    unavailable();
+    assert(reads == 2);
+    fixture(512, 0x6f, 0x6a);
+    block_shared.part[1].lun = 0xff;
+    unavailable();
+    assert(reads == 0);
+    block_shared.parts = 4;
+    block_shared.part[2].unit = block_shared.part[3].unit = 1;
+    strcpy(block_shared.part[2].name, "boot_a");
+    strcpy(block_shared.part[3].name, "boot_b");
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "a"));
+    fixture(4096, 0x6e, 0x6f);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "b"));
+    fixture(4096, 0x6f, 0x6f);
+    slot_snapshot_start();
+    assert(!query("current-slot"));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "slots.c"
+            source.write_text(harness)
+            binary = source.with_suffix("")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", str(HERE), str(source), "-lz", "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
     def test_slot_choice_from_boot_images(self):
         """Build slot_choice.h on the host and classify loader and Android boot images."""

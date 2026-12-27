@@ -94,6 +94,7 @@
 #include "adreno8_memory_private.h"
 #include "adreno8_gpu_private.h"
 #include "adreno8_zap_private.h"
+#include <sys/annibale_graphics_boot.h>
 #include <sys/sysctl.h>
 
 SYSCTL_DECL(_kern_annibale);
@@ -410,6 +411,9 @@ adreno8_init(void)
 	PE_parse_boot_argn("adreno8_touch_speed", &adreno8_touch_speed, sizeof(adreno8_touch_speed));
 	PE_parse_boot_argn("adreno8_hurry_speed", &adreno8_hurry_speed, sizeof(adreno8_hurry_speed));
 	PE_parse_boot_argn("adreno8_governor", &adreno8_governor, sizeof(adreno8_governor));
+	if (annibale_safe_graphics_boot()) {
+		adreno8_governor = 0;
+	}
 	PE_parse_boot_argn("adreno8_target", &adreno8_target, sizeof(adreno8_target));
 	PE_parse_boot_argn("adreno8_inflight", &adreno8_inflight, sizeof(adreno8_inflight));
 	PE_parse_boot_argn("adreno8_gmuclk", &adreno8_gmu_from_pll, sizeof(adreno8_gmu_from_pll));

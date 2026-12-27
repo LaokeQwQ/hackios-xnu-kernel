@@ -26,8 +26,9 @@ assert modem_src.count('#include "annibale_modem_ssr.inc"') == 1
 assert modem_src.index('#include "annibale_modem_svc.inc"') < modem_src.index('#include "annibale_modem_ssr.inc"')
 assert 'static uint8_t mpss_dsm_assigned;' in modem_src
 assert modem_src.index('#include "annibale_modem_proxy.inc"') < modem_src.index('#include "annibale_modem_boot.inc"')
+worker_rest = between(worker_inc, "static unsigned\nmodem_worker_rest(", "static void\nmodem_worker_thread(")
 loop = worker_inc[worker_inc.index("modem_worker_thread(__unused void *arg"):]
-assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick(&smp2p_last_val);")
+worker_ssr = between(loop, "modem_worker_glink_tick(", "if (newly_open)").partition(";")[2]
 worker_exit = loop[loop.rindex("\tmodem_wds_route_remove();"):]
 bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
 assert "uint32_t proxies = mpss_take_proxy_votes();" in bringup
@@ -451,6 +452,12 @@ static struct bbq_result get_nas_client(void) {{
 }}
 
 static void annibale_ipa_modem_stop(void) {{}}
+static unsigned offline_syncs;
+static void annibale_bb_modem_sync(void) {{
+    assert(mpss_glink_lock == 0 && modem_lock == 0 && !mpss_transport_attached);
+    assert(find_ev("bb reset") >= 0 && (mpss_offline || mpss_stopping));
+    offline_syncs++;
+}}
 static void annibale_bb_modem_reset(void) {{
     uint8_t sync[32];
     uint32_t size = bbq_restart(&bridge, sync, sizeof(sync));
@@ -537,8 +544,12 @@ static unsigned modem_kicks;
 static bool annibale_ipa_return_safe(void) {{ return ipa_return_safe; }}
 static bool annibale_ipa_q6_halt_enabled(void) {{ return ipa_q6_halt_on; }}
 static bool annibale_ipa_ssr_ap_stopped(void) {{ return ipa_ssr_ap_stopped; }}
-static void annibale_ipa_q6_pre_shutdown(void) {{ ev("q6 pre"); }}
-static int annibale_ipa_q6_halt_all(void) {{ ev("q6 halt"); return ipa_q6_halt_rc; }}
+static int annibale_ipa_modem_ssr_stop(void) {{
+    assert(!mpss_glink_lock && !modem_lock);
+    if (!ipa_q6_halt_on) return 0;
+    ev("ipa ssr stop");
+    return ipa_q6_halt_rc;
+}}
 static void annibale_modem_kick(void) {{ modem_kicks++; ev("kick"); }}
 static void smp2p_mpss_set_stop(void) {{ ev("smp2p stop"); }}
 {pas_stop}
@@ -546,6 +557,16 @@ static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) {{ assert(session); }}
 {voice_call_decl}
 {ssr_inc}
+
+#define MODEM_TICK_MS 25u
+static uint32_t modem_rung;
+static bool annibale_bb_pending(void) {{ return bbq_next_closing(&bridge) >= 0; }}
+static bool annibale_ipa_modem_polls(void) {{ return false; }}
+static uint64_t mach_absolute_time(void) {{ return 0; }}
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {{ *ns = t; }}
+static uint64_t annibale_rest_deadline(unsigned a, unsigned b) {{ (void)b; return a; }}
+static void annibale_ipcc_wait(uint32_t *r, uint32_t n, uint64_t d) {{ (void)r; (void)n; (void)d; assert(0); }}
+{worker_rest}
 
 static void worker_exit_path(void) {{
 {worker_exit}
@@ -571,6 +592,7 @@ static void bringup_split_reinit(void) {{ set_theirs_raw(SMP2P_SSR_ACK, SMP2P_FL
 static void bringup_fast_fatal(void) {{ set_theirs_raw(SMP2P_SSR_ACK, SMP2P_FLAG_RESTART_DONE, 1u, 0x107u); }}
 
 static void running_state(void) {{
+    offline_syncs = 0;
     modem_pas_metadata = MODEM_PAS_IDLE;
     mpss_pas_fw_authed = mpss_pas_dtb_authed = true;
     mpss_running = true;
@@ -635,7 +657,7 @@ int main(void) {{
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], taken[i]) == 0);
     running_state();
     set_theirs(SMP2P_SSR_ACK, 0u, 0x2u);
-    modem_ssr_tick(&sv);
+    assert(!modem_ssr_tick(&sv));
     assert(n_events == 0 && mpss_proxy_held == ALL_PROXIES);
     mpss_running = false;
     set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
@@ -775,6 +797,7 @@ int main(void) {{
 
     /* Active IPA 5.5 hardware prevents MPSS SSR restart after clean PAS shutdown and resource release. */
     running_state();
+    assert(get_nas_client().slot >= 0);
     ipa_return_safe = false;
     mock_tcsr_lock = MPSS_SMEM_HWLOCK_OWNER;
     mpss_crashed = true;
@@ -784,9 +807,13 @@ int main(void) {{
     assert(find_ev("bringup") < 0 && mpss_offline && !mpss_pas_fw_authed && !mpss_pas_dtb_authed);
     assert(mpss_proxy_held == 0 && mock_tcsr_lock == 0);
     assert(strstr(last_log, "left off: IPA active") != NULL);
+    assert(offline_syncs == 1);
     assert(modem_ssr_request_force(1u) == EOPNOTSUPP);
+    assert(annibale_bb_pending());
+    n_events = 0;
+    assert(modem_worker_rest(false, 0) == 1 && find_ev("sleep 200") == 0);
 
-    /* 7b. With ipa_q6_halt=1: pre_shutdown precedes PAS_SHUTDOWN(4), q6_halt follows PAS_SHUTDOWN(38),
+    /* 7b. With ipa_q6_halt=1: Q6 and AP stop precede QRTR withdrawal and PAS_SHUTDOWN(4),
      *     and SSR proceeds even while annibale_ipa_return_safe() stays false (ipa_power_started=true). */
     running_state();
     mpss_restart_count = 0;
@@ -796,8 +823,8 @@ int main(void) {{
     ipa_q6_halt_rc = 0;
     mpss_crashed = true;
     modem_ssr_tick(&sv);
-    assert(find_ev("q6 pre") >= 0 && find_ev("q6 pre") < find_ev("PAS_SHUTDOWN 4"));
-    assert(find_ev("q6 halt") > find_ev("PAS_SHUTDOWN 38") && find_ev("q6 halt") < find_ev("bringup"));
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("qrtr bye"));
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("PAS_SHUTDOWN 4") && find_ev("PAS_SHUTDOWN 38") < find_ev("bringup"));
     assert(!mpss_offline && mpss_running && mpss_restart_count == 1);
     assert(strstr(last_log, "; restarting (restart 1 of 3)") != NULL);
 
@@ -806,18 +833,18 @@ int main(void) {{
     ipa_q6_halt_rc = -110;
     mpss_crashed = true;
     modem_ssr_tick(&sv);
-    assert(find_ev("q6 halt") > find_ev("PAS_SHUTDOWN 38") && find_ev("bringup") < 0 && mpss_offline);
-    assert(strstr(last_log, "left off: IPA Q6 halt failed") != NULL);
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("PAS_SHUTDOWN 4") && find_ev("bringup") < 0 && mpss_offline);
+    assert(strstr(last_log, "left off: IPA shutdown failed") != NULL);
 
     running_state();
     ipa_q6_halt_rc = 0;
     ipa_ssr_ap_stopped = false;
     mpss_crashed = true;
     modem_ssr_tick(&sv);
-    assert(find_ev("q6 halt") > find_ev("PAS_SHUTDOWN 38") && find_ev("bringup") < 0 && mpss_offline);
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("PAS_SHUTDOWN 4") && find_ev("bringup") < 0 && mpss_offline);
     assert(strstr(last_log, "left off: IPA AP DMA active") != NULL);
 
-    /* 7d. Staged forced SSR (ipa_q6_halt=1): mode 1 runs stop + STOP_ACK + PAS_SHUTDOWN + Q6 halt
+    /* 7d. Staged forced SSR (ipa_q6_halt=1): mode 1 runs Q6 + AP stop, STOP_ACK and PAS_SHUTDOWN
      *     WITHOUT modem_start(); mode 2 runs full SSR including bringup; invalid modes return EINVAL. */
     running_state();
     mpss_restart_count = 0;
@@ -827,13 +854,14 @@ int main(void) {{
     assert(modem_ssr_request_force(3u) == EINVAL);
     stop_ack_after_sleeps = 3u;
     stop_ack_sleeps = 0u;
-    stop_ack_val = 0x107u | SMP2P_MPSS_STOP_ACK;
+    stop_ack_val = 0x106u | SMP2P_MPSS_STOP_ACK;
     assert(modem_ssr_request_force(MPSS_SSR_FORCE_STOP_HALT) == 0 && mpss_crashed && modem_kicks == 1);
     modem_ssr_tick(&sv);
     assert(stop_ack_sleeps == 3u);
-    assert(find_ev("q6 pre") < find_ev("smp2p stop") && find_ev("smp2p stop") < find_ev("PAS_SHUTDOWN 4"));
-    assert(find_ev("q6 halt") > find_ev("PAS_SHUTDOWN 38") && find_ev("bringup") < 0);
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("smp2p stop") && find_ev("smp2p stop") < find_ev("PAS_SHUTDOWN 4"));
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("PAS_SHUTDOWN 4") && find_ev("bringup") < 0);
     assert(mpss_offline && mpss_restart_count == 0 && strstr(last_log, "left off: stop-only diagnostic") != NULL);
+    assert(offline_syncs == 1);
 
     running_state();
     mpss_restart_count = 0;
@@ -841,13 +869,43 @@ int main(void) {{
     modem_kicks = 0;
     stop_ack_after_sleeps = 2u;
     stop_ack_sleeps = 0u;
-    stop_ack_val = 0x107u | SMP2P_MPSS_STOP_ACK;
+    stop_ack_val = 0x106u | SMP2P_MPSS_STOP_ACK;
+    assert(get_nas_client().slot >= 0);
+    /* A forced restart can arrive between taking a GLINK snapshot and dispatching its work. */
+    bool newly_open, retry_hello;
+    uint32_t smp2p_last_val = sv;
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
+    modem_worker_glink_tick(24u, &seen, &smp2p_last_val, &sf, &newly_open, &retry_hello, &is_open, &rcid, &intents);
+    assert(is_open && newly_open && !retry_hello);
     assert(modem_ssr_request_force(MPSS_SSR_FORCE_RESTART) == 0 && mpss_crashed && modem_kicks == 1);
-    modem_ssr_tick(&sv);
+    {worker_ssr}
+    assert(!is_open && !newly_open && !retry_hello);
+    assert(annibale_bb_pending() && !mpss_offline);
+    assert(offline_syncs == 0);
+    assert(modem_worker_rest(false, 0) == 1 && find_ev("sleep 2") >= 0);
+    assert(modem_worker_rest(true, 0) == 1 && strcmp(events[n_events - 1], "sleep 2") == 0);
     assert(stop_ack_sleeps == 2u);
-    assert(find_ev("q6 pre") < find_ev("smp2p stop") && find_ev("smp2p stop") < find_ev("PAS_SHUTDOWN 4"));
-    assert(find_ev("bringup") > find_ev("q6 halt") && mpss_restart_count == 1 && !mpss_offline);
+    assert(find_ev("ipa ssr stop") >= 0 && find_ev("ipa ssr stop") < find_ev("smp2p stop") && find_ev("smp2p stop") < find_ev("PAS_SHUTDOWN 4"));
+    assert(find_ev("bringup") > find_ev("PAS_SHUTDOWN 38") && mpss_restart_count == 1 && !mpss_offline);
+    /* FATAL is terminal, but it cannot serve as an acknowledgement of a forced stop. */
+    running_state();
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
+    stop_ack_sleeps = 0;
+    stop_ack_val = 0x7u;
+    assert(modem_ssr_request_force(MPSS_SSR_FORCE_RESTART) == 0);
+    modem_ssr_tick(&sv);
+    assert(mpss_offline && find_ev("PAS_SHUTDOWN 38") >= 0 && find_ev("bringup") < 0);
+    assert(strstr(last_log, "no clean STOP_ACK"));
     stop_ack_after_sleeps = 0u;
+    running_state();
+    mpss_dsm_assigned = 3u;
+    mock_dsm_unassign_rc[0] = -22;
+    mpss_crashed = true;
+    modem_ssr_tick(&sv);
+    assert(mpss_offline && mpss_dsm_assigned == 1u && find_ev("unassign dsm2") >= 0);
+    assert(find_ev("bringup") < 0 && strstr(last_log, "DSM still assigned"));
+    mock_dsm_unassign_rc[0] = 0;
+    assert(annibale_modem_return_quiesce() == ipa_return_safe && !mpss_dsm_assigned);
     ipa_q6_halt_on = false;
     ipa_return_safe = true;
 
@@ -862,6 +920,7 @@ int main(void) {{
     assert(b >= 0 && (unsigned)b + 7u == n_events && strcmp(events[b + 1], "aoss off") == 0);
     assert(strcmp(events[b + 2], "arc cx.lvl 0") == 0 && strcmp(events[b + 6], "bcm MC0 0 0 keepalive") == 0);
     assert(mpss_offline && mpss_proxy_held == 0 && strstr(last_log, "did not start the image; left off"));
+    assert(offline_syncs == 1);
 
     modem_wds_manual_arg = 1;
     wds_pdp[0].wanted = true;
@@ -874,6 +933,7 @@ int main(void) {{
     assert(get_nas_client().slot >= 0);
     mpss_stopping = true;
     worker_exit_path();
+    assert(offline_syncs == 1);
     assert(n_events == 3 && strcmp(events[0], "qrtr bye") == 0 &&
         strcmp(events[1], "attach 0 none") == 0 && strcmp(events[2], "bb reset") == 0);
     assert(get_nas_client().slot < 0);

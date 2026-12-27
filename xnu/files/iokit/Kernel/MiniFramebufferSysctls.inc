@@ -10,7 +10,9 @@ static int
 fb_overlay_control SYSCTL_HANDLER_ARGS
 {
 	IOMobileFramebuffer *owner = gFBInstance;
-	int value = owner != NULL ? (int)__atomic_load_n(&owner->fOverlay.mode, __ATOMIC_ACQUIRE) : 0;
+	bool items = arg2 == FB_OVERLAY_ALL;
+	int value = owner == NULL ? 0 : (int)__atomic_load_n(
+	    items ? &owner->fOverlay.items : &owner->fOverlay.mode, __ATOMIC_ACQUIRE);
 	int changed = 0;
 	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
 
@@ -20,18 +22,22 @@ fb_overlay_control SYSCTL_HANDLER_ARGS
 	if (owner == NULL) {
 		return ENOTSUP;
 	}
-	if (value < 0 || value > (int)FB_OVERLAY_MODE_COMPACT) {
+	if (value < 0 || value > arg2) {
 		return EINVAL;
 	}
 	IOLockLock(owner->fLock);
-	fb_overlay_set_mode(owner, (uint32_t)value);
+	fb_overlay_configure(owner, items ? owner->fOverlay.mode : (uint32_t)value,
+	    items ? (uint32_t)value : owner->fOverlay.items);
 	IOLockUnlock(owner->fLock);
 	return 0;
 }
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_overlay, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, fb_overlay_control, "I", "Framebuffer performance overlay mode (0=off, 1=full, 2=compact)");
+    NULL, FB_OVERLAY_MODE_COMPACT, fb_overlay_control, "I", "Framebuffer performance overlay mode (0=off, 1=full, 2=compact)");
 
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_overlay_items, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, FB_OVERLAY_ALL, fb_overlay_control, "I",
+    "Overlay mask (0=mode default, bits 0..7: FPS, timing, CPU, GPU, memory, temperature, power, charging)");
 
 static int
 fb_overlay_orientation_control SYSCTL_HANDLER_ARGS

@@ -648,6 +648,7 @@ fb_command(char *cmd)
 			oem_shell(cmd + 7);
 		} else if (starts_with(cmd, "getvar:")) {
 			const char *var = cmd + 7;
+			const char *slot_value;
 			if (fb_getvar_identity(var)) {   /* product, version, build-id, version-bootloader: one block */
 			} else if (str_eq(var, "max-download-size")) {
 				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x08000000");
@@ -661,14 +662,8 @@ fb_command(char *cmd)
 				usb_hp_report();
 			} else if (str_eq(var, "watchdog")) {
 				fb_reply("OKAY", wdt_armed ? "armed" : "off");
-			} else if (str_eq(var, "slot-retry-count:a") || str_eq(var, "slot-retry-count:b")) {
-				fb_reply("OKAY", "7");
-			} else if (str_eq(var, "slot-successful:a") || str_eq(var, "slot-successful:b")) {
-				fb_reply("OKAY", "yes");
-			} else if (str_eq(var, "slot-unbootable:a") || str_eq(var, "slot-unbootable:b")) {
-				fb_reply("OKAY", "no");
-			} else if (str_eq(var, "current-slot")) {
-				fb_reply("OKAY", "a");
+			} else if (slot_getvar(var, &slot_value)) {
+				fb_reply(slot_value ? "OKAY" : "FAIL", slot_value ? slot_value : "slot metadata unavailable");
 			} else if (str_eq(var, "has-slot:boot")) {
 				fb_reply("OKAY", "yes");
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
@@ -1121,6 +1116,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	inspect_storage();
 	menu_ios_title = menu_read_ios_title();
 	slot_detect();
+	slot_snapshot_start();
 	/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */
 	(void)usb_start();
 	usb_hp_on_usb_started();

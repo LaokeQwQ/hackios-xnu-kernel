@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan unit test for MiniFramebufferYuv.inc ('420v'/'420f' YUV scanout + srcOver compositing)."""
+"""Exercise YUV blending and non-streaming RWREC003 capture with off-screen 23G90 swaps."""
 
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,100 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <initializer_list>
+#include <vector>
 
-#define MINI_FB_YUV_HOST_TEST 1
+#include "MiniFramebufferSwap.h"
+#include "MiniFramebufferMirror.h"
+
+/* Run the driver's 23G90 layer selection, blend and non-streaming recorder in memory. */
+#define MINISURF_ABI26 26
+#define REC_STEP 3u
+#define NSEC_PER_SEC 1000000000ull
+#define NSEC_PER_MSEC 1000000ull
+#define IOLog(...) ((void)0)
+#define PE_initialize_console(...) ((void)0)
+#define annibale_tl(...) fprintf(trace, __VA_ARGS__)
+#define thread_call_enter_delayed(...) abort()
+#define FlushPoC_DcacheRegion(...) abort()
+static FILE *trace;
+static bool gRecRing;
+static uint64_t loader_recording[3];
+static struct { uint8_t *v_baseaddr; } vinfo;
+static struct { bool ready; int shown; uint8_t *va[2]; bool drew; } flip;
+static void flip_whole() { flip.drew = true; }
+static void flip_dpu_scale_fallback() {}
+static bool fbd_active() { return false; }
+static void absolutetime_to_nanoseconds(uint64_t now, uint64_t *ns) { *ns = now; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *now) { *now = ns; }
+static unsigned long long micros(uint64_t now) { return now / 1000; }
+
+struct RowTiming {};
+struct minisurf_plane { uint32_t width, height, bytesPerRow, bytesPerElement, offset; };
+struct MiniIOSurface {
+    struct { uint32_t width, height, bytesPerRow, bytesPerElement, offset, allocSize, pixelFormat, planeCount; } info;
+    minisurf_plane planes[2];
+    uint8_t *kpixels, *kbase;
+    uint32_t sharedABI;
+    const uint8_t *shared() const { return kbase; }
+    uint8_t *pixels() { return kpixels; }
+};
+
+// DRIVER_WIRE
+
+struct IOMobileFramebuffer {
+    uint8_t *fBase;
+    uint32_t fWidth, fHeight, fPanelWidth, fPanelHeight, fRowBytes;
+    uint32_t fLayersShown, fStatSurfaces[8], fBufferSeq[2], fRowSeq, fRowHashRows, fAllChangedSeq;
+    uint32_t fLastBufSeqBefore, fLastBufSeqAfter;
+    int32_t fLastBy0, fLastBy1;
+    bool fGraphics, fIslandFresh, fSingleLayer, fLastAllDirty;
+    bool fDiff;
+    struct { bool enabled, prepared; } fOverlay;
+    int fIsland;
+    bool overlaySyncDirect(bool) { abort(); }
+    void overlayRecordDirect(uint32_t, uint64_t, uint64_t, uint64_t) { abort(); }
+    void frameInfoHold(uint32_t) {}
+    bool showDirect(const uint8_t *, MiniIOSurface **, uint64_t, uint64_t, uint64_t);
+    bool tryDirect(const uint8_t *swap, MiniIOSurface **surfaces) {
+        // DRIVER_SINGLE_LAYER
+        return showDirect(swap, surfaces, 0, 0, 0);
+    }
+    bool fRecScanout, fRecHeld, fRecDone, fRecWrapped;
+    uint8_t *fRecBase;
+    uint32_t *fRecRow;
+    uint32_t fRecStreamFps;
+    uint64_t fFirstFrame, fRecDurationNs, fRecStartDelayNs, fRecLastAt, fRecFirst, fRecSize, fRecUsed;
+    void flushRecCache() { abort(); }
+    uint64_t recBytes() const { return fRecUsed; }
+    fb_pixel_mirror *mirror;
+    fb_pixel_mirror *overlayMirror() { return mirror; }
+    void overlayPrepareMirror() {}
+    void overlayMarkMirrorValid(int32_t, int32_t, int32_t, int32_t) {}
+    bool islandCovers(int32_t, int32_t, int32_t, int32_t) { return false; }
+    void islandPanel() {}
+    void drawLayer(MiniIOSurface *, const int32_t *, const int32_t *, RowTiming *) { abort(); }
+    void drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
+    void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
+    void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
+    void recordScanout(uint8_t *, uint32_t, uint32_t);
+    void recordFrame(const uint8_t *, MiniIOSurface *, bool, bool, uint64_t);
+};
 #include "MiniFramebufferYuv.inc"
+// DRIVER_RECORD
+
+/* Use the driver's direct-scanout checks with a simulated DPU. */
+#define FLIP_FOURCC_BGRA FOURCC('B','G','R','A')
+#define FLIP_FOURCC_L10R FOURCC('l','1','0','r')
+static unsigned gFbDirect = 1;
+static struct { bool failed, hudFailed, hud; } fbd;
+static bool fbd_ensure_ready(unsigned, unsigned, unsigned, unsigned) { abort(); }
+static void fbd_hud_unstage_guarded() { abort(); }
+static bool fbd_show(MiniIOSurface *, int32_t *, int32_t *, unsigned, unsigned, unsigned, unsigned, uint32_t) {
+    return true;
+}
+static void islandMask(int *, unsigned, unsigned) {}
+// DRIVER_DIRECT
 
 static uint32_t px_bgra(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return (uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16) | ((uint32_t)a << 24);
@@ -186,6 +278,236 @@ static void test_multilayer_safari_composite(void) {
     free(uvBuf);
 }
 
+struct Slot {
+    uint32_t sid;
+    MiniIOSurface *surface;
+    uint32_t dstHeight;
+};
+
+/* The driver draws and records each frame. The host supplies 23G90 swaps and two panel buffers. */
+struct Capture {
+    IOMobileFramebuffer fb = {};
+    std::vector<uint32_t> panel[2];
+    std::vector<uint8_t> recording;
+    rec_header *header;
+
+    Capture(uint32_t w, uint32_t h, size_t frames, const char *log) {
+        flip = {};
+        flip.ready = true;
+        for (unsigned i = 0; i < 2; i++) {
+            panel[i].resize(w * h);
+            flip.va[i] = (uint8_t *)panel[i].data();
+        }
+        recording.resize(sizeof(rec_header) + frames * (sizeof(rec_frame) + (w / REC_STEP) * (h / REC_STEP) * 3));
+        header = (rec_header *)recording.data();
+        memcpy(header->magic, "RWREC003", 8);
+        header->width = w / REC_STEP;
+        header->height = h / REC_STEP;
+        fb.fWidth = fb.fPanelWidth = w;
+        fb.fHeight = fb.fPanelHeight = h;
+        fb.fRowBytes = w * 4;
+        fb.fGraphics = fb.fRecScanout = true;
+        fb.fRecBase = recording.data();
+        fb.fRecSize = recording.size();
+        fb.fRecUsed = sizeof(*header);
+        fb.fRecDurationNs = NSEC_PER_SEC;
+        trace = fopen(log, "wb");
+        assert(trace);
+    }
+
+    const uint8_t *submit(uint32_t id, uint32_t set, uint32_t clear, std::initializer_list<Slot> slots) {
+        uint8_t wire[0x588] = {};
+        auto put = [&](size_t offset, uint32_t value) { memcpy(wire + offset, &value, sizeof(value)); };
+        put(0x98, id);
+        put(0x14c, set);
+        put(0x150, clear);
+        MiniIOSurface *surfaces[SWAP_LAYERS] = {};
+        unsigned slot = 0;
+        for (const Slot &s : slots) {
+            assert(slot < SWAP_LAYERS);
+            if (s.sid) {
+                put(0x9c + 4 * slot, s.sid);
+                put(0xec + 4 * slot, 1);
+                put(0xac + 16 * slot + 8, fb.fWidth);
+                put(0xac + 16 * slot + 12, fb.fHeight);
+                put(0x10c + 16 * slot + 8, fb.fWidth);
+                put(0x10c + 16 * slot + 12, s.dstHeight);
+                surfaces[slot] = s.surface;
+            }
+            slot++;
+        }
+        const uint8_t *swap = miniFramebufferSwapPayload(wire, sizeof(wire));
+        assert(swap && swapWord(swap, SWAP_ID) == id);
+        assert(swapWord(swap, SWAP_LAYERS_SET) == set && swapWord(swap, SWAP_LAYERS_CLEARED) == clear);
+        assert(!fb.tryDirect(swap, surfaces));
+        MiniIOSurface *recorded = nullptr;
+        uint32_t layers = 0;
+        bool cleared = false;
+        flip.drew = false;
+        fb.fBase = flip.va[flip.shown ^ 1];
+        fb.fLastBufSeqBefore = fb.fBufferSeq[flip.shown ^ 1];
+        fb.showLayers(swap, surfaces, swapWord(swap, SWAP_LAYERS_SET), false,
+                      &layers, &recorded, &cleared, nullptr);
+        assert(layers == (set & ~clear) && flip.drew && !cleared);
+        flip.shown ^= 1;
+        fb.fLayersShown = layers;
+        uint32_t index = header->frames;
+        size_t offset = fb.fRecUsed;
+        fb.recordFrame(swap, recorded, cleared, flip.drew, NSEC_PER_SEC + index * 16667000ull);
+        assert(header->frames == index + 1);
+        return recording.data() + offset + sizeof(rec_frame);
+    }
+
+    void finish(const char *path) {
+        assert(!fclose(trace));
+        assert(fb.fRecUsed == recording.size());
+        FILE *out = fopen(path, "wb");
+        assert(out && fwrite(recording.data(), 1, recording.size(), out) == recording.size());
+        assert(!fclose(out));
+    }
+};
+
+static MiniIOSurface bgra_surface(uint32_t w, uint32_t h, uint32_t *pixels) {
+    MiniIOSurface s = {};
+    s.info = {w, h, w * 4, 4, 0, w * h * 4, FOURCC('B','G','R','A'), 0};
+    s.kpixels = (uint8_t *)pixels;
+    return s;
+}
+
+static MiniIOSurface gray_surface(uint32_t w, uint32_t h, uint8_t *pixels, uint8_t gray) {
+    MiniIOSurface s = {};
+    s.info = {w, h, w, 1, 0, w * h * 3 / 2, FOURCC('4','2','0','f'), 2};
+    s.planes[0] = {w, h, w, 1, 0};
+    s.planes[1] = {w / 2, h / 2, w, 2, w * h};
+    s.kpixels = pixels;
+    memset(pixels, gray, w * h);
+    memset(pixels + w * h, 128, w * h / 2);
+    return s;
+}
+
+enum class Scene { Marker, Split, SplitWhite };
+
+static void test_two_slot_sequence(Scene scene, const char *log, const char *path) {
+    constexpr uint32_t w = 672, h = 384, pixels = w * h;
+    /* Slot 1 advances on every swap. Compare slot 0 omitted (507) with explicitly cleared (511). */
+    struct Frame { uint32_t overlay, video, set, clear; };
+    static const Frame seq[] = {
+        {0, 14, 2, 0}, {147, 1, 3, 0}, {148, 2, 3, 0}, {0, 14, 2, 0},
+        {148, 1, 3, 0}, {0, 2, 3, 1}, {0, 14, 2, 0}, {147, 1, 3, 0},
+    };
+    constexpr size_t frames = sizeof(seq) / sizeof(seq[0]);
+    Capture capture(w, h, frames, log);
+    static uint32_t icons[2][pixels];
+    static uint8_t video[3][pixels * 3 / 2];
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned y = 0; y < h; y++) {
+            uint8_t shade = y < h / 2 ? 80 : 160;
+            uint32_t fill = scene == Scene::Marker ? 0 : px_bgra(shade, shade, shade, 255);
+            for (unsigned x = 0; x < w; x++) {
+                bool mark = x >= w / 2 - 48 && x < w / 2 + 48 && y >= h / 2 - 48 && y < h / 2 + 48;
+                icons[i][y * w + x] = mark ? px_bgra(184, 172 + i * 3, 156, 255) : fill;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < frames; i++) {
+        const Frame &spec = seq[i];
+        uint8_t gray = scene == Scene::SplitWhite && spec.video == 14 ? 255 : 80 + i;
+        auto ui = bgra_surface(w, h, spec.overlay ? icons[spec.overlay - 147] : nullptr);
+        auto yuv = gray_surface(w, h, video[i % 3], gray);
+        const uint8_t *rgb = capture.submit(501 + 2 * i, spec.set, spec.clear,
+                                            {{spec.overlay, &ui, h}, {spec.video, &yuv, h}});
+        constexpr uint32_t cols = w / REC_STEP, rows = h / REC_STEP;
+        const uint8_t *mark = rgb + 3 * ((rows / 2) * cols + cols / 2);
+        if (scene != Scene::Marker && i >= 2 && i <= 4) {
+            const uint8_t base = scene == Scene::SplitWhite ? 255 : 83;
+            assert(rgb[0] == (i == 3 ? base : 80));
+            assert(rgb[3 * (cols * rows - 1)] == (i == 3 ? base : 160));
+            printf("%s swap %u: video=%u ui=%u\n", scene == Scene::SplitWhite ? "white" : "normal",
+                   501 + 2 * i, rgb[0], rgb[3 * (cols * rows - 1)]);
+        }
+        if (spec.overlay) {
+            assert(mark[0] == 184 && mark[1] == 172 + (spec.overlay - 147) * 3 && mark[2] == 156);
+            bool split = scene != Scene::Marker;
+            for (unsigned c = 0; c < 3; c++) {
+                assert(rgb[c] == (split ? 80 : gray));
+                assert(rgb[3 * (cols * rows - 1) + c] == (split ? 160 : gray));
+            }
+        } else {
+            for (unsigned p = 0; p < 3 * cols * rows; p++) assert(rgb[p] == gray);
+        }
+    }
+    capture.finish(path);
+}
+
+static void test_three_slot_sequence() {
+    constexpr uint32_t w = 192, h = 192, pixels = w * h;
+    enum Top { Icon, Omitted, Cleared, Missing, Transparent, White };
+    enum Middle { Controls, NoControls, WhiteControls };
+    struct Frame {
+        Top top;
+        Middle middle;
+        uint32_t set, clear;
+        uint8_t icon, video, ui;
+    };
+    static const Frame seq[] = {
+        {Icon,        Controls,      7, 0, 184,  80, 160},
+        {Omitted,     Controls,      6, 0,  80,  80, 160},
+        {Icon,        Controls,      7, 0, 184,  80, 160},
+        {Cleared,     Controls,      7, 1,  80,  80, 160},
+        {Missing,     Controls,      7, 0,  80,  80, 160},
+        {Transparent, Controls,      7, 0,  80,  80, 160},
+        {Icon,        WhiteControls, 7, 0, 184, 255, 255},
+        {Omitted,     NoControls,    4, 0,  80,  80,   0},
+        {White,       Controls,      7, 0, 255, 255, 255},
+        {Icon,        Controls,      7, 0, 184,  80, 160},
+    };
+    Capture capture(w, h, sizeof(seq) / sizeof(seq[0]), "three.log");
+    static uint32_t icons[pixels], controls[pixels], mirror[pixels];
+    static uint8_t video[pixels * 3 / 2];
+    auto top = bgra_surface(w, h, icons);
+    auto middle = bgra_surface(w, h, controls);
+    auto yuv = gray_surface(w, h, video, 80);
+    /* A single full-screen BGRA surface must reach the simulated DPU. */
+    IOMobileFramebuffer single = capture.fb;
+    uint8_t swap[SWAP_SIZE] = {};
+    swap[SWAP_SURFACE(0)] = 147;
+    swap[SWAP_LAYERS_SET] = 1;
+    swap[SWAP_ENABLED(0)] = 1;
+    MiniIOSurface *one[SWAP_LAYERS] = {&top};
+    assert(single.tryDirect(swap, one));
+    fb_pixel_mirror copy = {mirror, 0, 0, w, h};
+    capture.fb.mirror = &copy;
+    unsigned id = 601;
+    for (const Frame &f : seq) {
+        memset(icons, f.top == White ? 255 : 0, sizeof(icons));
+        if (f.top == Icon) {
+            for (unsigned y = 30; y < 60; y++) {
+                for (unsigned x = 30; x < 60; x++) icons[y * w + x] = px_bgra(184, 172, 156, 255);
+            }
+        }
+        memset(controls, f.middle == WhiteControls ? 255 : 0, sizeof(controls));
+        if (f.middle == Controls) {
+            for (unsigned i = pixels / 2; i < pixels; i++) controls[i] = px_bgra(160, 160, 160, 255);
+        }
+        memset(mirror, 0x1d, sizeof(mirror));
+        memset(flip.va[flip.shown ^ 1], 0xcd, sizeof(mirror));
+        uint32_t sid = f.top == Omitted || f.top == Cleared ? 0 : 147;
+        const uint8_t *rgb = capture.submit(id, f.set, f.clear, {
+            {sid, f.top == Missing ? nullptr : &top, h},
+            {f.middle == NoControls ? 0u : 8u, &middle, h}, {381, &yuv, h / 2}
+        });
+        assert(!memcmp(mirror, flip.va[flip.shown], sizeof(mirror)));
+        auto red = [&](unsigned x, unsigned y) {
+            return rgb[3 * ((y / REC_STEP) * (w / REC_STEP) + x / REC_STEP)];
+        };
+        assert(red(40, 40) == f.icon && red(100, 40) == f.video && red(100, 130) == f.ui);
+        printf("swap %u: set=%x clr=%x icon=%u video=%u ui=%u\n", id, f.set, f.clear,
+               red(40, 40), red(100, 40), red(100, 130));
+        id += 2;
+    }
+    capture.finish("three.bin");
+}
+
 int main(void) {
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','v'), 2));
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','f'), 2));
@@ -194,17 +516,44 @@ int main(void) {
     test_yuv_color_accuracy();
     test_scaling_and_bounds();
     test_multilayer_safari_composite();
+    test_two_slot_sequence(Scene::Marker, "loader.log", "recording.bin");
+    test_two_slot_sequence(Scene::Split, "normal.log", "normal.bin");
+    test_two_slot_sequence(Scene::SplitWhite, "white.log", "white.bin");
+    test_three_slot_sequence();
     puts("MiniFramebufferYuv host test: 420v (BT.601/BT.709), 420f, bounds/scaling, and Safari multi-layer srcOver passed");
     return 0;
 }
 '''
 
 
+def driver_harness():
+    directory = os.path.dirname(YUV_INC)
+    with open(os.path.join(directory, "MiniIOMobileFramebuffer.cpp"), encoding="utf-8") as f:
+        driver = f.read()
+    wire = driver[driver.index("struct rec_header {"):driver.index('extern "C" uint64_t loader_recording')]
+    start = driver.index("static uint32_t\nswapWord(")
+    wire += driver[start:driver.index("\n}", start) + 2]
+    with open(os.path.join(directory, "MiniFramebufferRecord.inc"), encoding="utf-8") as f:
+        recorder = f.read()
+    methods = recorder[recorder.index("void\nIOMobileFramebuffer::recordScanout("):
+                       recorder.index('extern "C" int\nannibale_fb_rec_arm(')]
+    start = driver.index("fSingleLayer = swapWord(swap, SWAP_SURFACE(0))")
+    single_layer = driver[start:driver.index("if (!fSingleLayer)", start)]
+    direct = ""
+    for name, signature in (("MiniFramebufferDirect.inc", "static bool\nfbd_eligible("),
+                            ("MiniFramebufferPacing.inc", "bool\nIOMobileFramebuffer::showDirect(")):
+        source = (Path(directory) / name).read_text(encoding="utf-8")
+        start = source.index(signature)
+        direct += source[start:source.index("\n}", start) + 2] + "\n"
+    harness = HARNESS.replace("// DRIVER_WIRE", wire).replace("// DRIVER_RECORD", methods)
+    return harness.replace("// DRIVER_SINGLE_LAYER", single_layer).replace("// DRIVER_DIRECT", direct)
+
+
 def build_and_run(tmpdir, name, extra_defines=()):
     src = os.path.join(tmpdir, f"{name}.cpp")
     exe = os.path.join(tmpdir, name)
     with open(src, "w", encoding="utf-8") as f:
-        f.write(HARNESS)
+        f.write(driver_harness())
     cmd = [
         "clang++", "-std=c++17", "-O1", "-g",
         "-Wall", "-Wextra", "-Werror",
@@ -214,7 +563,19 @@ def build_and_run(tmpdir, name, extra_defines=()):
         src, "-o", exe,
     ]
     subprocess.run(cmd, check=True)
-    return subprocess.run([exe], capture_output=True, text=True)
+    return subprocess.run([exe], cwd=tmpdir, capture_output=True, text=True)
+
+
+def check_recordings(directory):
+    normal = (directory / "normal.log").read_bytes()
+    assert normal == (directory / "white.log").read_bytes()
+    rows = normal.splitlines()
+    assert len(rows) == 8 and all(row.startswith(b"tl: rec ") for row in rows)
+    assert b"swap 507 " in rows[3] and b"set 0x2 clr 0x0 sids 0,14,0,0" in rows[3]
+    assert b"swap 511 " in rows[5] and b"set 0x3 clr 0x1 sids 0,2,0,0" in rows[5]
+    assert (directory / "normal.bin").read_bytes() != (directory / "white.bin").read_bytes()
+    assert (directory / "three.log").read_bytes().count(b"tl: rec ") == 10
+    print(f"G51: identical traces ({len(normal)} bytes), different recordings, 10 three-slot frames matched")
 
 
 def main():
@@ -224,6 +585,7 @@ def main():
             sys.stderr.write(res.stdout + res.stderr)
             return 1
         print(res.stdout.strip())
+        check_recordings(Path(tmp))
 
         for mut in ("MUTATE_SKIP_YUV", "MUTATE_REVERSE_ORDER"):
             mres = build_and_run(tmp, f"yuv_{mut.lower()}", extra_defines=(mut,))

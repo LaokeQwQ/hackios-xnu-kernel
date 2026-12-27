@@ -295,8 +295,8 @@ static void test_poll_error_sustained_no_starve(void)
 }
 
 static unsigned tx_drained; static uint64_t last_tx_ptr;
-static void drain_tx_cb(void *ctx, uint64_t ptr)
-{ (void)ctx; tx_drained++; last_tx_ptr = ptr; }
+static void drain_tx_cb(void *ctx, uint64_t ptr, uint8_t code)
+{ (void)ctx; (void)code; tx_drained++; last_tx_ptr = ptr; }
 
 static void test_drain_no_rx_replenish(void)
 {

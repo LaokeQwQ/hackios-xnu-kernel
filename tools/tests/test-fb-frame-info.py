@@ -38,6 +38,7 @@ static bool PE_parse_boot_argn(const char *name, void *to, int) {
     if (!bootargs.count(name)) return false;
     memcpy(to, &bootargs[name], 4); return true;
 }
+#include "../../bsd/sys/annibale_graphics_boot.h"
 /* The panel: TE every PERIOD ticks from tick 1000 on; the counter runs at 59 ticks a count from 2510. */
 static const uint64_t PERIOD = 159253, ASLEEP = 777000;
 static uint64_t now_ticks = 1000 + 1200 * PERIOD;    /* ten seconds after the start */
@@ -392,6 +393,20 @@ int main() {
     assert(gFramePhase == 0);
     bootargs["fb_frameinfo"] = 1; bootargs["fb_frameinfo_lead_us"] = 5000;
     bootargs["fb_framephase"] = 1; bootargs["fb_relbuf"] = 0;
+    bootargs["fb_still"] = 1; bootargs["adreno8_governor"] = 1;
+    for (auto [safe, gfx] : {std::pair{1u, 0u}, {0u, 1u}, {1u, 1u}, {2u, 1u}, {1u, 2u}}) {
+        bootargs["annibale_safemode"] = safe;
+        bootargs["annibale_safe_gfx"] = gfx;
+        uint32_t gStill = 2, adreno8_governor = 0;
+        @GRAPHICS_START@
+        IOMobileFramebuffer fb_safe;
+        fb_safe.frameInfoStart();
+        unsigned expected = safe == 1 && gfx == 1 ? 0 : 1;
+        assert(gFramePhase == expected && gStill == expected && adreno8_governor == expected);
+        assert(gFrameInfoLeadUs == 5000 && fb_safe.fFrameInfoOffered);
+    }
+    bootargs.erase("annibale_safemode");
+    bootargs.erase("annibale_safe_gfx");
     IOMobileFramebuffer fbp; Client cp; cp.fOwner = &fbp; fbp.frameInfoStart();
     assert(fbp.fFrameInfoOffered && gFramePhase == 1 && gFrameInfoLeadUs == 5000);
     cp.fPorts[3] = &cp; cp.fCallbacks[3] = 0x1234;
@@ -445,10 +460,16 @@ def between(text, start, end):
 def main():
     main_source = (KERNEL / "MiniIOMobileFramebuffer.cpp").read_text()
     client = (KERNEL / "MiniFramebufferUserClient.inc").read_text()
+    flip = (KERNEL / "MiniFramebufferFlip.inc").read_text()
+    gpu = (ROOT / "xnu/files/bsd/dev/adreno8/adreno8.c").read_text()
     prefix = PREFIX.replace("@DEFS@", between(main_source, "enum { kFBFrameInfoPresented", "#define FRAME_TIMES"))
     prefix = prefix.replace("@STRUCT@", between(main_source, "class IOMobileFramebufferUserClient;", "struct RowJob;"))
     suffix = SUFFIX.replace("@BRANCHES@", between(client, "\tcase kFBMethodChangeFrameInfo:", "\tcase kFBMethodRequestPowerChange:") +
                             between(client, "\tcase kFBMethodSupportedFrameInfo:", "\tcase kFBMethodGetBlock:"))
+    suffix = suffix.replace("@GRAPHICS_START@",
+                            between(flip, "const bool safe_graphics =", "if ((gFlip == 0") +
+                            between(flip, "if (!safe_graphics)", "flip.ready = true;") +
+                            between(gpu, 'PE_parse_boot_argn("adreno8_governor"', 'PE_parse_boot_argn("adreno8_target"'))
     with tempfile.TemporaryDirectory(prefix="frame-info-") as directory:
         source, binary = Path(directory) / "frame-info.cc", Path(directory) / "frame-info"
         source.write_text(prefix + (KERNEL / "MiniFramebufferFrameInfo.inc").read_text() + suffix)

@@ -788,6 +788,47 @@ static void test_compact_render_and_bounds(void) {
     delete[] pill;
 }
 
+static void test_overlay_items(void) {
+    fb_overlay_render_input in;
+    fill_input(&in, 12000);
+    for (uint32_t mode = 1; mode <= 2; mode++) {
+        for (uint32_t mask = 1; mask <= 255; mask++) {
+            in.items = mask;
+            auto layout = fb_overlay_layout_for(1156, 2510, 152, FB_OVERLAY_ORIENTATION_PORTRAIT, mode, mask);
+            uint32_t w = layout.width, h = layout.height;
+            assert(w && w <= 440 && h && h <= (mode == 1 ? 180u : 80u));
+            assert(layout.x0 + w == 1156 - 24);
+            for (uint32_t rotation = 3; rotation <= 4; rotation++) {
+                auto rotated = fb_overlay_layout_for(1156, 2510, 152, rotation, mode, mask);
+                assert(rotated.width == h && rotated.height == w);
+                assert(rotated.x0 + h <= 1156 && rotated.y0 + w <= 2510);
+            }
+            uint32_t *base = new uint32_t[w * h];
+            uint32_t *modified = new uint32_t[w * h];
+            fb_overlay_render_mode(base, w, h, mode, &in);
+            assert(base[0] == 0 && channel(base[w * (h / 2) + w / 2], 24) > 100);
+            for (unsigned bit = 0; bit < 8; bit++) {
+                fb_overlay_render_input alt = in;
+                switch (bit) {
+                case 0: alt.fps_x100 = 5000; alt.chart_count = 0; break;
+                case 1: alt.jank_1s = 4; alt.p99_us = 19500; alt.ca_us = 8200; alt.fb_us = 2200; break;
+                case 2: alt.cpu_pct = 100; alt.cpu1_parked = true; break;
+                case 3: alt.gpu_pct = 100; alt.gpu_mhz = 1100; break;
+                case 4: alt.mem_pct = 100; alt.mem_used_mb = 11776; break;
+                case 5: alt.cpu_c = 98; alt.battery_c = 42; alt.cpu_cap_mask = 1; break;
+                case 6: alt.power.batt_mw = 30200; alt.power.in_mw = 56000; alt.sleep.pct = 75; break;
+                case 7: alt.power.soc_pct = 100; alt.power.cp_active = true; alt.power.xm_type = 12; break;
+                }
+                fb_overlay_render_mode(modified, w, h, mode, &alt);
+                bool changed = memcmp(base, modified, w * h * sizeof(*base)) != 0;
+                assert(changed == ((mask & (1u << bit)) != 0));
+            }
+            delete[] base;
+            delete[] modified;
+        }
+    }
+}
+
 int main(void) {
     test_frame_stats();
     test_frame_window_and_pauses();
@@ -799,6 +840,7 @@ int main(void) {
     test_sleep_eval_and_format();
     test_render();
     test_compact_render_and_bounds();
+    test_overlay_items();
     puts("MiniFramebufferOverlay host test: frame stats/P99/jank, sleep residency, mirror, rotation, power policy, full and compact renderers passed");
     return 0;
 }
