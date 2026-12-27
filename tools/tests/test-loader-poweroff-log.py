@@ -24,7 +24,7 @@ source = r"""
 #include "../xnu/files/bsd/dev/annibale/annibale_pon_poweroff.h"
 static efi_system_table table, *ST = &table;
 static int kernel_resources_held, firmware_fault, active_watch, hc_log_skips;
-static int skip_ufs_arbitration, usb_connected = 1;
+static int skip_ufs_arbitration, usb_connected = 1, usb_handed_off = 0;
 static efi_block_io *find_log_partition(void) { return NULL; }
 static int hc_list_is_uefis(void) { return 1; }
 static void hc_print_state(const char *when) { (void)when; }
@@ -41,7 +41,7 @@ source += section(base, "static void\nflush_log(", "\n}") + "\n}\n"
 source += section(base, "#define LOADER_INTENT_POWEROFF", "#define LOADER_INTENT_GESTURE")
 source += section(power, "static int\nloader_poweroff_execute(", "static int\nloader_handle_poweroff(")
 source += r"""
-static int loader_handle_poweroff(void) { return loader_poweroff_execute(usb_connected, NULL, 0xff); }
+static int loader_handle_poweroff(void) { return loader_poweroff_execute(usb_connected && !usb_handed_off, NULL, 0xff); }
 static void loader_poweroff_halt(void) { assert(0); }
 static void reboot(void) { assert(0); }
 static void poweroff(void) {

@@ -61,7 +61,7 @@ static void assert_wait_deadline(event_t e, int how, uint64_t d);
 static void assert_wait_deadline(event_t e, int how, uint64_t d)
 { (void)how; assert(e == &panel_off); waits++; deadline = d; if (on_meanwhile) panel_off = false; }
 
-static bool ufs_rests = true, link_rests = true, votes_ready = true, starts = true, loader_rests;
+static bool ufs_rests = true, link_rests = true, votes_ready = true, starts = true, loader_rests, native_usb_active;
 static int external;
 static unsigned pin_armed;
 static bool (*ask)(bool *), soon;
@@ -75,6 +75,7 @@ void annibale_fp_panel(bool on) { fp_panel_calls++; fp_panel_last = on; }
 bool annibale_ufs_at_rest(void) { return ufs_rests; }
 int annibale_battery_external(void) { return external; }
 bool loader_live_usb_rests(void) { return loader_rests; }
+bool annibale_usb_native_active(void) { return native_usb_active; }
 void psci_smp_let_system_sleep(bool (*m)(bool *), void (*w)(void)) { ask = m; woken = w; }
 bool mhi_pcie_link_may_sleep(void) { pin_armed += link_rests; return link_rests; }
 void mhi_pcie_link_woken(void) { assert(pin_armed); pin_armed--; }
@@ -97,12 +98,15 @@ int main(void)
     }
     ufs_rests = false; assert(!may() && !soon); ufs_rests = true;
     external = 1; assert(!may() && annibale_usb_in_use()); loader_rests = true; assert(may() && !annibale_usb_in_use()); woken();
+    /* Native USB active host keeps chip awake even while firmware USB rests; unplugged/DCP sleeps cleanly. */
+    native_usb_active = true; assert(!may() && annibale_usb_in_use());
+    native_usb_active = false; assert(may() && !annibale_usb_in_use()); woken();
     /* the link is asked last, and let go if the votes are not ready after it; nobody says when either changes */
     link_rests = false; assert(!may() && soon && !pin_armed); link_rests = true;
     votes_ready = false; assert(!may() && soon && !pin_armed); votes_ready = true;
     annibale_busy(ANNIBALE_BUSY_SPEAKER, true); assert(!may());
     chip_sleep_sysctl(NULL, NULL, 0, &req);
-    assert(!strcmp(req.text, "slept 15; kept awake display 2 gpu 3 camera 1 video 1 pcie 2 speaker* 2 microphone 1 ipa 1 bluetooth 1 soccp 4 modem 1 infrared 1 nfc 1 storage 1 cable 1 votes 1; woken by 27:3"));
+    assert(!strcmp(req.text, "slept 16; kept awake display 2 gpu 3 camera 1 video 1 pcie 2 speaker* 2 microphone 1 ipa 1 bluetooth 1 soccp 4 modem 1 infrared 1 nfc 1 storage 1 cable 2 votes 1; woken by 27:3"));
 
     /* the loops: their own time with the panel on; with it off hierarchical phase-locked grid, and panel ends wait */
     annibale_panel_power(true); assert(annibale_rest_deadline(20, 1000) == now + 20 * NSEC_PER_MSEC);

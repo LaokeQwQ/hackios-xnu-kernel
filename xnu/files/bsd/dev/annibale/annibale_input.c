@@ -200,6 +200,7 @@ extern void loader_return_by_gesture(void);
 extern void annibale_var_save_on_return(void);
 extern void annibale_wifi_stop(void);
 extern bool annibale_usb_host_attached(uint32_t *link);
+extern bool annibale_usb_native_owned(void);
 
 static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
@@ -209,6 +210,11 @@ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t 
 {
 	uint32_t link;
 
+	if (annibale_usb_native_owned()) {
+		printf("\n--- %d fingers held on the screen for %d ms: native USB owns controller, the run goes on ---\n",
+		    EXIT_FINGERS, EXIT_HOLD_MS);
+		return;
+	}
 	if (!annibale_usb_host_attached(&link)) {
 		printf("\n--- %d fingers held on the screen for %d ms: no computer on USB (link state %u), the run goes on ---\n",
 		    EXIT_FINGERS, EXIT_HOLD_MS, link);

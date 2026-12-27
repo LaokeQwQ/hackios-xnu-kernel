@@ -120,10 +120,15 @@ annibale_display_busy(bool busy)
 	annibale_busy(ANNIBALE_BUSY_DISPLAY, busy);
 }
 
+extern bool annibale_usb_native_active(void);
+
 /* Whether a host may be at the other end of the cable, with something to ask of the phone. */
 bool
 annibale_usb_in_use(void)
 {
+	if (annibale_usb_native_active()) {
+		return true;
+	}
 	return annibale_battery_external() && !loader_live_usb_rests();
 }
 

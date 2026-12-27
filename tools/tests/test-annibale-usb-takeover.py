@@ -112,6 +112,26 @@ int main(int argc, char **argv) {
 	assert(annibale_usb_quiesce_delay_ns(&hs, hs.deadline_ticks - 4ULL * hs.cntfrq) == 0ULL);
 	assert(annibale_usb_quiesce_delay_ns(&hs, hs.deadline_ticks) == 0ULL);
 
+	/* 5b. Stage D3 persistent opt-in DT contract */
+	struct annibale_usb_handoff_dt pers = hs;
+	pers.flags = ANNIBALE_USB_HANDOFF_PERSIST_FLAGS;
+	pers.deadline_ticks = 0ULL;
+	assert(annibale_usb_validate_handoff_dt(&pers, sizeof(pers), now + 1000000ULL * pers.cntfrq, &out) == USB_HO_OK);
+	assert(annibale_usb_handoff_is_persistent(&out));
+	assert(!annibale_usb_handoff_is_persistent(&hs));
+	assert(annibale_usb_stage_decide(true, true, USB_HO_OK, &out) == USB_STAGE_D1_DEVICE_HS);
+	assert(annibale_usb_stage_decide(false, true, USB_HO_OK, &out) == USB_STAGE_REJECTED);
+	assert(annibale_usb_stage_decide(true, false, USB_HO_OK, &out) == USB_STAGE_REJECTED);
+	/* Reject persistent + stop-test, persistent + non-zero deadline, or missing WDT/UFS flags */
+	bad = pers; bad.mode = ANNIBALE_USB_HANDOFF_STOP_TEST;
+	assert(annibale_usb_validate_handoff_dt(&bad, sizeof(bad), now, &out) == USB_HO_ERR_MODE);
+	bad = pers; bad.deadline_ticks = now + 60ULL * pers.cntfrq;
+	assert(annibale_usb_validate_handoff_dt(&bad, sizeof(bad), now, &out) == USB_HO_ERR_CLOCK);
+	bad = pers; bad.flags &= ~ANNIBALE_USB_HANDOFF_FLAG_WDT_ARMED;
+	assert(annibale_usb_validate_handoff_dt(&bad, sizeof(bad), now, &out) == USB_HO_ERR_FLAGS);
+	bad = pers; bad.flags &= ~ANNIBALE_USB_HANDOFF_FLAG_UFS_BLOCK;
+	assert(annibale_usb_validate_handoff_dt(&bad, sizeof(bad), now, &out) == USB_HO_ERR_FLAGS);
+
 	/* 6. JSON stop-report formatter (good, unmasked, error) */
 	struct annibale_dwc3_raw b = make_sample(100ULL, true, false, false, 0U);
 	struct annibale_dwc3_raw a0 = make_sample(200ULL, false, true, true, 0U);
@@ -152,7 +172,12 @@ def check_loader_dt_parity() -> None:
     for token in (
         "0x31484253554e4e41ULL",
         "sizeof(struct annibale_usb_handoff_dt) == 48",
+        "1u << 3",
     ):
+        if token == "1u << 3":
+            assert "USB_HANDOFF_FLAG_PERSISTENT" in loader_txt and "(1u << 3)" in loader_txt
+            assert "ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT" in hdr_txt and "(1U << 3)" in hdr_txt
+            continue
         assert token in loader_txt, f"missing {token} in loader_01_base_log_dt.inc"
         assert token in hdr_txt, f"missing {token} in AnnibaleUsbTakeover.h"
 

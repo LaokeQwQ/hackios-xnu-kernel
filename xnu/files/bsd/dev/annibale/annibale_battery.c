@@ -362,11 +362,16 @@ usb_host_link(uint32_t dctl, uint32_t dsts)
 	return (dctl & (1u << 31)) != 0 && ((dsts >> 18) & 0x0fu) == 0;
 }
 
+extern bool annibale_usb_native_link_state(bool *attached_out, uint32_t *link_out);
 bool annibale_usb_host_attached(uint32_t *link);
 
 bool
 annibale_usb_host_attached(uint32_t *link)
 {
+	bool native_attached = false;
+	if (annibale_usb_native_link_state(&native_attached, link)) {
+		return native_attached;
+	}
 	if (dwc3_dev == 0) {
 		*link = 0xff;
 		return true;

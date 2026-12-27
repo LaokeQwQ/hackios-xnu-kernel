@@ -76,6 +76,8 @@ extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebuf
 extern void MiniIOMobileFramebufferPowerOff(void);
 boolean_t annibale_halting_poweroff = FALSE;
 extern bool annibale_ufs_quiesce(void);
+extern void annibale_usb_graceful_quiesce(void);
+extern bool annibale_usb_return_quiesce(bool cpus_stopped);
 extern void annibale_var_save_on_return(void);   /* bsd/dev/annibale_ufs.c: the data volume into the flash */
 extern int annibale_klog_write(const void *buf, uint64_t len);   /* bsd/dev/annibale/annibale_nvram.inc */
 extern uint32_t crc32(uint32_t crc, const void *buf, size_t len);
@@ -938,6 +940,8 @@ loader_return(void)
 #endif
 	loader_log_puts(" ufs");
 	bool ufs_quiesced = cpus_stopped && annibale_ufs_quiesce();
+	loader_log_puts(" usb");
+	bool usb_quiesced = annibale_usb_return_quiesce(cpus_stopped);
 	loader_log_puts(" iris");
 	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
 	loader_log_puts(" camera");
@@ -972,7 +976,7 @@ loader_return(void)
 	hv_wdt_pet_NOW();
 	/* reason 3 keeps loader memory held even if every kernel CPU is off. */
 	uint64_t held_device = !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !its_quiesced ? 11 :
-	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : 0;
+	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : !usb_quiesced ? 14 : 0;
 	loader_jump(held_device == 0 ? 0 : 3, held_device);
 }
 
@@ -982,6 +986,7 @@ void loader_return_for(bool poweroff);
 void
 loader_return_for(bool poweroff)
 {
+	annibale_usb_graceful_quiesce();
 	loader_return_intent = LOADER_INTENT_MAGIC | (poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART);
 	loader_return();
 }

@@ -250,6 +250,7 @@ static void loader_panic_sync_ufs(const char *reason, unsigned flags)
 }
 static unsigned ufs_calls;
 static bool annibale_ufs_quiesce(void) { ufs_calls++; return !named("ufs_unquiesced"); }
+static bool annibale_usb_return_quiesce(bool cpus_stopped) { (void)cpus_stopped; return true; }
 static void adreno8_return_quiesce(void) { }
 static void annibale_wifi_quiesce(void) { }
 static void annibale_haptic_quiesce(void) { }

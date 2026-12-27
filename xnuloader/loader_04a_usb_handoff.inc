@@ -34,7 +34,10 @@ static int usb_run_requested;
 static int
 usb_handoff_expired(void)
 {
-	return usb_handed_off && (usb_handoff_deadline == 0 || READ_SYSREG(CNTVCT_EL0) >= usb_handoff_deadline);
+	if (!usb_handed_off || usb_handoff_persistent) {
+		return 0;
+	}
+	return usb_handoff_deadline == 0 || READ_SYSREG(CNTVCT_EL0) >= usb_handoff_deadline;
 }
 
 static void
@@ -108,10 +111,94 @@ usb_handoff_begin(const struct payload_info *pi, uint64_t checkpoint, uint64_t k
 	usb_handoff_flags = USB_HANDOFF_FLAG_FASTBOOT_MARKER | USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK;
 	usb_handoff_instance = inst;
 	usb_handoff_deadline = now + span;
+	usb_handoff_persistent = 0;
 	usb_resting = 1;
 	usb_handed_off = 1;
 	print("usb-handoff: latched mode=%d inst=%x hard=%d s (one-way)\n",
 	    (uint64_t)usb_handoff_mode, usb_handoff_instance, hard_s);
+	return 1;
+}
+
+/*
+ * Parse merged kernel cmdline for persistent native USB opt-in (S8 Stage D3).
+ * Exact XNU last-token-wins semantics for annibale_usb=0|1; strictly refused if
+ * safe mode (annibale_safemode=1|2) or a bounded loader_return_after=<N> is set.
+ */
+static int
+usb_handoff_cmdline_enabled(const char *cmdline)
+{
+	int val = 0;
+	int safemode = 0;
+	int has_budget = 0;
+
+	if (cmdline == NULL) {
+		return 0;
+	}
+	const char *p = cmdline;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		const char *s = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+			p++;
+		}
+		size_t n = (size_t)(p - s);
+		if (n == 14u && memcmp(s, "annibale_usb=1", 14u) == 0) {
+			val = 1;
+		} else if (n == 14u && memcmp(s, "annibale_usb=0", 14u) == 0) {
+			val = 0;
+		} else if (n == 19u && (memcmp(s, "annibale_safemode=1", 19u) == 0 ||
+		    memcmp(s, "annibale_safemode=2", 19u) == 0)) {
+			safemode = 1;
+		} else if (n > 20u && memcmp(s, "loader_return_after=", 20u) == 0) {
+			uint64_t secs = 0;
+			for (size_t i = 20u; i < n && s[i] >= '0' && s[i] <= '9'; i++) {
+				secs = secs * 10u + (uint64_t)(s[i] - '0');
+			}
+			if (secs > 0u) {
+				has_budget = 1;
+			}
+		}
+	}
+	return val == 1 && !safemode && !has_budget;
+}
+
+/*
+ * Stage D3 safe opt-in persistent Native USB handoff for standalone flash boots
+ * (!usb_run_requested) when the merged cmdline (payload + NVRAM annibale-boot-args)
+ * explicitly enables annibale_usb=1. Default remains annibale_usb=0 (Fastboot).
+ */
+static int
+usb_handoff_maybe_begin_persistent(const struct payload_info *pi, const char *cmdline,
+    uint64_t checkpoint, uint64_t kernel_mpidr, uint64_t this_mpidr)
+{
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), now = READ_SYSREG(CNTVCT_EL0);
+
+	if (pi == NULL || pi->usb_handoff != 0 || pi->usb_mode != 0 || usb_run_requested ||
+	    checkpoint == CHECKPOINT_SELFTEST || PLAT != &platform_annibale) {
+		return 0;
+	}
+	if (!usb_handoff_cmdline_enabled(cmdline)) {
+		return 0;
+	}
+	if (usb_handed_off || usb_resting || kernel_resources_held || firmware_fault) {
+		print("usb-handoff: persistent opt-in skipped (loader state not clean)\n");
+		return 0;
+	}
+	if (!wdt_armed || !block_enabled || !hc_list_is_uefis() || kernel_mpidr == this_mpidr || freq == 0) {
+		print("usb-handoff: persistent opt-in skipped (missing WDT, UFS, or dual-core watch)\n");
+		return 0;
+	}
+	usb_handoff_mode = USB_HANDOFF_DEVICE_HS;
+	usb_handoff_flags = USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK | USB_HANDOFF_FLAG_PERSISTENT;
+	usb_handoff_instance = (now ^ (uint64_t)(uintptr_t)&__ImageBase) | 1ULL;
+	usb_handoff_deadline = 0;
+	usb_handoff_persistent = 1;
+	usb_resting = 1;
+	usb_handed_off = 1;
+	print("usb-handoff: latched persistent mode=%d inst=%x (no auto-reset)\n",
+	    (uint64_t)usb_handoff_mode, usb_handoff_instance);
 	return 1;
 }
 

@@ -29,9 +29,13 @@ extern "C" {
 #define ANNIBALE_USB_HANDOFF_FLAG_FASTBOOT     (1U << 0)
 #define ANNIBALE_USB_HANDOFF_FLAG_WDT_ARMED    (1U << 1)
 #define ANNIBALE_USB_HANDOFF_FLAG_UFS_BLOCK    (1U << 2)
+#define ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT   (1U << 3)
 #define ANNIBALE_USB_HANDOFF_REQ_FLAGS         (ANNIBALE_USB_HANDOFF_FLAG_FASTBOOT | \
                                                 ANNIBALE_USB_HANDOFF_FLAG_WDT_ARMED | \
                                                 ANNIBALE_USB_HANDOFF_FLAG_UFS_BLOCK)
+#define ANNIBALE_USB_HANDOFF_PERSIST_FLAGS     (ANNIBALE_USB_HANDOFF_FLAG_WDT_ARMED | \
+                                                ANNIBALE_USB_HANDOFF_FLAG_UFS_BLOCK | \
+                                                ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT)
 #define ANNIBALE_USB_HANDOFF_MIN_MARGIN_S      6ULL  /* minimum ticks left to start D1 */
 #define ANNIBALE_USB_HANDOFF_QUIESCE_LEAD_S    5ULL  /* quiesce 5 s before loader hard reset */
 
@@ -73,10 +77,17 @@ enum annibale_usb_stage {
 	USB_STAGE_REJECTED     = 4, /* malformed/expired handoff or device-hs without annibale_usb=1 */
 };
 
+static inline bool
+annibale_usb_handoff_is_persistent(const struct annibale_usb_handoff_dt *dt)
+{
+	return dt != NULL && (dt->flags & ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT) != 0U;
+}
+
 /*
  * Validate /chosen/annibale-usb-handoff from xnuloader before touching DWC3 or SMMU.
  * Fails closed on any truncated property, wrong magic/version/mode, missing safety flags,
- * zero instance/frequency, or already-expired deadline.
+ * zero instance/frequency, or already-expired deadline. Stage D3 persistent opt-in records
+ * carry ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT, mode=DEVICE_HS, and deadline_ticks=0.
  */
 static inline int
 annibale_usb_validate_handoff_dt(const void *prop, size_t prop_len, uint64_t now_tick,
@@ -98,6 +109,25 @@ annibale_usb_validate_handoff_dt(const void *prop, size_t prop_len, uint64_t now
 	}
 	if (dt.mode != ANNIBALE_USB_HANDOFF_STOP_TEST && dt.mode != ANNIBALE_USB_HANDOFF_DEVICE_HS) {
 		return USB_HO_ERR_MODE;
+	}
+	bool persistent = (dt.flags & ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT) != 0U;
+	if (persistent) {
+		if (dt.mode != ANNIBALE_USB_HANDOFF_DEVICE_HS) {
+			return USB_HO_ERR_MODE;
+		}
+		if ((dt.flags & ANNIBALE_USB_HANDOFF_PERSIST_FLAGS) != ANNIBALE_USB_HANDOFF_PERSIST_FLAGS) {
+			return USB_HO_ERR_FLAGS;
+		}
+		if (dt.instance == 0ULL) {
+			return USB_HO_ERR_INSTANCE;
+		}
+		if (dt.cntfrq == 0ULL || dt.deadline_ticks != 0ULL) {
+			return USB_HO_ERR_CLOCK;
+		}
+		if (out != NULL) {
+			*out = dt;
+		}
+		return USB_HO_OK;
 	}
 	if ((dt.flags & ANNIBALE_USB_HANDOFF_REQ_FLAGS) != ANNIBALE_USB_HANDOFF_REQ_FLAGS) {
 		return USB_HO_ERR_FLAGS;

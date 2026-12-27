@@ -852,6 +852,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "nvram-bank-count", nvram_banks);
 	dt_prop_u32(&w, "nvram-current-bank", nvram_bank);
 	dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+	if (pi.usb_handoff == 0 && !usb_run_requested) { (void)usb_handoff_maybe_begin_persistent(&pi, line, checkpoint, kernel_mpidr, this_mpidr); }
 	if (usb_handed_off) {
 		struct annibale_usb_handoff_dt handoff_dt;
 		usb_handoff_fill_dt(&handoff_dt);
@@ -1194,6 +1195,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	/* LC-RESULT-END */
 	write_logs(klog, klog_len);
-	if (usb_handed_off) { usb_handoff_finish_reset(); }
+	if (usb_handed_off && !(usb_handoff_persistent && kernel_return_intent == LOADER_INTENT_POWEROFF)) { usb_handoff_finish_reset(); }
 	return 1;
 }

@@ -153,7 +153,7 @@ loader_poweroff_execute(bool usb_host, const struct annibale_pon_ops *pon_ops, u
 static int
 loader_handle_poweroff(void)
 {
-	if (usb_connected) {
+	if (usb_connected && !usb_handed_off) {
 		return loader_poweroff_execute(true, NULL, 0xffu);
 	}
 	struct loader_spmi_pon_ctx pon_ctx = { .channel = -1 };

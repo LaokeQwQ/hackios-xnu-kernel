@@ -84,6 +84,29 @@ usb_read_cntvct(void)
 }
 
 static inline uint64_t
+usb_read_cntfrq(void)
+{
+	uint64_t f;
+	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));
+	return f;
+}
+
+/* Lockless busy-wait safe for loader_return() with IRQs masked and secondary CPUs stopped. */
+static void
+usb_spin_us_lockless(void *, uint32_t us)
+{
+	uint64_t freq = usb_read_cntfrq();
+	if (freq == 0ULL) {
+		freq = 19200000ULL;
+	}
+	uint64_t start = usb_read_cntvct();
+	uint64_t ticks = ((uint64_t)us * freq + 999999ULL) / 1000000ULL;
+	while (usb_read_cntvct() - start < ticks) {
+		__asm__ volatile ("yield");
+	}
+}
+
+static inline uint64_t
 usb_now_ms(void)
 {
 	uint64_t ns = 0;
@@ -190,12 +213,14 @@ annibale_usb_format_s8_status(char *buf, size_t cap)
 	uint32_t poff = gUsbRt.xdci_ps != NULL ? gUsbRt.xdci_ps->power_off_count : 0U;
 	int n = snprintf(buf, cap,
 	    "s8 stage=%u ho=%u own=%u cls=%u gsnpsid=%#x tcsr=%#x smmu=%u/%u/%u "
-	    "ucsi=%u/%u cable=%u irq=%u gen=%u chg=%u pwr=%u/%u q=%u",
+	    "ucsi=%u/%u cable=%u irq=%u gen=%u chg=%u pwr=%u/%u pers=%u q=%u",
 	    gUsbRt.stage, gUsbRt.handoff_err, own, gUsbRt.classes_ready ? 1U : 0U,
 	    gUsbRt.gsnpsid, gUsbRt.tcsr_dyn, gUsbRt.smmu_audit_err, gUsbRt.smmu_slot,
 	    gUsbRt.smmu_cb, gUsbRt.ucsi_err, gUsbRt.ucsi_allow_dev ? 1U : 0U,
 	    gUsbRt.cable_published ? 1U : 0U, gUsbRt.irq_count, gUsbRt.conn_gen,
-	    gUsbRt.cable_changes, pon, poff, gUsbRt.quiesced ? 1U : 0U);
+	    gUsbRt.cable_changes, pon, poff,
+	    annibale_usb_handoff_is_persistent(&gUsbRt.handoff) ? 1U : 0U,
+	    gUsbRt.quiesced ? 1U : 0U);
 	if (n > 0 && (size_t)n < cap &&
 	    gUsbRt.stage == USB_STAGE_R1_STOP_TEST && gUsbRt.r1_stop_json[0] != '\0') {
 		(void)snprintf(buf + (size_t)n, cap - (size_t)n,
@@ -752,6 +777,13 @@ annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 		uint32_t dctl = usb_core_rd(NULL, DWC3_REG_DCTL);
 		if (dctl != 0xffffffffU) {
 			usb_core_wr(NULL, DWC3_REG_DCTL, dctl & ~DWC3_DCTL_RUN_STOP);
+			for (unsigned i = 0; i < 100U; i++) {
+				uint32_t dsts = usb_core_rd(NULL, DWC3_REG_DSTS);
+				if (dsts != 0xffffffffU && (dsts & DWC3_DSTS_DEVCTRLHLT) != 0U) {
+					break;
+				}
+				usb_delay_us(NULL, 100U);
+			}
 		}
 		uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
 		if (siz != 0xffffffffU) {
@@ -760,12 +792,16 @@ annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 	}
 	usb_smmu_block_sid40_cb(NULL);
 	gUsbRt.owner_state = USB_OWN_RESET_REQUIRED;
-	IOLog("annibale_usb: pre-deadline quiesce complete (SID 0x40 faulted, DWC3 halted)\n");
+	IOLog("annibale_usb: quiesce complete (SID 0x40 faulted, DWC3 halted)\n");
 }
 
 static void
 usb_schedule_pre_deadline_quiesce(const struct annibale_usb_handoff_dt *dt)
 {
+	if (annibale_usb_handoff_is_persistent(dt)) {
+		IOLog("annibale_usb: persistent opt-in mode (no auto-reset timer; quiesces on shutdown/reboot/stop)\n");
+		return;
+	}
 	uint64_t wait_ns = annibale_usb_quiesce_delay_ns(dt, usb_read_cntvct());
 	gUsbRt.quiesce_call = thread_call_allocate(annibale_usb_quiesce_worker, NULL);
 	if (gUsbRt.quiesce_call == NULL) {
@@ -776,6 +812,107 @@ usb_schedule_pre_deadline_quiesce(const struct annibale_usb_handoff_dt *dt)
 	thread_call_enter_delayed(gUsbRt.quiesce_call, mach_absolute_time() + delta);
 	IOLog("annibale_usb: scheduled pre-deadline quiesce in %llu ms\n",
 	    (unsigned long long)(wait_ns / 1000000ULL));
+}
+
+/* ---- Stage D3 kernel ownership, deep-sleep, link snapshot & return quiesce hooks ---- */
+
+extern "C" bool annibale_usb_native_owned(void);
+extern "C" bool annibale_usb_native_active(void);
+extern "C" bool annibale_usb_native_link_state(bool *attached_out, uint32_t *link_out);
+extern "C" void annibale_usb_graceful_quiesce(void);
+extern "C" bool annibale_usb_return_quiesce(bool cpus_stopped);
+
+extern "C" bool
+annibale_usb_native_owned(void)
+{
+	uint32_t st = __atomic_load_n(&gUsbRt.stage, __ATOMIC_ACQUIRE);
+	return st == USB_STAGE_D1_DEVICE_HS || st == USB_STAGE_R1_STOP_TEST;
+}
+
+extern "C" bool
+annibale_usb_native_active(void)
+{
+	uint32_t st = __atomic_load_n(&gUsbRt.stage, __ATOMIC_ACQUIRE);
+	if (st != USB_STAGE_D1_DEVICE_HS) {
+		return false;
+	}
+	if (__atomic_load_n(&gUsbRt.quiesced, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	return __atomic_load_n(&gUsbRt.ucsi_allow_dev, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool
+annibale_usb_native_link_state(bool *attached_out, uint32_t *link_out)
+{
+	if (!annibale_usb_native_owned()) {
+		return false;
+	}
+	bool attached = annibale_usb_native_active();
+	if (attached_out != NULL) {
+		*attached_out = attached;
+	}
+	if (link_out != NULL) {
+		*link_out = attached ? 0U : 0x0fU;
+	}
+	return true;
+}
+
+extern "C" void
+annibale_usb_graceful_quiesce(void)
+{
+	if (!annibale_usb_native_owned()) {
+		return;
+	}
+	annibale_usb_quiesce_worker(NULL, NULL);
+}
+
+extern "C" bool
+annibale_usb_return_quiesce(bool cpus_stopped)
+{
+	if (!annibale_usb_native_owned()) {
+		return true;
+	}
+	if (gUsbRt.quiesced && gUsbRt.owner_state == USB_OWN_RESET_REQUIRED) {
+		return true;
+	}
+	gic_v3_spi_mask(ANNIBALE_USB_DWC3_INTID);
+	bool halted = true;
+	if (gUsbRt.wrapper_va != 0) {
+		usb_core_wr(NULL, DWC3_REG_DEVTEN, 0U);
+		uint32_t dctl = usb_core_rd(NULL, DWC3_REG_DCTL);
+		if (dctl != 0xffffffffU) {
+			usb_core_wr(NULL, DWC3_REG_DCTL, dctl & ~DWC3_DCTL_RUN_STOP);
+		}
+		halted = false;
+		for (unsigned i = 0; i < 100U; i++) {
+			uint32_t dsts = usb_core_rd(NULL, DWC3_REG_DSTS);
+			if (dsts != 0xffffffffU && (dsts & DWC3_DSTS_DEVCTRLHLT) != 0U) {
+				halted = true;
+				break;
+			}
+			usb_spin_us_lockless(NULL, 100U);
+		}
+		uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
+		if (siz != 0xffffffffU) {
+			usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz | DWC3_GEVNTSIZ_INTMASK);
+		}
+	}
+	bool smmu_ok = true;
+	if (gUsbRt.smmu_ctx.armed || gUsbRt.smmu_ctx.cb_index != 0U) {
+		if (!cpus_stopped || gUsbRt.smmu_va == 0) {
+			smmu_ok = false;
+		} else {
+			struct annibale_usb_smmu_ops sops = {
+				usb_smmu_rd32, usb_smmu_wr32, usb_spin_us_lockless,
+				usb_smmu_bank_retained, NULL
+			};
+			annibale_usb_smmu_quiesce(&gUsbRt.smmu_ctx, &sops);
+		}
+	}
+	gUsbRt.quiesced = true;
+	gUsbRt.owner_state = USB_OWN_RESET_REQUIRED;
+	return halted && smmu_ok;
 }
 
 /* ---- Stage R1 (stop-test) & Stage D1 (device-hs) ---- */

@@ -39,7 +39,7 @@ static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, held_irq_masked;
 static int usb_menu_interrupted, boot_fallback_active, boot_fallback_stay, usb_out_lost, usb_in_lost;
 static int usb_connected = 1, wdt_armed = 1, usb_run_requested, usb_run_reply_ok, boot_menu_active;
-static int usb_handed_off;
+static int usb_handed_off, usb_handoff_persistent;
 static uint64_t usb_handoff_deadline;
 static uint64_t kernel_return_intent;
 #define LOADER_INTENT_POWEROFF 1
@@ -138,7 +138,7 @@ static void mock_pon_delay(void *ctx, uint32_t us) { (void)ctx; assert(us >= 100
 static int loader_poweroff_execute(bool usb_host, const struct annibale_pon_ops *pon_ops, uint8_t pon_owner);
 static int loader_handle_poweroff(void)
 {
-    if (usb_connected) return loader_poweroff_execute(true, NULL, 0xffu);
+    if (usb_connected && !usb_handed_off) return loader_poweroff_execute(true, NULL, 0xffu);
     struct annibale_pon_ops ops = { NULL, mock_pon_read, mock_pon_write, mock_pon_delay };
     return loader_poweroff_execute(false, &ops, mock_pon_owner);
 }

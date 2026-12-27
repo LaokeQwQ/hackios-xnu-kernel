@@ -46,13 +46,23 @@ smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2)
 }
 
 static int usb_handed_off;
+static int usb_handoff_persistent;
 static uint64_t usb_handoff_deadline;
 
 static void
 wdt_pet(void)
 {
 	if (usb_handed_off) {
-		if (wdt_armed && usb_handoff_deadline != 0 && READ_SYSREG(CNTVCT_EL0) < usb_handoff_deadline) {
+		if (!wdt_armed) {
+			return;
+		}
+		if (usb_handoff_persistent) {
+			if (running_live != NULL) {
+				smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+			}
+			return;
+		}
+		if (usb_handoff_deadline != 0 && READ_SYSREG(CNTVCT_EL0) < usb_handoff_deadline) {
 			smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 		}
 		return;
@@ -70,7 +80,7 @@ wdt_pet(void)
 static void
 wdt_set_ms(uint64_t ms)
 {
-	if (usb_handed_off) {
+	if (usb_handed_off && !usb_handoff_persistent) {
 		uint64_t now = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
 		if (!wdt_armed || usb_handoff_deadline == 0 || freq == 0 || now >= usb_handoff_deadline) {
 			return;

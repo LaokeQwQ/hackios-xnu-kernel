@@ -1147,8 +1147,8 @@ efi_main(efi_handle image, efi_system_table *st)
 		if (kernel_return_intent == LOADER_INTENT_RESTART) {
 			reboot();
 		} else if (kernel_return_intent == LOADER_INTENT_POWEROFF) {
-			/* Keep run_kernel's staged kernel log for the host's first upload. */
-			if (!usb_connected) {
+			/* Keep run_kernel's staged kernel log for the host's first upload (flush immediately if USB handed off). */
+			if (!usb_connected || usb_handed_off) {
 				flush_log();
 			}
 			if (!loader_handle_poweroff()) {

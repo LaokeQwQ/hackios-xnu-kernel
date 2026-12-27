@@ -37,6 +37,7 @@ def test_c_harness():
     handoff_src = read("loader_04a_usb_handoff.inc")
     entry_src = read("loader_06_usb_entry.inc")
     rest_src = read("loader_06c_usb_rest.inc")
+    poff_src = read("loader_poweroff_private.h")
 
     handoff_defs = base_src[
         base_src.index("#define USB_HANDOFF_NONE"):
@@ -50,12 +51,14 @@ def test_c_harness():
     fb_status_code = extract_func(rest_src, "fb_reply_status")
     wdt_pet_code = extract_func(fault_src, "wdt_pet")
     wdt_set_ms_code = extract_func(fault_src, "wdt_set_ms")
+    poff_handle_code = extract_func(poff_src, "loader_handle_poweroff")
     usb_start_code = entry_src[entry_src.index("#define USB_EP_OUT"):entry_src.index('#include "loader_06a_screen_ui.inc"')]
     # usb_handed_off is defined in prelude; drop duplicate tentative definition in usb_start_code
     usb_start_code = usb_start_code.replace("static int usb_connected, usb_handed_off;", "static int usb_connected;")
 
     harness = r"""
 #include <assert.h>
+#include <stdbool.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -96,10 +99,32 @@ static const struct kernel_live *running_live = NULL;
 static int wdt_armed, block_enabled, uefis_list, nvram_ok;
 static int kernel_resources_held, firmware_fault, boot_fallback_stay, usb_resting;
 static int usb_handed_off;
+static int usb_handoff_persistent;
 static uint64_t usb_handoff_deadline;
 static uint64_t host_last_cmd, payload_bytes;
 static uint64_t held_daif, held_group1;
 static unsigned nvram_calls, smc_pet_calls, smc_set_calls, reset_calls, efi_usb_calls;
+static unsigned poff_exec_calls;
+static bool poff_last_usb_host;
+struct loader_spmi_pon_ctx { int channel; };
+struct annibale_pon_ops {
+    void *ctx;
+    int (*spmi_read)(void *, uint32_t, uint8_t *);
+    int (*spmi_write)(void *, uint32_t, uint8_t);
+    void (*delay_us)(void *, uint32_t);
+};
+static struct { uint64_t base; } SCREEN = { 0 };
+static struct { uint64_t fb_base; } platform_annibale_fb_unused = { 1 };
+static int loader_spmi_pon_read(void *c, uint32_t a, uint8_t *v) { (void)c; (void)a; *v = 0; return 0; }
+static int loader_spmi_pon_write(void *c, uint32_t a, uint8_t v) { (void)c; (void)a; (void)v; return 0; }
+static void loader_spmi_pon_delay_us(void *c, uint32_t u) { (void)c; (void)u; }
+static int loader_spmi_find_pon_hlos(uint8_t *o) { *o = 0; return -1; }
+static int loader_poweroff_execute(bool usb_host, const struct annibale_pon_ops *ops, uint8_t owner) {
+    (void)ops; (void)owner;
+    poff_exec_calls++;
+    poff_last_usb_host = usb_host;
+    return usb_host ? 1 : 0;
+}
 static uint64_t last_set_ms;
 static int64_t tx_result = 4;
 static jmp_buf reset_jmp;
@@ -145,6 +170,7 @@ static efi_boot_services *BS = &services;
 @UR_STATE@
 @UR_CODE@
 @FB_STATUS_CODE@
+@POFF_HANDLE_CODE@
 
 static void reset_state(void) {
     PLAT = &platform_annibale;
@@ -162,6 +188,7 @@ static void reset_state(void) {
     boot_fallback_stay = 0;
     usb_resting = 0;
     usb_handed_off = 0;
+    usb_handoff_persistent = 0;
     usb_handoff_deadline = 0;
     usb_handoff_mode = 0;
     usb_handoff_flags = 0;
@@ -315,6 +342,71 @@ int main(void) {
     usb_handoff_keep_irqs_masked();
     assert((held_daif & (0xfULL << 6)) == (0xfULL << 6) && held_group1 == 0);
 
+    /* 8. Stage D3 persistent opt-in cmdline parser (last-token-wins, safe mode & budget guard). */
+    assert(!usb_handoff_cmdline_enabled(NULL));
+    assert(!usb_handoff_cmdline_enabled(""));
+    assert(!usb_handoff_cmdline_enabled("rd=md0 cpufreq_mhz=2500"));
+    assert(!usb_handoff_cmdline_enabled("annibale_usb=0"));
+    assert(usb_handoff_cmdline_enabled("annibale_usb=1"));
+    assert(usb_handoff_cmdline_enabled("rd=md0 annibale_usb=0 annibale_usb=1"));
+    assert(!usb_handoff_cmdline_enabled("rd=md0 annibale_usb=1 annibale_usb=0"));
+    assert(!usb_handoff_cmdline_enabled("annibale_usb=1 annibale_safemode=1"));
+    assert(!usb_handoff_cmdline_enabled("annibale_usb=1 annibale_safemode=2"));
+    assert(!usb_handoff_cmdline_enabled("annibale_usb=1 loader_return_after=120"));
+    assert(usb_handoff_cmdline_enabled("annibale_usb=1 loader_return_after=0"));
+    assert(!usb_handoff_cmdline_enabled("xannibale_usb=1 annibale_usb=10"));
+
+    /* 9. Stage D3 persistent opt-in latch (flash boot only, zero forced ANNFAST1, no deadline). */
+    reset_state();
+    pi.usb_handoff = 0;
+    pi.usb_mode = 0;
+    /* Must refuse USB-downloaded diagnostic runs even if cmdline has annibale_usb=1. */
+    usb_run_requested = 1;
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1", 0, 7, 0) && !usb_handed_off);
+    /* Flash boot (!usb_run_requested) with default annibale_usb=0 stays Fastboot. */
+    usb_run_requested = 0;
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0", 0, 7, 0) && !usb_handed_off);
+    /* Flash boot with Safe Mode refuses persistent native USB. */
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1 annibale_safemode=1", 0, 7, 0) && !usb_handed_off);
+    /* Flash boot with annibale_usb=1 latches cleanly without touching ANNFAST1. */
+    assert(usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", 0, 7, 0) == 1);
+    assert(usb_handed_off == 1 && usb_handoff_persistent == 1 && usb_resting == 1);
+    assert(usb_handoff_deadline == 0 && nvram_calls == 0);
+    usb_handoff_fill_dt(&dt);
+    assert(dt.mode == USB_HANDOFF_DEVICE_HS && dt.deadline_ticks == 0);
+    assert(dt.flags == (USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK | USB_HANDOFF_FLAG_PERSISTENT));
+    /* Persistent mode never expires by wall clock, feeds WDT only while running_live != NULL. */
+    fake_now = t0 + 86400ULL * FREQ;
+    assert(!usb_handoff_expired());
+    running_live = &kernel;
+    assert(usb_handoff_poll_gate() == 1 && kernel.usb_rests == 1 && reset_calls == 0);
+    wdt_pet();
+    assert(smc_pet_calls == 1);
+    wdt_set_ms(60000);
+    assert(smc_set_calls == 1 && last_set_ms == 60000 && smc_pet_calls == 2);
+    /* Once kernel exits/hangs (running_live == NULL), wdt_pet() stops petting immediately. */
+    running_live = NULL;
+    wdt_pet();
+    assert(smc_pet_calls == 2);
+    /* Firmware fault still triggers immediate reset even in persistent mode. */
+    firmware_fault = 1;
+    if (!setjmp(reset_jmp)) {
+        usb_handoff_poll_gate();
+        assert(0);
+    }
+    assert(reset_calls == 1);
+
+    /* 10. LOADER_INTENT_POWEROFF when persistent + usb_connected must power off, not stay in Fastboot. */
+    poff_exec_calls = 0;
+    usb_connected = 1;
+    usb_handed_off = 1;
+    usb_handoff_persistent = 1;
+    assert(loader_handle_poweroff() == 0 && poff_exec_calls == 1 && !poff_last_usb_host);
+    /* Non-handed-off boot with usb_connected still stays in Fastboot fallback on poweroff. */
+    usb_handed_off = 0;
+    usb_handoff_persistent = 0;
+    assert(loader_handle_poweroff() == 1 && poff_exec_calls == 2 && poff_last_usb_host);
+
     puts("loader usb handoff C checks: passed");
     return 0;
 }
@@ -327,7 +419,8 @@ int main(void) {
               .replace("@UR_DEFS@", ur_defs)
               .replace("@UR_STATE@", ur_state)
               .replace("@UR_CODE@", ur_code)
-              .replace("@FB_STATUS_CODE@", fb_status_code))
+              .replace("@FB_STATUS_CODE@", fb_status_code)
+              .replace("@POFF_HANDLE_CODE@", poff_handle_code.replace("platform_annibale.fb_base", "platform_annibale_fb_unused.fb_base")))
 
     with tempfile.TemporaryDirectory(prefix="loader-usb-handoff-") as tmp:
         cfile = Path(tmp) / "test.c"
@@ -356,6 +449,18 @@ def test_wiring_and_mkpayload():
     assert rk.index("usb_handoff_keep_irqs_masked()") < rk.index("lc_after_return(")
     assert rk.count("usb_handoff_finish_reset()") >= 3
     assert '"annibale-usb-handoff"' in rk
+    assert "usb_handoff_maybe_begin_persistent(" in rk
+    assert rk.index("nvram_append_annibale_bootargs(") < rk.index("usb_handoff_maybe_begin_persistent(")
+    assert "usb_handoff_persistent && kernel_return_intent == LOADER_INTENT_POWEROFF" in rk
+
+    poff = read("loader_poweroff_private.h")
+    poff_fn = poff.split("loader_handle_poweroff(void)\n{", 1)[1]
+    assert "if (usb_connected && !usb_handed_off)" in poff_fn, (
+        "loader_handle_poweroff must not stay in Fastboot when usb_handed_off == 1"
+    )
+    assert "if (!usb_connected || usb_handed_off)" in entry, (
+        "efi_main must flush staged kernel logs before poweroff when usb_handed_off == 1"
+    )
 
     with tempfile.TemporaryDirectory(prefix="mkpayload-handoff-") as tmp:
         td = Path(tmp)
