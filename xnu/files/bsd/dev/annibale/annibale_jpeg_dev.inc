@@ -76,7 +76,7 @@ annibale_jpeg_is_enabled(void)
 static void
 jpeg_record_completion_locked(uint32_t selector, uint32_t io_ret)
 {
-	if (selector == APPLEJPEG_SEL_DECODE) {
+	if (selector == APPLEJPEG_SEL_DECODE || selector == APPLEJPEG_SEL_DECODE_V2) {
 		if (io_ret == APPLEJPEG_IORET_SUCCESS) {
 			jpeg_stats.decode_ok++;
 		} else {
@@ -133,6 +133,10 @@ annibale_jpeg_submit_job(uint32_t selector, struct applejpeg_encode_ext *io_payl
 		}
 	} else if (selector == APPLEJPEG_SEL_ENCODE_EXT) {
 		if (struct_size != APPLEJPEG_ENCODE_EXT_SIZE) {
+			return APPLEJPEG_IORET_BAD_ARG;
+		}
+	} else if (selector == APPLEJPEG_SEL_ENCODE_V2 || selector == APPLEJPEG_SEL_DECODE_V2) {
+		if (struct_size != APPLEJPEG_V2_SIZE) {
 			return APPLEJPEG_IORET_BAD_ARG;
 		}
 	} else {

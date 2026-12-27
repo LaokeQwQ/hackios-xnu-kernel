@@ -106,7 +106,7 @@ static void *worker_thread(void *arg) {
 			job.io_return = APPLEJPEG_IORET_NOSPACE;
 		} else {
 			job.io_return = APPLEJPEG_IORET_SUCCESS;
-			if (job.selector != APPLEJPEG_SEL_DECODE) {
+			if (job.selector != APPLEJPEG_SEL_DECODE && job.selector != APPLEJPEG_SEL_DECODE_V2) {
 				job.payload.base.encoded_size = 4321u + job.selector;
 			}
 		}
@@ -161,9 +161,9 @@ int main(void) {
 	assert(jpeg_dev_open(0, FWRITE, 0, &root) == EBUSY);
 	assert(jpeg_dev_ioctl(0, ANNIBALE_JPEG_IOC_WAIT_JOB, (caddr_t)&ro_job, FWRITE | FNONBLOCK, &root) == EAGAIN);
 
-	/* 6. End-to-end encode sel3, sel4, decode sel1 */
+	/* 6. End-to-end encode sel3/sel4/sel6, decode sel1/sel7 */
 	pthread_t wt;
-	struct worker_args wa = { .jobs_to_handle = 3, .mode = 0 };
+	struct worker_args wa = { .jobs_to_handle = 5, .mode = 0 };
 	assert(pthread_create(&wt, NULL, worker_thread, &wa) == 0);
 
 	assert(annibale_jpeg_submit_job(APPLEJPEG_SEL_ENCODE, &ext, APPLEJPEG_PARAMS_SIZE, 1000u)
@@ -174,7 +174,14 @@ int main(void) {
 	    == APPLEJPEG_IORET_SUCCESS);
 	assert(ext.base.encoded_size == 4321u + APPLEJPEG_SEL_ENCODE_EXT);
 
+	assert(annibale_jpeg_submit_job(APPLEJPEG_SEL_ENCODE_V2, &ext, APPLEJPEG_V2_SIZE, 1000u)
+	    == APPLEJPEG_IORET_SUCCESS);
+	assert(ext.base.encoded_size == 4321u + APPLEJPEG_SEL_ENCODE_V2);
+
 	assert(annibale_jpeg_submit_job(APPLEJPEG_SEL_DECODE, &ext, APPLEJPEG_PARAMS_SIZE, 1000u)
+	    == APPLEJPEG_IORET_SUCCESS);
+
+	assert(annibale_jpeg_submit_job(APPLEJPEG_SEL_DECODE_V2, &ext, APPLEJPEG_V2_SIZE, 1000u)
 	    == APPLEJPEG_IORET_SUCCESS);
 	assert(pthread_join(wt, NULL) == 0);
 
@@ -188,9 +195,9 @@ int main(void) {
 
 	assert(jpeg_dev_ioctl(0, ANNIBALE_JPEG_IOC_GET_STATS, (caddr_t)&st, 0, &root) == 0);
 	assert(st.worker_connected == 1u);
-	assert(st.encode_ok == 2u);
+	assert(st.encode_ok == 3u);
 	assert(st.encode_nospace == 1u);
-	assert(st.decode_ok == 1u);
+	assert(st.decode_ok == 2u);
 	assert(st.timeouts == 0u);
 
 	/* 8. Caller timeout + stale COMPLETE_JOB harmlessly ignored */
@@ -202,7 +209,7 @@ int main(void) {
 	assert(pthread_join(wt, NULL) == 0);
 	assert(jpeg_dev_ioctl(0, ANNIBALE_JPEG_IOC_GET_STATS, (caddr_t)&st, 0, &root) == 0);
 	assert(st.timeouts == 1u);
-	assert(st.encode_ok == 2u); /* stale completion did not increment encode_ok */
+	assert(st.encode_ok == 3u); /* stale completion did not increment encode_ok */
 
 	/* 9. Worker close() wakes in-flight caller immediately with NOT_READY */
 	wa.jobs_to_handle = 1;

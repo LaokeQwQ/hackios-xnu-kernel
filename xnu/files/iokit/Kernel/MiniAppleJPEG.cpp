@@ -113,6 +113,8 @@ AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 		expectedSize = APPLEJPEG_PARAMS_SIZE;
 	} else if (selector == APPLEJPEG_SEL_ENCODE_EXT) {
 		expectedSize = APPLEJPEG_ENCODE_EXT_SIZE;
+	} else if (selector == APPLEJPEG_SEL_ENCODE_V2 || selector == APPLEJPEG_SEL_DECODE_V2) {
+		expectedSize = APPLEJPEG_V2_SIZE;
 	} else {
 		if (selector < 64u && (gAppleJPEGLoggedSelectors & (1ULL << selector)) == 0u) {
 			char procname[32] = "?";
@@ -139,7 +141,7 @@ AppleJPEGDriverUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 	memset(req, 0, sizeof(*req));
 	memcpy(req, args->structureInput, expectedSize);
 
-	uint32_t vret = (selector == APPLEJPEG_SEL_DECODE)
+	uint32_t vret = (selector == APPLEJPEG_SEL_DECODE || selector == APPLEJPEG_SEL_DECODE_V2)
 	    ? applejpeg_validate_decode_req(selector, &req->base, expectedSize)
 	    : applejpeg_validate_encode_req(selector, req, expectedSize);
 	if (vret != APPLEJPEG_IORET_SUCCESS) {
