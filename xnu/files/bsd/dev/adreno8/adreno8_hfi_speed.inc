@@ -43,7 +43,7 @@
 
 uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
 uint32_t adreno8_touch_speed = 6, adreno8_target = SPEED_TARGET_PERMILLE;
-uint32_t adreno8_hurry_speed = 10, adreno8_hurries, adreno8_governor;
+uint32_t adreno8_hurry_speed = 10, adreno8_hurries, adreno8_governor = 1;
 static uint64_t adreno8_hurried;                /* when the display last asked for it; 0: never */
 static uint32_t adreno8_speed_limit, adreno8_speed_cool_ticks, adreno8_speed_cap, adreno8_speed_vote_fails;
 static uint8_t adreno8_speed_batt_state;

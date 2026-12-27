@@ -65,7 +65,7 @@
  *                  lets the speed follow load and touches from 160 MHz up to it (adreno8_speed_tick)
  * adreno8_touch_speed=N  the speed a touch asks for at least (default 6; 0: adreno8_speed's)
  * adreno8_hurry_speed=N  the speed asked for while frames miss their refresh by little (default 10; 0: none)
- * adreno8_governor=1  use the cycle-normalized busy/frame GPU governor instead of legacy load/hurry (default 0)
+ * adreno8_governor=1  use the cycle-normalized busy/frame GPU governor instead of legacy load/hurry (default 1)
  * adreno8_target=N    the load, in thousandths, that the speed is chosen for (default 600)
  * adreno8_inflight=N  submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4);
  *                  1 waits for each submission before the next, as stage 23 first did

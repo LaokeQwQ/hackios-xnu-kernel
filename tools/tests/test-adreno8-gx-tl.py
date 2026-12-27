@@ -438,41 +438,55 @@ int main(void) {
     assert(g_tl_count == 2u);
     assert(strstr(g_tl_lines[1], "tl: Rs 12 dur 16000 span 16000 spd 6 mhz 525 rest 0 gx d:8400000 eff 525 xo 16000 thr 0 ifpc 0 ram 4000000/3800000 beats 120000\n") != NULL);
 
-    /* 5. Post-IFPC wake (ifpc_d=1 and CP0 reset < prev): gx w:<cur>, zero underflow. */
+    /* 5. Post-IFPC wake (ifpc_d=562 XO switch cycles, cumulative CP0 preserved on A8XX):
+     *    emits true delta gx w:<cur-prev> divided by xo_busy_us (NOT raw cumulative total). */
     uint64_t wake[8] = {
         stall[0] + (10000ull * 192ull) / 10ull,
         stall[1],
-        6, stall[3] + 100, stall[4] + 200, stall[5] + 300,
-        5250000, 0
+        stall[2] + 562, stall[3] + 100, stall[4] + 200, stall[5] + 300,
+        stall[6] + 5250000, 0
     };
     memcpy(g_mock_sample, wake, sizeof(wake));
     g_tl_count = 0;
-    send_retire(13, 250000, 10000); /* eop=260000 us, dur=10000 us */
+    send_retire(13, 250000, 10000); /* eop=260000 us, span=26000 us, xo=10000 us */
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 13 dur 10000 span 26000 spd 6 mhz 525 rest 0 gx w:5250000 eff 525 xo 10000 thr 0 ifpc 1 ram 100/200 beats 300\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 13 dur 10000 span 26000 spd 6 mhz 525 rest 0 gx w:5250000 eff 525 xo 10000 thr 0 ifpc 562 ram 100/200 beats 300\n") != NULL);
+
+    /* 5b. Genuine counter backwards wrap/reset across IFPC: emits gx r:0 eff 0 (no underflow or raw cumulative leak). */
+    uint64_t wrapped[8] = {
+        wake[0] + (10000ull * 192ull) / 10ull,
+        wake[1],
+        wake[2] + 562, wake[3] + 10, wake[4] + 20, wake[5] + 30,
+        123456, 0
+    };
+    memcpy(g_mock_sample, wrapped, sizeof(wrapped));
+    g_tl_count = 0;
+    send_retire(130, 260000, 10000);
+    assert(g_tl_count == 2u);
+    assert(strstr(g_tl_lines[1], "tl: Rs 130 dur 10000 span 10000 spd 6 mhz 525 rest 0 gx r:0 eff 0 xo 10000 thr 0 ifpc 562 ram 10/20 beats 30\n") != NULL);
 
     /* 6. GX already collapsed at retire: gx x:0 eff 0, CX counters still reported. */
     uint64_t gxoff[8] = {
-        wake[0] + (9000ull * 192ull) / 10ull,
-        wake[1],
-        7, wake[3] + 50, wake[4] + 60, wake[5] + 70,
+        wrapped[0] + (9000ull * 192ull) / 10ull,
+        wrapped[1],
+        wrapped[2] + 562, wrapped[3] + 50, wrapped[4] + 60, wrapped[5] + 70,
         0, 0
     };
     memcpy(g_mock_sample, gxoff, sizeof(gxoff));
     g_mock_gx_valid = false;
     g_tl_count = 0;
-    send_retire(14, 260000, 9000);
+    send_retire(14, 270000, 9000);
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 14 dur 9000 span 9000 spd 6 mhz 525 rest 0 gx x:0 eff 0 xo 9000 thr 0 ifpc 1 ram 50/60 beats 70\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 14 dur 9000 span 9000 spd 6 mhz 525 rest 0 gx x:0 eff 0 xo 9000 thr 0 ifpc 562 ram 50/60 beats 70\n") != NULL);
 
-    /* 7. Recovery generation bump: resets baseline cleanly, zero cross-recovery deltas. */
+    /* 7. Recovery generation bump (or missing prev gx_valid): gx r:0 eff 0, zero stale delta or cumulative leak. */
     uint64_t rec[8] = { 100, 0, 1, 10, 20, 30, 4200000, 1 };
     memcpy(g_mock_sample, rec, sizeof(rec));
     g_mock_gx_valid = true;
     g_tl_count = 0;
-    send_retire(15, 270000, 8000);
+    send_retire(15, 280000, 8000);
     assert(g_tl_count == 2u);
-    assert(strstr(g_tl_lines[1], "tl: Rs 15 dur 8000 span 0 spd 6 mhz 525 rest 0 gx w:4200000 eff 525 xo 0 thr 0 ifpc 0 ram 0/0 beats 0\n") != NULL);
+    assert(strstr(g_tl_lines[1], "tl: Rs 15 dur 8000 span 0 spd 6 mhz 525 rest 0 gx r:0 eff 0 xo 0 thr 0 ifpc 0 ram 0/0 beats 0\n") != NULL);
 
     puts("adreno8_hfi.c gpu_tl=1 discriminator tests: PASS");
     return 0;

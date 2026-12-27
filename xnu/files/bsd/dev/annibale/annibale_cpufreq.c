@@ -771,6 +771,10 @@ annibale_cpufreq_touch(void)
 	}
 }
 
+#ifdef KERNEL
+static void gemnoc_qos_apply_boot(void);
+#endif
+
 void
 annibale_cpufreq_init(void)
 {
@@ -780,6 +784,9 @@ annibale_cpufreq_init(void)
 	thread_t thread;
 	int32_t status;
 
+#ifdef KERNEL
+	gemnoc_qos_apply_boot();
+#endif
 	annibale_spmi_adc5_init();
 	if (!PE_parse_boot_argn("cpufreq", &mode, sizeof(mode)) || mode < 1 || mode > 3) {
 		thermal_snapshot_reset(false);

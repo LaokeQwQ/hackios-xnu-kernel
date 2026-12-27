@@ -219,28 +219,32 @@ adreno8_retire_tl_counters(uint32_t ts, uint64_t dur_us, uint64_t eop_us)
 		uint64_t ram0_d = (same_gen && cur[3] >= adreno8_tl_prev.val[3]) ? (cur[3] - adreno8_tl_prev.val[3]) : 0;
 		uint64_t ram1_d = (same_gen && cur[4] >= adreno8_tl_prev.val[4]) ? (cur[4] - adreno8_tl_prev.val[4]) : 0;
 		uint64_t beats_d = (same_gen && cur[5] >= adreno8_tl_prev.val[5]) ? (cur[5] - adreno8_tl_prev.val[5]) : 0;
+		uint64_t xo_busy_us = xo_busy_d * 10 / 192;
+		uint64_t xo_thr_us = xo_thr_d * 10 / 192;
 		uint32_t mhz = 0, changes = 0, eff_mhz = 0;
 		char gx_mode = 'x';
 		uint64_t gx_cyc = 0;
 
 		adreno8_speed_state(&mhz, &changes);
 		if (gx_valid) {
-			if (same_gen && adreno8_tl_prev.gx_valid && ifpc_d == 0 && cur[6] >= adreno8_tl_prev.val[6]) {
-				gx_mode = 'd';
+			/* On A8XX, RBBM_PERFCTR_CP_0 is preserved across IFPC; only emit a delta when a
+			 * valid same-generation baseline exists and the counter did not wrap/reset. */
+			if (same_gen && adreno8_tl_prev.gx_valid && cur[6] >= adreno8_tl_prev.val[6]) {
+				gx_mode = (ifpc_d == 0) ? 'd' : 'w';
 				gx_cyc = cur[6] - adreno8_tl_prev.val[6];
+				uint64_t denom_us = (gx_mode == 'd' && span_us > 0) ? span_us :
+				    (xo_busy_us > 0 ? xo_busy_us : dur_us);
+				if (denom_us > 0) {
+					eff_mhz = (uint32_t)(gx_cyc / denom_us);
+				}
 			} else {
-				gx_mode = 'w';
-				gx_cyc = cur[6];
-			}
-			uint64_t denom_us = (gx_mode == 'd' && span_us > 0) ? span_us : dur_us;
-			if (denom_us > 0) {
-				eff_mhz = (uint32_t)(gx_cyc / denom_us);
+				gx_mode = 'r';
 			}
 		}
 		annibale_tl("tl: Rs %u dur %llu span %llu spd %u mhz %u rest %u gx %c:%llu eff %u xo %llu thr %llu ifpc %llu ram %llu/%llu beats %llu\n",
 		    ts, dur_us, span_us, __atomic_load_n(&adreno8_speed_now, __ATOMIC_ACQUIRE), mhz,
 		    adreno8_bus_resting ? 1u : 0u, gx_mode, gx_cyc, eff_mhz,
-		    xo_busy_d * 10 / 192, xo_thr_d * 10 / 192, ifpc_d, ram0_d, ram1_d, beats_d);
+		    xo_busy_us, xo_thr_us, ifpc_d, ram0_d, ram1_d, beats_d);
 	}
 	memcpy(adreno8_tl_prev.val, cur, sizeof(cur));
 	adreno8_tl_prev.eop_us = eop_us;

@@ -220,17 +220,18 @@ int main() {
     assert(near_misses(200, 20, 1000, false) == 0);         /* now and then */
     assert(near_misses(200, 1, 1000, true) == 0);           /* 60 frames a second, as asked for */
     assert(near_misses(200, 1, 1000, false) >= 40);
-    assert(gFrameInfo == 1 && gFrameInfoLeadUs == 5000);
-    bootargs["fb_frameinfo"] = 0;
+    assert(gFrameInfo == 1 && gFrameInfoLeadUs == 5000 && gFramePhase == 1 && gFBRelbuf == 1);
+    /* Explicit opt-out: fb_frameinfo=0, fb_relbuf=0, fb_framephase=0 disable each feature cleanly. */
+    bootargs["fb_frameinfo"] = 0; bootargs["fb_relbuf"] = 0; bootargs["fb_framephase"] = 0;
     IOMobileFramebuffer off; Client idle; idle.fOwner = &off;
-    off.frameInfoStart(); assert(!off.fFrameInfoOffered);
+    off.frameInfoStart(); assert(!off.fFrameInfoOffered && !off.fRelbufOffered && gFramePhase == 0 && gFBRelbuf == 0);
     unsigned scenarios = selector74(idle, 0);
     assert(off.frameInfoClient(&idle, true) == kIOReturnSuccess && off.fFrameInfoClients[0] == nullptr);
     off.frameInfoRequested(1, 0); off.frameInfoFlushed(1, 0); off.frameInfoDone(1, 0);
 
     bootargs["fb_frameinfo"] = 1; bootargs["fb_frameinfo_lead_us"] = 90000;
     IOMobileFramebuffer fb; Client c; c.fOwner = &fb; fb.frameInfoStart();
-    assert(fb.fFrameInfoOffered && gFrameInfoLeadUs == FRAME_INFO_LEAD_MAX_US);
+    assert(fb.fFrameInfoOffered && !fb.fRelbufOffered && gFramePhase == 0 && gFrameInfoLeadUs == FRAME_INFO_LEAD_MAX_US);
     scenarios += selector74(c, kFBFrameInfoTags);
     c.fPorts[3] = &c; c.fCallbacks[3] = 0x1234;
     assert(fb.frameInfoClient(&c, true) == kIOReturnSuccess && fb.frameInfoClient(&c, true) == kIOReturnSuccess);
@@ -339,7 +340,7 @@ int main() {
     for (unsigned i = 0; i <= FRAME_INFO_CLIENTS; i++)
         assert(fb.frameInfoClient(&more[i], true) == (i < FRAME_INFO_CLIENTS ? kIOReturnSuccess : kIOReturnNoResources));
 
-    /* Type 7 RelbufInfo: default off does not publish SupportRelbufInfoCb or deliver notifications. */
+    /* Type 7 RelbufInfo: explicit fb_relbuf=0 opt-out does not publish SupportRelbufInfoCb or deliver notifications. */
     assert(!off.fRelbufOffered && off.props.count("SupportRelbufInfoCb") == 0);
     assert(!fb.fRelbufOffered && fb.props.count("SupportRelbufInfoCb") == 0);
     assert(fb.relbufInfoClient(&c, true) == kIOReturnSuccess && fb.fRelbufClients[0] == nullptr);
@@ -409,26 +410,30 @@ int main() {
     decode_relbuf(c7o.got.back(), &rswap, &rt1, &rt2);
     assert(rswap == swap && rt1 == now_ticks - 500 + ASLEEP && rt2 == now_ticks + ASLEEP);
 
-    /* Opt-in adaptive FramePhase: default off keeps static lead; enabled adapts down on early swaps and back up on late swaps. */
+    /* Adaptive FramePhase & RelbufInfo: default on (with explicit =0 opt-out tested above) and disabled under safe-graphics boot. */
     assert(gFramePhase == 0);
     bootargs["fb_frameinfo"] = 1; bootargs["fb_frameinfo_lead_us"] = 5000;
-    bootargs["fb_framephase"] = 1; bootargs["fb_relbuf"] = 0;
+    bootargs["fb_framephase"] = 1; bootargs["fb_relbuf"] = 1;
     bootargs["fb_still"] = 1; bootargs["adreno8_governor"] = 1;
     for (auto [safe, gfx] : {std::pair{1u, 0u}, {0u, 1u}, {1u, 1u}, {2u, 1u}, {1u, 2u}}) {
         bootargs["annibale_safemode"] = safe;
         bootargs["annibale_safe_gfx"] = gfx;
-        uint32_t gStill = 2, adreno8_governor = 0;
+        uint32_t gStill = 2, adreno8_governor = 1;
         @GRAPHICS_START@
         IOMobileFramebuffer fb_safe;
         fb_safe.frameInfoStart();
         unsigned expected = safe == 1 && gfx == 1 ? 0 : 1;
-        assert(gFramePhase == expected && gStill == expected && adreno8_governor == expected);
+        assert(gFramePhase == expected && gFBRelbuf == expected && gStill == expected && adreno8_governor == expected);
+        assert(fb_safe.fRelbufOffered == (expected != 0));
         assert(gFrameInfoLeadUs == 5000 && fb_safe.fFrameInfoOffered);
     }
     bootargs.erase("annibale_safemode");
     bootargs.erase("annibale_safe_gfx");
+    bootargs.erase("fb_framephase");
+    bootargs.erase("fb_relbuf");
+    gFramePhase = 1; gFBRelbuf = 1;
     IOMobileFramebuffer fbp; Client cp; cp.fOwner = &fbp; fbp.frameInfoStart();
-    assert(fbp.fFrameInfoOffered && gFramePhase == 1 && gFrameInfoLeadUs == 5000);
+    assert(fbp.fFrameInfoOffered && fbp.fRelbufOffered && gFramePhase == 1 && gFBRelbuf == 1 && gFrameInfoLeadUs == 5000);
     cp.fPorts[3] = &cp; cp.fCallbacks[3] = 0x1234;
     assert(fbp.frameInfoClient(&cp, true) == kIOReturnSuccess);
     change[0] = 3; change[1] = 7;

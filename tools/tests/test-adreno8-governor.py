@@ -398,9 +398,10 @@ static void add_busy_ns(uint64_t busy_ns) {
 
 static void test_hurry_ignored_when_governor_on(void) {
     init_env();
-    assert(adreno8_governor == 0u);
+    assert(adreno8_governor == 1u);
 
-    /* Arm hurry while legacy mode is active, then enable governor: hurry must be ignored. */
+    /* Explicit opt-out (adreno8_governor=0) restores legacy hurry path; re-enabling ignores hurry. */
+    adreno8_governor = 0u;
     adreno8_speed_hurry();
     assert(adreno8_hurries == 1u);
     adreno8_governor = 1u;

@@ -36,12 +36,12 @@ static const char * const gFrameInfoNames[kFBFrameInfoTags] = {
  * fb_frameinfo=0 offers no fields; at run time kern.annibale.fb_frameinfo=0 only stops the
  * notifications. fb_frameinfo_lead_us: how long before the panel takes a frame the heartbeat falls.
  * A frame that needs longer than a refresh from heartbeat to flush then still makes its refresh.
- * fb_relbuf=1 (default 0 until on-device phase verification) publishes SupportRelbufInfoCb so
+ * fb_relbuf=1 (default 1, opt-out via fb_relbuf=0 or safe-graphics boot) publishes SupportRelbufInfoCb so
  * 23G90 QuartzCore subscribes to notification type 7 (5 scalars: swap_id, t1 lo/hi, t2 lo/hi).
  */
 static uint32_t gFrameInfo = 1, gFrameInfoLeadUs = 5000, gFrameInfoHold = 1;
-static uint32_t gFramePhase = 0;
-static uint32_t gFBRelbuf = 0, gRelbufPhase = 0;
+static uint32_t gFramePhase = 1;
+static uint32_t gFBRelbuf = 1, gRelbufPhase = 0;
 static uint64_t gFrameInfoSent, gFrameInfoUnsent;
 static uint64_t gRelbufSent, gRelbufDropped;
 static struct fb_frame_phase fbFramePhase;
@@ -145,6 +145,7 @@ IOMobileFramebuffer::frameInfoStart(void)
 	PE_parse_boot_argn("fb_relbuf_phase", &gRelbufPhase, sizeof(gRelbufPhase));
 	gFrameInfoLeadUs = MIN(gFrameInfoLeadUs, FRAME_INFO_LEAD_MAX_US);
 	gFramePhase = gFramePhase != 0 && !annibale_safe_graphics_boot() ? 1u : 0u;
+	gFBRelbuf = gFBRelbuf != 0 && !annibale_safe_graphics_boot() ? 1u : 0u;
 	fFrameInfoOffered = gFrameInfo != 0 && flip.ready && fFrameInfoLock != NULL;
 	fRelbufOffered = gFBRelbuf != 0 && flip.ready && fFrameInfoLock != NULL;
 	if (fFrameInfoOffered) {

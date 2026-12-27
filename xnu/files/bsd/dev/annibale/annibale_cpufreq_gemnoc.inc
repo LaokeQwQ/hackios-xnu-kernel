@@ -1,5 +1,5 @@
 /*
- * On-demand, root-only, strictly read-only SM8750 (annibale) gem_noc QoS snapshot
+ * SM8750 (annibale) gem_noc SH1 QoS inspection and opt-in boot programming
  * for annibale_cpufreq.c (which includes this under #ifdef KERNEL).
  *
  * Register provenance:
@@ -13,14 +13,19 @@
  *       drivers/interconnect/qcom/icc-rpmh.c (enable_qos_deps / disable_qos_deps)
  *
  * Safety guarantees:
- *   - Never runs at boot or from any background thread/timer; executes only when
- *     root explicitly queries sysctl kern.annibale.gemnoc_qos on annibale.
- *   - Emits zero MMIO writes; every MMIO pointer is const volatile uint32_t *.
+ *   - Default boot (gemnoc_qos omitted or != 1) performs zero MMIO maps, reads,
+ *     writes, or RPMh calls.
+ *   - Opt-in boot-arg gemnoc_qos=1 (annibale only) updates only GEMNOC_QOS_CTRL_MASK
+ *     (0x01000078) on whitelisted bcm_sh1 MAINCTL_LO ports whose live value differs
+ *     from qnoc-sun, preserving all other hardware bits (such as reset bit 17) and
+ *     verifying every written port by read-back.
+ *   - Sysctl kern.annibale.gemnoc_qos is strictly on-demand, root-only, and
+ *     read-only (write32 = NULL, const volatile uint32_t *).
  *   - Covers only the 9 bcm_sh1 QoS nodes (13 ports). Excludes qnm_ubwc_p
  *     (bcm_ubw0, withdrawn in annibale_rpmh_sleep.inc) and qnm_lpass_gemnoc
  *     (outside bcm_sh1) so no unclocked/power-gated domain is touched.
  *   - Acquires SH1 via ANNIBALE_RPMH_CLIENT_APPS (keepalive = false) before any
- *     MMIO read and unconditionally releases it after a full DSB.
+ *     MMIO access and unconditionally releases it after a full DSB.
  */
 #ifndef ANNIBALE_CPUFREQ_GEMNOC_INC
 #define ANNIBALE_CPUFREQ_GEMNOC_INC
@@ -82,10 +87,19 @@ struct gemnoc_qos_snapshot {
 	bool     sh1_released;
 };
 
+struct gemnoc_qos_apply_result {
+	uint32_t written;
+	uint32_t already;
+	uint32_t verified;
+	uint32_t mismatch;
+	bool     sh1_released;
+};
+
 struct gemnoc_qos_ops {
 	void *ctx;
 	bool (*sh1_set)(void *ctx, bool on);
 	bool (*read32)(void *ctx, uint64_t phys, uint32_t *out);
+	bool (*write32)(void *ctx, uint64_t phys, uint32_t val); /* NULL on read-only paths */
 };
 
 static inline uint32_t
@@ -114,6 +128,18 @@ static inline bool
 gemnoc_qos_matches(const struct gemnoc_qos_port *p, uint32_t raw)
 {
 	return (raw & GEMNOC_QOS_CTRL_MASK) == gemnoc_qos_expected_bits(p);
+}
+
+static inline bool
+gemnoc_qos_phys_is_allowed(uint64_t phys)
+{
+	for (size_t i = 0; i < GEMNOC_QOS_PORTS; i++) {
+		uint64_t allowed = GEMNOC_PHYS + (uint64_t)gemnoc_qos_ports[i].offset + GEMNOC_QOS_MAINCTL_LO;
+		if (phys == allowed) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static int
@@ -158,6 +184,59 @@ gemnoc_qos_capture(const struct gemnoc_qos_ops *ops, struct gemnoc_qos_snapshot 
 	__builtin_arm_dsb(0xf);
 #endif
 	snap->sh1_released = ops->sh1_set(ops->ctx, false);
+	return err;
+}
+
+static int
+gemnoc_qos_apply(const struct gemnoc_qos_ops *ops, struct gemnoc_qos_apply_result *res)
+{
+	int err = 0;
+
+	if (ops == NULL || ops->sh1_set == NULL || ops->read32 == NULL || ops->write32 == NULL || res == NULL) {
+		return EINVAL;
+	}
+	memset(res, 0, sizeof(*res));
+	if (!ops->sh1_set(ops->ctx, true)) {
+		return EIO;
+	}
+	for (size_t i = 0; i < GEMNOC_QOS_PORTS; i++) {
+		const struct gemnoc_qos_port *p = &gemnoc_qos_ports[i];
+		uint64_t reg_off = (uint64_t)p->offset + GEMNOC_QOS_MAINCTL_LO;
+		uint64_t phys = GEMNOC_PHYS + reg_off;
+		uint32_t before = 0, desired = 0, after = 0;
+
+		if (reg_off + 4u > GEMNOC_SIZE) {
+			err = EINVAL;
+			break;
+		}
+		if (!ops->read32(ops->ctx, phys, &before)) {
+			err = ENOMEM;
+			break;
+		}
+		desired = (before & ~GEMNOC_QOS_CTRL_MASK) | gemnoc_qos_expected_bits(p);
+		if (desired == before) {
+			res->already++;
+			continue;
+		}
+		if (!ops->write32(ops->ctx, phys, desired)) {
+			err = ENOMEM;
+			break;
+		}
+		res->written++;
+		if (!ops->read32(ops->ctx, phys, &after)) {
+			err = ENOMEM;
+			break;
+		}
+		if (gemnoc_qos_matches(p, after)) {
+			res->verified++;
+		} else {
+			res->mismatch++;
+		}
+	}
+#if defined(__aarch64__) && defined(KERNEL)
+	__builtin_arm_dsb(0xf);
+#endif
+	res->sh1_released = ops->sh1_set(ops->ctx, false);
 	return err;
 }
 
@@ -225,38 +304,92 @@ static struct {
 } gemnoc_qos_pages[GEMNOC_MAX_PAGES];
 
 /* Caller holds gemnoc_qos_lock. Maps only distinct 16 KiB pages lazily and permanently. */
-static bool
-gemnoc_qos_mmio_read32(__unused void *ctx, uint64_t phys, uint32_t *out)
+static vm_offset_t
+gemnoc_qos_map_reg_locked(uint64_t phys)
 {
 	uint64_t page;
 
-	if (out == NULL || phys < GEMNOC_PHYS || phys + 4u > GEMNOC_PHYS + GEMNOC_SIZE || (phys & 3u) != 0) {
-		return false;
+	if (phys < GEMNOC_PHYS || phys + 4u > GEMNOC_PHYS + GEMNOC_SIZE || (phys & 3u) != 0) {
+		return 0;
 	}
 	page = phys & ~(uint64_t)(GEMNOC_PAGE_BYTES - 1u);
 	for (unsigned i = 0; i < GEMNOC_MAX_PAGES; i++) {
 		if (gemnoc_qos_pages[i].va == 0) {
 			vm_offset_t va = ml_io_map((vm_offset_t)page, GEMNOC_PAGE_BYTES);
 			if (va == 0) {
-				return false;
+				return 0;
 			}
 			gemnoc_qos_pages[i].phys = page;
 			gemnoc_qos_pages[i].va = va;
 		}
 		if (gemnoc_qos_pages[i].phys == page) {
-			const volatile uint32_t *reg =
-			    (const volatile uint32_t *)(gemnoc_qos_pages[i].va + (phys - page));
-			*out = *reg;
-			return true;
+			return gemnoc_qos_pages[i].va + (vm_offset_t)(phys - page);
 		}
 	}
-	return false;
+	return 0;
+}
+
+static bool
+gemnoc_qos_mmio_read32(__unused void *ctx, uint64_t phys, uint32_t *out)
+{
+	vm_offset_t va;
+
+	if (out == NULL) {
+		return false;
+	}
+	va = gemnoc_qos_map_reg_locked(phys);
+	if (va == 0) {
+		return false;
+	}
+	*out = *(const volatile uint32_t *)va;
+	return true;
+}
+
+static bool
+gemnoc_qos_mmio_write32(__unused void *ctx, uint64_t phys, uint32_t val)
+{
+	vm_offset_t va;
+
+	if (!gemnoc_qos_phys_is_allowed(phys)) {
+		return false;
+	}
+	va = gemnoc_qos_map_reg_locked(phys);
+	if (va == 0) {
+		return false;
+	}
+	*(volatile uint32_t *)va = val;
+	__builtin_arm_dsb(0xf);
+	return true;
 }
 
 static bool
 gemnoc_qos_sh1_set(__unused void *ctx, bool on)
 {
 	return annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_APPS, "SH1", 0u, on ? 1u : 0u, false);
+}
+
+static void
+gemnoc_qos_apply_boot(void)
+{
+	uint32_t wanted = 0;
+	struct gemnoc_qos_ops ops = {
+		.ctx = NULL,
+		.sh1_set = gemnoc_qos_sh1_set,
+		.read32 = gemnoc_qos_mmio_read32,
+		.write32 = gemnoc_qos_mmio_write32,
+	};
+	struct gemnoc_qos_apply_result res;
+	int err;
+
+	if (!annibale_platform_is_annibale() ||
+	    !PE_parse_boot_argn("gemnoc_qos", &wanted, sizeof(wanted)) || wanted != 1u) {
+		return;
+	}
+	lck_mtx_lock(&gemnoc_qos_lock);
+	err = gemnoc_qos_apply(&ops, &res);
+	lck_mtx_unlock(&gemnoc_qos_lock);
+	tell("gemnoc_qos: applied=%u already=%u verified=%u mismatch=%u sh1_rel=%u err=%d\n",
+	    res.written, res.already, res.verified, res.mismatch, res.sh1_released ? 1u : 0u, err);
 }
 
 static int
@@ -266,6 +399,7 @@ gemnoc_qos_sysctl SYSCTL_HANDLER_ARGS
 		.ctx = NULL,
 		.sh1_set = gemnoc_qos_sh1_set,
 		.read32 = gemnoc_qos_mmio_read32,
+		.write32 = NULL,
 	};
 	struct gemnoc_qos_snapshot snap;
 	char text[1280];

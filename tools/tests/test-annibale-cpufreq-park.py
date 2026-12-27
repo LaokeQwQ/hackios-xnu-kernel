@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan regression tests for annibale_cpufreq_park.inc.
 
-Verifies SPI/LPI anchor core preservation (CPU 0 on K90 cpumask=0x3f bootcpu=5,
-matching gic_spi_default_route() and Wi-Fi ITS LPI affinity), immediate fast-cluster
-re-parking on 95 C CPU thermal cut and >= 45 C battery thermal emergency, and strict
-launch-boost unplace-before-repark ordering.
+Verifies non-evicting 6-core burst unparking (keeping all medium cores including the
+CPU 0 SPI/LPI anchor active when cluster 1 wakes), idle decay back to medium-only
+parking after PARK_BACK_MS, immediate fast-cluster re-parking on 95 C CPU thermal cut
+and >= 45 C battery thermal emergency, strict launch-boost unplace-before-repark
+ordering, and clean cpufreq_park 1 -> 0 -> 1 runtime toggles.
 """
 import subprocess
 import tempfile
@@ -149,47 +150,69 @@ reset_state(const ml_topology_info_t *topo)
 int
 main(void)
 {
-    /* K90 topology: CPU 0,2,4,5 medium (0x35), CPU 1,3 fast (0x0a). */
+    /* K90 topology: CPU 0,2,4,5 medium (0x35), CPU 1,3 fast (0x0a), all 6 cores = 0x3f. */
     const ml_topology_info_t k90 = {
         6, { { 0x500 }, { 0x10000 }, { 0x400 }, { 0x10100 }, { 0x300 }, { 0x200 } }
     };
     uint32_t busy[MAX_CORES] = { 0 };
     uint32_t need[PERF_DOMAINS] = { 0, 0 };
 
-    /* 1. SPI/LPI anchor core CPU 0 is never evicted even when busiest or tied at 0. */
+    /* 1. Boot enters managed parking on first idle tick, unparks ALL 6 cores (0x3f, zero medium
+     *    eviction) on burst, holds while load >= PARK_BACK_KHZ, and re-parks to 0x35 after 1 s idle. */
     reset_state(&k90);
-    assert(park.medium == 0x35u && park.fast == 0x0au && park.irq_anchor == 0x01u);
-    /* Saturated CPU 0 + CPU 4 -> CPU 0 kept, CPU 4 & CPU 2 evicted -> 0x2b ({0,1,3,5}). */
-    busy[0] = 1000; busy[4] = 1000; busy[2] = 50; busy[5] = 50;
-    assert(park_heavy_set(busy) == 0x2bu);
-    /* Saturated CPU 0 + CPU 5 + CPU 2 -> CPU 0 kept, CPU 5 & CPU 2 evicted -> 0x1b ({0,1,3,4}). */
-    busy[0] = 1000; busy[5] = 900; busy[2] = 800; busy[4] = 100;
-    assert(park_heavy_set(busy) == 0x1bu);
-    /* All-zero tie-break during launch boost -> CPU 0 still kept (evicts CPU 2 & CPU 4 -> 0x2b). */
-    memset(busy, 0, sizeof(busy));
-    assert(park_heavy_set(busy) == 0x2bu);
-    assert((park_heavy_set(busy) & park.irq_anchor) == park.irq_anchor);
+    assert(park.medium == 0x35u && park.fast == 0x0au && park.now == 0x3fu && !park.managed);
+    park_measure(busy, need, 100ULL * NSEC_PER_MSEC);
+    assert(park.managed && park.now == 0x35u && last_recommended == 0x35u && park_parked(1));
 
-    /* 2. 2-medium + 2-fast topology preserves anchor CPU 0 and evicts only CPU 1. */
+    busy[0] = 1000; busy[4] = 1000;
+    need[0] = 3200000u; need[1] = 0u;
+    park_measure(busy, need, 150ULL * NSEC_PER_MSEC);
+    assert(park.now == 0x35u); /* hysteresis requires PARK_OUT_WINDOWS = 2 */
+    park_measure(busy, need, 200ULL * NSEC_PER_MSEC);
+    assert(!park_parked(1) && park.now == 0x3fu && last_recommended == 0x3fu && park.outs == 1u);
+
+    /* Stays at 0x3f while either cluster needs >= PARK_BACK_KHZ (2000 MHz). */
+    busy[0] = 400; busy[4] = 400;
+    need[0] = 2100000u; need[1] = 1200000u;
+    park_measure(busy, need, 800ULL * NSEC_PER_MSEC);
+    assert(park.now == 0x3fu && park.light_since == 0u);
+
+    /* Drops below PARK_BACK_KHZ -> starts idle countdown, stays 0x3f until PARK_BACK_MS, then 0x35. */
+    need[0] = 1500000u; need[1] = 1500000u;
+    park_measure(busy, need, 900ULL * NSEC_PER_MSEC);
+    assert(park.now == 0x3fu && park.light_since == 900ULL * NSEC_PER_MSEC);
+    park_measure(busy, need, 1850ULL * NSEC_PER_MSEC);
+    assert(park.now == 0x3fu);
+    park_measure(busy, need, 1900ULL * NSEC_PER_MSEC);
+    assert(park_parked(1) && park.now == 0x35u && last_recommended == 0x35u);
+
+    /* 2. 2-medium + 2-fast topology also unparks all 4 cores (0x0f) without evicting any medium core. */
     const ml_topology_info_t small_amp = {
         4, { { 0x00000 }, { 0x00100 }, { 0x10000 }, { 0x10100 } }
     };
     reset_state(&small_amp);
-    assert(park.medium == 0x03u && park.fast == 0x0cu && park.irq_anchor == 0x01u);
-    busy[0] = 1000; busy[1] = 100;
-    assert(park_heavy_set(busy) == 0x0du);
+    memset(busy, 0, sizeof(busy));
+    need[0] = need[1] = 0;
+    park_measure(busy, need, 100ULL * NSEC_PER_MSEC);
+    assert(park.medium == 0x03u && park.fast == 0x0cu && park.now == 0x03u);
+    busy[0] = 900; busy[1] = 900;
+    need[0] = 3100000u;
+    park_measure(busy, need, 150ULL * NSEC_PER_MSEC);
+    park_measure(busy, need, 200ULL * NSEC_PER_MSEC);
+    assert(park.now == 0x0fu && last_recommended == 0x0fu);
 
     /* 3. CPU1 95 C thermal cut (hot=true, limit=0) immediately re-parks cluster 1
-     *    even while saturated (all_busy=true) instead of holding fast cores ON at 1017 MHz. */
+     *    even while all 6 cores stay saturated (all_busy=true). */
     reset_state(&k90);
     memset(busy, 0, sizeof(busy));
+    need[0] = need[1] = 0;
     park_measure(busy, need, 100ULL * NSEC_PER_MSEC);
     assert(park.now == 0x35u && park_parked(1));
     for (int i = 0; i < 6; i++) busy[i] = 1000;
     need[0] = 3500000u; need[1] = 3500000u;
     park_measure(busy, need, 150ULL * NSEC_PER_MSEC);
     park_measure(busy, need, 200ULL * NSEC_PER_MSEC);
-    assert(!park_parked(1) && (park.now & 0x0au) == 0x0au && (park.now & 0x01u) == 0x01u);
+    assert(!park_parked(1) && park.now == 0x3fu);
     /* Now cluster 1 hits 95 C cut while all cores stay 100% busy. */
     perf_domain[1].hot = true;
     perf_domain[1].limit = 0;
@@ -200,14 +223,16 @@ main(void)
     park_measure(busy, need, 350ULL * NSEC_PER_MSEC);
     assert(park_parked(1) && park.now == 0x35u);
 
-    /* 4. park_launch_sync() unplaces launch-boosted thread STRICTLY BEFORE re-parking on thermal cut. */
+    /* 4. park_launch_sync() unparks all 6 cores (0x3f) on launch and unplaces launch-boosted thread
+     *    STRICTLY BEFORE re-parking to 0x35 on thermal/battery emergency. */
     reset_state(&k90);
     memset(busy, 0, sizeof(busy));
+    need[0] = need[1] = 0;
     park_measure(busy, need, 100ULL * NSEC_PER_MSEC);
     assert(park_parked(1));
     mock_lb_active = true;
     park_launch_sync(120ULL * NSEC_PER_MSEC);
-    assert(!park_parked(1) && (park.now & 0x01u) == 0x01u && mock_lb_apply_mask == park.now);
+    assert(!park_parked(1) && park.now == 0x3fu && mock_lb_apply_mask == 0x3fu);
     nevent = 0;
     batt_thermal_state = 2; /* battery >= 45 C emergency */
     park_launch_sync(140ULL * NSEC_PER_MSEC);
@@ -223,20 +248,26 @@ main(void)
     need[0] = 3200000u; need[1] = 3200000u;
     park_measure(busy, need, 150ULL * NSEC_PER_MSEC);
     park_measure(busy, need, 200ULL * NSEC_PER_MSEC);
-    assert(!park_parked(1));
+    assert(!park_parked(1) && park.now == 0x3fu);
     batt_thermal_state = 2;
     park_measure(busy, need, 250ULL * NSEC_PER_MSEC);
     assert(park_parked(1) && park.now == 0x35u);
     batt_thermal_state = 1; /* warm (42 C) allows unpark bounded to boost */
     park_measure(busy, need, 300ULL * NSEC_PER_MSEC);
     park_measure(busy, need, 350ULL * NSEC_PER_MSEC);
-    assert(!park_parked(1) && (park.now & 0x01u) == 0x01u);
+    assert(!park_parked(1) && park.now == 0x3fu);
 
-    /* 6. cpufreq_park=0 keeps all 6 cores recommended even when fast_blocked. */
+    /* 6. cpufreq_park 1 -> 0 -> 1 runtime toggle keeps 0x3f while off and re-parks cleanly when re-enabled. */
     park_enabled = 0;
     batt_thermal_state = 2;
     park_measure(busy, need, 400ULL * NSEC_PER_MSEC);
-    assert(park.now == 0x3fu);
+    assert(park.now == 0x3fu && !park.managed);
+    batt_thermal_state = 0;
+    memset(busy, 0, sizeof(busy));
+    need[0] = need[1] = 0;
+    park_enabled = 1;
+    park_measure(busy, need, 450ULL * NSEC_PER_MSEC);
+    assert(park.managed && park_parked(1) && park.now == 0x35u && last_recommended == 0x35u);
 
     puts("annibale cpufreq park: ok");
     return 0;
@@ -248,7 +279,7 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "test_park"
     c.write_text(HARNESS)
     subprocess.run([
-        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wshadow",
         "-Wno-unused-function", "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all", "-I", str(PARK_INC.parent),
         "-o", str(exe), str(c),

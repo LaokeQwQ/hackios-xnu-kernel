@@ -524,8 +524,9 @@ int main(void) {
     for (unsigned i = 0; i < 4; i++) { adreno8_gx_hz[i] = i ? adreno8_boot_speeds[i - 1].hz : 0; }
     adreno8_gx_count = 4; adreno8_hfi_tables_sent = true; adreno8_reset_required = true; fail_id = 0;
     wait_idle_calls = 0; context_idle_ok = true; gpu_idle_for_speed = false;
-    assert(adreno8_touch_speed == 6 && adreno8_hurry_speed == 10 && adreno8_target == 600);
-    /* the load's rules, at the target they were written down for and with the touch asking for the fastest speed */
+    assert(adreno8_touch_speed == 6 && adreno8_hurry_speed == 10 && adreno8_target == 600 && adreno8_governor == 1);
+    /* the legacy load/hurry rules (adreno8_governor=0), at the target they were written down for */
+    adreno8_governor = 0;
     adreno8_touch_speed = adreno8_hurry_speed = 0; adreno8_target = 350;
     adreno8_speed_asked = 1; send_count = 0; adreno8_retired_total = 1000000; adreno8_speed_tick(); assert(send_count == 0 && wait_idle_calls == 0);
     adreno8_speed_asked = 4; adreno8_speed_tick(); assert(send_count == 0 && wait_idle_calls == 0);

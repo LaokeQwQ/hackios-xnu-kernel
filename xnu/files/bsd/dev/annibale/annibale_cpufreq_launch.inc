@@ -95,7 +95,7 @@ launch_boost_init(uint32_t fast_mask, uint32_t allowed_mask)
 		lck_mtx_unlock(&launch_boost_lck);
 		return;
 	}
-	uint32_t cfg_en = 0;
+	uint32_t cfg_en = 1;
 	uint32_t cfg_ms = ANN_LAUNCH_BOOST_DEFAULT_MS;
 
 	PE_parse_boot_argn("launch_boost", &cfg_en, sizeof(cfg_en));
