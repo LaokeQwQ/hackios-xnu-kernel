@@ -26,6 +26,19 @@ enum gpu_state { GPU_COLD, GPU_PREPARED, GPU_CP_READY, GPU_UNSECURE, GPU_TESTED,
 static enum gpu_state gpu_state;
 static struct adreno8_memory *sqe, *aqe, *powerup, *scratch, *ring;
 static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped;
+static uint32_t gpu_pwr_transients;
+
+#define GPU_PWR_DEBOUNCE_SAMPLES 4u
+#define GPU_PWR_DEBOUNCE_US      15u
+
+struct gpu_pwr_check {
+	uint32_t first;
+	uint32_t last;
+	uint32_t samples;
+	bool     checked;
+};
+
+void adreno8_gpu_hang_dump(void);
 
 static bool
 gpu_fail(const char *what)
@@ -108,25 +121,69 @@ gpu_pipe_write(uint32_t pipe, uint32_t reg, uint32_t value)
 }
 
 static bool
-gpu_accessible(void)
+gpu_accessible_detail(struct gpu_pwr_check *out)
 {
+	if (out != NULL) {
+		out->first = 0xffffffffu;
+		out->last = 0xffffffffu;
+		out->samples = 0;
+		out->checked = false;
+	}
 	if (gpu_state == GPU_FAILED || !oob_acked || !oob_held ||
 	    !(adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready()) ||
-	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
+	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted() || !adreno8_gmu.base)
 		return false;
-	return GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS));
+
+	uint32_t first = gpu_gmu_read(GMU_PWR_CLK_STATUS);
+	uint32_t last = first;
+	uint32_t samples = 1;
+	if (!GMU_PWR_GX_UP(first)) {
+		/* Short-window debounce: transient GX clock/power transitions must not latch GPU_FAILED on one sample. */
+		for (uint32_t i = 1; i < GPU_PWR_DEBOUNCE_SAMPLES; i++) {
+			adreno8_sleep_us(GPU_PWR_DEBOUNCE_US);
+			last = gpu_gmu_read(GMU_PWR_CLK_STATUS);
+			samples = i + 1;
+			if (GMU_PWR_GX_UP(last)) {
+				gpu_pwr_transients++;
+				if (gpu_pwr_transients <= 16u) {
+					printf("adreno8: GPU GX power/clock transient recovered after %u retries: pwr=%#x->%#x (total=%u)\n",
+					    i, first, last, gpu_pwr_transients);
+				}
+				break;
+			}
+		}
+	}
+	if (out != NULL) {
+		out->first = first;
+		out->last = last;
+		out->samples = samples;
+		out->checked = true;
+	}
+	return GMU_PWR_GX_UP(last);
+}
+
+static bool
+gpu_accessible(void)
+{
+	return gpu_accessible_detail(NULL);
 }
 
 static bool
 gpu_status_ok(void)
 {
+	struct gpu_pwr_check pwr_check;
 	uint32_t interrupt, cp;
-	if (!gpu_accessible()) {
-		uint32_t pwr = adreno8_gmu.base ? gpu_gmu_read(GMU_PWR_CLK_STATUS) : 0xffffffffu;
-		printf("adreno8: GPU status inaccessible: state=%u oob=%u/%u/%u hfi=%u mem=%u fault=%u pwr=%#x\n",
+	if (!gpu_accessible_detail(&pwr_check)) {
+		uint32_t pwr_first = pwr_check.checked ? pwr_check.first :
+		    (adreno8_gmu.base ? gpu_gmu_read(GMU_PWR_CLK_STATUS) : 0xffffffffu);
+		uint32_t pwr_last = pwr_check.checked ? pwr_check.last : pwr_first;
+		printf("adreno8: GPU status inaccessible: state=%u oob=%u/%u/%u hfi=%u mem=%u fault=%u pwr=%#x/%#x samples=%u\n",
 		    gpu_state, oob_requested, oob_acked, oob_held,
 		    adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready(),
-		    adreno8_gpu_memory_ready(), adreno8_gpu_faulted(), pwr);
+		    adreno8_gpu_memory_ready(), adreno8_gpu_faulted(), pwr_first, pwr_last, pwr_check.samples);
+		if (gpu_state == GPU_TESTED) {
+			adreno8_gpu_hang_dump();
+		}
 		return gpu_fail("power, HFI or translation check");
 	}
 	interrupt = gpu_read(GEN8_RBBM_INT_0_STATUS);
@@ -135,6 +192,9 @@ gpu_status_ok(void)
 		return false;
 	if ((interrupt & A8_GPU_ERROR_MASK) || (cp & A8_CP_GLOBAL_MASK)) {
 		printf("adreno8: GPU fault: RBBM_INT=%#x CP_GLOBAL=%#x\n", interrupt, cp);
+		if (gpu_state == GPU_TESTED) {
+			adreno8_gpu_hang_dump();
+		}
 		return gpu_fail("CP status");
 	}
 	return true;
@@ -997,6 +1057,7 @@ void
 adreno8_gpu_reset_for_recovery(void)
 {
 	gpu_hang_dumped = false;
+	gpu_pwr_transients = 0;
 	oob_requested = false;
 	oob_acked = false;
 	oob_held = false;

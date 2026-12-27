@@ -57,40 +57,7 @@ struct apple80211req {
 	user_addr_t req_data __attribute__((aligned(8)));
 };
 
-/* (as far as they have come by: the names help reading the log) */
-static const char *
-type_name(int32_t type)
-{
-	static const struct {
-		int32_t type;
-		const char *name;
-	} names[] = {
-		{ 1, "SSID" }, { 2, "AUTH_TYPE" }, { 3, "CIPHER_KEY" }, { 4, "CHANNEL" }, { 5, "POWERSAVE" }, { 6, "PROTMODE" },
-		{ 7, "TXPOWER" }, { 8, "RATE" }, { 9, "BSSID" }, { 10, "SCAN_REQ" }, { 11, "SCAN_RESULT" }, { 12, "CARD_CAPABILITIES" },
-		{ 13, "STATE" }, { 14, "PHY_MODE" }, { 15, "OP_MODE" }, { 16, "RSSI" }, { 17, "NOISE" }, { 18, "INT_MIT" }, { 19, "POWER" },
-		{ 20, "ASSOCIATE" }, { 21, "ASSOCIATE_RESULT" }, { 22, "DISASSOCIATE" }, { 23, "STATUS_DEV_NAME" }, { 24, "IBSS_MODE" },
-		{ 25, "HOST_AP_MODE" }, { 26, "AP_MODE" }, { 27, "SUPPORTED_CHANNELS" }, { 28, "LOCALE" }, { 29, "DEAUTH" },
-		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
-		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
-		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
-		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
-		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" },
-		{ 117, "AWDL_SYNC_ENABLED" }, { 120, "AWDL_PEER_SERVICE_REQUEST" },
-		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 389, "USERSPACE_P2P_OPTIONS" }, { 415, "POST_PRESENCE_DONE" }, { 423, "COUNTRY_BAND_SUPPORT" },
-		{ 450, "GATEWAY_ADDRESS" }, { 482, "INTERFACE_SETTING" },
-		{ 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
-	};
-
-	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		if (names[i].type == type) {
-			return names[i].name;
-		}
-	}
-	return "?";
-}
+#include "annibale_apple80211_names.inc"
 
 /* ---- the layouts ------------------------------------------------------------------------------------------ */
 
@@ -559,8 +526,10 @@ get(struct apple80211req *request)
 		error = there ? give_network(request, bss) : EIO;
 		if (!there) {
 			lck_mtx_lock(&apple80211_lock);
-			result_readers[r].data = 0;
-			result_readers[r].next = 0;
+			if (result_readers[r].data == request->req_data) {
+				result_readers[r].data = 0;
+				result_readers[r].next = 0;
+			}
 			lck_mtx_unlock(&apple80211_lock);
 		}
 		kfree_data(bss, sizeof(*bss));
@@ -700,6 +669,15 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		what->ssid_length = (uint8_t)asked->ssid_length;
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	}
+	if (asked->ssid_length == 0 && asked->name_count == 1) {
+		uint32_t name_len;
+
+		memcpy(&name_len, asked->names[0] + 4, sizeof(name_len));
+		if (name_len > 0 && name_len <= sizeof(what->ssid)) {
+			what->ssid_length = (uint8_t)name_len;
+			memcpy(what->ssid, asked->names[0] + 8, name_len);
+		}
+	}
 	what->passive = asked->scan_type == 2;
 	what->dwell_ms = asked->dwell_ms;
 	/* (more channels than there is room to name: every channel) */
@@ -718,12 +696,8 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
+		/* Keep active SCAN_RESULT cursors intact until ANNIBALE_STA_SCAN_DONE replaces heard[]. */
 		error = annibale_sta_ask_scan(what);
-		if (error == 0) {
-			bzero(result_readers, sizeof(result_readers));
-		}
-		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
 	if (asked != NULL) {
@@ -866,6 +840,12 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 90:                                /* SCANCACHE_CLEAR */
+		annibale_sta_clear_heard();
+		lck_mtx_lock(&apple80211_lock);
+		bzero(result_readers, sizeof(result_readers));
+		lck_mtx_unlock(&apple80211_lock);
+		return 0;
 	case 564: {                             /* Apple80211FilterMonitoringEvent (32-byte event mask) */
 		struct annibale_sta_state *state;
 		uint8_t mask[32];

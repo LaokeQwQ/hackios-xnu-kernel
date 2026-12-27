@@ -120,6 +120,7 @@ bool     annibale_sta_powered(void);
 void     annibale_sta_awdl_wake(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     annibale_sta_heard(unsigned index, struct annibale_sta_bss *bss);
+void     annibale_sta_clear_heard(void);
 void     annibale_sta_state(struct annibale_sta_state *state);
 unsigned annibale_sta_channels(struct annibale_sta_channel *channels, unsigned most);
 bool     annibale_sta_address(uint8_t *address);

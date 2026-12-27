@@ -278,9 +278,11 @@ annibale_awdl_services(user_addr_t data, unsigned length)
 	if (header.length) {
 		error = copyin(data + sizeof(header), tlvs, header.length);
 	}
+	bool purge_queue = false;
 	if (!error) {
 		lck_mtx_lock(&net_tx_lock);
 		*next = services;
+		bool was_active = services.length != 0;
 		error = update_services(next, tlvs, header.length, header.remove != 0);
 		if (!error && (next->length != services.length || memcmp(next->bytes, services.bytes, next->length))) {
 			/* Keep original records for exact removals. Never publish a partial update. */
@@ -289,13 +291,21 @@ annibale_awdl_services(user_addr_t data, unsigned length)
 		}
 		if (!error) {
 			services = *next;
-			if (!services.length) {
+			bool now_active = services.length != 0;
+			purge_queue = was_active != now_active;
+			if (!was_active && now_active && awdl_ifp) {
+				__atomic_store_n(&awdl_link_since, lx_os_nanoseconds(), __ATOMIC_RELEASE);
+			}
+			if (!now_active) {
 				awdl_clear_nodes();
 			}
 		}
 		lck_mtx_unlock(&net_tx_lock);
 	}
 	kfree_data(next, size);
+	if (purge_queue && awdl_ifp) {
+		ifnet_purge(awdl_ifp);
+	}
 	if (!error && !header.remove && header.length) {
 		annibale_sta_awdl_wake();
 	} else if (!error && header.remove) {

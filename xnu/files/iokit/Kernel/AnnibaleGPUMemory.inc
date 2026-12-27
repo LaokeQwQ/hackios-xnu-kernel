@@ -59,6 +59,19 @@ gpuGarbageFlush(struct gpu_garbage * garbage)
 	garbage->surface_count = 0;
 }
 
+/* Drop gGPULock to release detached descriptors/surfaces once garbage reaches half capacity. */
+static void
+gpuGarbageYield(struct gpu_garbage * garbage)
+{
+	if (garbage->memory_count < GPU_GARBAGE_CAP / 2 &&
+	    garbage->surface_count < GPU_GARBAGE_CAP / 2) {
+		return;
+	}
+	IOLockUnlock(gGPULock);
+	gpuGarbageFlush(garbage);
+	IOLockLock(gGPULock);
+}
+
 /* The descriptor and IOVA remain owned until unmap and TLB invalidation succeed.
  * A failed backend may still DMA into any submitted buffer, even with no returned fence. */
 static bool
@@ -297,14 +310,29 @@ AnnibaleGPUUserClient::clientClose(void)
 				gpuWait(annibale_gpu_last(), 1000);
 			}
 		}
+		for (uint32_t i = 0; i < fLeftCount; i++) {
+			fLeft[i].pooled = false;
+		}
 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
 			if (fBuffers[i].memory != NULL) {
+				gpuGarbageYield(&garbage);
+				fBuffers[i].pooled = false;
 				freeBuffer(&fBuffers[i], &garbage);
 			}
 		}
-		reap(&garbage, 0);
+		for (;;) {
+			gpuGarbageYield(&garbage);
+			uint32_t before = fLeftCount;
+			reap(&garbage, GPU_GARBAGE_CAP / 2);
+			if (fLeftCount == before) {
+				break;
+			}
+		}
 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
-			dropKept(&fKept[i], &garbage);
+			if (fKept[i].memory != NULL) {
+				gpuGarbageYield(&garbage);
+				dropKept(&fKept[i], &garbage);
+			}
 		}
 		if (fLeftCount != 0) {
 			IOLog("AnnibaleGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
@@ -755,7 +783,7 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
 			break;
 		}
-		if (garbage != NULL && evicts >= GPU_KEEP_EVICT_MAX) {
+		if (garbage != NULL && (evicts >= GPU_KEEP_EVICT_MAX || garbage->memory_count >= GPU_GARBAGE_CAP - 2)) {
 			return false;
 		}
 		struct gpu_kept * victim = NULL;

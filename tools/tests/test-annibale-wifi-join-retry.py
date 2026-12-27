@@ -14,6 +14,7 @@ attempts = source[start:source.index("\n\t\t\tlck_mtx_lock(&sta_lock);", start)]
 
 fixture = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -25,6 +26,7 @@ static const struct annibale_sta_ops *sta_ops;
 static int sta_lock;
 static bool asked_leave, asked_power, join_current;
 static unsigned calls, wakes, succeed_at;
+static int fail_error;
 static uint64_t now;
 enum action { timeout, leave, power, detach, replace, unrelated };
 static enum action on_wake;
@@ -50,10 +52,10 @@ static void lck_mtx_sleep_deadline(int *lock, int mode, event_t event, int how, 
 }
 static int associate(int *join) {
     assert(!sta_lock && *join == 1);
-    return ++calls == succeed_at ? 0 : 1;
+    return ++calls == succeed_at ? 0 : fail_error;
 }
 """ + wait + """
-static void run(enum action action, unsigned success, bool pending,
+static void run(enum action action, unsigned success, bool pending, int err,
                 unsigned want_calls, unsigned want_wakes, uint64_t want_time) {
     const struct annibale_sta_ops station = { associate };
     const struct annibale_sta_ops *ops = sta_ops = &station;
@@ -63,27 +65,43 @@ static void run(enum action action, unsigned success, bool pending,
     asked_power = false;
     now = calls = wakes = 0;
     succeed_at = success;
+    fail_error = err;
     on_wake = action;
 """ + attempts + """
     assert(!sta_lock && calls == want_calls && wakes == want_wakes && now == want_time);
 }
 int main(void) {
-    run(timeout, 1, false, 1, 0, 0);
-    run(timeout, 2, false, 2, 1, 350);
-    run(timeout, 0, false, 3, 2, 700);
-    run(timeout, 0, true, 1, 0, 0);
-    run(leave, 0, false, 1, 1, 0);
-    run(power, 0, false, 1, 1, 0);
-    run(detach, 0, false, 1, 1, 0);
-    run(replace, 0, false, 1, 1, 0);
-    run(unrelated, 2, false, 2, 2, 350);
+    run(timeout, 1, false, ETIMEDOUT, 1, 0, 0);
+    run(timeout, 2, false, ETIMEDOUT, 2, 1, 350);
+    run(timeout, 0, false, ETIMEDOUT, 3, 2, 700);
+    run(timeout, 0, false, ENOENT, 3, 2, 700);
+    run(timeout, 0, true, ETIMEDOUT, 1, 0, 0);
+    run(leave, 0, false, ETIMEDOUT, 1, 1, 0);
+    run(power, 0, false, ETIMEDOUT, 1, 1, 0);
+    run(detach, 0, false, ETIMEDOUT, 1, 1, 0);
+    run(replace, 0, false, ETIMEDOUT, 1, 1, 0);
+    run(unrelated, 2, false, ETIMEDOUT, 2, 2, 350);
+    /* Terminal auth, unsupported-security, and invalid-argument errors do not retry. */
+    run(timeout, 0, false, EAUTH, 1, 0, 0);
+    run(timeout, 0, false, ENOTSUP, 1, 0, 0);
+    run(timeout, 0, false, EINVAL, 1, 0, 0);
 }
 """
 
 with tempfile.TemporaryDirectory() as directory:
     binary = Path(directory) / "join_retry"
     binary.with_suffix(".c").write_text(fixture)
-    subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+    subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     str(binary.with_suffix(".c")), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print("station join: 9 retry and cancellation cases passed")
+    for original, broken in (
+        ("error != EAUTH", "true"),
+        ("error != ENOTSUP", "true"),
+        ("error != EINVAL", "true"),
+    ):
+        assert original in fixture
+        binary.with_suffix(".c").write_text(fixture.replace(original, broken, 1))
+        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        str(binary.with_suffix(".c")), "-o", str(binary)], check=True)
+        assert subprocess.run([str(binary)], capture_output=True).returncode != 0, original
+print("station join: 13 retry, cancellation, and terminal-error cases passed")

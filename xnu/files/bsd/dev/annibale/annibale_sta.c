@@ -409,7 +409,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			annibale_apple80211_event(ANNIBALE_STA_LINK, 0);
 		} else if (do_join) {
 			error = ops->join(&join);
-			for (unsigned r = 0; r < 2 && error != 0 && sta_wait_for_join_retry(ops); r++) {
+			/* Terminal auth, unsupported-security, and invalid-argument errors will not clear on retry. */
+			for (unsigned r = 0; r < 2 && error != 0 && error != EAUTH && error != ENOTSUP && error != EINVAL &&
+			    sta_wait_for_join_retry(ops); r++) {
 				error = ops->join(&join);
 			}
 			/* Commit before notifying IO80211. A replacement inherits both the
@@ -748,6 +750,14 @@ annibale_sta_heard(unsigned index, struct annibale_sta_bss *bss)
 	}
 	lck_mtx_unlock(&sta_lock);
 	return there;
+}
+
+void
+annibale_sta_clear_heard(void)
+{
+	lck_mtx_lock(&sta_lock);
+	heard_count = 0;
+	lck_mtx_unlock(&sta_lock);
 }
 
 void
