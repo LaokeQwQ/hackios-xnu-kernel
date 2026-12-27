@@ -372,7 +372,7 @@ int main(void) {
     ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
     assert(g_qrtr_tx_count == 0u); /* no QRTR send inside qrtr_calling callback */
     sensors_ssc_tick();
-    assert(g_qrtr_tx_count == 5u && g_qrtr_tx_nodes[0] == 5u && g_qrtr_tx_ports[0] == 18u);
+    assert(g_qrtr_tx_count == 6u && g_qrtr_tx_nodes[0] == 5u && g_qrtr_tx_ports[0] == 18u);
     {
         const uint8_t want_cct[] = {0x0a, 9, 'c', 'c', 't', '_', 'f', 'r', 'o', 'n', 't', 0x10, 1};
         bool asked_cct = false;
@@ -397,9 +397,9 @@ int main(void) {
         size_t qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
         assert(ssc_als_suid.valid && ssc_als_suid.low == als_lo && ssc_als_suid.high == als_hi);
-        assert(g_qrtr_tx_count == 5u); /* deferred until tick */
+        assert(g_qrtr_tx_count == 6u); /* deferred until tick */
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == 6u);
+        assert(g_qrtr_tx_count == 7u);
     }
     {
         uint8_t sb[24]; struct pb_writer sw = { sb, sizeof(sb), 0, false };
@@ -410,9 +410,9 @@ int main(void) {
         size_t plen = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH, SNS_SUID_MSGID_EVENT, ep, ew.pos);
         size_t qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
-        assert(ssc_prox_suid.valid && ssc_prox_suid.low == prox_lo && g_qrtr_tx_count == 6u);
+        assert(ssc_prox_suid.valid && ssc_prox_suid.low == prox_lo && g_qrtr_tx_count == 7u);
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == 7u);
+        assert(g_qrtr_tx_count == 8u);
     }
     {
         uint8_t sb[24]; struct pb_writer sw = { sb, sizeof(sb), 0, false };
@@ -423,14 +423,14 @@ int main(void) {
         size_t plen = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH, SNS_SUID_MSGID_EVENT, ep, ew.pos);
         size_t qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
-        assert(ssc_cct_suid.valid && ssc_cct_suid.low == cct_lo && g_qrtr_tx_count == 7u);
+        assert(ssc_cct_suid.valid && ssc_cct_suid.low == cct_lo && g_qrtr_tx_count == 8u);
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == 8u);
+        assert(g_qrtr_tx_count == 9u);
         /* Verify on-change subscription msg_id 514 (0x0202) */
         const uint8_t want_oc[5] = { 0x15u, 0x02u, 0x02u, 0x00u, 0x00u };
         bool has_oc = false;
-        for (size_t i = 0; i + 5u <= g_qrtr_tx_lens[7]; i++) {
-            has_oc |= memcmp(&g_qrtr_tx_pkts[7][i], want_oc, 5u) == 0;
+        for (size_t i = 0; i + 5u <= g_qrtr_tx_lens[8]; i++) {
+            has_oc |= memcmp(&g_qrtr_tx_pkts[8][i], want_oc, 5u) == 0;
         }
         assert(has_oc);
     }
@@ -710,7 +710,7 @@ int main(void) {
         assert(env3.cct_received_at == 0 && env3.cct_kelvin == 0);
         uint32_t tx_before = g_qrtr_tx_count;
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == tx_before + 5u);
+        assert(g_qrtr_tx_count == tx_before + 6u);
         struct ssc_suid accel = { .low = acc_lo, .high = acc_hi, .valid = true };
         uint32_t xyz[3] = { 0x3f000000u, 0u, 0xc11ce80au };
         ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL);
@@ -728,9 +728,9 @@ int main(void) {
     fail_attempt = send_attempts + 5;
     send_failure = EAGAIN;
     sensors_ssc_tick();
-    assert(g_qrtr_tx_count == gyro_lookup_start + 5u);
-    sensors_ssc_tick();
     assert(g_qrtr_tx_count == gyro_lookup_start + 6u);
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == gyro_lookup_start + 7u);
 
     const uint8_t want_gyro[] = {0x0a, 4, 'g', 'y', 'r', 'o', 0x10, 1};
     bool asked_gyro = false;
@@ -753,13 +753,13 @@ int main(void) {
         size_t qlen = build_qmi_ind(qmi, pb, len);
         ssc_qrtr_rx(NULL, 5u, 19u, qmi, qlen);
         assert(ssc_gyro.suid.valid && ssc_gyro.suid.low == gyro_lo);
-        assert(g_qrtr_tx_count == gyro_lookup_start + 6);
+        assert(g_qrtr_tx_count == gyro_lookup_start + 7);
         fail_attempt = send_attempts + 1;
         send_failure = ENOMEM;
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == gyro_lookup_start + 6);
-        sensors_ssc_tick();
         assert(g_qrtr_tx_count == gyro_lookup_start + 7);
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == gyro_lookup_start + 8);
         const uint8_t cfg_id[] = {0x15, 1, 2, 0, 0};
         const uint8_t rate[] = {0x0d, 0, 0, 0xa0, 0x40};
         unsigned packet = g_qrtr_tx_count - 1;
@@ -770,7 +770,7 @@ int main(void) {
         }
         assert(g_qrtr_tx_nodes[packet] == 5 && g_qrtr_tx_ports[packet] == 19 && has_id && has_rate);
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == gyro_lookup_start + 7);
+        assert(g_qrtr_tx_count == gyro_lookup_start + 8);
     }
     {
         annibale_motion_snapshot_v1 snap = {0};
@@ -843,9 +843,9 @@ int main(void) {
     assert(g_qrtr_tx_count == delivered);
     on_send_failure = NULL;
     sensors_ssc_tick();
-    assert(g_qrtr_tx_count == delivered + 6);
+    assert(g_qrtr_tx_count == delivered + 7);
     sensors_ssc_tick();
-    assert(g_qrtr_tx_count == delivered + 6);
+    assert(g_qrtr_tx_count == delivered + 7);
 
     /* The motion streams, light sensor, and front CCT end while the panel is off and begin again with it. Proximity goes on. */
     ssc_accel.suid = ssc_gyro.suid = ssc_mag.suid = (struct ssc_suid){ .low = 1, .high = 2, .valid = true };
@@ -879,7 +879,7 @@ int main(void) {
     fail_attempt = send_attempts + 2;
     send_failure = EMSGSIZE;
     sensors_ssc_tick();
-    assert(g_qrtr_tx_count == delivered + 5);
+    assert(g_qrtr_tx_count == delivered + 6);
     unsigned attempts_after_error = send_attempts;
     sensors_ssc_tick();
     assert(send_attempts == attempts_after_error);
@@ -969,6 +969,8 @@ def main() -> None:
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-I",
+                str(SSC_INC.parent),
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
                 str(src),

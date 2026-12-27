@@ -185,21 +185,21 @@ int main(void) {
     const uint64_t mag_lo = 0x1111ULL, mag_hi = 0x2222ULL;
     const uint64_t cal_lo = 0x3333ULL, cal_hi = 0x4444ULL;
 
-    /* 1. mag_diag_enabled=0 skips both mag and mag_cal lookups (5 base lookups only). */
+    /* 1. mag_diag_enabled=0 skips both mag and mag_cal lookups (6 base lookups incl. pedometer). */
     mag_diag_enabled = 0;
     gyro_diag_enabled = 0;
     sensors_ssc_init();
     ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
     tx_count = 0;
     sensors_ssc_tick();
-    assert(tx_count == 5u);
+    assert(tx_count == 6u);
 
-    /* 2. mag_diag_enabled=1 looks up both mag and mag_cal (7 lookups), subscribes mag at 10 Hz + mag_cal on-change. */
+    /* 2. mag_diag_enabled=1 looks up both mag and mag_cal (8 lookups), subscribes mag at 10 Hz + mag_cal on-change. */
     mag_diag_enabled = 1;
     ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
     tx_count = 0;
     sensors_ssc_tick();
-    assert(tx_count == 7u);
+    assert(tx_count == 8u);
 
     send_suid(19u, "mag", mag_lo, mag_hi);
     send_suid(19u, "mag_cal", cal_lo, cal_hi);
@@ -297,7 +297,7 @@ def main() -> int:
         src.write_text(code)
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-             "-fsanitize=address,undefined", str(src), "-o", str(exe)],
+             "-I", str(SSC_INC.parent), "-fsanitize=address,undefined", str(src), "-o", str(exe)],
             check=True,
         )
         return subprocess.run([str(exe)]).returncode

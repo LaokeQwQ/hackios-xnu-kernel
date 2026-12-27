@@ -293,6 +293,8 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
+extern void annibale_audio_reach_wake(void);
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
@@ -319,6 +321,7 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	volume_muted = volume->muted != 0;
 	volume_generation++;
 	lck_mtx_unlock(&audio_lock);
+	annibale_audio_reach_wake();
 	printf("annibale-audio: the volume: %s%u.%03u dB under the loudest\n", volume->muted ? "muted; " : "", volume->below / 8,
 	    volume->below % 8 * 125);
 	return 0;

@@ -881,6 +881,9 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		out->flags = flags;
 		return 0;
 	}
+	case ANNIBALE_SENSORS_GET_PEDOMETER_V1:
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		return ssc_pedometer_snapshot(data);
 	default:
 		return ENOTTY;
 	}

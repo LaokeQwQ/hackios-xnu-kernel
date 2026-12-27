@@ -291,6 +291,7 @@ static uint32_t in_flight_mask = 0, reach_sent_count = 0, reach_done_count = 0;
 static uint32_t reach_sync_mode = 0;
 static bool reach_write_failed = false, reach_stream_active = false, locked = false;
 static volatile bool reach_init_pending = true;
+static volatile uint32_t reach_vol_wake_gen = 0;
 
 #define CHANNELS 2u
 #define PERIOD_BYTES (PERIOD_FRAMES * CHANNELS * 2u)

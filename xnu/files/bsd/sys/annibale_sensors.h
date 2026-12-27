@@ -189,6 +189,26 @@ struct annibale_storage_thermal_v1 {
 };
 #define ANNIBALE_SENSORS_GET_STORAGE_THERMAL_V1 _IOR('S', 16, struct annibale_storage_thermal_v1)
 
+/* Read-only ADSP SSC pedometer snapshot for 0xff0c/1 locationd StepCountUpdate.
+ * Fixed 48-byte little-endian arm64 ABI; returns EAGAIN until SSC pedometer has reported. */
+#define ANNIBALE_PEDOMETER_SNAPSHOT_VERSION   1u
+#define ANNIBALE_PEDOMETER_FLAG_HAS_SSC_TICKS (1u << 0)
+#define ANNIBALE_PEDOMETER_FLAG_CONFIG_ONLY   (1u << 1)
+#define ANNIBALE_PEDOMETER_FLAG_REBASED       (1u << 2)
+
+struct annibale_pedometer_snapshot_v1 {
+	uint32_t version;               /* offset  0: ANNIBALE_PEDOMETER_SNAPSHOT_VERSION (1) */
+	uint32_t size;                  /* offset  4: sizeof(struct annibale_pedometer_snapshot_v1) (48) */
+	uint32_t sequence;              /* offset  8: accepted pedometer event count since boot */
+	uint32_t flags;                 /* offset 12: ANNIBALE_PEDOMETER_FLAG_* */
+	uint64_t received_at;           /* offset 16: mach_absolute_time() of latest accepted event */
+	uint64_t ssc_ticks;             /* offset 24: ADSP SSC timestamp ticks (valid iff HAS_SSC_TICKS) */
+	uint64_t generation;            /* offset 32: monotonic session/rebase counter */
+	uint32_t step_count;            /* offset 40: monotonic cumulative steps since boot */
+	uint32_t raw_step_count;        /* offset 44: latest raw ADSP step_count */
+};
+#define ANNIBALE_SENSORS_GET_PEDOMETER_V1 _IOR('S', 17, struct annibale_pedometer_snapshot_v1)
+
 #ifdef KERNEL
 #ifdef __cplusplus
 extern "C" {
