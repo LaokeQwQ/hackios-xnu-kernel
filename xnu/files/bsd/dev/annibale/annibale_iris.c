@@ -323,6 +323,10 @@ static const struct cdevsw iris_cdevsw = {
 	.d_type = 0
 };
 
+#ifndef ANNIBALE_IRIS_HOST_TEST
+#include "annibale_jpeg_dev.inc"
+#endif
+
 void
 annibale_iris_init(void)
 {
@@ -344,4 +348,7 @@ annibale_iris_init(void)
 	} else {
 		iris_say("warning: failed to allocate cdevsw major for iris\n");
 	}
+#ifndef ANNIBALE_IRIS_HOST_TEST
+	annibale_jpeg_init();
+#endif
 }

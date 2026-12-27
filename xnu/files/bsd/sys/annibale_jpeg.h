@@ -101,6 +101,9 @@ APPLEJPEG_STATIC_ASSERT(__builtin_offsetof(struct applejpeg_encode_ext, luma_qta
 APPLEJPEG_STATIC_ASSERT(__builtin_offsetof(struct applejpeg_encode_ext, chroma_qtable) == 0x9cu, "chroma_qtable offset");
 
 /* /dev/annibale-jpeg root-only userland worker bridge ioctls. */
+#define ANNIBALE_JPEG_DEVICE            "/dev/annibale-jpeg"
+#define ANNIBALE_JPEG_DEFAULT_TIMEOUT_MS 5000u
+
 struct annibale_jpeg_job {
 	uint64_t job_id;
 	uint32_t selector;              /* APPLEJPEG_SEL_DECODE / ENCODE / ENCODE_EXT */
@@ -189,6 +192,13 @@ applejpeg_validate_decode_req(uint32_t selector, const struct applejpeg_params *
 	}
 	return APPLEJPEG_IORET_SUCCESS;
 }
+
+#ifdef KERNEL
+void annibale_jpeg_init(void);
+bool annibale_jpeg_is_enabled(void);
+uint32_t annibale_jpeg_submit_job(uint32_t selector, struct applejpeg_encode_ext *io_payload,
+    uint32_t struct_size, uint32_t timeout_ms);
+#endif
 
 #ifdef __cplusplus
 }
