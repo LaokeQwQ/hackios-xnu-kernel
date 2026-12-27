@@ -60,6 +60,7 @@ struct sim_dwc3 {
 	uint32_t gsnpsid;
 	uint32_t ghwparams[9];
 	uint32_t gusb2phycfg0;
+	uint32_t gusb3pipectl0;
 	uint32_t dcfg;
 	uint32_t dctl;
 	uint32_t devten;
@@ -142,6 +143,7 @@ static uint32_t sim_rd(void *ctx, uint32_t off)
 	if (off >= DWC3_REG_GHWPARAMS0 && off <= DWC3_REG_GHWPARAMS7) return s->ghwparams[(off - DWC3_REG_GHWPARAMS0) / 4U];
 	if (off == DWC3_REG_GHWPARAMS8) return s->ghwparams[8];
 	if (off == DWC3_REG_GUSB2PHYCFG0) return s->gusb2phycfg0;
+	if (off == DWC3_REG_GUSB3PIPECTL0) return s->gusb3pipectl0;
 	if (off == DWC3_REG_GEVNTADRLO(0U)) return s->gevnt_lo;
 	if (off == DWC3_REG_GEVNTADRHI(0U)) return s->gevnt_hi;
 	if (off == DWC3_REG_GEVNTSIZ(0U)) return s->gevnt_siz;
@@ -164,6 +166,7 @@ static void sim_wr(void *ctx, uint32_t off, uint32_t val)
 	struct sim_dwc3 *s = (struct sim_dwc3 *)ctx;
 	if (off == DWC3_REG_GCTL) { s->gctl = val; return; }
 	if (off == DWC3_REG_GUSB2PHYCFG0) { s->gusb2phycfg0 = val; return; }
+	if (off == DWC3_REG_GUSB3PIPECTL0) { s->gusb3pipectl0 = val; return; }
 	if (off == DWC3_REG_GEVNTADRLO(0U)) { s->gevnt_lo = val; return; }
 	if (off == DWC3_REG_GEVNTADRHI(0U)) { s->gevnt_hi = val; return; }
 	if (off == DWC3_REG_GEVNTSIZ(0U)) { s->gevnt_siz = val; return; }
@@ -607,8 +610,9 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	sim.gctl = (DWC3_GCTL_PRTCAP_OTG << DWC3_GCTL_PRTCAP_SHIFT) | (13U << DWC3_GCTL_PWRDNSCALE_SHIFT);
 	sim.ghwparams[0] = (128U << 8);
 	sim.ghwparams[7] = (1024U << 16); /* 16384B -> rx_nump = 15 */
-	sim.gusb2phycfg0 = DWC3_GUSB2PHYCFG_SUSPHY;
-	sim.dcfg = 4U; /* SS before reset */
+	sim.gusb2phycfg0 = DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM;
+	sim.gusb3pipectl0 = DWC3_GUSB3PIPECTL_SUSPHY;
+	sim.dcfg = 4U | DWC3_DCFG_LPMCAP; /* SS + LPMCAP before reset */
 	sim.dctl = DWC3_DCTL_RUN_STOP;
 	sim.devten = 0x17U;
 	sim.dsts = 0U; /* running, not halted */
@@ -674,22 +678,26 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	CHECK(((bool_fn_t)slots[267])(obj_mem) == true);
 	CHECK(((u32_fn_t)slots[227])(obj_mem) == 2U && g_parent_def_pwr_calls == 1);
 
-	/* initializePlatformSettings (270) writes [1, 13, 15, 4] at +0x2610 */
+	/* initializePlatformSettings (270) writes [1, 13, 15, HS(2)] at +0x2610 */
 	((void_fn_t)slots[270])(obj_mem);
 	uint32_t p[4];
 	memcpy(p, obj_mem + ANNIBALE_XDCI_OFF_PARAMS, sizeof(p));
-	CHECK(p[0] == 1U && p[1] == 13U && p[2] == 15U && p[3] == 4U);
+	CHECK(p[0] == 1U && p[1] == 13U && p[2] == 15U && p[3] == ANNIBALE_XDCI_MAX_SPEED_HS);
 
-	/* controllerReset (275) chains parent, sets GCTL Device, clears SUSPHY, forces HS + NUMP=15 */
+	/* controllerReset (275) chains parent, sets GCTL Device+DSBLCLKGTNG, clears SUSPHY/ENBLSLPM/PIPE_SUSPHY, forces HS+!LPMCAP+NUMP=15 */
 	CHECK(((int_fn_t)slots[275])(obj_mem) == ANNIBALE_IORETURN_SUCCESS && g_parent_reset_calls == 1);
 	CHECK(((sim.gctl >> DWC3_GCTL_PRTCAP_SHIFT) & 3U) == DWC3_GCTL_PRTCAP_DEVICE);
-	CHECK((sim.gusb2phycfg0 & DWC3_GUSB2PHYCFG_SUSPHY) == 0U);
-	CHECK((sim.dcfg & DWC3_DCFG_SPEED_MASK) == DWC3_DCFG_SPEED_HS);
+	CHECK((sim.gctl & DWC3_GCTL_DSBLCLKGTNG) != 0U);
+	CHECK((sim.gusb2phycfg0 & (DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM)) == 0U);
+	CHECK((sim.gusb3pipectl0 & DWC3_GUSB3PIPECTL_SUSPHY) == 0U);
+	CHECK((sim.dcfg & (DWC3_DCFG_SPEED_MASK | DWC3_DCFG_LPMCAP)) == DWC3_DCFG_SPEED_HS);
 	CHECK(((sim.dcfg >> DWC3_DCFG_NUMP_SHIFT) & DWC3_DCFG_NUMP_MASK) == 15U);
+	memcpy(p, obj_mem + ANNIBALE_XDCI_OFF_PARAMS, sizeof(p));
+	CHECK(p[3] == ANNIBALE_XDCI_MAX_SPEED_HS);
 
-	/* powerOn (268) asserts QSCRATCH UTMI_OTG_VBUS_VALID, enables IRQ, enters ON_BUS */
+	/* powerOn (268) asserts QSCRATCH UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL, enables IRQ, enters ON_BUS */
 	CHECK(((int_fn_t)slots[268])(obj_mem) == ANNIBALE_IORETURN_SUCCESS);
-	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_UTMI_OTG_VBUS_VALID) != 0U);
+	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == ANNIBALE_USB_HSPHY_VBUS_BITS);
 	CHECK(sim.irq_enabled && sim.bus_on && ps->owner_state == USB_OWN_ON_BUS);
 
 	/* Periodic bandwidth: 0 ok, non-zero rejects & powers off */
@@ -702,7 +710,7 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	CHECK(((u32_fn_t)slots[277])(obj_mem) == 2U);
 	((pm_fn_t)slots[278])(obj_mem, 2U);
 	CHECK(ps->periodic_rejected && !sim.irq_enabled && !sim.bus_on && ps->owner_state == USB_OWN_DEVICE_IDLE);
-	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_UTMI_OTG_VBUS_VALID) == 0U);
+	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == 0U);
 	CHECK(((bool_fn_t)slots[267])(obj_mem) == false);
 
 	/* stop (87) is idempotent; free (14) blocks SMMU SID 0x40 and releases reg map once via parent free */

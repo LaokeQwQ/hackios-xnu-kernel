@@ -255,7 +255,7 @@ annibale_xdci_update_ucsi_role(struct annibale_xdci_platform_state *ps,
 		if (!next_allow && ps->session_valid && ps->ops.qscratch_rd != NULL && ps->ops.qscratch_wr != NULL) {
 			uint32_t v = ps->ops.qscratch_rd(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL);
 			ps->ops.qscratch_wr(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL,
-			    v & ~ANNIBALE_USB_UTMI_OTG_VBUS_VALID);
+			    v & ~ANNIBALE_USB_HSPHY_VBUS_BITS);
 			ps->session_valid = false;
 			if (ps->owner_state == USB_OWN_ON_BUS) {
 				ps->owner_state = USB_OWN_DEVICE_IDLE;
@@ -368,7 +368,7 @@ annibale_xdci_ov_stop(void *self, void *provider)
 	if (ps->session_valid && ps->ops.qscratch_rd != NULL && ps->ops.qscratch_wr != NULL) {
 		uint32_t v = ps->ops.qscratch_rd(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL);
 		ps->ops.qscratch_wr(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL,
-		    v & ~ANNIBALE_USB_UTMI_OTG_VBUS_VALID);
+		    v & ~ANNIBALE_USB_HSPHY_VBUS_BITS);
 		ps->session_valid = false;
 	}
 	if (ps->ops.irq_set_enabled != NULL) {
@@ -427,9 +427,9 @@ annibale_xdci_ov_power_on(void *self)
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	ps->ops.qscratch_wr(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL,
-	    cur | ANNIBALE_USB_UTMI_OTG_VBUS_VALID);
+	    cur | ANNIBALE_USB_HSPHY_VBUS_BITS);
 	uint32_t rd = ps->ops.qscratch_rd(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL);
-	if ((rd & ANNIBALE_USB_UTMI_OTG_VBUS_VALID) == 0U) {
+	if ((rd & ANNIBALE_USB_HSPHY_VBUS_BITS) != ANNIBALE_USB_HSPHY_VBUS_BITS) {
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	ps->session_valid = true;
@@ -456,9 +456,9 @@ annibale_xdci_ov_power_off(void *self)
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	ps->ops.qscratch_wr(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL,
-	    cur & ~ANNIBALE_USB_UTMI_OTG_VBUS_VALID);
+	    cur & ~ANNIBALE_USB_HSPHY_VBUS_BITS);
 	uint32_t rd = ps->ops.qscratch_rd(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL);
-	if ((rd & ANNIBALE_USB_UTMI_OTG_VBUS_VALID) != 0U) {
+	if ((rd & ANNIBALE_USB_HSPHY_VBUS_BITS) != 0U) {
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	ps->session_valid = false;
@@ -474,16 +474,16 @@ annibale_xdci_ov_power_off(void *self)
 	return ANNIBALE_IORETURN_SUCCESS;
 }
 
-/* Slot 270 (pure): initializePlatformSettings() -> single event ring [1, pwrdn_scale, rx_nump, 4]. */
+/* Slot 270 (pure): initializePlatformSettings() -> single event ring [1, pwrdn_scale, rx_nump, HS]. */
 static void
 annibale_xdci_ov_init_platform_settings(void *self)
 {
 	struct annibale_xdci_platform_state *ps = annibale_xdci_plat_of(self);
 	uint32_t nump = ps->rx_nump != 0U ? ps->rx_nump : 4U;
-	annibale_xdci_store_params(self, 1U, ps->pwrdn_scale, nump, 4U);
+	annibale_xdci_store_params(self, 1U, ps->pwrdn_scale, nump, ANNIBALE_XDCI_MAX_SPEED_HS);
 }
 
-/* Slot 275: controllerReset() -> call base reset, then enforce GCTL Device/PwrDnScale, !SUSPHY, HS DCFG. */
+/* Slot 275: controllerReset() -> call base reset, then enforce SM8750 HS-only eUSB2 DWC3 quirks. */
 static int
 annibale_xdci_ov_controller_reset(void *self)
 {
@@ -498,37 +498,45 @@ annibale_xdci_ov_controller_reset(void *self)
 
 	uint32_t gctl = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_GCTL);
 	uint32_t phy = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_GUSB2PHYCFG0);
+	uint32_t pipe = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_GUSB3PIPECTL0);
 	uint32_t dcfg = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_DCFG);
-	if (gctl == 0xffffffffU || phy == 0xffffffffU || dcfg == 0xffffffffU) {
+	if (gctl == 0xffffffffU || phy == 0xffffffffU || pipe == 0xffffffffU || dcfg == 0xffffffffU) {
 		return ANNIBALE_IORETURN_ERROR;
 	}
 
 	uint32_t pwr_scale = (gctl >> DWC3_GCTL_PWRDNSCALE_SHIFT) & DWC3_GCTL_PWRDNSCALE_MASK;
 	ps->pwrdn_scale = pwr_scale;
+	/* Force Device mode + snps,disable-clk-gating (annibale.dts.gz:25966). */
 	uint32_t want_gctl = (gctl & ~(DWC3_GCTL_PRTCAP_MASK << DWC3_GCTL_PRTCAP_SHIFT)) |
-	    (DWC3_GCTL_PRTCAP_DEVICE << DWC3_GCTL_PRTCAP_SHIFT);
+	    (DWC3_GCTL_PRTCAP_DEVICE << DWC3_GCTL_PRTCAP_SHIFT) | DWC3_GCTL_DSBLCLKGTNG;
 	ps->ops.core_wr(ps->ops.ctx, DWC3_REG_GCTL, want_gctl);
 
-	/* Clear GUSB2PHYCFG0.SUSPHY (snps,dis_u2_susphy_quirk). */
-	uint32_t want_phy = phy & ~DWC3_GUSB2PHYCFG_SUSPHY;
+	/* Clear GUSB2PHYCFG0.SUSPHY & ENBLSLPM (dis_u2_susphy + usb2-lpm-disable) and GUSB3PIPECTL0.SUSPHY. */
+	uint32_t want_phy = phy & ~(DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM);
 	ps->ops.core_wr(ps->ops.ctx, DWC3_REG_GUSB2PHYCFG0, want_phy);
+	uint32_t want_pipe = pipe & ~DWC3_GUSB3PIPECTL_SUSPHY;
+	ps->ops.core_wr(ps->ops.ctx, DWC3_REG_GUSB3PIPECTL0, want_pipe);
 
-	/* Restrict DCFG speed to USB 2.0 High Speed (0) and set NUMP. */
+	/* Restrict DCFG speed to USB 2.0 High Speed (0), disable LPMCAP (usb2-gadget-lpm-disable), set NUMP. */
 	uint32_t nump = ps->rx_nump != 0U ? ps->rx_nump : 4U;
-	uint32_t want_dcfg = (dcfg & ~(DWC3_DCFG_SPEED_MASK | (DWC3_DCFG_NUMP_MASK << DWC3_DCFG_NUMP_SHIFT))) |
+	uint32_t want_dcfg = (dcfg & ~(DWC3_DCFG_SPEED_MASK | DWC3_DCFG_LPMCAP |
+	    (DWC3_DCFG_NUMP_MASK << DWC3_DCFG_NUMP_SHIFT))) |
 	    DWC3_DCFG_SPEED_HS | ((nump & DWC3_DCFG_NUMP_MASK) << DWC3_DCFG_NUMP_SHIFT);
 	ps->ops.core_wr(ps->ops.ctx, DWC3_REG_DCFG, want_dcfg);
 
-	/* Update XDCI params (+0x2610) with post-reset PwrDnScale and rx_nump. */
-	annibale_xdci_store_params(self, 1U, ps->pwrdn_scale, nump, 4U);
+	/* Update XDCI params (+0x2610) with post-reset PwrDnScale, rx_nump, and HS max speed (2). */
+	annibale_xdci_store_params(self, 1U, ps->pwrdn_scale, nump, ANNIBALE_XDCI_MAX_SPEED_HS);
 
 	/* Verify register readback before reporting reset success. */
 	uint32_t rb_gctl = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_GCTL);
 	uint32_t rb_phy = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_GUSB2PHYCFG0);
+	uint32_t rb_pipe = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_GUSB3PIPECTL0);
 	uint32_t rb_dcfg = ps->ops.core_rd(ps->ops.ctx, DWC3_REG_DCFG);
 	if (((rb_gctl >> DWC3_GCTL_PRTCAP_SHIFT) & DWC3_GCTL_PRTCAP_MASK) != DWC3_GCTL_PRTCAP_DEVICE ||
-	    (rb_phy & DWC3_GUSB2PHYCFG_SUSPHY) != 0U ||
-	    (rb_dcfg & DWC3_DCFG_SPEED_MASK) != DWC3_DCFG_SPEED_HS) {
+	    (rb_gctl & DWC3_GCTL_DSBLCLKGTNG) == 0U ||
+	    (rb_phy & (DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM)) != 0U ||
+	    (rb_pipe & DWC3_GUSB3PIPECTL_SUSPHY) != 0U ||
+	    (rb_dcfg & (DWC3_DCFG_SPEED_MASK | DWC3_DCFG_LPMCAP)) != DWC3_DCFG_SPEED_HS) {
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	return ANNIBALE_IORETURN_SUCCESS;

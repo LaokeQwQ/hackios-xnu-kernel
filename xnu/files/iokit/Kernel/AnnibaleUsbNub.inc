@@ -15,11 +15,10 @@ class AnnibaleUsbNub : public IOService {
 public:
 	IOSimpleLock *fIrqLock;
 	bool          fGicAttached;
-	bool          fIsrMaskedRing0;
 	struct annibale_usb_nub_state fState;
 
 	AnnibaleUsbNub() : IOService(gUsbNubMetaPtr), fIrqLock(NULL),
-	    fGicAttached(false), fIsrMaskedRing0(false)
+	    fGicAttached(false)
 	{
 		annibale_usb_nub_init_default(&fState);
 	}
@@ -75,6 +74,7 @@ public:
 		(void)intid;
 		AnnibaleUsbNub *self = (AnnibaleUsbNub *)ctx;
 		if (self == NULL || self->fIrqLock == NULL) {
+			gic_v3_spi_mask(ANNIBALE_USB_DWC3_INTID);
 			return;
 		}
 		IOInterruptState st = IOSimpleLockLockDisableInterrupt(self->fIrqLock);
@@ -85,33 +85,22 @@ public:
 		if (en && act != NULL) {
 			self->fState.irq_dispatched++;
 			gUsbRt.irq_count = self->fState.irq_dispatched;
+		} else {
+			/* Quiet disabled level-high SPI at GIC distributor before EOI. */
+			gic_v3_spi_mask(ANNIBALE_USB_DWC3_INTID);
 		}
 		IOSimpleLockUnlockEnableInterrupt(self->fIrqLock, st);
 
 		if (!en || act == NULL) {
-			if (gUsbRt.wrapper_va != 0) {
-				uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
-				if (siz != 0xffffffffU && (siz & DWC3_GEVNTSIZ_INTMASK) == 0U) {
-					usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz | DWC3_GEVNTSIZ_INTMASK);
-					__atomic_store_n(&self->fIsrMaskedRing0, true, __ATOMIC_RELEASE);
-				}
-			}
 			return;
 		}
-		/* Invoke AppleUSBXDCI's IOFilterInterruptEventSource without holding fIrqLock. */
+		/*
+		 * Invoke IOFilterInterruptEventSource::disableInterruptOccurred without holding
+		 * fIrqLock; it calls disableInterrupt(0) -> gic_v3_spi_mask(165) before EOI,
+		 * and IOInterruptEventSource::checkForWork() calls enableInterrupt(0) ->
+		 * gic_v3_spi_unmask(165) once AppleUSBXDCI drains the event ring.
+		 */
 		act(tgt, ref, self, 0);
-
-		/* Level-high EOI storm protection: mask ring 0 if events remain unmasked. */
-		if (gUsbRt.wrapper_va != 0) {
-			uint32_t cnt = usb_core_rd(NULL, DWC3_REG_GEVNTCOUNT(0));
-			uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
-			if (cnt != 0xffffffffU && siz != 0xffffffffU &&
-			    (cnt & DWC3_GEVNTCOUNT_MASK) != 0U &&
-			    (siz & DWC3_GEVNTSIZ_INTMASK) == 0U) {
-				usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz | DWC3_GEVNTSIZ_INTMASK);
-				__atomic_store_n(&self->fIsrMaskedRing0, true, __ATOMIC_RELEASE);
-			}
-		}
 	}
 
 	IOReturn getInterruptType(int source, int *interruptType) override
@@ -132,13 +121,6 @@ public:
 			return kIOReturnBadArgument;
 		}
 		IOInterruptState st = IOSimpleLockLockDisableInterrupt(fIrqLock);
-		/* Mask ring 0 before gic_v3_spi_attach() unmasks GIC SPI 165 (§6.4). */
-		if (gUsbRt.wrapper_va != 0) {
-			uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
-			if (siz != 0xffffffffU) {
-				usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz | DWC3_GEVNTSIZ_INTMASK);
-			}
-		}
 		int rc = annibale_usb_nub_register_irq(&fState, source, target,
 		    (annibale_usb_irq_action_t)(void *)handler, refCon);
 		IOSimpleLockUnlockEnableInterrupt(fIrqLock, st);
@@ -151,7 +133,13 @@ public:
 			IOSimpleLockUnlockEnableInterrupt(fIrqLock, st);
 			return kIOReturnError;
 		}
+		/* Keep SPI 165 masked at GIC distributor until AppleUSBXDCIEventRing calls enableInterrupt(0). */
+		st = IOSimpleLockLockDisableInterrupt(fIrqLock);
 		fGicAttached = true;
+		if (!fState.irq_enabled) {
+			gic_v3_spi_mask(ANNIBALE_USB_DWC3_INTID);
+		}
+		IOSimpleLockUnlockEnableInterrupt(fIrqLock, st);
 		return kIOReturnSuccess;
 	}
 
@@ -162,13 +150,8 @@ public:
 		}
 		IOInterruptState st = IOSimpleLockLockDisableInterrupt(fIrqLock);
 		int rc = annibale_usb_nub_enable_irq(&fState, source);
-		bool unmask = (rc == ANNIBALE_USB_RET_SUCCESS) &&
-		    __atomic_exchange_n(&fIsrMaskedRing0, false, __ATOMIC_ACQ_REL);
-		if (unmask && gUsbRt.wrapper_va != 0) {
-			uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
-			if (siz != 0xffffffffU) {
-				usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz & ~DWC3_GEVNTSIZ_INTMASK);
-			}
+		if (rc == ANNIBALE_USB_RET_SUCCESS && fGicAttached) {
+			gic_v3_spi_unmask(ANNIBALE_USB_DWC3_INTID);
 		}
 		IOSimpleLockUnlockEnableInterrupt(fIrqLock, st);
 		return (IOReturn)rc;
@@ -181,12 +164,8 @@ public:
 		}
 		IOInterruptState st = IOSimpleLockLockDisableInterrupt(fIrqLock);
 		int rc = annibale_usb_nub_disable_irq(&fState, source);
-		if (rc == ANNIBALE_USB_RET_SUCCESS && gUsbRt.wrapper_va != 0) {
-			uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
-			if (siz != 0xffffffffU) {
-				usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz | DWC3_GEVNTSIZ_INTMASK);
-				__atomic_store_n(&fIsrMaskedRing0, true, __ATOMIC_RELEASE);
-			}
+		if (rc == ANNIBALE_USB_RET_SUCCESS && fGicAttached) {
+			gic_v3_spi_mask(ANNIBALE_USB_DWC3_INTID);
 		}
 		IOSimpleLockUnlockEnableInterrupt(fIrqLock, st);
 		return (IOReturn)rc;
@@ -199,14 +178,11 @@ public:
 		}
 		IOInterruptState st = IOSimpleLockLockDisableInterrupt(fIrqLock);
 		fState.irq_enabled = false;
-		if (gUsbRt.wrapper_va != 0) {
-			uint32_t siz = usb_core_rd(NULL, DWC3_REG_GEVNTSIZ(0));
-			if (siz != 0xffffffffU) {
-				usb_core_wr(NULL, DWC3_REG_GEVNTSIZ(0), siz | DWC3_GEVNTSIZ_INTMASK);
-			}
-		}
 		bool was_attached = fGicAttached;
 		fGicAttached = false;
+		if (was_attached) {
+			gic_v3_spi_mask(ANNIBALE_USB_DWC3_INTID);
+		}
 		IOSimpleLockUnlockEnableInterrupt(fIrqLock, st);
 
 		if (was_attached) {

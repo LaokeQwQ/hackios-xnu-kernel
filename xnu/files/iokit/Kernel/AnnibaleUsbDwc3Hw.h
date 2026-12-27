@@ -33,6 +33,8 @@ extern "C" {
 #define ANNIBALE_USB_QSCRATCH_OFF        0x000f8800U
 #define ANNIBALE_USB_QSCRATCH_HSPHY_CTRL 0x00000010U
 #define ANNIBALE_USB_UTMI_OTG_VBUS_VALID (1U << 20)
+#define ANNIBALE_USB_SW_SESSVLD_SEL      (1U << 28)
+#define ANNIBALE_USB_HSPHY_VBUS_BITS     (ANNIBALE_USB_UTMI_OTG_VBUS_VALID | ANNIBALE_USB_SW_SESSVLD_SEL)
 
 #define ANNIBALE_USB_DWC3_CORE_PHYS      0x0a600000ULL
 #define ANNIBALE_USB_DWC3_CORE_SIZE      0x0000d93cU
@@ -71,6 +73,7 @@ extern "C" {
 #define DWC3_REG_GHWPARAMS6              0xc158U
 #define DWC3_REG_GHWPARAMS7              0xc15cU
 #define DWC3_REG_GUSB2PHYCFG0            0xc200U
+#define DWC3_REG_GUSB3PIPECTL0           0xc2c0U
 #define DWC3_REG_GEVNTADRLO(n)           (0xc400U + 0x10U * (n))
 #define DWC3_REG_GEVNTADRHI(n)           (0xc404U + 0x10U * (n))
 #define DWC3_REG_GEVNTSIZ(n)             (0xc408U + 0x10U * (n))
@@ -87,6 +90,7 @@ extern "C" {
 #define DWC3_GSNPSID_DWC31_PREFIX        0x3331U
 #define DWC3_GSNPSID_DWC32_PREFIX        0x3332U
 
+#define DWC3_GCTL_DSBLCLKGTNG            (1U << 0)
 #define DWC3_GCTL_PRTCAP_SHIFT           12U
 #define DWC3_GCTL_PRTCAP_MASK            0x3U
 #define DWC3_GCTL_PRTCAP_HOST            1U
@@ -96,6 +100,8 @@ extern "C" {
 #define DWC3_GCTL_PWRDNSCALE_MASK        0x1fffU
 
 #define DWC3_GUSB2PHYCFG_SUSPHY          (1U << 6)
+#define DWC3_GUSB2PHYCFG_ENBLSLPM        (1U << 8)
+#define DWC3_GUSB3PIPECTL_SUSPHY         (1U << 17)
 #define DWC3_GEVNTSIZ_INTMASK            (1U << 31)
 #define DWC3_GEVNTCOUNT_MASK             0xfffcU
 
@@ -103,6 +109,9 @@ extern "C" {
 #define DWC3_DCFG_SPEED_HS               0U
 #define DWC3_DCFG_NUMP_SHIFT             17U
 #define DWC3_DCFG_NUMP_MASK              0x1fU
+#define DWC3_DCFG_LPMCAP                 (1U << 22)
+
+#define ANNIBALE_XDCI_MAX_SPEED_HS       2U /* IOUSBDeviceSpeed: 1=FS, 2=HS, 3=SS, 4=SSP */
 
 #define DWC3_DCTL_CSFTRST                (1U << 30)
 #define DWC3_DCTL_RUN_STOP               (1U << 31)

@@ -29,7 +29,10 @@ extern void annibale_apps_smmu_unlock(void);
 extern bool annibale_camera_smmu_bank_retained(uint32_t bank);
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
     void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
 extern void gic_v3_spi_detach(uint32_t intid);
+extern bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
 extern void annibale_usbc_set_ucsi_rx(void (*cb)(const void *data, uint32_t len));
 extern bool annibale_usbc_glink_ready(uint32_t *gen_out);
 extern int  annibale_usbc_glink_send(const void *data, uint32_t len);
@@ -193,6 +196,18 @@ annibale_usb_format_s8_status(char *buf, size_t cap)
 	    gUsbRt.stage == USB_STAGE_R1_STOP_TEST && gUsbRt.r1_stop_json[0] != '\0') {
 		(void)snprintf(buf + (size_t)n, cap - (size_t)n,
 		    "\ns8_stop_report %s", gUsbRt.r1_stop_json);
+	} else if (n > 0 && (size_t)n < cap &&
+	    gUsbRt.stage == USB_STAGE_D1_DEVICE_HS && gUsbRt.wrapper_va != 0 && !gUsbRt.quiesced) {
+		unsigned spi_en = 0U, spi_pend = 0U;
+		(void)gic_v3_spi_state(ANNIBALE_USB_DWC3_INTID, &spi_en, &spi_pend);
+		(void)snprintf(buf + (size_t)n, cap - (size_t)n,
+		    "\ns8_dwc3 dcfg=%#x dctl=%#x dsts=%#x ev=%#x/%#x spi=%u/%u",
+		    usb_mmio_rd32(gUsbRt.wrapper_va, DWC3_REG_DCFG),
+		    usb_mmio_rd32(gUsbRt.wrapper_va, DWC3_REG_DCTL),
+		    usb_mmio_rd32(gUsbRt.wrapper_va, DWC3_REG_DSTS),
+		    usb_mmio_rd32(gUsbRt.wrapper_va, DWC3_REG_GEVNTSIZ(0)),
+		    usb_mmio_rd32(gUsbRt.wrapper_va, DWC3_REG_GEVNTCOUNT(0)),
+		    spi_en, spi_pend);
 	}
 }
 
