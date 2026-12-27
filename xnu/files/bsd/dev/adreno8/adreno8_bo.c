@@ -7,7 +7,7 @@
 
 #define printf adreno8_say
 
-static enum { BO_COLD, BO_ENABLED, BO_FAILED } bo_state;
+static enum { BO_COLD, BO_ENABLED, BO_STOPPED, BO_FAILED } bo_state;
 
 /*
  * A zeroed read-only page mapped after every BO, as KGSL maps its guard page: the GPU reads a
@@ -61,8 +61,7 @@ adreno8_bo_ready(void)
 }
 
 /*
- * The state alone, for a caller that cannot take part in the health check: once BO_ENABLED is
- * left it is never entered again in this run (adreno8_bo_stop, bo_fail), so a stale answer only
+ * The state alone, for a caller that cannot take part in the health check: a stale answer only
  * ever says "enabled" a moment too long, and whoever was let through meets the real check under
  * the GPU lock. A single aligned word, so the unlocked read cannot tear.
  */
@@ -75,7 +74,7 @@ adreno8_bo_enabled(void)
 bool
 adreno8_bo_enable(void)
 {
-	if (bo_state == BO_FAILED) return false;
+	if (bo_state == BO_FAILED || bo_state == BO_STOPPED) return false;
 	if (bo_state == BO_ENABLED) return adreno8_bo_ready();
 	if (!adreno8_context_wait_idle("external BO enable")) return false;
 	if (!adreno8_gpu_memory_verify() || !adreno8_hfi_poll()) return false;
@@ -88,6 +87,23 @@ adreno8_bo_enable(void)
 	}
 	bo_state = BO_ENABLED;
 	return adreno8_bo_ready();
+}
+
+void
+adreno8_bo_suspend(void)
+{
+	if (bo_state == BO_ENABLED) {
+		bo_state = BO_STOPPED;
+		bo_checked = 0;
+	}
+}
+
+bool
+adreno8_bo_resume(void)
+{
+	if (bo_state != BO_STOPPED)
+		return false;
+	return adreno8_bo_reset_for_recovery();
 }
 
 bool

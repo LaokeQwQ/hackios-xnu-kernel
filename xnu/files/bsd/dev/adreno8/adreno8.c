@@ -556,9 +556,10 @@ adreno8_return_quiesce(void)
 	if (adreno8_gmu.base != 0 && (adreno8_gmu_runs || adreno8_fw_loaded)) {
 		adreno8_gmu_quiesce_for_return();
 	}
+	adreno8_quiet = true;
+	adreno8_gpu_memory_quiesce();
 	if (adreno8_gmu_space.is_on) {
-		adreno8_quiet = true;
 		adreno8_space_off(&adreno8_gmu_space, GMU_MATCH);
-		adreno8_quiet = false;
 	}
+	adreno8_quiet = false;
 }

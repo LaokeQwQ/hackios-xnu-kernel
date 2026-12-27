@@ -170,6 +170,7 @@ uint32_t annibale_gpu_speed_prepare(void);                      /* non-zero in-f
 void annibale_gpu_report(const char *why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
+bool annibale_gpu_restart(void);
 #endif
 
 #endif /* _SYS_ANNIBALE_INPUT_H_ */

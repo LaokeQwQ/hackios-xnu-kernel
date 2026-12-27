@@ -252,6 +252,18 @@ adreno8_gpu_oob_release(void)
 	printf("adreno8: GPU OOB released for IFPC inter-frame GX collapse\n");
 }
 
+void
+adreno8_gpu_oob_force_release(void)
+{
+	if (!oob_held || adreno8_gmu.base == 0)
+		return;
+	/* gen8_gmu_oob_clear(oob_gpu): release unconditionally before shutdown/slumber. */
+	gpu_gmu_write(GMU_HOST2GMU_SET, 1u << 31);
+	adreno8_settle();
+	oob_held = false;
+	printf("adreno8: GPU OOB released for shutdown\n");
+}
+
 bool
 adreno8_gpu_oob_acquire(void)
 {

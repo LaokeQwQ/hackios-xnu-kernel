@@ -41,7 +41,9 @@ bool adreno8_hfi_poll(void);
 void adreno8_hfi_worked(uint64_t *microseconds, uint32_t *count, uint32_t by[7]);
 /* Waits for the GPU between two looks: on the GMU's message interrupt (boot-arg gpu_irq). */
 void adreno8_hfi_irq_attach(void);
+void adreno8_hfi_irq_quiesce(void);
 void adreno8_hfi_irq_resume(void);
+bool adreno8_hfi_quiesce(void);
 void adreno8_hfi_reset_for_recovery(void);
 uint32_t adreno8_hfi_irq_count(void);
 void adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);

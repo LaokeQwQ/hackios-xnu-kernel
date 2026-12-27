@@ -26,7 +26,10 @@ struct adreno8_gpu_space { bool is_on; };
 #define SCTLR_CFCFG (1u << 7)
 #define SECURE_CONTEXT 3
 static struct adreno8_gpu_space adreno8_gpu_space, adreno8_gmu_space, adreno8_secure_space;
+static bool adreno8_gmu_runs, adreno8_fw_loaded;
 void adreno8_gmu_reset_for_recovery(void);
+bool adreno8_gmu_clean_stop(void);
+void adreno8_gmu_prepare_for_restart(void);
 bool adreno8_step_firmware(void);
 bool adreno8_step_gmu_start(void);
 bool adreno8_step_queues(void);
@@ -70,6 +73,8 @@ bool adreno8_bo_enable(void) { enable_calls++; bo_open = self_test; return bo_op
 bool adreno8_bo_ready(void) { ready_checks++; return bo_open; }
 bool adreno8_bo_enabled(void) { return bo_open; }
 void adreno8_bo_stop(void) { stop_calls++; bo_open = false; }
+void adreno8_bo_suspend(void) { bo_open = false; }
+bool adreno8_bo_resume(void) { bo_open = true; return true; }
 uint64_t adreno8_bo_reserve(uint64_t size, uint32_t *refusal) {
     assert(size == 4096 && refusal);
     if (!bo_open) *refusal = ADRENO8_BO_REFUSE_NOT_READY;
@@ -108,8 +113,12 @@ uint32_t adreno8_context_retired_for(uint32_t fence) { return (fence & ADRENO8_C
 void adreno8_gpu_hang_dump(void) {}
 void adreno8_gpu_reset_for_recovery(void) {}
 void adreno8_gmu_reset_for_recovery(void) {}
+bool adreno8_gmu_clean_stop(void) { adreno8_gmu_runs = false; adreno8_fw_loaded = false; return true; }
+void adreno8_gmu_prepare_for_restart(void) {}
 void adreno8_hfi_reset_for_recovery(void) {}
+void adreno8_hfi_irq_quiesce(void) {}
 void adreno8_hfi_irq_resume(void) {}
+bool adreno8_hfi_quiesce(void) { return true; }
 void adreno8_hwsched_reset_for_recovery(void) {}
 bool adreno8_hwsched_start(void) { return true; }
 bool adreno8_memory_reset_for_recovery(void) { return true; }
@@ -134,7 +143,9 @@ void adreno8_context_reset_for_recovery(void) {}
 bool adreno8_context_rebind_for_recovery(void) { return true; }
 bool adreno8_bo_reset_for_recovery(void) { bo_open = true; return true; }
 void adreno8_gpu_oob_release(void) { oob_release_calls++; }
+void adreno8_gpu_oob_force_release(void) {}
 bool adreno8_gpu_oob_acquire(void) { return true; }
+bool adreno8_context_wait_idle(const char *what) { (void)what; return bo_open; }
 bool adreno8_hfi_poll(void) { return false; }
 void adreno8_hfi_irq_attach(void) {}
 uint32_t adreno8_hfi_irq_count(void) { return 0; }
@@ -317,6 +328,7 @@ static AnnibaleGPU *make_gpu() { if(mode==3) return nullptr; allocated++; return
 #define OSTypeAlloc(type) make_gpu()
 #define OSSafeReleaseNULL(p) do { if(p) { (p)->release(); (p)=nullptr; } } while(0)
 static void annibale_gpu_stop() { assert(gGPULock && gGPULock->depth==1 && idle_calls_cancel==0); gpu_accepting = false; stopped++; }
+static bool annibale_gpu_restart() { assert(gGPULock && gGPULock->depth==1); gpu_accepting = true; return true; }
 '''
 
 PUBLISH_CASES = r'''

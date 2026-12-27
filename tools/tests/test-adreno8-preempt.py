@@ -153,6 +153,7 @@ void adreno8_hwsched_memory_failed(void) { g_gpu_ready = false; }
 bool adreno8_gpu_wait_idle(const char *what) { (void)what; return g_idle_ok; }
 void adreno8_gpu_hang_dump(void) {}
 void adreno8_gpu_oob_release(void) {}
+void adreno8_gpu_oob_force_release(void) {}
 static uint32_t adreno8_pm4_scratch(uint32_t *ib, uint32_t max_w, uint32_t addr, uint32_t val) {
     (void)max_w; (void)addr;
     ib[0] = 0x70000001u;
@@ -203,6 +204,8 @@ bool adreno8_bo_enable(void) { return g_bo_ready; }
 bool adreno8_bo_ready(void) { return g_bo_ready; }
 bool adreno8_bo_enabled(void) { return g_bo_ready; }
 void adreno8_bo_stop(void) { g_bo_ready = false; }
+void adreno8_bo_suspend(void) { g_bo_ready = false; }
+bool adreno8_bo_resume(void) { g_bo_ready = true; return true; }
 uint64_t adreno8_bo_reserve(uint64_t s, uint32_t *r) { (void)s; (void)r; return 0; }
 bool adreno8_bo_release(uint64_t a, uint64_t s) { (void)a; (void)s; return true; }
 bool adreno8_bo_map(uint64_t a, uint64_t p, bool ro) { (void)a; (void)p; (void)ro; return true; }
@@ -214,10 +217,15 @@ static void adreno8_speed_idle_tick(void) {}
 static void adreno8_speed_state(uint32_t *m, uint32_t *c) { *m = 342; *c = 1; }
 void adreno8_hfi_worked(uint64_t *u, uint32_t *s, uint32_t by[7]) { *u = 0; *s = 0; memset(by, 0, 28); }
 void adreno8_hfi_irq_attach(void) {}
+void adreno8_hfi_irq_quiesce(void) {}
+bool adreno8_hfi_quiesce(void) { return true; }
 uint32_t adreno8_hfi_irq_count(void) { return 0; }
 void adreno8_hfi_irq_pause(uint32_t seen, uint32_t pu, uint32_t lu) { (void)seen; (void)pu; (void)lu; }
 void adreno8_hfi_irq_resume(void) {}
 void adreno8_hfi_reset_for_recovery(void) {}
+static bool adreno8_gmu_runs, adreno8_fw_loaded;
+bool adreno8_gmu_clean_stop(void) { adreno8_gmu_runs = false; adreno8_fw_loaded = false; return true; }
+void adreno8_gmu_prepare_for_restart(void) {}
 void adreno8_gmu_reset_for_recovery(void) {}
 void adreno8_hwsched_reset_for_recovery(void) {}
 bool adreno8_hwsched_start(void) { return true; }

@@ -174,6 +174,11 @@ static void delay(unsigned us) { g_delay_calls++; g_clock_ns += (uint64_t)us * 1
 void adreno8_settle(void) {}
 uint64_t adreno8_retired_total;
 static unsigned unit_wakes;
+static unsigned g_busy_on, g_busy_off;
+void annibale_busy(enum annibale_busy who, bool busy) {
+    assert(who == ANNIBALE_BUSY_GPU);
+    if (busy) g_busy_on++; else g_busy_off++;
+}
 bool adreno8_unit_wake(void) { unit_wakes++; adreno8_unit_asleep = false; return true; }
 bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t level) {
     assert(client == ANNIBALE_RPMH_CLIENT_GPU);
@@ -282,6 +287,7 @@ bool adreno8_secure_xfer_ready(void) { return g_sec_state == SECURE_XFER_READY; 
 bool adreno8_zap_ready(void) { return g_zap_ok; }
 bool adreno8_space_check(struct adreno8_gpu_space *sp, uint32_t s, uint32_t m) { (void)s;(void)m; return sp->is_on; }
 bool adreno8_space_route_check(struct adreno8_gpu_space *sp, uint32_t s, uint32_t m) { (void)sp;(void)s;(void)m; return true; }
+void adreno8_space_off(struct adreno8_gpu_space *sp, uint32_t m) { (void)m; sp->is_on = false; }
 bool adreno8_space_on(struct adreno8_gpu_space *sp, uint32_t s, uint32_t m) { (void)s;(void)m; sp->is_on = true; return true; }
 bool adreno8_space_route(struct adreno8_gpu_space *sp, uint32_t s, uint32_t m) { (void)sp;(void)s;(void)m; return true; }
 bool adreno8_scm_gpu_aperture(void) { return true; }
@@ -313,6 +319,8 @@ bool adreno8_hfi_send(uint32_t id, const uint32_t *p, uint32_t c, const char *w)
 }
 void adreno8_hfi_worked(uint64_t *u, uint32_t *s, uint32_t b[7]) { *u = *s = 0; memset(b, 0, 28); }
 void adreno8_hfi_irq_attach(void) {}
+void adreno8_hfi_irq_quiesce(void) {}
+bool adreno8_hfi_quiesce(void) { return true; }
 uint32_t adreno8_hfi_irq_count(void) { return 0; }
 void adreno8_hfi_irq_pause(uint32_t s, uint32_t p, uint32_t l) { (void)s;(void)p;(void)l; }
 void adreno8_hfi_irq_resume(void) {
@@ -331,6 +339,7 @@ static bool g_gpu_cmds_ok = true, g_gpu_dumped = false;
 bool adreno8_gpu_commands_ready(void) { return g_gpu_cmds_ok; }
 bool adreno8_gpu_wait_idle(const char *w) { (void)w; return true; }
 void adreno8_gpu_oob_release(void) {}
+void adreno8_gpu_oob_force_release(void) {}
 bool adreno8_gpu_oob_acquire(void) { return true; }
 void adreno8_gpu_hang_dump(void) { if (!g_gpu_dumped) { g_gpu_dumped = true; g_hang_dumps++; } }
 bool adreno8_gpu_cp_init(void) { g_cp_calls++; return g_cp_ok; }
@@ -364,6 +373,7 @@ static void setup_world(bool recover_on) {
     g_rpmh_gfx_held = g_rpmh_gmxc_held = 0;
     g_trace_len = 0;
     g_clock_ns = 0;
+    g_busy_on = g_busy_off = 0;
     adreno8_hfi_view_table = (vm_offset_t)g_hfi_backing;
     g_vrb_buf.memory = (vm_offset_t)g_vrb_backing;
     adreno8_gpu_space.tables[0].phys = 0x40000000ULL;
@@ -635,6 +645,8 @@ def main():
         "adreno8_poll_reg_mask",
         "adreno8_gmu_force_off",
         "adreno8_gmu_quiesce_for_return",
+        "adreno8_gmu_clean_stop",
+        "adreno8_gmu_prepare_for_restart",
         "adreno8_gmu_reset_for_recovery",
     ))
 

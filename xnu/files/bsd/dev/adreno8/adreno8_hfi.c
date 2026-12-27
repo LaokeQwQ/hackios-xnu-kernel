@@ -878,6 +878,93 @@ adreno8_hfi_reset_for_recovery(void)
 	adreno8_governor_reset(&adreno8_gov);
 }
 
+/* Bounded non-fatal HFI send for clean shutdown (DCVS zero, HFI 33 PREPARE_SLUMBER).
+ * Does not call adreno8_hfi_failed() so clean stop can still force-off and preserve secure state. */
+static bool
+adreno8_hfi_send_quiesce(uint32_t id, const uint32_t *payload, uint32_t count,
+    const char *what, uint64_t timeout_ns)
+{
+	uint32_t msg[ADRENO8_HFI_MAX_DWORDS];
+	uint64_t start, elapsed = 0;
+	unsigned notices = 0;
+
+	if (id > 0xff || count >= ADRENO8_HFI_MAX_DWORDS || (count != 0 && payload == NULL) ||
+	    ((adreno8_direct_ring || adreno8_gpu8_secure_mode == SECURE_MODE_TRANSLATION_B) && adreno8_gpu_faulted())) {
+		return false;
+	}
+	adreno8_hfi_seq = (adreno8_hfi_seq + 1) & 0xfff;
+	msg[0] = (adreno8_hfi_seq << 20) | ((count + 1) << 8) | id;
+	for (uint32_t i = 0; i < count; i++) {
+		msg[i + 1] = payload[i];
+	}
+	if (!adreno8_queue_write(msg, count + 1)) {
+		printf("adreno8: quiesce: could not queue HFI %u (%s)\n", id, what);
+		return false;
+	}
+	start = mach_absolute_time();
+	for (;;) {
+		bool ack = false;
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+		if (elapsed >= timeout_ns) {
+			printf("adreno8: quiesce: HFI %u (%s) sequence %u timed out\n", id, what, msg[0] >> 20);
+			return false;
+		}
+		if (!adreno8_hfi_pump(msg[0], &ack, &notices)) {
+			return false;
+		}
+		if (ack) {
+			return true;
+		}
+		adreno8_sleep_us(100);
+	}
+}
+
+bool
+adreno8_hfi_quiesce(void)
+{
+	const uint32_t dcvs_zero[3] = { 1u, 1u, 0u };   /* minimum GX OPP + DDR bandwidth row 0 / CN0 off */
+	const uint32_t slumber[2] = { 0u, 0u };         /* struct a6xx_hfi_prep_slumber_cmd: bw=0, freq=0 */
+
+	if (adreno8_gmu.base == 0 || !adreno8_gmu_runs || !adreno8_gmu_talks ||
+	    !adreno8_hfi_tables_sent || adreno8_direct_ring) {
+		adreno8_gpu_oob_force_release();
+		return false;
+	}
+	bool dcvs_ok = adreno8_hfi_send_quiesce(30u, dcvs_zero, 3u, "GPU shutdown DCVS zero", 250000000ULL);
+	if (dcvs_ok) {
+		__atomic_store_n(&adreno8_speed_now, 1u, __ATOMIC_RELEASE);
+		adreno8_bus_resting = true;
+	}
+	/* Release OOB_GPU unconditionally before PREPARE_SLUMBER so GMU can collapse GX. */
+	adreno8_gpu_oob_force_release();
+	if (dcvs_ok) {
+		if (adreno8_hfi_send_quiesce(33u, slumber, 2u, "GPU prepare slumber", 100000000ULL)) {
+			for (unsigned i = 0; i < 100u; i++) {
+				uint32_t pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
+				if (pwr != 0xffffffffu && (pwr & 3u) == 3u) {
+					break;
+				}
+				adreno8_sleep_us(100);
+			}
+		} else {
+			printf("adreno8: quiesce: HFI 33 PREPARE_SLUMBER not acknowledged; proceeding to force-off\n");
+		}
+	}
+	return dcvs_ok;
+}
+
+void
+adreno8_hfi_irq_quiesce(void)
+{
+	if (adreno8_gmu.base != 0) {
+		adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~0u);
+		adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, ~0u);
+		adreno8_settle();
+	}
+	__atomic_fetch_add(&hfi_irqs, 1, __ATOMIC_RELAXED);
+	thread_wakeup((event_t)&hfi_irqs);
+}
+
 void
 adreno8_hfi_irq_resume(void)
 {

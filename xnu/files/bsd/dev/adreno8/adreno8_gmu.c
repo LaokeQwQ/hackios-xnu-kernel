@@ -596,6 +596,7 @@ adreno8_step_gmu_start(void)
 			adreno8_rsc_woken_by_us = false;
 		}
 		adreno8_rsc_asleep_at_first = false;
+		annibale_busy(ANNIBALE_BUSY_GPU, true);
 	}
 
 	/* gen8_gmu_register_config; BCL remains disabled. */
@@ -748,14 +749,15 @@ adreno8_poll_reg_mask(struct adreno8_block *b, uint32_t offset, uint32_t mask, u
  * ARC vote while collapsing GX GDSC. With allow_rpmh=false (loader_return panic/stop path),
  * uses pure lockless MMIO + spin delay without touching RPMh mutexes.
  */
-static void
+static bool
 adreno8_gmu_force_off(bool allow_rpmh)
 {
 	uint32_t pwr = 0xffffffffu;
 	bool gx_up = false;
+	bool ok = true;
 
 	if (adreno8_gmu.base == 0) {
-		return;
+		return false;
 	}
 	if (allow_rpmh) {
 		(void)adreno8_unit_wake();
@@ -772,8 +774,10 @@ adreno8_gmu_force_off(bool allow_rpmh)
 	/* 2. Wait for pending GPU RSCC RPMh TCS votes to finish (1 ms per TCS). */
 	if (adreno8_rscc.base != 0) {
 		for (unsigned t = 0; t < RSCC_TCS_COUNT; t++) {
-			(void)adreno8_poll_reg_mask(&adreno8_rscc, RSCC_TCS_STATUS(t),
-			    RSCC_TCS_IDLE, RSCC_TCS_IDLE, 1000u, allow_rpmh);
+			if (!adreno8_poll_reg_mask(&adreno8_rscc, RSCC_TCS_STATUS(t),
+			    RSCC_TCS_IDLE, RSCC_TCS_IDLE, 1000u, allow_rpmh)) {
+				ok = false;
+			}
 		}
 	}
 
@@ -798,24 +802,33 @@ adreno8_gmu_force_off(bool allow_rpmh)
 			adreno8_wr(adreno8_gpu.base + GPU_RBBM_GBIF_HALT, GPU_RBBM_GBIF_HALT_GX);
 			adreno8_settle();
 			if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_RBBM_GBIF_HALT_ACK,
-			    GPU_RBBM_GBIF_HALT_GX, GPU_RBBM_GBIF_HALT_GX, halt_us, allow_rpmh) && allow_rpmh) {
-				printf("adreno8: recovery: GX RBBM_GBIF_HALT timed out (ack %#x)\n",
-				    adreno8_rd(adreno8_gpu.base + GPU_RBBM_GBIF_HALT_ACK));
+			    GPU_RBBM_GBIF_HALT_GX, GPU_RBBM_GBIF_HALT_GX, halt_us, allow_rpmh)) {
+				ok = false;
+				if (allow_rpmh) {
+					printf("adreno8: recovery: GX RBBM_GBIF_HALT timed out (ack %#x)\n",
+					    adreno8_rd(adreno8_gpu.base + GPU_RBBM_GBIF_HALT_ACK));
+				}
 			}
 		}
 		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, GPU_GBIF_CLIENT_HALT);
 		adreno8_settle();
 		if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_GBIF_HALT_ACK,
-		    GPU_GBIF_CLIENT_HALT, GPU_GBIF_CLIENT_HALT, halt_us, allow_rpmh) && allow_rpmh) {
-			printf("adreno8: recovery: CX GBIF client halt timed out (ack %#x)\n",
-			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
+		    GPU_GBIF_CLIENT_HALT, GPU_GBIF_CLIENT_HALT, halt_us, allow_rpmh)) {
+			ok = false;
+			if (allow_rpmh) {
+				printf("adreno8: recovery: CX GBIF client halt timed out (ack %#x)\n",
+				    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
+			}
 		}
 		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, GPU_GBIF_ARB_HALT);
 		adreno8_settle();
 		if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_GBIF_HALT_ACK,
-		    GPU_GBIF_ARB_HALT, GPU_GBIF_ARB_HALT, halt_us, allow_rpmh) && allow_rpmh) {
-			printf("adreno8: recovery: CX GBIF arbiter halt timed out (ack %#x)\n",
-			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
+		    GPU_GBIF_ARB_HALT, GPU_GBIF_ARB_HALT, halt_us, allow_rpmh)) {
+			ok = false;
+			if (allow_rpmh) {
+				printf("adreno8: recovery: CX GBIF arbiter halt timed out (ack %#x)\n",
+				    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
+			}
 		}
 	}
 
@@ -834,11 +847,16 @@ adreno8_gmu_force_off(bool allow_rpmh)
 			adreno8_settle();
 			if (!adreno8_poll_reg_mask(&adreno8_gmu, GMU_GX_CFG_GDSCR,
 			    GDSC_CFG_POWER_DOWN, GDSC_CFG_POWER_DOWN,
-			    allow_rpmh ? 50000u : 10000u, allow_rpmh) && allow_rpmh) {
-				printf("adreno8: recovery: GX GDSC collapse timed out (cfg %#x, pwr %#x)\n",
-				    adreno8_rd(adreno8_gmu.base + GMU_GX_CFG_GDSCR),
-				    adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS));
+			    allow_rpmh ? 50000u : 10000u, allow_rpmh)) {
+				ok = false;
+				if (allow_rpmh) {
+					printf("adreno8: recovery: GX GDSC collapse timed out (cfg %#x, pwr %#x)\n",
+					    adreno8_rd(adreno8_gmu.base + GMU_GX_CFG_GDSCR),
+					    adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS));
+				}
 			}
+		} else {
+			ok = false;
 		}
 		if (voted_gmxc) {
 			(void)annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_GPU, "gmxc.lvl", 0u);
@@ -855,9 +873,15 @@ adreno8_gmu_force_off(bool allow_rpmh)
 		if (adreno8_poll_reg_mask(&adreno8_rscc, RSCC_RSC_STATUS,
 		    RSCC_ASLEEP, RSCC_ASLEEP, allow_rpmh ? 100000u : 10000u, allow_rpmh)) {
 			adreno8_rsc_asleep_at_first = true;
-		} else if (allow_rpmh) {
-			printf("adreno8: recovery: RSCC sleep timed out (status %#x)\n",
-			    adreno8_rd(adreno8_rscc.base + RSCC_RSC_STATUS));
+			if (allow_rpmh) {
+				annibale_busy(ANNIBALE_BUSY_GPU, false);
+			}
+		} else {
+			ok = false;
+			if (allow_rpmh) {
+				printf("adreno8: recovery: RSCC sleep timed out (status %#x)\n",
+				    adreno8_rd(adreno8_rscc.base + RSCC_RSC_STATUS));
+			}
 		}
 		adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0u);
 		adreno8_settle();
@@ -868,30 +892,45 @@ adreno8_gmu_force_off(bool allow_rpmh)
 		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, 0u);
 		adreno8_settle();
 	}
-	if (allow_rpmh) {
-		pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
-		if (pwr != 0xffffffffu && (pwr & 3u) != 3u) {
+	pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
+	if (pwr == 0xffffffffu || (pwr & 3u) != 3u) {
+		ok = false;
+		if (allow_rpmh) {
 			printf("adreno8: recovery: GX still powered after force-off (pwr %#x)\n", pwr);
 		}
 	}
+	if ((adreno8_rd(adreno8_gmu.base + GMU_CM3_SYSRESET) & 1u) == 0u) {
+		ok = false;
+	}
+	return ok;
 }
 
 void
 adreno8_gmu_quiesce_for_return(void)
 {
-	adreno8_gmu_force_off(false);
+	(void)adreno8_gmu_force_off(false);
 	adreno8_unit_asleep = false;
 	adreno8_gmu_runs = false;
 	adreno8_gmu_talks = false;
 }
 
-void
-adreno8_gmu_reset_for_recovery(void)
+bool
+adreno8_gmu_clean_stop(void)
 {
-	adreno8_gmu_force_off(true);
+	bool ok = adreno8_gmu_force_off(true);
+	adreno8_unit_asleep = false;
 	adreno8_fw_loaded = false;
 	adreno8_gmu_runs = false;
 	adreno8_gmu_talks = false;
+	return ok;
+}
+
+void
+adreno8_gmu_prepare_for_restart(void)
+{
+	if (adreno8_gmu_runs || adreno8_fw_loaded) {
+		(void)adreno8_gmu_clean_stop();
+	}
 	if (adreno8_hfi_view_table != 0) {
 		adreno8_hfi_init_table((uint32_t *)adreno8_hfi_view_table, adreno8_gmu_hfi.address, adreno8_direct_ring);
 		adreno8_settle();
@@ -899,4 +938,11 @@ adreno8_gmu_reset_for_recovery(void)
 	if (adreno8_gmu_vrb != NULL) {
 		(void)adreno8_memory_publish(adreno8_gmu_vrb, 0, adreno8_gmu_vrb->size);
 	}
+}
+
+void
+adreno8_gmu_reset_for_recovery(void)
+{
+	(void)adreno8_gmu_clean_stop();
+	adreno8_gmu_prepare_for_restart();
 }

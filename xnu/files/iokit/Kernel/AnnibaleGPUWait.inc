@@ -123,3 +123,16 @@ AnnibaleGPUIdleSpeed(void)
 		thread_call_enter(call);
 	}
 }
+
+bool
+AnnibaleGPURestart(void)
+{
+	if (gGPULock == NULL) return false;
+	IOLockLock(gGPULock);
+	bool ok = annibale_gpu_restart();
+	if (ok) {
+		__atomic_store_n(&gGPUReported, false, __ATOMIC_RELEASE);
+	}
+	IOLockUnlock(gGPULock);
+	return ok;
+}

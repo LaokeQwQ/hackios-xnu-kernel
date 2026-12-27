@@ -98,6 +98,7 @@ void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
+bool annibale_gpu_restart(void);
 extern bool adreno8_gpu8_preempt;      /* adreno8_preempt=1: submissions of different slots run in no set order */
 bool adreno8_context_pid_disabled(int pid);
 void adreno8_context_forget_pid(int pid);
@@ -108,6 +109,7 @@ void bzero_phys(addr64_t phys_address, vm_size_t length);
 
 bool AnnibaleGPUStart(void);
 void AnnibaleGPUStop(void);
+bool AnnibaleGPURestart(void);
 bool annibale_gpu_focal_active(uint64_t now);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 }
@@ -753,6 +755,7 @@ AnnibaleGPUStop(void)
 
 	if (gGPULock == NULL) return;
 	IOLockLock(gGPULock);
+	__atomic_store_n(&gGPUReported, true, __ATOMIC_RELEASE);
 	annibale_gpu_stop();
 	IOLockUnlock(gGPULock);
 	idleCall = __atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE);
@@ -1083,7 +1086,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	 * GPU.
 	 */
 	if (selector != kAnnibaleShow &&
-	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) || !annibale_gpu_accepting())) {
+	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) || !annibale_gpu_accepting())) {
 		return kIOReturnNotReady;
 	}
 	bzero(&r, sizeof(r));

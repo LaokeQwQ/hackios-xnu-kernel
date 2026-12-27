@@ -47,7 +47,7 @@ static struct {
     struct adreno8_gpu_block gmu_demands[2], gmu_log, gmu_hfi;
     vm_offset_t log_view[4], hfi_view_table, hfi_view_cmd, hfi_view_resp, hfi_view_debug;
 } resources;
-static unsigned mmio_reads, mmio_writes, frees, space_off_calls, log_chars;
+static unsigned mmio_reads, mmio_writes, frees, space_off_calls, gpu_mem_quiesce_calls, log_chars;
 static unsigned loader_reuses, parks, return_gmu_quiesce_calls;
 static bool stop_succeeds;
 static bool dynamic_memory;
@@ -68,11 +68,14 @@ static void kmem_free(int map, vm_offset_t address, size_t size) {
     frees++;
 }
 static void adreno8_gmu_quiesce_for_return(void) {
-    /* Must force-off GMU/GBIF/GX BEFORE disabling the GMU SMMU context bank. */
-    assert(space_off_calls == 0);
+    /* Must force-off GMU/GBIF/GX BEFORE disabling the GPU or GMU SMMU context bank. */
+    assert(space_off_calls == 0 && gpu_mem_quiesce_calls == 0);
     return_gmu_quiesce_calls++;
     resources.gmu_runs = false;
     resources.gmu_talks = false;
+}
+static void adreno8_gpu_memory_quiesce(void) {
+    gpu_mem_quiesce_calls++;
 }
 static void adreno8_space_off(struct adreno8_gpu_space *space, uint32_t match) {
     assert(match == GMU_MATCH);
@@ -91,7 +94,7 @@ tests = r'''
 #undef printf
 static void reset(bool requested) {
     memset(&resources, 0, sizeof(resources));
-    mmio_reads = mmio_writes = frees = space_off_calls = log_chars = 0;
+    mmio_reads = mmio_writes = frees = space_off_calls = gpu_mem_quiesce_calls = log_chars = 0;
     loader_reuses = parks = return_gmu_quiesce_calls = 0;
     stop_succeeds = true;
     dynamic_memory = false;
@@ -177,22 +180,22 @@ int main(void) {
     }
     assert(parks == 1 && loader_reuses == 0 && frees == 0);
 
-    /* adreno8_return_quiesce: calls adreno8_gmu_quiesce_for_return() before SMMU off when GMU active or fw loaded. */
+    /* adreno8_return_quiesce: calls adreno8_gmu_quiesce_for_return() before GPU & GMU SMMU off when GMU active or fw loaded. */
     reset(true);
     adreno8_return_quiesce();
-    assert(return_gmu_quiesce_calls == 1 && space_off_calls == 1);
+    assert(return_gmu_quiesce_calls == 1 && gpu_mem_quiesce_calls == 1 && space_off_calls == 1);
     assert(!resources.gmu_runs && !resources.gmu_talks && !resources.gmu_space.is_on);
 
     reset(true);
     resources.gmu_runs = false;
     resources.fw_loaded = true;
     adreno8_return_quiesce();
-    assert(return_gmu_quiesce_calls == 1 && space_off_calls == 1);
+    assert(return_gmu_quiesce_calls == 1 && gpu_mem_quiesce_calls == 1 && space_off_calls == 1);
 
     reset(true);
     resources.gmu.base = 0;
     adreno8_return_quiesce();
-    assert(return_gmu_quiesce_calls == 0 && space_off_calls == 1);
+    assert(return_gmu_quiesce_calls == 0 && gpu_mem_quiesce_calls == 1 && space_off_calls == 1);
 
     puts("DCVS resource retention, panic return, loader return quiesce and ordinary cleanup: PASS");
 }

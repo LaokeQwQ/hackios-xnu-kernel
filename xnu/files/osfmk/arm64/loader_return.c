@@ -58,6 +58,7 @@ void loader_return(void);
 void hv_wdt_pet_NOW(void);
 extern void adreno8_quiesce(void);
 extern void adreno8_return_quiesce(void);
+extern void AnnibaleGPUStop(void);
 extern void annibale_wifi_stop(void);
 extern void annibale_wifi_quiesce(void);
 extern void annibale_haptic_quiesce(void);
@@ -1037,6 +1038,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	if (!as_panic) {
 		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		AnnibaleGPUStop();
 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		annibale_modem_stop();
 		annibale_nfc_stop();
@@ -1082,6 +1084,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
 		loader_log_line(banner);
 		annibale_var_save_on_return();
+		AnnibaleGPUStop();
 		annibale_wifi_stop();
 		annibale_modem_stop();
 		annibale_nfc_stop();

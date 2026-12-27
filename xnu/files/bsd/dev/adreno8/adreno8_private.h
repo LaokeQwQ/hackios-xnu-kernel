@@ -475,6 +475,8 @@ adreno8_step_last_look(void);
 bool adreno8_context_test(void);
 bool adreno8_step_service(void);
 void adreno8_gmu_reset_for_recovery(void);
+bool adreno8_gmu_clean_stop(void);
+void adreno8_gmu_prepare_for_restart(void);
 void adreno8_gmu_quiesce_for_return(void);
 void adreno8_quiesce(void);
 void adreno8_return_quiesce(void);
