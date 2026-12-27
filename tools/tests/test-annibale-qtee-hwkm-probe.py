@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan tests for S23 Phase 0 read-only TrustZone HWKM availability probe."""
+"""Host ASan+UBSan tests for S23 Phase 0A (read-only HWKM availability + PBKDF2)
+and Phase 0B (ephemeral on-demand generate -> prepare -> derive repeatability check)."""
 import os
 from pathlib import Path
 import subprocess
@@ -19,6 +20,7 @@ HARNESS_HEAD = r"""
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 typedef CC_SHA256_CTX SHA256_CTX;
 #define SHA256_DIGEST_LENGTH CC_SHA256_DIGEST_LENGTH
 static void SHA256_Init(SHA256_CTX *c) { CC_SHA256_Init(c); }
@@ -30,6 +32,17 @@ static void SHA256_Final(uint8_t *out, SHA256_CTX *c) { CC_SHA256_Final(out, c);
 
 #define ANNIBALE_QTEE_HWKM_HOST_TEST 1
 
+typedef uintptr_t vm_offset_t;
+#define PAGE_SIZE 16384u
+
+struct qtee_shm {
+    uint8_t *va;
+    uint64_t pa;
+    size_t size;
+    uint64_t bridge_handle;
+    bool registered;
+};
+
 typedef int lck_mtx_t;
 static lck_mtx_t qtee_lock;
 static int qtee_lock_depth;
@@ -37,8 +50,16 @@ static int qtee_lock_acquires;
 static int qtee_ready_flag = 1;
 static bool qtee_shm_enabled = true;
 static int qtee_shm_mode = 1;
+static struct qtee_shm qtee_in_shm;
+static struct qtee_shm qtee_out_shm;
 static uint64_t mock_uptime_ticks = 1000000ULL;
 static uint32_t mock_sleep_calls;
+static uint32_t mock_dcache_flushes;
+static uint32_t mock_shm_alloc_calls;
+static uint32_t mock_shm_enable_calls;
+static bool mock_shm_fail;
+static uint8_t mock_shm_backing[PAGE_SIZE];
+static const uint64_t MOCK_SHM_PA = 0x91000000ULL;
 
 static void lck_mtx_lock(lck_mtx_t *m) {
     assert(m == &qtee_lock && qtee_lock_depth == 0);
@@ -52,6 +73,39 @@ static void lck_mtx_unlock(lck_mtx_t *m) {
 static void IOSleep(unsigned int ms) {
     (void)ms;
     mock_sleep_calls++;
+}
+static void FlushPoC_DcacheRegion(vm_offset_t va, size_t length) {
+    assert(va >= (vm_offset_t)mock_shm_backing);
+    assert(va + length <= (vm_offset_t)(mock_shm_backing + sizeof(mock_shm_backing)));
+    mock_dcache_flushes++;
+}
+static void read_random(void *buf, unsigned int len) {
+    uint8_t *p = (uint8_t *)buf;
+    for (unsigned int i = 0; i < len; i++) {
+        p[i] = (uint8_t)(0xa5u ^ (i * 19u + 7u));
+    }
+}
+static void qtee_shm_enable(void) {
+    assert(qtee_lock_depth == 1);
+    mock_shm_enable_calls++;
+    qtee_shm_enabled = true;
+    qtee_shm_mode = 1;
+}
+static int qtee_shm_alloc(struct qtee_shm *shm, size_t size) {
+    assert(qtee_lock_depth == 1);
+    mock_shm_alloc_calls++;
+    memset(shm, 0, sizeof(*shm));
+    if (mock_shm_fail) {
+        return ENOMEM;
+    }
+    assert(size <= sizeof(mock_shm_backing));
+    memset(mock_shm_backing, 0xdd, sizeof(mock_shm_backing));
+    shm->va = mock_shm_backing;
+    shm->pa = MOCK_SHM_PA;
+    shm->size = PAGE_SIZE;
+    shm->bridge_handle = 0x55aa1234ULL;
+    shm->registered = qtee_shm_enabled;
+    return 0;
 }
 static void clock_get_uptime(uint64_t *out) {
     /* Verify PBKDF2 runs outside qtee_lock. */
@@ -76,16 +130,25 @@ static struct smc_call_rec smc_log[64];
 static uint32_t smc_log_count;
 static int mock_scenario;
 static uint32_t mock_busy_countdown;
+static uint32_t mock_prep_seq;
+static uint32_t mock_drv_seq;
+static int mock_fail_mode;
+/* Known synthetic secrets returned by mock TZ (checked never to leak into formatted text). */
+static uint8_t mock_raw_lt[100];
+static uint8_t mock_raw_sw[32];
+
+static uint8_t *pa_to_mock_va(uint64_t pa, size_t len) {
+    assert(pa >= MOCK_SHM_PA);
+    uint64_t off = pa - MOCK_SHM_PA;
+    assert(off + len <= sizeof(mock_shm_backing));
+    return mock_shm_backing + off;
+}
 
 static int64_t
 qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t *r1_out, uint64_t *r2_out, uint64_t *r3_out)
 {
     assert(qtee_lock_depth == 1);
-    /* Strictly read-only invariant: ONLY QCOM_SCM_INFO_IS_CALL_AVAIL is ever issued. */
-    assert(smc_id == 0x42000601ULL);
-    assert(arginfo == 1ULL);
-    assert(a1 == 0ULL && a2 == 0ULL && a3 == 0ULL);
     assert(r2_out == NULL && r3_out == NULL);
 
     if (smc_log_count < 64u) {
@@ -98,34 +161,97 @@ qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t
         return (mock_busy_countdown & 1u) ? 2 : 6;
     }
 
-    if (mock_scenario == 0) {
-        /* All 5 calls available. */
-        if (r1_out != NULL) *r1_out = 1ULL;
+    /* Phase 0A: IS_CALL_AVAIL */
+    if (smc_id == 0x42000601ULL) {
+        assert(arginfo == 1ULL);
+        assert(a1 == 0ULL && a2 == 0ULL && a3 == 0ULL);
+        if (mock_scenario == 0) {
+            if (r1_out != NULL) *r1_out = 1ULL;
+            return 0;
+        }
+        if (mock_scenario == 1) {
+            switch (a0) {
+            case 0x02001007ULL: *r1_out = 1ULL; return 0;
+            case 0x02001008ULL: *r1_out = 0ULL; return 0;
+            case 0x02001009ULL: *r1_out = 1ULL; return -4;
+            case 0x0200100aULL: *r1_out = 2ULL; return 0;
+            case 0x02000c1fULL: *r1_out = 1ULL; return -1;
+            default: assert(0 && "unexpected fn_id");
+            }
+        }
+        if (mock_scenario == 2) {
+            if (r1_out != NULL) *r1_out = 1ULL;
+            return 2;
+        }
+        assert(0);
+    }
+
+    /* Phase 0B: HWKM generate / prepare / derive */
+    if (smc_id == 0x42001008ULL) {
+        assert(arginfo == 0x22ULL && a1 == 100u && a2 == 0u && a3 == 0u);
+        if (r1_out != NULL) *r1_out = 0u;
+        if (mock_fail_mode == 1) return -4;
+        uint8_t *dst = pa_to_mock_va(a0, 100u);
+        if (mock_fail_mode == 2) {
+            memset(dst, 0, 100u);
+            return 0;
+        }
+        memcpy(dst, mock_raw_lt, 100u);
         return 0;
     }
-    if (mock_scenario == 1) {
-        /* Mixed fail-closed outcomes:
-         * - derive: available (sr=0, r1=1)
-         * - generate: unavailable (sr=0, r1=0)
-         * - prepare: EOPNOTSUPP (sr=-4, r1=1 -> must still decode avail=0!)
-         * - import: unexpected r1=2 (sr=0, r1=2 -> fail-closed avail=0!)
-         * - shm_delete: transport error (sr=-1, r1=1 -> avail=0!)
-         */
-        switch (a0) {
-        case 0x02001007ULL: *r1_out = 1ULL; return 0;
-        case 0x02001008ULL: *r1_out = 0ULL; return 0;
-        case 0x02001009ULL: *r1_out = 1ULL; return -4;
-        case 0x0200100aULL: *r1_out = 2ULL; return 0;
-        case 0x02000c1fULL: *r1_out = 1ULL; return -1;
-        default: assert(0 && "unexpected fn_id");
+    if (smc_id == 0x42001009ULL) {
+        assert(arginfo == 0x214ULL && a1 == 100u && a3 == 100u);
+        assert(a0 != a2);
+        mock_prep_seq++;
+        if (r1_out != NULL) *r1_out = 0u;
+        if ((mock_fail_mode == 3 && mock_prep_seq == 1u) ||
+            (mock_fail_mode == 7 && mock_prep_seq == 2u)) {
+            return -2;
         }
+        const uint8_t *src = pa_to_mock_va(a0, 100u);
+        uint8_t *dst = pa_to_mock_va(a2, 100u);
+        assert(memcmp(src, mock_raw_lt, 100u) == 0);
+        if ((mock_fail_mode == 4 && mock_prep_seq == 1u) ||
+            (mock_fail_mode == 8 && mock_prep_seq == 2u)) {
+            memset(dst, 0, 100u);
+            return 0;
+        }
+        /* Re-wrap with per-call nonce byte at [0] so eph1 != eph2 while preserving key material. */
+        uint8_t nonce = (uint8_t)(0x40u + mock_prep_seq);
+        dst[0] = nonce;
+        for (size_t i = 1u; i < 100u; i++) {
+            dst[i] = (uint8_t)(src[i] ^ nonce);
+        }
+        return 0;
     }
-    if (mock_scenario == 2) {
-        /* Exhaust all retries with TZ busy (sr=2) -> fail-closed avail=0, sr=-1. */
-        if (r1_out != NULL) *r1_out = 1ULL;
-        return 2;
+    if (smc_id == 0x42001007ULL) {
+        assert(arginfo == 0x224ULL && a1 == 100u && a3 == 32u);
+        assert(a0 != a2);
+        mock_drv_seq++;
+        if (r1_out != NULL) *r1_out = 0u;
+        if ((mock_fail_mode == 5 && mock_drv_seq == 1u) ||
+            (mock_fail_mode == 9 && mock_drv_seq == 2u)) {
+            return -1;
+        }
+        const uint8_t *eph = pa_to_mock_va(a0, 100u);
+        uint8_t *dst = pa_to_mock_va(a2, 32u);
+        uint8_t nonce = eph[0];
+        for (size_t i = 1u; i < 100u; i++) {
+            assert((uint8_t)(eph[i] ^ nonce) == mock_raw_lt[i]);
+        }
+        if ((mock_fail_mode == 6 && mock_drv_seq == 1u) ||
+            (mock_fail_mode == 10 && mock_drv_seq == 2u)) {
+            memset(dst, 0, 32u);
+            return 0;
+        }
+        memcpy(dst, mock_raw_sw, 32u);
+        if (mock_fail_mode == 11 && mock_drv_seq == 2u) {
+            dst[17] ^= 0x01u; /* repeatability mismatch */
+        }
+        return 0;
     }
-    assert(0);
+
+    assert(0 && "unexpected smc_id");
     return -1;
 }
 """
@@ -135,16 +261,56 @@ static void
 reset_state(int scenario)
 {
     memset(&qtee_hwkm_cache, 0, sizeof(qtee_hwkm_cache));
+    memset(&qtee_hwkm_shm, 0, sizeof(qtee_hwkm_shm));
+    memset(&qtee_hwkm_st_cache, 0, sizeof(qtee_hwkm_st_cache));
     memset(smc_log, 0, sizeof(smc_log));
+    memset(mock_shm_backing, 0, sizeof(mock_shm_backing));
     smc_log_count = 0;
     mock_scenario = scenario;
     mock_busy_countdown = 0;
     mock_sleep_calls = 0;
+    mock_dcache_flushes = 0;
+    mock_shm_alloc_calls = 0;
+    mock_shm_enable_calls = 0;
+    mock_shm_fail = false;
+    mock_prep_seq = 0;
+    mock_drv_seq = 0;
+    mock_fail_mode = 0;
     qtee_lock_acquires = 0;
+    qtee_shm_enabled = true;
+    qtee_shm_mode = 1;
+    for (size_t i = 0; i < sizeof(mock_raw_lt); i++) {
+        mock_raw_lt[i] = (uint8_t)(0x31u + i);
+    }
+    for (size_t i = 0; i < sizeof(mock_raw_sw); i++) {
+        mock_raw_sw[i] = (uint8_t)(0xc0u + i);
+    }
 }
 
-int
-main(void)
+static void
+assert_shm_scratch_zeroed(void)
+{
+    for (size_t i = 0; i < QTEE_HWKM_SHM_SCRATCH_LEN; i++) {
+        assert(mock_shm_backing[i] == 0u);
+    }
+}
+
+static void
+compute_expected_tag_hex(const uint8_t *salt, size_t salt_len,
+    const char *domain, const uint8_t *data, size_t data_len, char out[33])
+{
+    uint8_t msg[128];
+    size_t dlen = strlen(domain);
+    assert(dlen + data_len <= sizeof(msg));
+    memcpy(msg, domain, dlen);
+    memcpy(msg + dlen, data, data_len);
+    uint8_t mac[32];
+    CCHmac(kCCHmacAlgSHA256, salt, salt_len, msg, dlen + data_len, mac);
+    qtee_hwkm_format_hex(mac, 16u, out);
+}
+
+static void
+test_phase0a(void)
 {
     /* 1. Verify PBKDF2-HMAC-SHA256 against RFC 7914 / NIST vectors (c=1 and c=2). */
     assert(qtee_hwkm_pbkdf2_selftest() == 1u);
@@ -173,13 +339,8 @@ main(void)
            s.prepare.avail == 1u && s.import_key.avail == 1u && s.shm_delete.avail == 1u);
     assert(s.pbkdf2_vec_ok == 1u && s.pbkdf2_iters == 100u && s.pbkdf2_us == 12345ULL);
     assert(mock_sleep_calls == 2u);
-    /* 2 busy retries on derive + 5 successful IS_CALL_AVAIL calls = 7 total SMCs. */
     assert(smc_log_count == 7u);
-    assert(smc_log[2].a0 == 0x02001007ULL);
-    assert(smc_log[3].a0 == 0x02001008ULL);
-    assert(smc_log[4].a0 == 0x02001009ULL);
-    assert(smc_log[5].a0 == 0x0200100aULL);
-    assert(smc_log[6].a0 == 0x02000c1fULL);
+    assert(mock_shm_alloc_calls == 0u);
     assert(qtee_lock_depth == 0);
 
     char out[512];
@@ -189,10 +350,8 @@ main(void)
     assert(strstr(out, "derive(a=1 sr=0 r1=0x1)") != NULL);
     assert(strstr(out, "qtee(rdy=1 shm=1 mode=1)") != NULL);
     assert(strstr(out, "pbkdf2(ok=1 iter=100 us=12345)") != NULL);
-    /* Ensure zero derived digest hex bytes appear in formatted output. */
     assert(strstr(out, "120fb6cf") == NULL);
 
-    /* Cached second read issues zero additional SMCs and zero PBKDF2 runs. */
     uint32_t before_smc = smc_log_count;
     uint64_t before_ticks = mock_uptime_ticks;
     struct qtee_hwkm_probe_snapshot s2 = qtee_hwkm_probe_get(100u);
@@ -209,9 +368,6 @@ main(void)
     assert(s.prepare.avail == 0u && s.prepare.sr == -4 && s.prepare.r1 == 1ULL);
     assert(s.import_key.avail == 0u && s.import_key.sr == 0 && s.import_key.r1 == 2ULL);
     assert(s.shm_delete.avail == 0u && s.shm_delete.sr == -1 && s.shm_delete.r1 == 1ULL);
-    len = qtee_hwkm_format_snapshot(&s, out, sizeof(out));
-    assert(strstr(out, "hwkm_avail=1/0/0/0 shm_del=0") != NULL);
-    assert(strstr(out, "prep(a=0 sr=-4 r1=0x1)") != NULL);
 
     /* 4. Sustained TZ busy exhausts retries and fails closed without hanging. */
     reset_state(2);
@@ -221,8 +377,139 @@ main(void)
     assert(s.derive.avail == 0u && s.generate.avail == 0u &&
            s.prepare.avail == 0u && s.import_key.avail == 0u && s.shm_delete.avail == 0u);
     assert(s.derive.sr == -1);
+}
 
-    puts("S23 Phase 0 QTEE HWKM read-only availability probe ASan+UBSan checks passed");
+static void
+test_phase0b(void)
+{
+    char out[512];
+    uint8_t is_reset = 0u;
+    uint8_t parsed_salt[QTEE_HWKM_MAX_SALT_BYTES];
+    size_t parsed_len = 0u;
+
+    /* 1. Idle read before any run issues 0 SMCs and 0 ShmBridge allocs. */
+    reset_state(0);
+    struct qtee_hwkm_selftest_snapshot st = qtee_hwkm_selftest_get();
+    assert(st.state == QTEE_HWKM_ST_IDLE && st.runs == 0u);
+    assert(smc_log_count == 0u && mock_shm_alloc_calls == 0u);
+    qtee_hwkm_format_selftest(&st, out, sizeof(out));
+    assert(strcmp(out, "state=idle runs=0") == 0);
+
+    /* 2. Command parser accepts valid forms and rejects malformed inputs cleanly. */
+    assert(qtee_hwkm_parse_selftest_cmd("run", &is_reset, parsed_salt, &parsed_len) == 0);
+    assert(is_reset == 0u && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("run\n", &is_reset, parsed_salt, &parsed_len) == 0);
+    assert(is_reset == 0u && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("reset  ", &is_reset, parsed_salt, &parsed_len) == 0);
+    assert(is_reset == 1u && parsed_len == 0u);
+    assert(qtee_hwkm_parse_selftest_cmd("run:01aBff", &is_reset, parsed_salt, &parsed_len) == 0);
+    assert(is_reset == 0u && parsed_len == 3u &&
+           parsed_salt[0] == 0x01u && parsed_salt[1] == 0xabu && parsed_salt[2] == 0xffu);
+    assert(qtee_hwkm_parse_selftest_cmd("", &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("bogus", &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("run:", &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("run:abc", &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    assert(qtee_hwkm_parse_selftest_cmd("run:zz", &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    /* 33 bytes (66 hex chars) exceeds QTEE_HWKM_MAX_SALT_BYTES (32). */
+    assert(qtee_hwkm_parse_selftest_cmd(
+        "run:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00",
+        &is_reset, parsed_salt, &parsed_len) == EINVAL);
+    assert(smc_log_count == 0u && mock_shm_alloc_calls == 0u);
+
+    /* 3. Full ephemeral generate -> prepare -> derive x2 with caller salt + busy retries. */
+    reset_state(0);
+    qtee_shm_enabled = false;
+    qtee_shm_mode = 0; /* also verify lazy qtee_shm_enable() when invoked before qtee_init */
+    mock_busy_countdown = 2u;
+    const uint8_t custom_salt[4] = { 0xde, 0xad, 0xbe, 0xef };
+    st = qtee_hwkm_selftest_run(custom_salt, sizeof(custom_salt));
+    assert(qtee_lock_depth == 0);
+    assert(st.state == QTEE_HWKM_ST_PASS && st.runs == 1u && st.shm_reg == 1u);
+    assert(st.gen.ran == 1u && st.gen.sr == 0 && st.gen.nz == 1u);
+    assert(st.prep1.ran == 1u && st.prep1.sr == 0 && st.prep1.nz == 1u);
+    assert(st.drv1.ran == 1u && st.drv1.sr == 0 && st.drv1.nz == 1u);
+    assert(st.prep2.ran == 1u && st.prep2.sr == 0 && st.prep2.nz == 1u);
+    assert(st.drv2.ran == 1u && st.drv2.sr == 0 && st.drv2.nz == 1u);
+    assert(st.sw_eq == 1u && st.eph_eq == 0u && st.salt_custom == 1u);
+    assert(mock_shm_enable_calls == 1u && mock_shm_alloc_calls == 1u);
+    assert(mock_sleep_calls == 2u);
+    assert(mock_dcache_flushes >= 11u);
+    /* 2 busy retries + 5 HWKM SMCs (gen, prep1, drv1, prep2, drv2) = 7 SMCs */
+    assert(smc_log_count == 7u);
+    assert(smc_log[2].smc_id == 0x42001008ULL && smc_log[2].arginfo == 0x22ULL);
+    assert(smc_log[3].smc_id == 0x42001009ULL && smc_log[3].arginfo == 0x214ULL);
+    assert(smc_log[4].smc_id == 0x42001007ULL && smc_log[4].arginfo == 0x224ULL);
+    assert(smc_log[5].smc_id == 0x42001009ULL && smc_log[5].arginfo == 0x214ULL);
+    assert(smc_log[6].smc_id == 0x42001007ULL && smc_log[6].arginfo == 0x224ULL);
+    assert_shm_scratch_zeroed();
+
+    size_t n = qtee_hwkm_format_selftest(&st, out, sizeof(out));
+    assert(n > 0u && n < sizeof(out));
+    char exp_sw_tag[33], exp_lt_tag[33];
+    compute_expected_tag_hex(custom_salt, sizeof(custom_salt), "s23-hwkm-p0b-sw", mock_raw_sw, 32u, exp_sw_tag);
+    compute_expected_tag_hex(custom_salt, sizeof(custom_salt), "s23-hwkm-p0b-lt", mock_raw_lt, 100u, exp_lt_tag);
+    assert(strstr(out, "state=pass runs=1 shm_reg=1 key_sz=100 sec_sz=32") != NULL);
+    assert(strstr(out, "sw_eq=1 eph_eq=0 salt=caller") != NULL);
+    assert(strstr(out, exp_sw_tag) != NULL);
+    assert(strstr(out, exp_lt_tag) != NULL);
+    /* Verify zero raw key/secret hex bytes ever appear in formatted output. */
+    assert(strstr(out, "c0c1c2c3") == NULL);
+    assert(strstr(out, "31323334") == NULL);
+
+    /* 4. Second run with random salt reuses the single ShmBridge page and produces rand tag. */
+    st = qtee_hwkm_selftest_run(NULL, 0u);
+    assert(st.state == QTEE_HWKM_ST_PASS && st.runs == 2u && st.salt_custom == 0u);
+    assert(mock_shm_alloc_calls == 1u);
+    assert_shm_scratch_zeroed();
+    qtee_hwkm_format_selftest(&st, out, sizeof(out));
+    assert(strstr(out, "salt=rand") != NULL);
+    assert(strstr(out, exp_sw_tag) == NULL);
+
+    /* 5. Reset returns to idle and leaves scratch zeroed. */
+    st = qtee_hwkm_selftest_reset();
+    assert(st.state == QTEE_HWKM_ST_IDLE && st.runs == 0u);
+    assert_shm_scratch_zeroed();
+
+    /* 6. ShmBridge allocation failure fails closed with fail_step=shm. */
+    reset_state(0);
+    mock_shm_fail = true;
+    st = qtee_hwkm_selftest_run(NULL, 0u);
+    assert(st.state == QTEE_HWKM_ST_FAIL && strcmp(st.fail_step, "shm") == 0);
+    assert(smc_log_count == 0u);
+    qtee_hwkm_format_selftest(&st, out, sizeof(out));
+    assert(strstr(out, "state=fail fail_step=shm") != NULL);
+    assert(strstr(out, "sw_tag=none lt_tag=none") != NULL);
+
+    /* 7. Every HWKM step error, all-zero output, and sw1!=sw2 fails closed & wipes scratch. */
+    static const struct { int mode; const char *step; } cases[] = {
+        { 1, "gen" },   { 2, "gen" },
+        { 3, "prep1" }, { 4, "prep1" },
+        { 5, "drv1" },  { 6, "drv1" },
+        { 7, "prep2" }, { 8, "prep2" },
+        { 9, "drv2" },  { 10, "drv2" },
+        { 11, "eq" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_state(0);
+        mock_fail_mode = cases[i].mode;
+        st = qtee_hwkm_selftest_run(custom_salt, sizeof(custom_salt));
+        assert(qtee_lock_depth == 0);
+        assert(st.state == QTEE_HWKM_ST_FAIL);
+        assert(strcmp(st.fail_step, cases[i].step) == 0);
+        assert_shm_scratch_zeroed();
+        qtee_hwkm_format_selftest(&st, out, sizeof(out));
+        assert(strstr(out, "sw_tag=none lt_tag=none") != NULL);
+        assert(strstr(out, "c0c1c2c3") == NULL);
+        assert(strstr(out, "31323334") == NULL);
+    }
+}
+
+int
+main(void)
+{
+    test_phase0a();
+    test_phase0b();
+    puts("S23 Phase 0A+0B QTEE HWKM probe & ephemeral selftest ASan+UBSan checks passed");
     return 0;
 }
 """

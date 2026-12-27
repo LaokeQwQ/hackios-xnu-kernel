@@ -55,6 +55,8 @@ struct annibale_xdci_plat_ops {
 	void     (*smmu_block_sid40)(void *ctx);
 	void     (*irq_set_enabled)(void *ctx, bool enable);
 	void     (*note_bus_state)(void *ctx, bool on_bus, uint32_t conn_gen);
+	/* 23G90 AppleUSBXDCIARM::cableChangeOccurred PM transition hook (powerOn=4 / powerOverrideOn=0). */
+	void     (*notify_cable_change)(void *ctx, bool allow_dev, uint32_t conn_gen);
 	/* Itanium ABI teardown hooks: AppleUSBXDCI::~AppleUSBXDCI() (D2) and operator delete. */
 	void     (*parent_d2)(void *self);
 	void     (*delete_self)(void *self);
@@ -68,6 +70,8 @@ struct annibale_xdci_platform_state {
 	uint32_t                          magic;
 	uint32_t                          owner_state;       /* enum annibale_usb_owner_state */
 	uint32_t                          conn_gen;
+	uint32_t                          power_on_count;
+	uint32_t                          power_off_count;
 	uint32_t                          pwrdn_scale;
 	uint32_t                          rx_nump;
 	uint32_t                          ring_count;
@@ -248,20 +252,30 @@ annibale_xdci_update_ucsi_role(struct annibale_xdci_platform_state *ps,
 	if (ps == NULL || cs == NULL) {
 		return;
 	}
-	bool next_allow = cs->allow_device_mode && !ps->quiescing;
+	bool next_allow = cs->allow_device_mode && !ps->quiescing && !ps->periodic_rejected;
 	if (next_allow != ps->ucsi_allow_device) {
 		ps->conn_gen++;
 		ps->ucsi_allow_device = next_allow;
-		if (!next_allow && ps->session_valid && ps->ops.qscratch_rd != NULL && ps->ops.qscratch_wr != NULL) {
-			uint32_t v = ps->ops.qscratch_rd(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL);
-			ps->ops.qscratch_wr(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL,
-			    v & ~ANNIBALE_USB_HSPHY_VBUS_BITS);
-			ps->session_valid = false;
-			if (ps->owner_state == USB_OWN_ON_BUS) {
-				ps->owner_state = USB_OWN_DEVICE_IDLE;
-			}
-			if (ps->ops.note_bus_state != NULL) {
-				ps->ops.note_bus_state(ps->ops.ctx, false, ps->conn_gen);
+		if (ps->started && !ps->quiescing) {
+			if (ps->ops.notify_cable_change != NULL) {
+				/*
+				 * Delegate to IOService PM (exact AppleUSBXDCIARM::cableChangeOccurred
+				 * contract) so AppleUSBXDCI cleanly tears down or brings up endpoints,
+				 * EventRing, controllerReset, and QSCRATCH VBUS without races.
+				 */
+				ps->ops.notify_cable_change(ps->ops.ctx, next_allow, ps->conn_gen);
+			} else if (!next_allow && ps->session_valid &&
+			    ps->ops.qscratch_rd != NULL && ps->ops.qscratch_wr != NULL) {
+				uint32_t v = ps->ops.qscratch_rd(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL);
+				ps->ops.qscratch_wr(ps->ops.ctx, ANNIBALE_USB_QSCRATCH_HSPHY_CTRL,
+				    v & ~ANNIBALE_USB_HSPHY_VBUS_BITS);
+				ps->session_valid = false;
+				if (ps->owner_state == USB_OWN_ON_BUS) {
+					ps->owner_state = USB_OWN_DEVICE_IDLE;
+				}
+				if (ps->ops.note_bus_state != NULL) {
+					ps->ops.note_bus_state(ps->ops.ctx, false, ps->conn_gen);
+				}
 			}
 		}
 	}
@@ -433,10 +447,13 @@ annibale_xdci_ov_power_on(void *self)
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	ps->session_valid = true;
+	ps->power_on_count++;
 	ps->owner_state = USB_OWN_ON_BUS;
-	if (ps->ops.irq_set_enabled != NULL) {
-		ps->ops.irq_set_enabled(ps->ops.ctx, true);
-	}
+	/*
+	 * Do NOT unmask SPI 165 here: 23G90 AppleUSBXDCI::setPowerState(kPowerStateOn) invokes
+	 * powerOn() BEFORE controllerReset() and AppleUSBXDCIEventRing::enable(). EventRing
+	 * exclusively owns enableInterrupt(0) once the event ring is armed (critical on replug).
+	 */
 	if (ps->ops.note_bus_state != NULL) {
 		ps->ops.note_bus_state(ps->ops.ctx, true, ps->conn_gen);
 	}
@@ -462,6 +479,7 @@ annibale_xdci_ov_power_off(void *self)
 		return ANNIBALE_IORETURN_ERROR;
 	}
 	ps->session_valid = false;
+	ps->power_off_count++;
 	if (ps->ops.irq_set_enabled != NULL) {
 		ps->ops.irq_set_enabled(ps->ops.ctx, false);
 	}

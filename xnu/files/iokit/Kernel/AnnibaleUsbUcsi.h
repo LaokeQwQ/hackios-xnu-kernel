@@ -868,6 +868,72 @@ annibale_ucsi_ppm_init(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 	return annibale_ucsi_poll_connector(ctx, ops, 1U, false, overall_deadline_ms);
 }
 
+/*
+ * Service an asynchronous idle UCSI 0x13 NOTIFY or pending connector change.
+ * Handles both Qualcomm firmware variants:
+ *   1. NOTIFY payload directly encodes CCI connector index (conn_change_pending == true);
+ *   2. NOTIFY is a bare wakeup signal with UCSI_CCI_CONNECTOR(notification) == 0, requiring
+ *      a READ (0x11) to retrieve the authoritative CCI connector index (or polling connector 1
+ *      on single-port boards when CCI was already cleared).
+ * Emits zero GLINK traffic when neither conn_change_pending nor notify_seen is set.
+ */
+static inline enum annibale_ucsi_sm_status
+annibale_ucsi_service_idle_notify(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi_ops *ops,
+    uint64_t overall_deadline_ms, bool *polled_out, uint8_t *connector_out)
+{
+	if (polled_out != NULL) {
+		*polled_out = false;
+	}
+	if (connector_out != NULL) {
+		*connector_out = 0U;
+	}
+	if (ctx == NULL || ops == NULL) {
+		return UCSI_SM_ERR_ARG;
+	}
+	if (!ctx->link_up || !ctx->ppm_ready) {
+		return UCSI_SM_ERR_LINK_DOWN;
+	}
+	if (ctx->in_flight) {
+		return UCSI_SM_ERR_BUSY_IN_FLIGHT;
+	}
+
+	uint8_t cidx = 0U;
+	bool had_ci = false;
+	if (ctx->conn_change_pending) {
+		cidx = ctx->pending_connector;
+		had_ci = true;
+	} else if (ctx->notify_seen) {
+		ctx->notify_seen = false;
+		struct annibale_ucsi_packet pkt;
+		enum annibale_ucsi_sm_status rrc = annibale_ucsi_do_read(ctx, ops, overall_deadline_ms, &pkt);
+		if (rrc != UCSI_SM_OK) {
+			return rrc;
+		}
+		uint32_t cci_conn = UCSI_CCI_CONNECTOR(pkt.cci);
+		if (cci_conn != 0U && cci_conn <= ctx->num_connectors) {
+			cidx = (uint8_t)cci_conn;
+			had_ci = true;
+		} else if (ctx->num_connectors == 1U) {
+			cidx = 1U;
+			had_ci = false;
+		}
+	}
+
+	if (cidx == 0U || cidx > ctx->num_connectors) {
+		ctx->conn_change_pending = false;
+		ctx->pending_connector = 0U;
+		return UCSI_SM_OK;
+	}
+
+	if (polled_out != NULL) {
+		*polled_out = true;
+	}
+	if (connector_out != NULL) {
+		*connector_out = cidx;
+	}
+	return annibale_ucsi_poll_connector(ctx, ops, cidx, had_ci, overall_deadline_ms);
+}
+
 static inline bool
 annibale_ucsi_device_mode_ready(const struct annibale_ucsi_ctx *ctx)
 {

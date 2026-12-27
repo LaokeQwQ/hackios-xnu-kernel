@@ -13,12 +13,14 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include "../../bsd/sys/annibale_fp.h"
 
 #include "MiniDrivers.h"
 #include "MiniAppleKeyStoreCore.h"
+#include "MiniAKSWrapStats.h"
 
 extern "C" void read_random(void * buffer, unsigned int numBytes);
 
@@ -69,9 +71,56 @@ enum {
 
 static IOLock *gAKSLock;
 static IOLock *gRefLock;
+static IOLock *gAKSStatsLock;
 static MiniAKSState *gAKSState;
+static MiniAKSWrapStats gAKSWrapStats;
 static class AppleKeyStore *gAKSService;
 static uint64_t gAKSLogged[4];   /* selectors already reported */
+
+static void
+aksRecordWrapCall(uint8_t op, const IOExternalMethodArguments * args, bool ok)
+{
+	if (gAKSStatsLock == NULL || args == NULL) {
+		return;
+	}
+	char procname[32] = "";
+	proc_selfname(procname, sizeof(procname));
+	bool has_handle = (args->scalarInputCount >= 1 && args->scalarInput != NULL);
+	bool has_class = (args->scalarInputCount >= 2 && args->scalarInput != NULL);
+	int32_t handle = has_handle ? (int32_t)args->scalarInput[0] : MINI_AKS_WRAP_NO_HANDLE;
+	uint32_t key_class = has_class ? (uint32_t)args->scalarInput[1] : MINI_AKS_WRAP_NO_CLASS;
+	bool used_desc = (args->structureInputDescriptor != NULL);
+	uint32_t in_len = used_desc ? (uint32_t)args->structureInputDescriptor->getLength()
+	    : (uint32_t)args->structureInputSize;
+
+	IOLockLock(gAKSStatsLock);
+	mini_aks_wrap_stats_record(&gAKSWrapStats, op, procname,
+	    has_handle, handle, has_class, key_class, in_len, used_desc, ok);
+	IOLockUnlock(gAKSStatsLock);
+}
+
+SYSCTL_DECL(_kern_annibale);
+
+static int
+aks_wrap_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	MiniAKSWrapStats snap;
+	char text[1536];
+
+	memset(&snap, 0, sizeof(snap));
+	if (gAKSStatsLock != NULL) {
+		IOLockLock(gAKSStatsLock);
+		snap = gAKSWrapStats;
+		IOLockUnlock(gAKSStatsLock);
+	}
+	size_t len = mini_aks_wrap_stats_format(&snap, text, sizeof(text));
+	return SYSCTL_OUT(req, text, len + 1u);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, aks_wrap_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, aks_wrap_stats_sysctl, "A",
+    "Read-only S23 Phase 0B MiniAppleKeyStore 0x0a/0x0b caller/handle/class/length counters");
 
 static void
 aksFillRandom(void * ctx __unused, uint8_t * buf, size_t len)
@@ -328,6 +377,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return kIOReturnSuccess;
 
 	case kAKSCreateBag: {
+		if (gAKSStatsLock != NULL) {
+			IOLockLock(gAKSStatsLock);
+			mini_aks_wrap_stats_record_create_bag(&gAKSWrapStats);
+			IOLockUnlock(gAKSStatsLock);
+		}
 		if (args->scalarOutputCount < 1) {
 			return (IOReturn)kMiniAKSReturnBadArgument;
 		}
@@ -775,6 +829,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		size_t length = args->structureInputSize;
 
 		if (args->structureInput == NULL || length == 0 || length > 64 || args->scalarInputCount < 2) {
+			aksRecordWrapCall(MINI_AKS_WRAP_OP_WRAP, args, false);
 			return kIOReturnBadArgument;
 		}
 		memcpy(wrapped, kWrapMark, sizeof(kWrapMark));
@@ -786,7 +841,9 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			out[0] = args->scalarInput[1];
 			args->scalarOutputCount = 1;
 		}
-		return answer(args, wrapped, 8 + length);
+		IOReturn ret = answer(args, wrapped, 8 + length);
+		aksRecordWrapCall(MINI_AKS_WRAP_OP_WRAP, args, ret == kIOReturnSuccess);
+		return ret;
 	}
 
 	case kAKSUnwrapKey: {
@@ -795,11 +852,14 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		size_t length = args->structureInputSize;
 
 		if (wrapped == NULL || length <= 8 || length > 8 + sizeof(key) || memcmp(wrapped, kWrapMark, sizeof(kWrapMark)) != 0) {
+			aksRecordWrapCall(MINI_AKS_WRAP_OP_UNWRAP, args, false);
 			return kIOReturnBadArgument;
 		}
 		memcpy(key, wrapped + 8, length - 8);
 		wrapMix(key, length - 8);
-		return answer(args, key, length - 8);
+		IOReturn ret = answer(args, key, length - 8);
+		aksRecordWrapCall(MINI_AKS_WRAP_OP_UNWRAP, args, ret == kIOReturnSuccess);
+		return ret;
 	}
 
 	case kAKSNotifyStateIsSet:
@@ -907,6 +967,9 @@ MiniAppleKeyStoreStart(void)
 	}
 	if (gRefLock == NULL) {
 		gRefLock = IOLockAlloc();
+	}
+	if (gAKSStatsLock == NULL) {
+		gAKSStatsLock = IOLockAlloc();
 	}
 	if (gAKSState == NULL) {
 		gAKSState = (MiniAKSState *)IOMallocData(sizeof(MiniAKSState));

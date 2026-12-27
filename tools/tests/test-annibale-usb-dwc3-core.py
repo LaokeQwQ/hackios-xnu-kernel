@@ -93,6 +93,9 @@ struct sim_dwc3 {
 	bool     irq_enabled;
 	bool     bus_on;
 	uint32_t bus_gen;
+	uint32_t pm_notify_calls;
+	bool     pm_last_allow;
+	uint32_t pm_last_gen;
 	uint64_t tick;
 
 	uint32_t *evt_buf;
@@ -570,6 +573,12 @@ static void plat_note_bus(void *ctx, bool on, uint32_t gen) {
 	s->bus_on = on;
 	s->bus_gen = gen;
 }
+static void plat_notify_cable(void *ctx, bool allow, uint32_t gen) {
+	struct sim_dwc3 *s = (struct sim_dwc3 *)ctx;
+	s->pm_notify_calls++;
+	s->pm_last_allow = allow;
+	s->pm_last_gen = gen;
+}
 
 static int test_xdci_platform_15_overrides_and_halt(void)
 {
@@ -638,6 +647,7 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	ps->ops.smmu_block_sid40 = plat_smmu_block;
 	ps->ops.irq_set_enabled = plat_irq_en;
 	ps->ops.note_bus_state = plat_note_bus;
+	ps->ops.notify_cable_change = plat_notify_cable;
 	ps->ops.parent_d2 = fake_parent_d2;
 	ps->ops.delete_self = fake_delete_self;
 
@@ -672,11 +682,12 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	annibale_xdci_update_ucsi_role(ps, &cs);
 	CHECK(((bool_fn_t)slots[267])(obj_mem) == false);
 
-	/* UCSI DFP attach authorizes Device mode */
+	/* UCSI DFP attach authorizes Device mode and triggers PM notify_cable_change(true) */
 	cs.usb_partner = true; cs.partner_type = UCSI_PARTNER_DFP; cs.allow_device_mode = true;
 	annibale_xdci_update_ucsi_role(ps, &cs);
 	CHECK(((bool_fn_t)slots[267])(obj_mem) == true);
 	CHECK(((u32_fn_t)slots[227])(obj_mem) == 2U && g_parent_def_pwr_calls == 1);
+	CHECK(sim.pm_notify_calls == 1U && sim.pm_last_allow == true && sim.pm_last_gen == ps->conn_gen);
 
 	/* initializePlatformSettings (270) writes [1, 13, 15, HS(2)] at +0x2610 */
 	((void_fn_t)slots[270])(obj_mem);
@@ -695,10 +706,41 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	memcpy(p, obj_mem + ANNIBALE_XDCI_OFF_PARAMS, sizeof(p));
 	CHECK(p[3] == ANNIBALE_XDCI_MAX_SPEED_HS);
 
-	/* powerOn (268) asserts QSCRATCH UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL, enables IRQ, enters ON_BUS */
+	/* powerOn (268) asserts QSCRATCH UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL, enters ON_BUS,
+	 * and MUST NOT unmask SPI 165 prematurely (EventRing owns enableInterrupt after controllerReset). */
+	sim.irq_enabled = false;
 	CHECK(((int_fn_t)slots[268])(obj_mem) == ANNIBALE_IORETURN_SUCCESS);
 	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == ANNIBALE_USB_HSPHY_VBUS_BITS);
-	CHECK(sim.irq_enabled && sim.bus_on && ps->owner_state == USB_OWN_ON_BUS);
+	CHECK(!sim.irq_enabled && sim.bus_on && ps->owner_state == USB_OWN_ON_BUS && ps->power_on_count == 1U);
+
+	/* Simulate EventRing::enable() after controllerReset -> SPI 165 enabled. */
+	sim.irq_enabled = true;
+
+	/* Hot-unplug (conn=1 -> 0): delegates to PM notify_cable_change(false) without ripping QSCRATCH
+	 * behind AppleUSBXDCI's back; then PM runs powerOff (269) cleanly. */
+	uint32_t gen_before_unplug = ps->conn_gen;
+	cs.connected = false; cs.usb_partner = false; cs.partner_type = UCSI_PARTNER_NONE; cs.allow_device_mode = false;
+	annibale_xdci_update_ucsi_role(ps, &cs);
+	CHECK(ps->conn_gen == gen_before_unplug + 1U);
+	CHECK(sim.pm_notify_calls == 2U && sim.pm_last_allow == false && sim.pm_last_gen == ps->conn_gen);
+	/* QSCRATCH stays intact until AppleUSBXDCI::setPowerState(0) invokes powerOff(). */
+	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == ANNIBALE_USB_HSPHY_VBUS_BITS);
+	CHECK(((int_fn_t)slots[269])(obj_mem) == ANNIBALE_IORETURN_SUCCESS);
+	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == 0U);
+	CHECK(!sim.irq_enabled && !sim.bus_on && ps->owner_state == USB_OWN_DEVICE_IDLE && ps->power_off_count == 1U);
+	CHECK(((int_fn_t)slots[268])(obj_mem) == ANNIBALE_IORETURN_NOT_READY);
+
+	/* Hot-replug (conn=0 -> 1): delegates to PM notify_cable_change(true); PM invokes powerOn (268)
+	 * -> controllerReset (275) without premature SPI 165 unmask! */
+	cs.connected = true; cs.usb_partner = true; cs.partner_type = UCSI_PARTNER_DFP; cs.allow_device_mode = true;
+	annibale_xdci_update_ucsi_role(ps, &cs);
+	CHECK(ps->conn_gen == gen_before_unplug + 2U);
+	CHECK(sim.pm_notify_calls == 3U && sim.pm_last_allow == true && sim.pm_last_gen == ps->conn_gen);
+	CHECK(((int_fn_t)slots[268])(obj_mem) == ANNIBALE_IORETURN_SUCCESS);
+	CHECK(!sim.irq_enabled && sim.bus_on && ps->owner_state == USB_OWN_ON_BUS && ps->power_on_count == 2U);
+	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == ANNIBALE_USB_HSPHY_VBUS_BITS);
+	CHECK(((int_fn_t)slots[275])(obj_mem) == ANNIBALE_IORETURN_SUCCESS && g_parent_reset_calls == 2);
+	sim.irq_enabled = true;
 
 	/* Periodic bandwidth: 0 ok, non-zero rejects & powers off */
 	CHECK(((u32_fn_t)slots[277])(obj_mem) == 0U);
@@ -710,6 +752,7 @@ static int test_xdci_platform_15_overrides_and_halt(void)
 	CHECK(((u32_fn_t)slots[277])(obj_mem) == 2U);
 	((pm_fn_t)slots[278])(obj_mem, 2U);
 	CHECK(ps->periodic_rejected && !sim.irq_enabled && !sim.bus_on && ps->owner_state == USB_OWN_DEVICE_IDLE);
+	CHECK(ps->power_off_count == 2U);
 	CHECK((sim.qscratch_hsphy & ANNIBALE_USB_HSPHY_VBUS_BITS) == 0U);
 	CHECK(((bool_fn_t)slots[267])(obj_mem) == false);
 

@@ -566,6 +566,61 @@ test_sm8750_k90_reset_and_poll_fallback(void)
     assert(ctx.stale_isolated && ctx.faulted && !annibale_ucsi_device_mode_ready(&ctx));
 }
 
+static void
+test_idle_notify_unplug_replug(void)
+{
+    struct annibale_ucsi_ctx ctx;
+    struct sim_peer sim;
+    memset(&sim, 0, sizeof(sim));
+    sim.ucsi = &ctx;
+    sim.now_ms = 1000ULL;
+    sim.version = 0x0110U;
+    sim.cur_cci = UCSI_CCI_RESET_COMPLETE;
+    sim.num_connectors = 1U;
+    sim.suppress_reset_notify = true;
+    sim.conn_flags = make_conn_flags(true, false, true, UCSI_PARTNER_DFP);
+
+    struct annibale_ucsi_ops ops = { sim_tx, sim_wait, sim_now, &sim };
+    annibale_ucsi_init(&ctx);
+    annibale_ucsi_on_link_change(&ctx, true);
+    assert(annibale_ucsi_ppm_init(&ctx, &ops, sim.now_ms + 10000ULL) == UCSI_SM_OK);
+    assert(annibale_ucsi_device_mode_ready(&ctx));
+    uint32_t gen0 = ctx.cable_gen;
+
+    /* 1. Idle with no notification emits zero GLINK traffic. */
+    uint32_t tx_r0 = ctx.stats.tx_reads;
+    uint32_t tx_w0 = ctx.stats.tx_writes;
+    bool polled = true;
+    uint8_t cidx = 99U;
+    assert(annibale_ucsi_service_idle_notify(&ctx, &ops, sim.now_ms + 5000ULL, &polled, &cidx) == UCSI_SM_OK);
+    assert(!polled && cidx == 0U && ctx.stats.tx_reads == tx_r0 && ctx.stats.tx_writes == tx_w0);
+
+    /* 2. Unsolicited 0x13 NOTIFY with notification=0x1 (UCSI_CCI_CONNECTOR == 0) on cable unplug:
+     *    service_idle_notify must READ CCI (0x11), see connector 1, and revoke Device mode! */
+    sim.conn_change = ANNIBALE_UCSI_CONN_CHG_CONNECT;
+    sim.conn_flags = make_conn_flags(false, false, false, UCSI_PARTNER_NONE);
+    sim.cur_cci = (1U << 1); /* connector 1 in READ CCI */
+    uint8_t bare_ntfy[UCSI_GLINK_NOTIFY_SIZE];
+    memset(bare_ntfy, 0, sizeof(bare_ntfy));
+    put_le32(bare_ntfy + 0U, PMIC_GLINK_OWNER_UCSI);
+    put_le32(bare_ntfy + 4U, 2U);
+    put_le32(bare_ntfy + 8U, UCSI_GLINK_OP_NOTIFY);
+    put_le32(bare_ntfy + 12U, 0x1U); /* connector bits [7:1] == 0 */
+    assert(annibale_ucsi_on_rx(&ctx, bare_ntfy, sizeof(bare_ntfy)) == UCSI_OK);
+    assert(!ctx.conn_change_pending && ctx.notify_seen);
+    assert(annibale_ucsi_service_idle_notify(&ctx, &ops, sim.now_ms + 5000ULL, &polled, &cidx) == UCSI_SM_OK);
+    assert(polled && cidx == 1U && !annibale_ucsi_device_mode_ready(&ctx) && ctx.cable_gen == gen0 + 1U);
+
+    /* 3. Replug with direct connector-indexed 0x13 NOTIFY (connector 1 in notification) restores DFP. */
+    sim.conn_change = ANNIBALE_UCSI_CONN_CHG_CONNECT | ANNIBALE_UCSI_CONN_CHG_PARTNER;
+    sim.conn_flags = make_conn_flags(true, false, true, UCSI_PARTNER_DFP);
+    put_le32(bare_ntfy + 12U, (1U << 1));
+    assert(annibale_ucsi_on_rx(&ctx, bare_ntfy, sizeof(bare_ntfy)) == UCSI_OK);
+    assert(ctx.conn_change_pending && ctx.pending_connector == 1U);
+    assert(annibale_ucsi_service_idle_notify(&ctx, &ops, sim.now_ms + 5000ULL, &polled, &cidx) == UCSI_SM_OK);
+    assert(polled && cidx == 1U && annibale_ucsi_device_mode_ready(&ctx) && ctx.cable_gen == gen0 + 2U);
+}
+
 int
 main(void)
 {
@@ -573,6 +628,7 @@ main(void)
     test_full_ppm_and_partner_transitions();
     test_errors_timeout_and_resync();
     test_sm8750_k90_reset_and_poll_fallback();
+    test_idle_notify_unplug_replug();
     puts("AnnibaleUsbUcsi.h C11/C++17 ASan+UBSan checks: passed");
     return 0;
 }

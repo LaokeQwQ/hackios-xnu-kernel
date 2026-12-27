@@ -125,6 +125,7 @@ static struct {
 	uint32_t rx_nump;
 	uint32_t pwrdn_scale;
 	uint32_t conn_gen;
+	uint32_t cable_changes;
 	uint32_t irq_count;
 	bool     classes_ready;
 	bool     ucsi_allow_dev;
@@ -159,9 +160,10 @@ static struct {
 	struct annibale_xdci_platform_state *xdci_ps;
 	thread_call_t quiesce_call;
 
-	/* Leaf-locked UCSI RX ring (avoids deadlock when adsp_pmic_glink_tx polls RX inline). */
+	/* Leaf-locked UCSI RX ring & state transition mutex (quiesce vs UCSI monitor). */
 	lck_grp_t *ucsi_lck_grp;
 	lck_mtx_t *ucsi_rx_lock;
+	lck_mtx_t *state_lock;
 	struct usb_ucsi_rx_slot ucsi_ring[ANNIBALE_USB_UCSI_RING_CAP];
 	uint32_t ucsi_ring_head;
 	uint32_t ucsi_ring_tail;
@@ -184,14 +186,16 @@ annibale_usb_format_s8_status(char *buf, size_t cap)
 		return;
 	}
 	uint32_t own = gUsbRt.xdci_ps != NULL ? gUsbRt.xdci_ps->owner_state : gUsbRt.owner_state;
+	uint32_t pon = gUsbRt.xdci_ps != NULL ? gUsbRt.xdci_ps->power_on_count : 0U;
+	uint32_t poff = gUsbRt.xdci_ps != NULL ? gUsbRt.xdci_ps->power_off_count : 0U;
 	int n = snprintf(buf, cap,
 	    "s8 stage=%u ho=%u own=%u cls=%u gsnpsid=%#x tcsr=%#x smmu=%u/%u/%u "
-	    "ucsi=%u/%u cable=%u irq=%u gen=%u q=%u",
+	    "ucsi=%u/%u cable=%u irq=%u gen=%u chg=%u pwr=%u/%u q=%u",
 	    gUsbRt.stage, gUsbRt.handoff_err, own, gUsbRt.classes_ready ? 1U : 0U,
 	    gUsbRt.gsnpsid, gUsbRt.tcsr_dyn, gUsbRt.smmu_audit_err, gUsbRt.smmu_slot,
 	    gUsbRt.smmu_cb, gUsbRt.ucsi_err, gUsbRt.ucsi_allow_dev ? 1U : 0U,
 	    gUsbRt.cable_published ? 1U : 0U, gUsbRt.irq_count, gUsbRt.conn_gen,
-	    gUsbRt.quiesced ? 1U : 0U);
+	    gUsbRt.cable_changes, pon, poff, gUsbRt.quiesced ? 1U : 0U);
 	if (n > 0 && (size_t)n < cap &&
 	    gUsbRt.stage == USB_STAGE_R1_STOP_TEST && gUsbRt.r1_stop_json[0] != '\0') {
 		(void)snprintf(buf + (size_t)n, cap - (size_t)n,
@@ -426,6 +430,9 @@ annibale_usb_run_d0_survey(void)
 static void
 usb_publish_cable_resource(bool on_bus, uint32_t conn_gen)
 {
+	if (on_bus && (gUsbRt.quiesced || !gUsbRt.ucsi_allow_dev)) {
+		return;
+	}
 	gUsbRt.conn_gen = conn_gen;
 	if (on_bus) {
 		OSString *val = OSString::withCString("USBHost");
@@ -489,6 +496,34 @@ static void
 usb_note_bus_state_cb(void *, bool on_bus, uint32_t conn_gen)
 {
 	usb_publish_cable_resource(on_bus, conn_gen);
+}
+
+/*
+ * Exact 23G90 AppleUSBXDCIARM::cableChangeOccurred PM transition contract:
+ *   - Connect:    changePowerStateTo(4) (kPowerStateOn) + powerOverrideOffPriv()
+ *   - Disconnect: revoke AppleUSBCableType + changePowerStateToPriv(0) +
+ *                 changePowerStateTo(0) + powerOverrideOnPriv()
+ * All IOService PM methods asynchronously enqueue onto gIOPMWorkLoop without
+ * invoking setPowerState inline, so calling under gUsbRt.state_lock is deadlock-free.
+ */
+static void
+usb_notify_cable_change_cb(void *, bool allow_dev, uint32_t conn_gen)
+{
+	if (gUsbRt.quiesced || gUsbRt.xdci_svc == NULL) {
+		return;
+	}
+	gUsbRt.cable_changes++;
+	if (allow_dev) {
+		IOLog("annibale_usb: UCSI cable connected (gen=%u) -> powering on XDCI\n", conn_gen);
+		(void)gUsbRt.xdci_svc->changePowerStateTo(4UL);
+		(void)gUsbRt.xdci_svc->powerOverrideOffPriv();
+	} else {
+		IOLog("annibale_usb: UCSI cable disconnected (gen=%u) -> powering off XDCI\n", conn_gen);
+		usb_publish_cable_resource(false, conn_gen);
+		(void)gUsbRt.xdci_svc->changePowerStateToPriv(0UL);
+		(void)gUsbRt.xdci_svc->changePowerStateTo(0UL);
+		(void)gUsbRt.xdci_svc->powerOverrideOnPriv();
+	}
 }
 
 static void
@@ -597,17 +632,25 @@ usb_ucsi_wait_step_op(void *, uint64_t wait_deadline_ms)
 static void
 usb_ucsi_sync_partner_to_xdci(void)
 {
-	bool allow = annibale_ucsi_device_mode_ready(&gUsbRt.ucsi_ctx);
-	gUsbRt.ucsi_allow_dev = allow;
-	if (gUsbRt.xdci_ps != NULL && gUsbRt.ucsi_ctx.conn_valid) {
-		annibale_xdci_update_ucsi_role(gUsbRt.xdci_ps, &gUsbRt.ucsi_ctx.conn);
+	if (gUsbRt.state_lock != NULL) {
+		lck_mtx_lock(gUsbRt.state_lock);
 	}
-	if (gUsbRt.xdci_svc != NULL) {
-		if (allow && !gUsbRt.cable_published) {
-			usb_publish_cable_resource(true, gUsbRt.ucsi_ctx.cable_gen);
-		} else if (!allow && gUsbRt.cable_published) {
-			usb_publish_cable_resource(false, gUsbRt.ucsi_ctx.cable_gen);
+	if (!gUsbRt.quiesced) {
+		bool allow = annibale_ucsi_device_mode_ready(&gUsbRt.ucsi_ctx);
+		gUsbRt.ucsi_allow_dev = allow;
+		if (gUsbRt.xdci_ps != NULL) {
+			struct annibale_ucsi_conn_status eff;
+			if (gUsbRt.ucsi_ctx.conn_valid) {
+				eff = gUsbRt.ucsi_ctx.conn;
+				eff.allow_device_mode = allow;
+			} else {
+				bzero(&eff, sizeof(eff));
+			}
+			annibale_xdci_update_ucsi_role(gUsbRt.xdci_ps, &eff);
 		}
+	}
+	if (gUsbRt.state_lock != NULL) {
+		lck_mtx_unlock(gUsbRt.state_lock);
 	}
 }
 
@@ -616,12 +659,14 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 {
 	thread_set_thread_name(current_thread(), "annibale-usb-ucsi");
 	struct annibale_ucsi_ops uops = { usb_ucsi_tx_op, usb_ucsi_wait_step_op, usb_ucsi_now_ms_op, NULL };
+	bool last_up = gUsbRt.ucsi_ctx.link_up;
 	uint32_t last_gen = gUsbRt.ucsi_glink_gen;
 
 	while (!gUsbRt.ucsi_stop && !gUsbRt.quiesced) {
 		uint32_t gen = 0U;
 		bool up = annibale_usbc_glink_ready(&gen);
-		if (!up || gen != last_gen) {
+		if (up != last_up || (up && gen != last_gen)) {
+			last_up = up;
 			last_gen = gen;
 			gUsbRt.ucsi_glink_gen = up ? gen : 0U;
 			annibale_ucsi_on_link_change(&gUsbRt.ucsi_ctx, up);
@@ -639,19 +684,23 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 			    (unsigned)gUsbRt.ucsi_ctx.conn.flags,
 			    gUsbRt.ucsi_ctx.conn.allow_device_mode ? 1U : 0U);
 			usb_ucsi_sync_partner_to_xdci();
-		} else if (up && gUsbRt.ucsi_ctx.ppm_ready && gUsbRt.ucsi_ctx.conn_change_pending) {
-			uint8_t cidx = gUsbRt.ucsi_ctx.pending_connector;
+		} else if (up && gUsbRt.ucsi_ctx.ppm_ready &&
+		    (gUsbRt.ucsi_ctx.conn_change_pending || gUsbRt.ucsi_ctx.notify_seen)) {
+			bool polled = false;
+			uint8_t cidx = 0U;
 			uint64_t dl = usb_now_ms() + 5000ULL;
-			enum annibale_ucsi_sm_status rc = annibale_ucsi_poll_connector(
-			    &gUsbRt.ucsi_ctx, &uops, cidx, true, dl);
+			enum annibale_ucsi_sm_status rc = annibale_ucsi_service_idle_notify(
+			    &gUsbRt.ucsi_ctx, &uops, dl, &polled, &cidx);
 			gUsbRt.ucsi_err = (uint32_t)rc;
-			IOLog("annibale_usb: UCSI conn[%u] rc=%u conn=%u ptype=%u flg=%#x allow_dev=%u gen=%u\n",
-			    (unsigned)cidx, (unsigned)rc, gUsbRt.ucsi_ctx.conn.connected ? 1U : 0U,
-			    (unsigned)gUsbRt.ucsi_ctx.conn.partner_type,
-			    (unsigned)gUsbRt.ucsi_ctx.conn.flags,
-			    gUsbRt.ucsi_ctx.conn.allow_device_mode ? 1U : 0U,
-			    gUsbRt.ucsi_ctx.cable_gen);
-			usb_ucsi_sync_partner_to_xdci();
+			if (polled) {
+				IOLog("annibale_usb: UCSI conn[%u] rc=%u conn=%u ptype=%u flg=%#x allow_dev=%u gen=%u\n",
+				    (unsigned)cidx, (unsigned)rc, gUsbRt.ucsi_ctx.conn.connected ? 1U : 0U,
+				    (unsigned)gUsbRt.ucsi_ctx.conn.partner_type,
+				    (unsigned)gUsbRt.ucsi_ctx.conn.flags,
+				    gUsbRt.ucsi_ctx.conn.allow_device_mode ? 1U : 0U,
+				    gUsbRt.ucsi_ctx.cable_gen);
+				usb_ucsi_sync_partner_to_xdci();
+			}
 		}
 		(void)usb_ucsi_wait_step_op(NULL, usb_now_ms() + 250ULL);
 	}
@@ -664,11 +713,26 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 static void
 annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 {
+	IOService *xdci = NULL;
+	AnnibaleUsbNub *nub = NULL;
+
+	if (gUsbRt.state_lock != NULL) {
+		lck_mtx_lock(gUsbRt.state_lock);
+	}
 	if (gUsbRt.quiesced) {
+		if (gUsbRt.state_lock != NULL) {
+			lck_mtx_unlock(gUsbRt.state_lock);
+		}
 		return;
 	}
 	gUsbRt.quiesced = true;
 	gUsbRt.ucsi_stop = true;
+	xdci = gUsbRt.xdci_svc;
+	gUsbRt.xdci_svc = NULL;
+	nub = gUsbRt.nub;
+	if (gUsbRt.state_lock != NULL) {
+		lck_mtx_unlock(gUsbRt.state_lock);
+	}
 	if (gUsbRt.ucsi_rx_lock != NULL) {
 		lck_mtx_lock(gUsbRt.ucsi_rx_lock);
 		thread_wakeup((event_t)&gUsbRt.ucsi_wait_event);
@@ -677,11 +741,11 @@ annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 	annibale_usbc_set_ucsi_rx(NULL);
 	usb_publish_cable_resource(false, gUsbRt.conn_gen);
 
-	if (gUsbRt.xdci_svc != NULL && gUsbRt.nub != NULL) {
-		gUsbRt.xdci_svc->stop(gUsbRt.nub);
+	if (xdci != NULL && nub != NULL) {
+		xdci->stop(nub);
 	}
-	if (gUsbRt.nub != NULL) {
-		(void)gUsbRt.nub->unregisterInterrupt(0);
+	if (nub != NULL) {
+		(void)nub->unregisterInterrupt(0);
 	}
 	if (gUsbRt.wrapper_va != 0) {
 		usb_core_wr(NULL, DWC3_REG_DEVTEN, 0U);
@@ -733,6 +797,7 @@ usb_init_plat_ops(struct annibale_xdci_plat_ops *ops)
 	ops->smmu_block_sid40 = usb_smmu_block_sid40_cb;
 	ops->irq_set_enabled = usb_irq_set_enabled_cb;
 	ops->note_bus_state = usb_note_bus_state_cb;
+	ops->notify_cable_change = usb_notify_cable_change_cb;
 	ops->parent_d2 = usb_xdci_parent_d2_cb;
 	ops->delete_self = usb_xdci_delete_self_cb;
 }
@@ -856,6 +921,7 @@ annibale_usb_run_d1_device_hs(const struct annibale_usb_stamp *st,
 	/* 4. Start UCSI RX bridge and run bounded initial PPM init before starting XDCI. */
 	gUsbRt.ucsi_lck_grp = lck_grp_alloc_init("annibale-usb-ucsi", LCK_GRP_ATTR_NULL);
 	gUsbRt.ucsi_rx_lock = lck_mtx_alloc_init(gUsbRt.ucsi_lck_grp, LCK_ATTR_NULL);
+	gUsbRt.state_lock = lck_mtx_alloc_init(gUsbRt.ucsi_lck_grp, LCK_ATTR_NULL);
 	annibale_ucsi_init(&gUsbRt.ucsi_ctx);
 	annibale_usbc_set_ucsi_rx(usb_ucsi_rx_cb);
 
@@ -927,18 +993,35 @@ annibale_usb_run_d1_device_hs(const struct annibale_usb_stamp *st,
 		xdci->release();
 		return;
 	}
-	gUsbRt.xdci_svc = xdci;
 
-	/* 7. Launch UCSI monitor thread and start AppleUSBXDCI. */
-	thread_t ucsi_th = THREAD_NULL;
-	if (kernel_thread_start(usb_ucsi_monitor_thread, NULL, &ucsi_th) == KERN_SUCCESS) {
-		thread_deallocate(ucsi_th);
+	/* 7. Start AppleUSBXDCI first (zero startup/quiesce race), then publish and launch UCSI monitor. */
+	if (gUsbRt.quiesced) {
+		gUsbRt.xdci_ps = NULL;
+		return;
 	}
 	bool started = xdci->start(nub);
 	IOLog("annibale_usb: D1 AnnibaleDwc3Xdci::start(nub) -> %u (owner=%u allow_dev=%u)\n",
 	    started ? 1U : 0U, ps->owner_state, ps->ucsi_allow_device ? 1U : 0U);
-	if (started && ps->ucsi_allow_device && !gUsbRt.cable_published) {
-		usb_publish_cable_resource(true, ps->conn_gen);
+	if (!started) {
+		gUsbRt.xdci_ps = NULL;
+		return;
+	}
+	lck_mtx_lock(gUsbRt.state_lock);
+	if (gUsbRt.quiesced) {
+		lck_mtx_unlock(gUsbRt.state_lock);
+		xdci->stop(nub);
+		return;
+	}
+	gUsbRt.xdci_svc = xdci;
+	if (!ps->ucsi_allow_device) {
+		(void)xdci->changePowerStateToPriv(0UL);
+		(void)xdci->changePowerStateTo(0UL);
+		(void)xdci->powerOverrideOnPriv();
+	}
+	lck_mtx_unlock(gUsbRt.state_lock);
+	thread_t ucsi_th = THREAD_NULL;
+	if (kernel_thread_start(usb_ucsi_monitor_thread, NULL, &ucsi_th) == KERN_SUCCESS) {
+		thread_deallocate(ucsi_th);
 	}
 }
 
