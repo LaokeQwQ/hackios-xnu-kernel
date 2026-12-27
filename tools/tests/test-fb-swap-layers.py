@@ -365,6 +365,7 @@ def check_log(work, name, first, masks):
             assert line.startswith(f"tl: rec {i} swap {first + i} "), line
             assert line.endswith(
                 f" resolved={resolved:#x} en={enabled:#x} empty_src={src:#x} empty_dst={dst:#x}"
+                " direct=0 fmt=0x42475241"
             ), line
             if first + i == 702:
                 assert " set 0x2 clr 0x0 sids 2,3,0,0 " in line, line

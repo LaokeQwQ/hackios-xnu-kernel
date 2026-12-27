@@ -88,6 +88,7 @@ INSTALLED = [(0, 'boot', FIRST_USABLE, 1000), (33, 'userdata', 1001, 100 * GIB /
 class Carve(unittest.TestCase):
     def run_tool(self, parts, *args, block0=None, backup_attrs=None, meta=None, seg_info=None):
         d = tempfile.mkdtemp(prefix='carve-')
+        self.addCleanup(shutil.rmtree, d)
         head, tail = gpt(parts, backup_attrs)
         Path(d, 'gpt-head.bin').write_bytes(head)
         Path(d, 'gpt-tail.bin').write_bytes(tail)
@@ -106,6 +107,12 @@ class Carve(unittest.TestCase):
         ok, _, _, entries = carve.check('test', head, tail, DISK, same=same)
         self.assertTrue(ok)
         return {e['name']: e for e in entries if e['type'].int != 0}
+
+    def assert_carve_refused(self, parts, root=16, var=104, meta=None):
+        r, d = self.run_tool(parts, '--root-gib', str(root), '--var-gib', str(var), meta=meta)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        for name in ('gpt-head.new', 'gpt-tail.new'):
+            self.assertFalse(Path(d, name).exists(), name)
 
     def test_split_keeps_backup_attributes(self):
         var_blocks = LAST_USABLE - VAR_FIRST + 1
@@ -169,6 +176,50 @@ class Carve(unittest.TestCase):
         self.assertLess(e['darwin']['last'], e['darwin_var']['first'])
         self.assertEqual(e['darwin']['last'] - e['darwin']['first'] + 1, 16 * GIB // BS)
 
+    def test_new_carve_refuses_excess_capacity(self):
+        # 240 GiB includes the backup GPT. The reversed userdata interval still fits unsigned LBAs.
+        first = 16 * GIB // BS
+        parts = [(0, 'boot', FIRST_USABLE, first - 1), (33, 'userdata', first, LAST_USABLE)]
+        blocks = LAST_USABLE - first + 1
+        for meta in (None, f2fs_superblock(blocks, (blocks - 512) // 512)):
+            with self.subTest(f2fs=meta is not None):
+                self.assert_carve_refused(parts, var=224, meta=meta)
+
+    def test_new_carve_refuses_nonpositive_sizes(self):
+        parts = [(33, 'userdata', 16 * GIB // BS, LAST_USABLE)]
+        for root, var in ((0, 104), (-1, 104), (16, 0), (16, -1)):
+            with self.subTest(root=root, var=var):
+                self.assert_carve_refused(parts, root, var)
+
+    def test_new_carve_prints_stock_writes_only_if_they_fit(self):
+        parts = [(33, 'userdata', 16 * GIB // BS, LAST_USABLE)]
+        # The stock images exceed 14 GiB by 512 blocks.
+        for size, fits in ((14, False), (15, True)):
+            r, _ = self.run_tool(parts, '--root-gib', str(size))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual('dd if=appos.dmg' in r.stdout, fits)
+            self.assertEqual('dd if=os.dmg' in r.stdout, fits)
+
+    def test_new_carve_refuses_overlapping_partitions(self):
+        first = 16 * GIB // BS
+        self.assert_carve_refused([(0, 'boot', FIRST_USABLE, first), (33, 'userdata', first, LAST_USABLE)])
+
+    def test_f2fs_refuses_exhausted_main_area(self):
+        # The partition still has 512 blocks for metadata after the last main segment is removed.
+        cut = (16 + 104) * GIB // BS
+        blocks = cut + 512
+        parts = [(33, 'userdata', LAST_USABLE - blocks + 1, LAST_USABLE)]
+        self.assert_carve_refused(parts, meta=f2fs_superblock(blocks, cut // 512))
+
+    def test_f2fs_refuses_out_of_bounds_metadata(self):
+        first = 16 * GIB // BS
+        parts = [(33, 'userdata', first, LAST_USABLE)]
+        blocks = LAST_USABLE - first + 1
+        segs = (blocks - 512) // 512
+        for total, main in ((blocks + 1, segs), (blocks, segs + 1)):
+            with self.subTest(total=total, main=main):
+                self.assert_carve_refused(parts, meta=f2fs_superblock(total, main))
+
     def test_f2fs_tail_segments_refused_with_guidance(self):
         parts = [(0, 'boot', FIRST_USABLE, 1000), (33, 'userdata', 1001, LAST_USABLE)]
         part_blocks = LAST_USABLE - 1001 + 1
@@ -193,13 +244,20 @@ class Carve(unittest.TestCase):
         new_segs = segs_main - cut_segs
         meta = f2fs_superblock(part_blocks, segs_main)
         seg_info = f'{new_segs - 2} 1|512 1|512 0|0 0|0 0|0\n'
+        r, d = self.run_tool(parts, meta=meta, seg_info=seg_info)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('incomplete segment_info', r.stderr)
+        self.assertFalse(Path(d, 'gpt-head.new').exists() or Path(d, 'gpt-tail.new').exists())
+        seg_info = ''.join(f'  {i} ' + ('0|0 ' * 10) + '\n' for i in range(new_segs, segs_main, 10))
         r, d = self.run_tool(parts, '--root-gib', '16', '--var-gib', '104', meta=meta, seg_info=seg_info)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('all tail segments are empty and safe to shrink', r.stdout)
-        self.entries(d)
+        e = self.entries(d)
+        self.assertEqual(e['userdata']['last'], LAST_USABLE - cut_segs * 512)
 
-    @unittest.skipUnless((BACKUP_GPT / 'sda-head.bin').exists(), 'no LUN 0 GPT backup in annibale-backup/')
     def test_real_backup(self):
+        if not (BACKUP_GPT / 'sda-head.bin').exists():
+            self.skipTest('no LUN 0 GPT backup in annibale-backup/')
         with tempfile.TemporaryDirectory() as td:
             shutil.copy(BACKUP_GPT / 'sda-head.bin', td)
             shutil.copy(BACKUP_GPT / 'sda-tail.bin', td)

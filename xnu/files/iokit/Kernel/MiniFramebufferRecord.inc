@@ -183,12 +183,18 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIO
 	frame = (struct rec_frame *) (fRecBase + fRecUsed);
 	frame->nanoseconds = since_start;
 	to = (uint8_t *) (frame + 1);
+	bool source = !tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
+	    s->info.width >= header->width && s->info.height >= header->height;
+	/* The DPU scales after fetch. Its copy buffer still has the source layout. */
+	bool scaled = !from_surface && flip.ready && dpuScale.active;
+	uint32_t fmt = source ? s->info.pixelFormat : scaled ? dpuScale.fmt : FLIP_FOURCC_BGRA;
 	if (clearedBlack && !fRecScanout && !tail && !from_surface) {
 		bzero(to, (size_t) header->width * header->height * 3);
-	} else if (!tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
-	    s->info.width >= header->width && s->info.height >= header->height) {
-		uint32_t sw = s->info.width, sh = s->info.height, bpr = s->info.bytesPerRow;
-		const uint8_t * base = s->pixels();
+	} else if (source || scaled) {
+		uint32_t sw = source ? s->info.width : dpuScale.src_w;
+		uint32_t sh = source ? s->info.height : dpuScale.src_h;
+		uint32_t bpr = source ? s->info.bytesPerRow : dpuScale.stride;
+		const uint8_t * base = source ? s->pixels() : flip.va[flip.shown];
 
 		for (uint32_t y = 0; y < header->height; y++) {
 			uint32_t sy = (uint32_t) (((uint64_t) (y * REC_STEP + 1) * sh) / fPanelHeight);
@@ -197,6 +203,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIO
 			for (uint32_t x = 0; x < header->width; x++) {
 				uint32_t sx = (uint32_t) (((uint64_t) (x * REC_STEP + 1) * sw) / fPanelWidth);
 				uint32_t pixel = from[sx < sw ? sx : sw - 1];
+				if (fmt == FLIP_FOURCC_L10R) pixel = dpu_scale_l10r_to_bgra(pixel);
 
 				*to++ = (uint8_t) (pixel >> 16);
 				*to++ = (uint8_t) (pixel >> 8);
@@ -243,14 +250,14 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIO
 		    (int32_t)swapWord(swap, SWAP_DEST(i) + 12) <= 0) empty_dst |= bit;
 	}
 	annibale_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u"
-	    " resolved=0x%x en=0x%x empty_src=0x%x empty_dst=0x%x\n",
+	    " resolved=0x%x en=0x%x empty_src=0x%x empty_dst=0x%x direct=%u fmt=0x%08x\n",
 	    rec_idx, swapWord(swap, SWAP_ID), (unsigned long long) micros(now),
 	    flip.ready ? flip.shown : 0, drewPanel ? 1u : 0u,
 	    swapWord(swap, SWAP_LAYERS_SET), swapWord(swap, SWAP_LAYERS_CLEARED),
 	    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 	    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)),
 	    fLastBy0, fLastBy1, fLastBufSeqBefore, fLastBufSeqAfter, fLastAllDirty ? 1u : 0u,
-	    resolved, enabled, empty_src, empty_dst);
+	    resolved, enabled, empty_src, empty_dst, from_surface ? 1u : 0u, fmt);
 }
 
 extern "C" int

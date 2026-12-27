@@ -112,6 +112,15 @@ def check(name, head, tail, disk, same=True):
           bh['my'] == disk - 1 and bh['alternate'] == 1 and
           (praw == braw if same else same_but_attrs(pe, be)) and ph['last_usable'] == bh['last_usable'] and
           ph['first_usable'] == bh['first_usable'])
+    # CRCs cover the bytes even when an interval is inverted or overlaps a neighbour.
+    spans = sorted((e['first'], e['last']) for e in pe if e['type'].int)
+    prev = ph['first_usable'] - 1
+    for first, last in spans:
+        if not prev < first <= last <= ph['last_usable']:
+            print(f'{name}: invalid or overlapping partition range {first}..{last}', file=sys.stderr)
+            ok = False
+            break
+        prev = last
     print(f'{name}: primary header crc {"right" if ph["crc_right"] else "WRONG"}, '
           f'table crc {"right" if crc(praw) == ph["entries_crc"] else "WRONG"}; '
           f'backup header crc {"right" if bh["crc_right"] else "WRONG"}, '
@@ -258,6 +267,8 @@ def main():
         sys.exit('userdata-dual-carve: input GPT failed verification')
     if args.split_nvram:
         return split_nvram(d, head, tail, disk, ph, bh, entries)
+    if args.root_gib <= 0 or args.var_gib <= 0:
+        parser.error('--root-gib and --var-gib must both be positive')
 
     used = [i for i, e in enumerate(entries) if e['type'].int != 0]
     ud = [i for i in used if entries[i]['name'] == 'userdata']
@@ -276,34 +287,48 @@ def main():
 
     per_seg = 512  # 2MB f2fs segment in 4K blocks
     part_blocks = entries[u]['last'] - entries[u]['first'] + 1
+    cut_blocks = total_carve_gib * 2**30 // BS
+    if cut_blocks >= part_blocks:
+        sys.exit(f'userdata-dual-carve: {total_carve_gib} GiB would exhaust userdata ({part_blocks} blocks)')
 
     # Optional f2fs inspection
     meta_path = os.path.join(d, 'userdata-meta-before.bin')
     seg_info_path = os.path.join(d, 'segment_info-before.txt')
+    if os.path.exists(seg_info_path) and not os.path.exists(meta_path):
+        sys.exit('userdata-dual-carve: segment_info-before.txt needs userdata-meta-before.bin')
     if os.path.exists(meta_path):
         sb = open(meta_path, 'rb').read(BS)[1024:2048]
+        if len(sb) < 96:
+            sys.exit('userdata-dual-carve: truncated f2fs superblock')
         magic, = struct.unpack_from('<I', sb, 0)
         log_bs, log_bps = struct.unpack_from('<I', sb, 16)[0], struct.unpack_from('<I', sb, 20)[0]
         block_count, = struct.unpack_from('<Q', sb, 36)
         segs_main, = struct.unpack_from('<I', sb, 68)
         main_blkaddr, = struct.unpack_from('<I', sb, 92)
-        if magic != 0xf2f52010 or log_bs != 12:
+        if magic != 0xf2f52010 or log_bs != 12 or log_bps != 9:
             sys.exit('userdata-dual-carve: userdata does not contain valid 4K f2fs superblock')
-        per_seg = 1 << log_bps
-        cut_segs = total_carve_gib * 2**30 // BS // per_seg
+        if not 0 < main_blkaddr < main_blkaddr + segs_main * per_seg <= block_count <= part_blocks:
+            sys.exit('userdata-dual-carve: f2fs main area or block count exceeds the userdata bounds')
+        cut_segs = cut_blocks // per_seg
         new_segs = segs_main - cut_segs
+        if new_segs <= 0:
+            sys.exit(f'userdata-dual-carve: {total_carve_gib} GiB would exhaust the f2fs main area')
         new_blocks = main_blkaddr + new_segs * per_seg
-        fs_blocks = block_count - cut_segs * per_seg
+        fs_blocks = block_count - cut_blocks
         print(f'f2fs superblock: total {block_count} blocks, {segs_main} main segments')
         print(f'f2fs resize target: {new_blocks} blocks ({new_segs} main segments)')
         if os.path.exists(seg_info_path):
             valid = {}
             for line in open(seg_info_path):
-                m = re.match(r'^(\d+)\s+(.*)$', line)
+                m = re.match(r'(\d+)\s+(.+)', line.lstrip())
                 if m:
-                    for k, e in enumerate(m[2].split()):
-                        valid[int(m[1]) + k] = int(e.split('|')[1])
-            in_tail = [s for s in range(new_segs, segs_main) if valid.get(s, 0)]
+                    for seg, entry in enumerate(m[2].split(), int(m[1])):
+                        if seg < new_segs:
+                            continue
+                        if seg >= segs_main or seg in valid or not re.fullmatch(r'\d+\|\d+', entry):
+                            sys.exit(f'userdata-dual-carve: invalid or repeated segment {seg}')
+                        valid[seg] = int(entry.split('|')[1])
+            in_tail = sorted(seg for seg, count in valid.items() if count)
             if in_tail:
                 sys.exit(
                     f'userdata-dual-carve: {len(in_tail)} segments past new boundary '
@@ -315,9 +340,10 @@ def main():
                     '  2. Carve less space with a smaller --var-gib (for example --var-gib 48 or 32) so new_segs stays past the used tail.\n'
                     '  3. Back up Android data and format userdata, then re-run from a clean /data layout.'
                 )
+            if len(valid) != cut_segs:
+                sys.exit(f'userdata-dual-carve: incomplete segment_info, only {len(valid)} of {cut_segs} tail segments')
             print('f2fs segment verification: all tail segments are empty and safe to shrink')
     else:
-        cut_blocks = total_carve_gib * 2**30 // BS
         fs_blocks = part_blocks - cut_blocks
         new_blocks = fs_blocks
 
@@ -358,6 +384,10 @@ def main():
     print(f'  1. /data/local/tmp/f2fs-resize /data {new_blocks}')
     print('     (Do NOT reboot before applying GPT, or fs_mgr resize.f2fs will expand it back)')
     print_gpt_writes(ph, disk, changed_tail, 2)
+    # A custom layout may fit a smaller system image, but not the three stock 23G90 containers.
+    if root_blocks < 3666944 + 3584:
+        print(f'  5. The 23G90 containers exceed the {root_blocks}-block root partition. Use a fitting image only.')
+        return 0
     print('  5. Write unmodified Apple iOS 26 containers (os.dmg + systemos.dmg + appos.dmg) to rootfs:')
     print(f'     dd if=os.dmg of=/dev/block/sda{slot_root + 1} bs=4096 seek=0 conv=notrunc,fsync')
     print(f'     dd if=systemos.dmg of=/dev/block/sda{slot_root + 1} bs=4096 seek=2382336 conv=notrunc,fsync')

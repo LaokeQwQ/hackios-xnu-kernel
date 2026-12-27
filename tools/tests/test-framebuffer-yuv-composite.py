@@ -40,7 +40,8 @@ static struct { uint8_t *v_baseaddr; } vinfo;
 static struct { bool ready; int shown; uint8_t *va[2]; bool drew; } flip;
 static void flip_whole() { flip.drew = true; }
 static void flip_dpu_scale_fallback() {}
-static bool fbd_active() { return false; }
+static bool direct_active;
+static bool fbd_active() { return direct_active; }
 static void absolutetime_to_nanoseconds(uint64_t now, uint64_t *ns) { *ns = now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *now) { *now = ns; }
 static unsigned long long micros(uint64_t now) { return now / 1000; }
@@ -97,11 +98,12 @@ struct IOMobileFramebuffer {
     void recordFrame(const uint8_t *, MiniIOSurface *, MiniIOSurface **, bool, bool, uint64_t);
 };
 #include "MiniFramebufferYuv.inc"
+#define FLIP_FOURCC_BGRA FOURCC('B','G','R','A')
+#define FLIP_FOURCC_L10R FOURCC('l','1','0','r')
+static struct { bool active; uint32_t src_w, src_h, stride, fmt; } dpuScale;
 // DRIVER_RECORD
 
 /* Use the driver's direct-scanout checks with a simulated DPU. */
-#define FLIP_FOURCC_BGRA FOURCC('B','G','R','A')
-#define FLIP_FOURCC_L10R FOURCC('l','1','0','r')
 static unsigned gFbDirect = 1;
 static struct { bool failed, hudFailed, hud; } fbd;
 static bool fbd_ensure_ready(unsigned, unsigned, unsigned, unsigned) { abort(); }
@@ -374,6 +376,69 @@ static MiniIOSurface bgra_surface(uint32_t w, uint32_t h, uint32_t *pixels) {
     return s;
 }
 
+static void test_single_layer_recording() {
+    constexpr uint32_t w = 12, h = 6, sw = 18, sh = 9, pitch = 20;
+    Capture capture(w, h, 3, "single.log");
+    uint32_t row[w];
+    capture.fb.fRecRow = row;
+    uint8_t swap[SWAP_SIZE] = {};
+    swap[SWAP_SURFACE(0)] = 147;
+    swap[SWAP_LAYERS_SET] = swap[SWAP_ENABLED(0)] = 1;
+    swap[SWAP_SOURCE(0) + 8] = sw;
+    swap[SWAP_SOURCE(0) + 12] = sh;
+    swap[SWAP_DEST(0) + 8] = w;
+    swap[SWAP_DEST(0) + 12] = h;
+
+    constexpr uint32_t gray = (1u << 20) | (1u << 10) | 1u;
+    const uint32_t bgr10[] = {512u << 20, 1023u << 10, 1023u, 512 * gray,
+                              3 * gray, 1023u << 20, 1020 * gray, (1023u << 20) | (256u << 10) | 3u};
+    const uint8_t expected[8][3] = {{128, 0, 0}, {0, 255, 0}, {0, 0, 255}, {128, 128, 128},
+                                     {1, 1, 1}, {255, 0, 0}, {254, 254, 254}, {255, 64, 1}};
+    uint32_t l10r[sw * sh] = {}, bgra[sw * sh] = {};
+    auto &copy = capture.panel[1];
+    copy.assign(pitch * sh, 0xdeadbeef);
+    flip.va[1] = (uint8_t *)copy.data();
+    /* The recorder samples panel x=1,4,7,10 and y=1,4 before mapping to the 18x9 source. */
+    const unsigned cols[] = {1, 6, 10, 15};
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned x = cols[i % 4], y = i < 4 ? 1 : 6;
+        l10r[y * sw + x] = copy[y * pitch + x] = (3u << 30) | bgr10[i];
+        bgra[y * sw + x] = px_bgra(expected[i][0], expected[i][1], expected[i][2], 255);
+    }
+    auto record = [&](MiniIOSurface &s, bool direct) {
+        MiniIOSurface *surfaces[SWAP_LAYERS] = {&s};
+        unsigned frame = capture.header->frames;
+        swap[SWAP_ID] = 1 + frame;
+        gFbDirect = direct;
+        direct_active = capture.fb.tryDirect(swap, surfaces);
+        assert(direct_active == direct && capture.fb.fSingleLayer);
+        size_t offset = capture.fb.fRecUsed;
+        capture.fb.recordFrame(swap, &s, surfaces, false, true, NSEC_PER_SEC + frame * 16667000ull);
+        assert(capture.header->frames == frame + 1);
+        const uint8_t *rgb = capture.recording.data() + offset + sizeof(rec_frame);
+        for (unsigned i = 0; i < 8; i++) {
+            if (memcmp(rgb + i * 3, expected[i], 3)) {
+                fprintf(stderr, "single frame %u pixel %u: got %u,%u,%u expected %u,%u,%u\n", frame, i,
+                        rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], expected[i][0], expected[i][1], expected[i][2]);
+                abort();
+            }
+        }
+    };
+    auto ten = bgra_surface(sw, sh, l10r);
+    ten.info.pixelFormat = FLIP_FOURCC_L10R;
+    auto eight = bgra_surface(sw, sh, bgra);
+    record(ten, true);
+    record(eight, true);
+    /* The DPU reads a padded copy. Only the shown slot still contains the submitted pixels. */
+    memset(l10r, 0, sizeof(l10r));
+    flip.shown = 1;
+    dpuScale = {true, sw, sh, pitch * 4, FLIP_FOURCC_L10R};
+    record(ten, false);
+    dpuScale = {};
+    gFbDirect = 1;
+    capture.finish("single.bin");
+}
+
 static MiniIOSurface gray_surface(uint32_t w, uint32_t h, uint8_t *pixels, uint8_t gray) {
     MiniIOSurface s = {};
     s.info = {w, h, w, 1, 0, w * h * 3 / 2, FOURCC('4','2','0','f'), 2};
@@ -516,6 +581,7 @@ int main(void) {
     test_yuv_color_accuracy();
     test_scaling_and_bounds();
     test_multilayer_safari_composite();
+    test_single_layer_recording();
     test_two_slot_sequence(Scene::Marker, "loader.log", "recording.bin");
     test_two_slot_sequence(Scene::Split, "normal.log", "normal.bin");
     test_two_slot_sequence(Scene::SplitWhite, "white.log", "white.bin");
@@ -539,13 +605,16 @@ def driver_harness():
                        recorder.index('extern "C" int\nannibale_fb_rec_arm(')]
     start = driver.index("fSingleLayer = swapWord(swap, SWAP_SURFACE(0))")
     single_layer = driver[start:driver.index("if (!fSingleLayer)", start)]
-    direct = ""
-    for name, signature in (("MiniFramebufferDirect.inc", "static bool\nfbd_eligible("),
-                            ("MiniFramebufferPacing.inc", "bool\nIOMobileFramebuffer::showDirect(")):
+
+    def function(name, signature):
         source = (Path(directory) / name).read_text(encoding="utf-8")
         start = source.index(signature)
-        direct += source[start:source.index("\n}", start) + 2] + "\n"
-    harness = HARNESS.replace("// DRIVER_WIRE", wire).replace("// DRIVER_RECORD", methods)
+        return source[start:source.index("\n}", start) + 2] + "\n"
+
+    convert = function("MiniFramebufferDpuScale.inc", "static inline uint32_t\ndpu_scale_l10r_to_bgra(")
+    direct = function("MiniFramebufferDirect.inc", "static bool\nfbd_eligible(")
+    direct += function("MiniFramebufferPacing.inc", "bool\nIOMobileFramebuffer::showDirect(")
+    harness = HARNESS.replace("// DRIVER_WIRE", wire).replace("// DRIVER_RECORD", convert + methods)
     return harness.replace("// DRIVER_SINGLE_LAYER", single_layer).replace("// DRIVER_DIRECT", direct)
 
 
@@ -567,6 +636,11 @@ def build_and_run(tmpdir, name, extra_defines=()):
 
 
 def check_recordings(directory):
+    single = (directory / "single.log").read_bytes().splitlines()
+    assert len(single) == 3
+    for row, fmt in zip(single, (b"1 fmt=0x6c313072", b"1 fmt=0x42475241", b"0 fmt=0x6c313072")):
+        assert row.endswith(b" resolved=0x1 en=0x1 empty_src=0x0 empty_dst=0x0 direct=" + fmt), row
+    print("RWREC003: direct L10R/BGRA and padded L10R scanout matched all eight RGB samples")
     normal = (directory / "normal.log").read_bytes()
     assert normal == (directory / "white.log").read_bytes()
     rows = normal.splitlines()
