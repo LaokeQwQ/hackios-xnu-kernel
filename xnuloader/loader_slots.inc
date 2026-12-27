@@ -109,7 +109,7 @@ static uint8_t slot_header[4096] __attribute__((aligned(4096)));
 struct slot_table {
 	uint32_t count, size;
 	uint64_t bytes, blocks;
-	int verified;
+	int header_shape, verified;
 };
 
 static int
@@ -143,8 +143,9 @@ gpt_read_slot_table(efi_block_io *bio, struct slot_table *table, int snapshot_on
 	 * input must never be published as a verified fastboot snapshot. */
 	uint32_t saved_crc = *(uint32_t *)(header + 16);
 	*(uint32_t *)(header + 16) = 0;
-	int valid = ufs_crc32(header, header_size) == saved_crc && *(uint64_t *)(header + 24) == 1 &&
-	    *(uint32_t *)(header + 8) == 0x10000u && !(entry_size & (entry_size - 1)) && !(bs & (bs - 1));
+	int shape = *(uint64_t *)(header + 24) == 1 && *(uint32_t *)(header + 8) == 0x10000u &&
+	    !(entry_size & (entry_size - 1)) && !(bs & (bs - 1));
+	int valid = shape && ufs_crc32(header, header_size) == saved_crc;
 	*(uint32_t *)(header + 16) = saved_crc;
 	if (snapshot_only) {
 		/* Limit startup to one header and one array request. */
@@ -157,6 +158,7 @@ gpt_read_slot_table(efi_block_io *bio, struct slot_table *table, int snapshot_on
 	table->size = entry_size;
 	table->bytes = total_bytes;
 	table->blocks = num_blocks;
+	table->header_shape = shape;
 	table->verified = valid && ufs_crc32(ufs_buffer, total_bytes) == *(uint32_t *)(header + 88);
 	return 1;
 }
@@ -196,6 +198,17 @@ slot_snapshot_start(void)
 	if (slot_is_lun4(bio) && gpt_read_slot_table(bio, &table, 1)) slot_publish(&table);
 }
 
+/* Qualcomm PartitionTableUpdate.h: bits 48..49 priority, 50 active, 55 unbootable.
+ * An unbootable slot cannot be reported as current-slot; equal or zero priorities fail closed. */
+static char
+slot_active_from_attrs(uint8_t a, uint8_t b)
+{
+	unsigned pa = ((a & 4u) && !(a & 0x80u)) ? ((a & 3u) + 1u) : 0u;
+	unsigned pb = ((b & 4u) && !(b & 0x80u)) ? ((b & 3u) + 1u) : 0u;
+	if (pa == pb) return 0;
+	return pa > pb ? 'a' : 'b';
+}
+
 /* A recognized key with a NULL value must receive FAIL. The active GPT slot can
  * differ from loader_slot when LK launched the loader in RAM. */
 static int
@@ -204,10 +217,11 @@ slot_getvar(const char *name, const char **value)
 	static const char retry[8][2] = { "0", "1", "2", "3", "4", "5", "6", "7" };
 	*value = NULL;
 	if (str_eq(name, "current-slot")) {
-		uint8_t a = slot_snapshot.attr[0], b = slot_snapshot.attr[1];
-		unsigned pa = (a & 4) ? a & 3 : 0;
-		unsigned pb = (b & 4) ? b & 3 : 0;
-		if (slot_snapshot.valid && pa != pb) *value = pa > pb ? "a" : "b";
+		if (slot_snapshot.valid) {
+			char cur = slot_active_from_attrs(slot_snapshot.attr[0], slot_snapshot.attr[1]);
+			if (cur == 'a') *value = "a";
+			else if (cur == 'b') *value = "b";
+		}
 		return 1;
 	}
 	for (unsigned i = 0; i < 2; i++) {
@@ -241,8 +255,10 @@ gpt_apply_slot(efi_block_io *bio, char target_slot, int has_boot)
 	}
 
 	uint32_t entries_crc = ufs_crc32(ufs_buffer, table.bytes);
-	if (entries_crc != *(uint32_t *)(header + 88) &&
-	    !gpt_write_slot_entries(bio, header, table.blocks, entries_crc)) return 0;
+	if (!table.verified || entries_crc != *(uint32_t *)(header + 88)) {
+		if (!gpt_write_slot_entries(bio, header, table.blocks, entries_crc)) return 0;
+		table.verified = table.header_shape;
+	}
 	if (EFI_ERROR(bio->flush_blocks(bio))) return 0;
 	if (has_boot && slot_is_lun4(bio)) slot_publish(&table);
 	print("slot: LUN %d Slot %s GPT synchronized (swapped=%d)\n",
@@ -268,6 +284,19 @@ slot_maintain_current(void)
 		print("slot: loader GPT left as it is: kernel resources are held\n");
 		return;
 	}
-	if (loader_slot && !slot_apply_active(loader_slot))
+	if (!loader_slot) return;
+	if (!slot_snapshot.valid) {
+		print("slot: loader GPT left as it is: slot snapshot unavailable\n");
+		return;
+	}
+	char active = slot_active_from_attrs(slot_snapshot.attr[0], slot_snapshot.attr[1]);
+	if (active != loader_slot) {
+		/* Do not overwrite Android's active GPT slot (or a fallback state) without a Boot LUN switch. */
+		print("slot: loader GPT left as it is: active slot is %s, not %s\n",
+		    active == 'a' ? "a" : active == 'b' ? "b" : "unknown",
+		    loader_slot == 'a' ? "a" : "b");
+		return;
+	}
+	if (!slot_apply_active(loader_slot))
 		print("slot: could not maintain loader GPT\n");
 }

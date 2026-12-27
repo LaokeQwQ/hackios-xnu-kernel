@@ -30,6 +30,7 @@ enum { THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 #define THREAD_UNINT 0
 #define THREAD_CONTINUE_NULL 0
 #define NSEC_PER_MSEC 1000000u
+#define NSEC_PER_SEC  1000000000ull
 #define os_atomic_load(p, order) (*(p))
 #define os_atomic_store(p, v, order) (*(p) = (v))
 #define os_atomic_xchg(p, v, order) ({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
@@ -41,11 +42,21 @@ static void lx_irq_arrived(void *context, uint32_t intid);
 static char trail[64];
 static void did(char what) { size_t n = strlen(trail); assert(n + 1 < sizeof(trail)); trail[n] = what; trail[n + 1] = 0; }
 static int lx_lock;
-static bool waiting, woken;
+static bool waiting, woken, mock_panel_off;
 static event_t waited_on;
 static uint64_t waited_until;
-static unsigned wakeups, delays, fire_in_unlock, fire_in_block;
+static unsigned wakeups, delays, fire_in_unlock, fire_in_block, rest_deadline_calls;
+static uint32_t last_rest_ms, last_rest_off_ms;
 static wait_result_t block_result;
+
+static bool annibale_panel_is_off(void) { return mock_panel_off; }
+static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms)
+{
+    rest_deadline_calls++;
+    last_rest_ms = ms;
+    last_rest_off_ms = off_ms;
+    return 900000000ull + (uint64_t)off_ms;
+}
 
 static uint64_t mach_absolute_time(void) { return 1000; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns / 2; }
@@ -184,6 +195,16 @@ int main(void)
     assert(sleeps(5000000, 8224 + 9, 0, THREAD_TIMED_OUT) == 2 && strcmp(trail, "aubl") == 0 && wakeups == 1);
     assert(lx_os_irq_take() == 0x200);
     assert(sleeps(1000000000, 0, 8224 + 3, THREAD_TIMED_OUT) == 2 && wakeups == 1 && lx_os_irq_take() == 0x8);
+
+    /* Dark standby: >= 1 s watchdog coalesces onto annibale_rest_deadline; short polling sleeps stay unaligned. */
+    mock_panel_off = true;
+    rest_deadline_calls = 0;
+    assert(sleeps(5000000, 0, 0, THREAD_TIMED_OUT) == 1 && rest_deadline_calls == 0 && waited_until == 1000 + 2500000);
+    assert(sleeps(1000000000, 0, 0, THREAD_TIMED_OUT) == 1 && rest_deadline_calls == 1 &&
+           last_rest_ms == 1000 && last_rest_off_ms == 1000 && waited_until == 900001000ull);
+    assert(sleeps(1000000000, 0, 8224 + 8, THREAD_TIMED_OUT) == 2 && rest_deadline_calls == 2 &&
+           lx_os_irq_take() == 0x100);
+    mock_panel_off = false;
 
     /* Closing: the card's MSIs back to the sink at its next power-up, the vectors given back. */
     lx_os_irq_close();

@@ -39,6 +39,7 @@
 #include <sys/annibale_input.h>
 #include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
+#include <sys/annibale_rest.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include "annibale_awdl_services.h"
@@ -689,7 +690,7 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 
 	for (unsigned tick = 1;; tick++) {
 		if (net_link == NULL || net_link->poll == NULL) {
-			assert_wait_timeout((event_t)&net_count, THREAD_UNINT, 60000, NSEC_PER_MSEC);
+			assert_wait_deadline((event_t)&net_count, THREAD_UNINT, annibale_rest_deadline(60000, 60000));
 			thread_block(THREAD_CONTINUE_NULL);
 			total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
 			if (total != said) {

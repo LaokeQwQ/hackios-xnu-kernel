@@ -1146,13 +1146,20 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s: %d\n", request->req.n_channels, quiet ? "listening only" :
 	    name_length != 0 ? "asking for one network by name where it may send" : "asking for any network where it may send", ret);
 	if (ret == 0) {
+		bool aborted = false;
+
 		lx_os_lock();
 		while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
+			if (what != NULL && lx_os_scan_cancelled()) {
+				aborted = true;
+				break;
+			}
 			lx_os_sleep(&radio->scan, 100 * 1000000ull);
 		}
 		lx_os_unlock();
-		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->scan == 2 ? "OVER" :
-		    radio->scan == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
+		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, aborted ?
+		    "CANCELLED by power-off" : radio->scan == 2 ? "OVER" : radio->scan == 3 ? "GIVEN UP by the driver" :
+		    "NOT OVER: the driver has not said so");
 		say_heard(radio);
 		if (radio->scan == 1 && radio->ops->cancel_hw_scan != NULL) {
 			mutex_lock(&hw->wiphy->mtx);
@@ -1160,8 +1167,12 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 			mutex_unlock(&hw->wiphy->mtx);
 		}
 		/* (not under a network, nor under a join that has just found its own) */
-		if (radio->scan == 2 && radio->sta == NULL && !(radio->joining && radio->target.found)) {
+		if (!aborted && radio->scan == 2 && radio->sta == NULL && !(radio->joining && radio->target.found)) {
 			lx_country_follow(radio);
+		}
+		if (aborted) {
+			kfree(request);
+			return (ECANCELED);
 		}
 	}
 	kfree(request);

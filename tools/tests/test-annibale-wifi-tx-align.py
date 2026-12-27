@@ -10,6 +10,7 @@ LX_C = (ROOT / "wifi/lx/src/lx_80211.c").read_text()
 LX_JOIN = (ROOT / "wifi/lx/src/lx_join.c").read_text()
 ANNIBALE_LX = (ROOT / "xnu/files/bsd/dev/annibale/annibale_lx.c").read_text()
 ANNIBALE_NET = (ROOT / "xnu/files/bsd/dev/annibale/annibale_net.c").read_text()
+MHI_FW = (ROOT / "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c").read_text()
 
 
 def section(text: str, start: str, end: str) -> str:
@@ -19,6 +20,7 @@ def section(text: str, start: str, end: str) -> str:
 
 reserve_fn = section(LX_H, "#define LX_TX_DMA_ALIGN", "/* frames to send:")
 station_up_fn = section(LX_C, "int\nlx_station_up(", "void\nlx_station_down(")
+scan_wait_body = section(LX_C, "\tif (ret == 0) {\n\t\tbool aborted = false;", "\treturn (ret != 0 ? -ret")
 queue_tx_src = section(ANNIBALE_LX, "#define LX_QUEUE", "static struct annibale_net_link")
 
 # Verify structural wiring in source files.
@@ -29,6 +31,8 @@ assert "radio->ops->stop(hw, false);" in station_up_fn
 assert "kfree(radio->vif_memory);" in station_up_fn
 assert "if (((rx_map >> 2) & 3u) != 3u && sta->deflink.rx_nss < 2)" in LX_JOIN
 assert "link->wireless ? 1000ULL * 1000 * 1000 : 100ULL * 1000 * 1000" in ANNIBALE_NET
+assert "annibale_rest_deadline(60000, 60000)" in ANNIBALE_NET
+assert "#define IPCR_OFF_MS             1000" in MHI_FW
 
 HARNESS = r'''
 #include <assert.h>
@@ -95,6 +99,52 @@ static void op_stop(struct ieee80211_hw *hw, bool susp) { (void)hw; (void)susp; 
 static int op_add(struct ieee80211_hw *hw, struct ieee80211_vif *v) { (void)hw; (void)v; add_calls++; return stub_add_rc; }
 
 ''' + station_up_fn + r'''
+
+/* --- Minimal harness for lx_scan() early hardware cancel on power-off --- */
+static unsigned long long mock_ns;
+static bool mock_scan_cancelled;
+static unsigned scan_sleep_ticks, cancel_hw_calls, country_follow_calls;
+static int mock_radio_scan_state = 1;
+static unsigned scan_finish_at_tick;
+
+struct scan_ops { void (*cancel_hw_scan)(struct ieee80211_hw *, struct ieee80211_vif *); };
+struct scan_target { bool found; };
+struct scan_radio {
+    struct ieee80211_hw hw;
+    struct ieee80211_vif *vif;
+    const struct scan_ops *ops;
+    int scan;
+    void *sta;
+    bool joining;
+    struct scan_target target;
+};
+static void mock_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif) {
+    (void)hw; (void)vif; cancel_hw_calls++;
+}
+static void lx_os_lock(void) { }
+static void lx_os_unlock(void) { }
+static unsigned long long lx_os_nanoseconds(void) { return mock_ns; }
+static bool lx_os_scan_cancelled(void) { return mock_scan_cancelled; }
+static int lx_os_sleep(const void *addr, unsigned long long ns) {
+    (void)addr;
+    mock_ns += ns;
+    scan_sleep_ticks++;
+    if (scan_finish_at_tick && scan_sleep_ticks == scan_finish_at_tick) {
+        mock_radio_scan_state = 2;
+    }
+    return 1;
+}
+static void say_heard(struct scan_radio *r) { (void)r; }
+static void lx_country_follow(struct scan_radio *r) { (void)r; country_follow_calls++; }
+
+static int run_lx_scan_wait(struct scan_radio *radio, const void *what) {
+    struct ieee80211_hw *hw = &radio->hw;
+    void *request = kzalloc(16, 0);
+    unsigned long long began = mock_ns;
+    int ret = 0;
+''' + scan_wait_body.replace("radio->scan == 1", "(radio->scan = mock_radio_scan_state) == 1") + r'''
+    return (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);
+}
 
 /* --- Minimal mocks for annibale_lx.c TX queue conditional wakeup --- */
 #define ANNIBALE_NET_FRAME_MAX 1536
@@ -173,7 +223,23 @@ int main(void) {
     assert(lx_queue_in - lx_queue_out == 17);
     free(lx_queue);
     lx_queue = NULL;
-    printf("Wi-Fi TX align, station_up rollback, and conditional queue wakeup passed\n");
+
+    /* 4. lx_scan() aborts early via cancel_hw_scan() when power-off cancels a station scan (what != NULL). */
+    const struct scan_ops sops = { mock_cancel_hw_scan };
+    struct scan_radio sr = { .hw = { .wiphy = &wiphy }, .ops = &sops, .scan = 1 };
+    int dummy_what = 1;
+    mock_ns = 0; scan_sleep_ticks = 0; cancel_hw_calls = 0; country_follow_calls = 0;
+    mock_scan_cancelled = true; mock_radio_scan_state = 1; scan_finish_at_tick = 0;
+    assert(run_lx_scan_wait(&sr, &dummy_what) == ECANCELED);
+    assert(scan_sleep_ticks == 0 && cancel_hw_calls == 1 && country_follow_calls == 0 && alloc_live == 0);
+
+    /* Internal join/standalone scan (what == NULL) must NOT abort on scan_aborted. */
+    mock_ns = 0; scan_sleep_ticks = 0; cancel_hw_calls = 0; country_follow_calls = 0;
+    mock_scan_cancelled = true; mock_radio_scan_state = 1; scan_finish_at_tick = 2;
+    assert(run_lx_scan_wait(&sr, NULL) == 0);
+    assert(scan_sleep_ticks == 2 && cancel_hw_calls == 0 && country_follow_calls == 1 && alloc_live == 0);
+
+    printf("Wi-Fi TX align, station_up rollback, scan abort, and conditional queue wakeup passed\n");
     return 0;
 }
 '''
@@ -211,4 +277,13 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["clang", "-std=gnu11", "-Wno-unused-function", str(msrc2), "-o", str(mexe2)], check=True)
     assert subprocess.run([str(mexe2)], capture_output=True).returncode != 0, "mutation 2 unexpectedly passed"
 
-print("ALL Wi-Fi TX align / station_up / queue wakeup tests and 2/2 mutations passed")
+    # Mutation 3: removing early scan cancel check must fail.
+    mut3 = HARNESS.replace("if (what != NULL && lx_os_scan_cancelled()) {", "if (false) {", 1)
+    assert mut3 != HARNESS
+    msrc3 = Path(tmp) / "mut3.c"
+    mexe3 = Path(tmp) / "mut3"
+    msrc3.write_text(mut3)
+    subprocess.run(["clang", "-std=gnu11", "-Wno-unused-function", str(msrc3), "-o", str(mexe3)], check=True)
+    assert subprocess.run([str(mexe3)], capture_output=True).returncode != 0, "mutation 3 unexpectedly passed"
+
+print("ALL Wi-Fi TX align / station_up / scan abort / queue wakeup tests and 3/3 mutations passed")

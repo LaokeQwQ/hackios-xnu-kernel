@@ -204,17 +204,38 @@ int main(void) {
     slot_snapshot_start();
     assert(str_eq(query("current-slot"), "a"));
     assert(str_eq(query("slot-retry-count:a"), "7") && str_eq(query("slot-retry-count:b"), "0"));
+    /* Maintaining the already-active loader slot marks it successful and is idempotent. */
+    slot_maintain_current();
+    assert(str_eq(query("current-slot"), "a") && str_eq(query("slot-successful:a"), "yes"));
+    assert(writes == 4);
+    unsigned before = writes;
+    slot_maintain_current();
+    assert(writes == before && str_eq(query("current-slot"), "a"));
+    /* Switching to Android slot B updates GPT + snapshot; slot_maintain_current() must NOT hijack slot B back to A. */
     assert(slot_apply_active('b'));
     assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
     assert(disk[1][1024+54] == 0x6f && disk[1][1024+512+54] == 0x6a);
     assert(!memcmp(disk[1]+1024,disk[1]+61*512,1024));
-    assert(reads == 6 && writes == 4 && flushes == 3);
-    slot_maintain_current();
-    assert(str_eq(query("current-slot"), "a") && str_eq(query("slot-successful:a"), "yes"));
     assert(writes == 8);
-    unsigned before = writes;
     slot_maintain_current();
-    assert(writes == before && str_eq(query("current-slot"), "a"));
+    assert(writes == 8 && str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
+    /* W6E-2 fallback state (A unbootable 0xea, B active 0x7f): slot_maintain_current() leaves GPT and snapshot untouched. */
+    fixture(4096, 0xea, 0x7f);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-unbootable:a"), "yes"));
+    assert(str_eq(query("slot-retry-count:a"), "5") && str_eq(query("slot-retry-count:b"), "7"));
+    slot_maintain_current();
+    assert(writes == 0 && flushes == 0 && str_eq(query("current-slot"), "b") && str_eq(query("slot-unbootable:a"), "yes"));
+    /* Torn primary GPT header CRC: snapshot fails closed, slot_maintain_current() does not write, explicit slot_apply_active() repairs and republishes. */
+    {
+        uint8_t *torn = fixture(512, 0x6f, 0x6a);
+        torn[16] ^= 1;
+        unavailable();
+        slot_maintain_current();
+        assert(writes == 0 && !query("current-slot"));
+        assert(slot_apply_active('b'));
+        assert(writes == 4 && str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
+    }
 
     for (int fail = 1; fail <= 3; fail++) {
         fixture(512, 0x3f, 0x42);
@@ -266,6 +287,20 @@ int main(void) {
     fixture(4096, 0x6f, 0x6f);
     slot_snapshot_start();
     assert(!query("current-slot"));
+    /* Unbootable active slot (0xaf) must be ignored in favor of bootable active B (0x6e), or fail closed if no bootable active slot exists. */
+    fixture(4096, 0xaf, 0x6e);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-unbootable:a"), "yes") && str_eq(query("slot-unbootable:b"), "no"));
+    fixture(4096, 0xaf, 0x6a);
+    slot_snapshot_start();
+    assert(!query("current-slot") && str_eq(query("slot-unbootable:a"), "yes"));
+    fixture(4096, 0xef, 0xea);
+    slot_snapshot_start();
+    assert(!query("current-slot") && str_eq(query("slot-unbootable:a"), "yes") && str_eq(query("slot-unbootable:b"), "yes"));
+    /* Active bootable slot with priority 0 (0x6c) vs inactive B (0x6a) resolves cleanly to A. */
+    fixture(4096, 0x6c, 0x6a);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "a"));
     return 0;
 }
 """
@@ -275,6 +310,70 @@ int main(void) {
             binary = source.with_suffix("")
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                             "-I", str(HERE), str(source), "-lz", "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_slot_flash_boot_image_validation(self):
+        """Exercise real slot_flash_boot_image() header, gzip, bounds, and K90 os_version checks."""
+        ui = (HERE / "loader_06a_screen_ui.inc").read_text()
+        flash_fn = ui[ui.index("static const char *\nslot_flash_boot_image("):ui.index("\nstatic void\nui_draw_fault_banner(")]
+        harness = r"""
+#include "efi.h"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "slot_choice.h"
+
+static uint8_t payload_buf[16384];
+#define PAYLOAD_BASE ((uintptr_t)payload_buf)
+#define PAYLOAD_CONTAINER_MAX sizeof(payload_buf)
+static char loader_slot = 'a';
+static int skip_ufs_arbitration = 1;
+static unsigned flash_writes, flash_flushes, maintain_calls;
+static efi_block_media boot_media = { .media_id = 0, .block_size = 4096, .last_block = 3 };
+static efi_status mock_write(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t sz, void *buf) {
+    (void)bio; (void)id; (void)lba; (void)sz; (void)buf; flash_writes++; return 0;
+}
+static efi_status mock_flush(efi_block_io *bio) { (void)bio; flash_flushes++; return 0; }
+static efi_block_io boot_bio = { .media = &boot_media, .write_blocks = mock_write, .flush_blocks = mock_flush };
+static efi_block_io *find_partition_named(const char16 *name, uint64_t len) {
+    (void)name; (void)len; return &boot_bio;
+}
+static void wdt_pet(void) {}
+static void slot_maintain_current(void) { maintain_calls++; }
+""" + flash_fn + r"""
+static void make_img(uint32_t ver, uint32_t page, uint32_t ksz, uint32_t os_ver, uint8_t m0, uint8_t m1) {
+    memset(payload_buf, 0, sizeof(payload_buf));
+    memcpy(payload_buf, "ANDROID!", 8);
+    *(uint32_t *)(payload_buf + 8) = ksz;
+    *(uint32_t *)(payload_buf + 36) = page;
+    *(uint32_t *)(payload_buf + 40) = ver;
+    *(uint32_t *)(payload_buf + 44) = os_ver;
+    if (page + 2 <= sizeof(payload_buf)) { payload_buf[page] = m0; payload_buf[page + 1] = m1; }
+}
+int main(void) {
+    char other = 0;
+    slot_choose(1, 0, &loader_slot, &other);
+    assert(loader_slot == 'a' && other == 'b');
+    make_img(4, 4096, 1024, 0x1e0001a2u, 0x1f, 0x8b);
+    assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
+    make_img(1, 2048, 1024, 0x1e0001a2u, 'M', 'Z');
+    assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
+    make_img(1, 2048, 9000, 0x1e0001a2u, 0x1f, 0x8b);
+    assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
+    make_img(1, 2048, 1024, 0u, 0x1f, 0x8b);
+    assert(strstr(slot_flash_boot_image('a', 8192), "os_version") != NULL && !flash_writes);
+    make_img(1, 2048, 1024, 0x1e0001a2u, 0x1f, 0x8b);
+    assert(slot_flash_boot_image('b', 8192) != NULL && !flash_writes);
+    assert(slot_flash_boot_image('a', 8192) == NULL && flash_writes == 1 && flash_flushes == 1 && maintain_calls == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "flash.c"
+            source.write_text(harness)
+            binary = source.with_suffix("")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", str(HERE), str(source), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
     def test_slot_choice_from_boot_images(self):

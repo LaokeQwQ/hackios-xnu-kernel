@@ -26,6 +26,7 @@
 #include <sys/annibale_input.h>
 #include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
+#include <sys/annibale_rest.h>
 #include <sys/annibale_sta.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -645,6 +646,10 @@ lx_os_irq_sleep(unsigned long long nanoseconds)
 	}
 	if (nanoseconds == 0) {
 		(void)assert_wait(event, THREAD_UNINT);
+	} else if (nanoseconds >= NSEC_PER_SEC && annibale_panel_is_off()) {
+		/* Coalesce the 1 s LPI watchdog onto the dark-standby beat; LPIs still wake immediately. */
+		uint32_t ms = nanoseconds / NSEC_PER_MSEC > UINT32_MAX ? UINT32_MAX : (uint32_t)(nanoseconds / NSEC_PER_MSEC);
+		(void)assert_wait_deadline(event, THREAD_UNINT, annibale_rest_deadline(ms, ms));
 	} else {
 		nanoseconds_to_absolutetime(nanoseconds, &deadline);
 		(void)assert_wait_deadline(event, THREAD_UNINT, deadline + mach_absolute_time());

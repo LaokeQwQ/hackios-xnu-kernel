@@ -266,6 +266,7 @@ static void lx_os_lock(void) {}
 static void lx_os_unlock(void) {}
 static void lx_os_sleep(const volatile void *p, unsigned long long ns) { (void)p; (void)ns; }
 static unsigned long long lx_os_nanoseconds(void) { return 100000000000ULL; }
+static bool lx_os_scan_cancelled(void) { return false; }
 static void lx_awdl_receive(struct ieee80211_hw *h, const uint8_t *d, unsigned l, unsigned f, int8_t s, bool b) {
     (void)h; (void)d; (void)l; (void)f; (void)s; (void)b;
 }

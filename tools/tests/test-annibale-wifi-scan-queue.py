@@ -278,6 +278,61 @@ static void check_rejoin(void) {
     assert(event_kinds[2] == ANNIBALE_STA_JOIN_DONE && event_statuses[2] == 0);
     assert(event_kinds[3] == ANNIBALE_STA_LINK && event_statuses[3] == 1);
     assert(!power_report_pending && saves == 1 && persisted == 3);
+
+    /* A queued automatic standing rejoin cancelled before dequeue emits no spurious JOIN_DONE. */
+    assert(!annibale_sta_ask_power(false) && run_worker_turn());
+    event_count = 0;
+    assert(!annibale_sta_ask_power(true) && run_worker_turn());
+    assert(asked_join && !asked_join_user && power_report_pending);
+    assert(!annibale_sta_ask_power(false));
+    assert(!asked_join && cancelled_joins == 0 && !power_report_pending);
+    while (run_worker_turn()) { }
+    assert(event_count == 1 && event_kinds[0] == ANNIBALE_STA_POWER && event_statuses[0] == 0);
+    assert(!annibale_sta_ask_power(true));
+    while (run_worker_turn()) { }
+}
+
+static void check_queued_user_join_cancel(void) {
+    /* Queued user join cancelled by power-off emits JOIN_DONE(ECANCELED) before POWER(0) and restores standing. */
+    rejoin_enabled = false;
+    assert(!run_worker_turn());
+    standing.ssid_length = 1;
+    event_count = 0;
+    assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 2 }));
+    assert(asked_join && asked_join_user && standing.ssid_length == 0 && fallback.ssid_length == 1);
+    assert(!annibale_sta_ask_power(false));
+    assert(!asked_join && cancelled_joins == 1 && standing.ssid_length == 1 && fallback.ssid_length == 0);
+    while (run_worker_turn()) { }
+    assert(event_count == 2);
+    assert(event_kinds[0] == ANNIBALE_STA_JOIN_DONE && event_statuses[0] == ECANCELED);
+    assert(event_kinds[1] == ANNIBALE_STA_POWER && event_statuses[1] == 0);
+
+    /* Power back on; queued user join cancelled by leave emits JOIN_DONE(ECANCELED) before LINK(0). */
+    assert(!annibale_sta_ask_power(true));
+    while (run_worker_turn()) { }
+    event_count = 0;
+    assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 2 }));
+    assert(!annibale_sta_ask_leave());
+    assert(!asked_join && cancelled_joins == 1 && standing.ssid_length == 1);
+    while (run_worker_turn()) { }
+    assert(event_count == 2);
+    assert(event_kinds[0] == ANNIBALE_STA_JOIN_DONE && event_statuses[0] == ECANCELED);
+    assert(event_kinds[1] == ANNIBALE_STA_LINK && event_statuses[1] == 0);
+
+    /* Queued user join superseded by a second user join emits JOIN_DONE(ECANCELED) then runs the new join. */
+    event_count = saves = 0;
+    bzero(attempts, sizeof(attempts));
+    join_result[3] = 0;
+    assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 2 }));
+    assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 3 }));
+    assert(asked_join && asked_join_user && cancelled_joins == 1);
+    while (run_worker_turn()) { }
+    assert(attempts[2] == 0 && attempts[3] == 1 && saves == 1 && persisted == 3);
+    assert(event_count == 3);
+    assert(event_kinds[0] == ANNIBALE_STA_JOIN_DONE && event_statuses[0] == ECANCELED);
+    assert(event_kinds[1] == ANNIBALE_STA_JOIN_DONE && event_statuses[1] == 0);
+    assert(event_kinds[2] == ANNIBALE_STA_LINK && event_statuses[2] == 1);
+    assert(!__atomic_load_n(&scan_aborted, __ATOMIC_ACQUIRE) || !scan_current);
 }
 
 int main(void) {
@@ -390,6 +445,7 @@ int main(void) {
     check_active_join(JOIN_LEAVE, 0, 0);
     check_active_join(JOIN_OFF, 0, 0);
     check_active_join(JOIN_CYCLE, 0, 0);
+    check_queued_user_join_cancel();
     return 0;
 }
 '''
@@ -403,6 +459,8 @@ with tempfile.TemporaryDirectory() as directory:
 
     for original, broken in (
         ("cancelled_scans += asked_scans_count;", ""),
+        ("if (notify_user && asked_join && asked_join_user) {", "if (((void)notify_user, false)) {"),
+        ("if (asked_join && asked_join_user) {\n\t\tcancelled_joins++;", "if (false) {\n\t\tcancelled_joins++;"),
         ("scan_current && heard_count < HEARD_MOST", "heard_count < HEARD_MOST"),
         ("bool current = sta_ops == ops && !asked_power;", "bool current = sta_ops == ops;"),
         ("sta_ops && sta_on && !asked_power", "sta_ops && !asked_power"),

@@ -303,20 +303,30 @@ out:
 static int
 apfs_vnop_pageout(struct vnop_pageout_args *ap)
 {
-	struct apfs_node *an = APFS_VP(ap->a_vp);
+	vnode_t vp = ap->a_vp;
+	struct apfs_node *an = APFS_VP(vp);
+	struct apfs_mount *am = an->an_mount;
+	struct apfs_wtx *w = apfs_wtx_of(am);
 
 	if (ap->a_pl == NULL) {
 		return EINVAL;
 	}
-	if (apfs_wtx_of(an->an_mount) == NULL || !vnode_isreg(ap->a_vp)) {
+	if (w == NULL || !vnode_isreg(vp)) {
 		if (!(ap->a_flags & UPL_NOCOMMIT)) {
 			ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size,
 			    UPL_ABORT_FREE_ON_EMPTY);
 		}
 		return EROFS;
 	}
-	return cluster_pageout(ap->a_vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
-	           (off_t)an->an_size, ap->a_flags);
+	int error = cluster_pageout(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
+	    (off_t)an->an_size, ap->a_flags);
+	if (error == 0 && ap->a_size != 0 && ap->a_f_offset < (off_t)an->an_size &&
+	    ubc_is_mapped_writable(vp)) {
+		struct apfs_wattr t = { .set = APFS_WA_MTIME, .mtime = apfs_now_ns() };
+
+		(void)APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &t));
+	}
+	return error;
 }
 
 /*
@@ -1063,8 +1073,22 @@ apfs_vnop_mmap(__unused struct vnop_mmap_args *ap)
 }
 
 static int
-apfs_vnop_mnomap(__unused struct vnop_mnomap_args *ap)
+apfs_vnop_mnomap(struct vnop_mnomap_args *ap)
 {
+	vnode_t vp = ap->a_vp;
+	struct apfs_node *an = APFS_VP(vp);
+
+	if (an == NULL) {
+		return 0;
+	}
+	struct apfs_mount *am = an->an_mount;
+	struct apfs_wtx *w = apfs_wtx_of(am);
+
+	if (w != NULL && vnode_isreg(vp) && ubc_is_mapped_writable(vp)) {
+		struct apfs_wattr t = { .set = APFS_WA_CTIME, .ctime = apfs_now_ns() };
+
+		(void)APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &t));
+	}
 	return 0;
 }
 

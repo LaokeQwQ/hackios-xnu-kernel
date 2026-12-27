@@ -979,8 +979,18 @@ slot_flash_boot_image(char slot, uint64_t bytes)
 	if (bio == NULL || bio->media == NULL || bio->media->block_size == 0) {
 		return "boot partition not found";
 	}
-	if (bytes < 4096 || memcmp((const void *)PAYLOAD_BASE, "ANDROID!", 8) != 0) {
-		return "staged data is not an ANDROID! boot image";
+	const uint8_t *img = (const uint8_t *)(uintptr_t)PAYLOAD_BASE;
+	if (bytes < 4096 || !boot_image_is_loader(img, bytes)) {
+		return "staged data is not a v1 gzip loader boot image";
+	}
+	uint32_t ksz = *(const uint32_t *)(img + 8);
+	uint32_t page = *(const uint32_t *)(img + 36);
+	uint32_t os_ver = *(const uint32_t *)(img + 44);
+	if (ksz < 2 || (uint64_t)page + ksz > bytes) {
+		return "boot image kernel bounds are invalid";
+	}
+	if (skip_ufs_arbitration && os_ver == 0) {
+		return "boot image header os_version is zero";
 	}
 	uint64_t bs = bio->media->block_size;
 	uint64_t total = (bytes + bs - 1) / bs * bs;
