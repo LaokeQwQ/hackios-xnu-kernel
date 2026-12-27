@@ -313,7 +313,7 @@ def main():
             p = tdir / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content)
-        for hdr in DEV.glob("*.h"):
+        for hdr in list(DEV.glob("*.h")) + list(DEV.glob("*.inc")):
             (tdir / hdr.name).write_text(hdr.read_text())
         src = tdir / "g11_test.c"
         exe = tdir / "g11_test"

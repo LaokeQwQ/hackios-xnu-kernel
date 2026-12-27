@@ -25,8 +25,9 @@ extern struct adreno8_block adreno8_smmu;
 enum gpu_state { GPU_COLD, GPU_PREPARED, GPU_CP_READY, GPU_UNSECURE, GPU_TESTED, GPU_FAILED };
 static enum gpu_state gpu_state;
 static struct adreno8_memory *sqe, *aqe, *powerup, *scratch, *ring;
-static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped;
-static uint32_t gpu_pwr_transients;
+static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped, gpu_quiesced;
+static uint32_t gpu_pwr_transients, gpu_tl_gen;
+static int gpu_tl_perf_mode = -1;
 
 #define GPU_PWR_DEBOUNCE_SAMPLES 4u
 #define GPU_PWR_DEBOUNCE_US      15u
@@ -315,6 +316,7 @@ adreno8_gpu_oob_release(void)
 void
 adreno8_gpu_oob_force_release(void)
 {
+	gpu_quiesced = true;
 	if (!oob_held || adreno8_gmu.base == 0)
 		return;
 	/* gen8_gmu_oob_clear(oob_gpu): release unconditionally before shutdown/slumber. */
@@ -352,6 +354,8 @@ adreno8_gpu_oob_acquire(void)
 	oob_held = true;
 	return true;
 }
+
+#include "adreno8_gpu_tl.inc"
 
 static bool
 gpu_noncontext(void)
@@ -416,7 +420,7 @@ gpu_powerup_list(void)
 {
 	uint32_t *words = (uint32_t *)powerup->memory;
 	uint32_t at = 4, dynamic = 0;
-	uint32_t dynamic_count = 0;
+	uint32_t dynamic_count = gpu_tl_powerup_dynamic_count();
 	for (unsigned pipe = 1; pipe <= 7; pipe++)
 		for (unsigned i = 0; i < A8_COUNT(a8_powerup_ext); i++)
 			dynamic_count += !!(a8_powerup_ext[i].pipes & (1u << pipe));
@@ -449,6 +453,7 @@ gpu_powerup_list(void)
 	}
 	if (!gpu_aperture(0))
 		return false;
+	gpu_tl_powerup_append(words, &at, &dynamic);
 	words[3] = A8_COUNT(a8_powerup_ifpc) | (A8_COUNT(a8_powerup) << 8) | (dynamic << 16);
 	if (at != needed || dynamic != dynamic_count || !adreno8_memory_publish(powerup, 0, at * 4))
 		return gpu_fail("powerup list publication");
@@ -508,6 +513,7 @@ gpu_register_config(void)
 	uint32_t counter = gpu_gmu_read(GMU(GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_0));
 	gpu_gmu_write(GMU(GEN8_GMUCX_POWER_COUNTER_SELECT_XOCLK_0), (counter & ~0xffu) | 0x20);
 	gpu_gmu_write(GMU(GEN8_GMUCX_POWER_COUNTER_ENABLE), 1);
+	gpu_tl_config_counters();
 	if (!gpu_protect())
 		return false;
 	/* _llc_configure_gpu_scid(): the GPU's share of the system cache, for its five read blocks and three write ones */
@@ -964,6 +970,7 @@ adreno8_gpu_scratch_test(void)
 	if (!gpu_status_ok())
 		return false;
 	gpu_state = GPU_TESTED;
+	gpu_quiesced = false;
 	printf("adreno8: GPU CP wrote %#x to scratch; idle and SMMU checks passed; OOB and resources held until cold reset\n", expected);
 	return true;
 }
@@ -1057,7 +1064,9 @@ void
 adreno8_gpu_reset_for_recovery(void)
 {
 	gpu_hang_dumped = false;
+	gpu_quiesced = false;
 	gpu_pwr_transients = 0;
+	gpu_tl_gen++;
 	oob_requested = false;
 	oob_acked = false;
 	oob_held = false;

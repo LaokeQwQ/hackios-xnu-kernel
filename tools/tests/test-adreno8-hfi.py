@@ -170,6 +170,8 @@ static void thread_block(int continuation) { (void)continuation; assert(false); 
 #define NSEC_PER_MSEC 1000000ull
 static bool PE_parse_boot_argn(const char *name, void *out, int size) { return false; }
 void adreno8_gpu_hang_dump(void) {}
+static bool adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid) { (void)out; *gx_valid = false; return false; }
+static void adreno8_speed_state(uint32_t *mhz, uint32_t *changes) { *mhz = 0; *changes = 0; }
 static bool adreno8_context_record_fault(uint32_t ctx, uint32_t ts, uint32_t err) {
     fault_calls++; fault_ctx = ctx; fault_ts = ts; fault_err = err;
     return fault_isolate && ctx >= 2u;

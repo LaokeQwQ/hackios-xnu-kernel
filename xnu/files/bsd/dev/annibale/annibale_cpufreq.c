@@ -39,6 +39,7 @@
  *   - annibale_cpufreq_report.inc: monotonic duration accounting and 30 s window reporting
  *   - annibale_cpufreq_park.inc:   fast-core parking via sched_perfcontrol_update_recommended_cores
  *   - annibale_cpufreq_frames.inc: work-interval and rush-clock perfcontrol callbacks
+ *   - annibale_cpufreq_gemnoc.inc: on-demand root-only read-only SM8750 gem_noc QoS snapshot
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -53,9 +54,11 @@
 #include <sys/annibale_ddr.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/annibale_sensors.h>
 #include <sys/annibale_spmi_adc5.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/work_interval.h>
@@ -888,6 +891,10 @@ sched_stats_sysctl SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, sched_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sched_stats_sysctl, "A", "Per-cluster scheduler context switch and QoS residency summary");
+
+#ifdef KERNEL
+#include "annibale_cpufreq_gemnoc.inc"
+#endif
 
 static int
 cpufreq_boost_sysctl SYSCTL_HANDLER_ARGS

@@ -14,6 +14,9 @@ bool adreno8_gpu_oob_acquire(void);
  * with the command words around its position. Reads only, once per boot; prints one line when GX
  * is off. */
 void adreno8_gpu_hang_dump(void);
+/* Sample CX-domain GMU/GBIF counters and, when GX is already up, GX-domain CP0 clock cycles.
+ * out[0..7] = {xo_busy, xo_thr, ifpc, ram_stall0, ram_stall1, ram_beats, gx_cycles, recovery_gen}. */
+bool adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid);
 
 #define ADRENO8_CONTEXT_SLOTS 16u
 #define ADRENO8_CONTEXT_SLOT_HIGH 0u

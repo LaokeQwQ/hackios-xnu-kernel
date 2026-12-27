@@ -362,7 +362,7 @@ bool adreno8_gpu_wait_idle(const char *w) {
     return g_gpu_idle_ok;
 }
 static inline void gpu_gmu_write(uint32_t off, uint32_t val) { adreno8_wr(adreno8_gmu.base + off, val); }
-static bool oob_held;
+static bool oob_held, gpu_quiesced;
 static enum { GPU_COLD, GPU_PREPARED, GPU_CP_READY, GPU_UNSECURE, GPU_TESTED, GPU_FAILED } gpu_state = GPU_TESTED;
 void adreno8_gpu_oob_release(void) {
     if (!adreno8_gpu8_ifpc || !oob_held || gpu_state != GPU_TESTED) return;

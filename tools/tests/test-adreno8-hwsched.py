@@ -83,6 +83,8 @@ static void thread_block(int continuation) { (void)continuation; assert(false); 
 #define NSEC_PER_MSEC 1000000ull
 static bool PE_parse_boot_argn(const char *name, void *out, int size) { (void)name; (void)out; (void)size; return false; }
 void adreno8_gpu_hang_dump(void) {}
+static bool adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid) { (void)out; *gx_valid = false; return false; }
+static void adreno8_speed_state(uint32_t *mhz, uint32_t *changes) { *mhz = 0; *changes = 0; }
 /* adreno8_context.c's isolation of a faulting context: none here, so HFI 150 stays fatal */
 static bool adreno8_context_record_fault(uint32_t ctx, uint32_t ts, uint32_t err) { (void)ctx; (void)ts; (void)err; return false; }
 #define SECURE_MODE_TRANSLATION_B 4u

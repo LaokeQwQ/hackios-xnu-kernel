@@ -192,6 +192,61 @@ extern void annibale_tl(const char *format, ...) __printflike(1, 2);
  */
 static int retire_lines = -1;
 #define LONG_SUBMISSION_US      250000
+#define SLOW_TL_SUBMISSION_US   8000
+
+static struct {
+	uint64_t val[8];
+	uint64_t eop_us;
+	bool valid;
+	bool gx_valid;
+} adreno8_tl_prev;
+
+static void
+adreno8_retire_tl_counters(uint32_t ts, uint64_t dur_us, uint64_t eop_us)
+{
+	uint64_t cur[8];
+	bool gx_valid = false;
+
+	if (!adreno8_gpu_tl_sample(cur, &gx_valid)) {
+		return;
+	}
+	bool same_gen = adreno8_tl_prev.valid && cur[7] == adreno8_tl_prev.val[7];
+	if (dur_us >= SLOW_TL_SUBMISSION_US) {
+		uint64_t span_us = (same_gen && eop_us >= adreno8_tl_prev.eop_us) ? (eop_us - adreno8_tl_prev.eop_us) : 0;
+		uint64_t xo_busy_d = (same_gen && cur[0] >= adreno8_tl_prev.val[0]) ? (cur[0] - adreno8_tl_prev.val[0]) : 0;
+		uint64_t xo_thr_d = (same_gen && cur[1] >= adreno8_tl_prev.val[1]) ? (cur[1] - adreno8_tl_prev.val[1]) : 0;
+		uint64_t ifpc_d = (same_gen && cur[2] >= adreno8_tl_prev.val[2]) ? (cur[2] - adreno8_tl_prev.val[2]) : 0;
+		uint64_t ram0_d = (same_gen && cur[3] >= adreno8_tl_prev.val[3]) ? (cur[3] - adreno8_tl_prev.val[3]) : 0;
+		uint64_t ram1_d = (same_gen && cur[4] >= adreno8_tl_prev.val[4]) ? (cur[4] - adreno8_tl_prev.val[4]) : 0;
+		uint64_t beats_d = (same_gen && cur[5] >= adreno8_tl_prev.val[5]) ? (cur[5] - adreno8_tl_prev.val[5]) : 0;
+		uint32_t mhz = 0, changes = 0, eff_mhz = 0;
+		char gx_mode = 'x';
+		uint64_t gx_cyc = 0;
+
+		adreno8_speed_state(&mhz, &changes);
+		if (gx_valid) {
+			if (same_gen && adreno8_tl_prev.gx_valid && ifpc_d == 0 && cur[6] >= adreno8_tl_prev.val[6]) {
+				gx_mode = 'd';
+				gx_cyc = cur[6] - adreno8_tl_prev.val[6];
+			} else {
+				gx_mode = 'w';
+				gx_cyc = cur[6];
+			}
+			uint64_t denom_us = (gx_mode == 'd' && span_us > 0) ? span_us : dur_us;
+			if (denom_us > 0) {
+				eff_mhz = (uint32_t)(gx_cyc / denom_us);
+			}
+		}
+		annibale_tl("tl: Rs %u dur %llu span %llu spd %u mhz %u rest %u gx %c:%llu eff %u xo %llu thr %llu ifpc %llu ram %llu/%llu beats %llu\n",
+		    ts, dur_us, span_us, __atomic_load_n(&adreno8_speed_now, __ATOMIC_ACQUIRE), mhz,
+		    adreno8_bus_resting ? 1u : 0u, gx_mode, gx_cyc, eff_mhz,
+		    xo_busy_d * 10 / 192, xo_thr_d * 10 / 192, ifpc_d, ram0_d, ram1_d, beats_d);
+	}
+	memcpy(adreno8_tl_prev.val, cur, sizeof(cur));
+	adreno8_tl_prev.eop_us = eop_us;
+	adreno8_tl_prev.gx_valid = gx_valid;
+	adreno8_tl_prev.valid = true;
+}
 
 static void
 adreno8_retire_note(const uint32_t *msg)
@@ -208,6 +263,7 @@ adreno8_retire_note(const uint32_t *msg)
 	}
 	if (retire_lines) {
 		uint64_t submitted = msg[4] | (uint64_t)msg[5] << 32, nanos;
+		uint64_t eop_us = eop * 10 / 192;
 		static bool clocked;
 
 		if (!clocked) {
@@ -223,7 +279,8 @@ adreno8_retire_note(const uint32_t *msg)
 			clocked = true;
 		}
 
-		annibale_tl("tl: R %u ctx %u sub %llu sop %llu eop %llu\n", msg[2], msg[1], submitted * 10 / 192, sop * 10 / 192, eop * 10 / 192);
+		annibale_tl("tl: R %u ctx %u sub %llu sop %llu eop %llu\n", msg[2], msg[1], submitted * 10 / 192, sop * 10 / 192, eop_us);
+		adreno8_retire_tl_counters(msg[2], ticks * 10 / 192, eop_us);
 	}
 
 	if (ticks * 10 / 192 >= LONG_SUBMISSION_US) {

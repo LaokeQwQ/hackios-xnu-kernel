@@ -96,6 +96,8 @@ static void thread_block(int continuation) { (void)continuation; assert(false); 
 static bool PE_parse_boot_argn(const char *name, void *out, int size) { (void)name; (void)out; (void)size; return false; }
 bool adreno8_gpu_faulted(void) { return hardware_fault; }
 void adreno8_gpu_hang_dump(void) {}
+bool adreno8_gpu_tl_sample(uint64_t out[8], bool *gx_valid) { (void)out; *gx_valid = false; return false; }
+void adreno8_speed_state(uint32_t *mhz, uint32_t *changes) { *mhz = 0; *changes = 0; }
 static int proc_selfpid(void) { return 1; }
 static void proc_name(int pid, char *buf, int size) { snprintf(buf, (size_t)size, "%s", pid == 10 ? "backboardd" : "app"); }
 static void adreno8_gmu_post_mortem(void) { snapshots++; }
