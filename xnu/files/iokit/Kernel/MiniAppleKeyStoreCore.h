@@ -85,6 +85,7 @@ struct MiniAKSBag {
 struct MiniAKSState {
 	bool       sys_loaded;
 	bool       sys_probed_by_keybagd;
+	bool       sys_load_failed;
 	bool       notify_state_set;
 	MiniAKSBag bags[kMiniAKSMaxBags]; /* slot 0 = system bag, 1..15 = temp/loaded bags */
 };
@@ -683,6 +684,9 @@ mini_aks_get_system(MiniAKSState * st, bool is_keybagd, int32_t * out_handle)
 		return kMiniAKSReturnBadArgument;
 	}
 	if (!st->sys_loaded) {
+		if (st->sys_load_failed) {
+			return kMiniAKSReturnNotFound;
+		}
 		if (is_keybagd && !st->sys_probed_by_keybagd) {
 			st->sys_probed_by_keybagd = true;
 			return kMiniAKSReturnNotFound;
@@ -753,10 +757,16 @@ static inline int32_t
 mini_aks_load_bag(MiniAKSState * st, const uint8_t * blob, size_t len, int32_t * out_handle)
 {
 	if (st == NULL || blob == NULL || out_handle == NULL || len < kMiniAKSBagBlobSize) {
+		if (st != NULL && !st->sys_loaded) {
+			st->sys_load_failed = true;
+		}
 		return kMiniAKSReturnBadArgument;
 	}
 	if (mini_aks_rd32le(blob + 0) != kMiniAKSBagMagic ||
 	    mini_aks_rd32le(blob + 4) != kMiniAKSBagVersion) {
+		if (!st->sys_loaded) {
+			st->sys_load_failed = true;
+		}
 		return kMiniAKSReturnBadArgument;
 	}
 	uint8_t digest[32];
@@ -764,6 +774,9 @@ mini_aks_load_bag(MiniAKSState * st, const uint8_t * blob, size_t len, int32_t *
 	bool valid = mini_aks_ct_eq(digest, blob + 104u, 32u);
 	mini_aks_zero(digest, sizeof(digest));
 	if (!valid) {
+		if (!st->sys_loaded) {
+			st->sys_load_failed = true;
+		}
 		return kMiniAKSReturnBadArgument;
 	}
 
@@ -853,6 +866,7 @@ mini_aks_set_system(MiniAKSState * st, int32_t src_handle, int32_t target_uid,
 		st->bags[0].bio_unlock_deadline = 0;
 	}
 	st->sys_loaded = true;
+	st->sys_load_failed = false;
 	if (out_changed != NULL) {
 		*out_changed = true;
 	}

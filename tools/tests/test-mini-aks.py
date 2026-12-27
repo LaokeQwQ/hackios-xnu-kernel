@@ -137,6 +137,9 @@ static void test_ref_key() {
 	blob.assign(created.data, created.data + created.len);
 	cipher.assign(sealed.data, sealed.data + sealed.len);
 	assert(read() == 0 && Buffer(output, output + reply.used) == tlv(4,plain));
+	/* §5.6: ref-key decode/MAC errors return 0xE00002F0 (preserve entry), never 0xE007C013/0xE00002BC. */
+	assert(decodeError == kMiniAKSReturnNotFound);
+	assert(decodeError != (int32_t)0xE007C013 && decodeError != (int32_t)0xE00002BC);
 	root[0] ^= 1;
 	assert(read() == decodeError && !reply.used);
 	root[0] ^= 1;
@@ -380,6 +383,19 @@ int main(void) {
 		assert(!mini_aks_arm_bio_unlock(&bfu, 150, 30, &changed));
 	}
 
+	/* 11. §4.7 #8: corrupt systembag.kb load failure blocks silent fallback to default no-passcode bag */
+	{
+		MiniAKSState corrupt;
+		mini_aks_init(&corrupt);
+		assert(mini_aks_get_system(&corrupt, true, &handle) == kMiniAKSReturnNotFound);
+		uint8_t bad_blob[kMiniAKSBagBlobSize];
+		memset(bad_blob, 0xee, sizeof(bad_blob));
+		assert(mini_aks_load_bag(&corrupt, bad_blob, sizeof(bad_blob), &loaded) == kMiniAKSReturnBadArgument);
+		assert(corrupt.sys_load_failed);
+		assert(mini_aks_get_system(&corrupt, true, &handle) == kMiniAKSReturnNotFound);
+		assert(!corrupt.sys_loaded);
+	}
+
 	printf("test-mini-aks: all assertions passed\n");
 	return 0;
 }
@@ -396,7 +412,10 @@ def main():
         with open(src, "w", encoding="utf-8") as f:
             f.write(code)
         subprocess.check_call(
-            ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe]
+            [
+                "clang++", "-std=c++17", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe,
+            ]
         )
         subprocess.check_call([exe])
 

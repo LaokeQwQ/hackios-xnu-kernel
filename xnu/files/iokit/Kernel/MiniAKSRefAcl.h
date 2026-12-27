@@ -31,7 +31,7 @@ enum : int32_t {
 	kReturnInvalid       = (int32_t)0xe00002c2,
 	kReturnPolicyError   = (int32_t)0xe007c008, /* securityd -> -25330 errSecAuthNeeded */
 	kReturnPolicyInvalid = (int32_t)0xe007c009, /* securityd -> -26275 errSecDecode */
-	kReturnDecodeError   = (int32_t)0xe007c013, /* securityd -> -26275 errSecDecode */
+	kReturnDecodeError   = kMiniAKSReturnNotFound, /* §5.6: 0xe00002f0 -> -25291 (preserve item, never 0xe007c013) */
 };
 
 enum : uint8_t {
@@ -482,7 +482,7 @@ process(const Request & request, const BagAvailability & bag, const uint8_t root
 		}
 		if (!crypt(keys.encryption, input.data, { input.data + 16u, input.len - 48u },
 		    reply.data + reply.used)) {
-			return kMiniAKSReturnError;
+			return kMiniAKSReturnNotFound;
 		}
 		reply.used += input.len - 48u;
 		return 0;
@@ -496,7 +496,7 @@ process(const Request & request, const BagAvailability & bag, const uint8_t root
 	uint8_t * iv = cipher + payload.used;
 	callbacks.fill_random(NULL, iv, 16u);
 	if (!crypt(keys.encryption, iv, input, iv + 16u)) {
-		return kMiniAKSReturnError;
+		return kMiniAKSReturnNotFound;
 	}
 	mini_aks_hmac_sha256(keys.authentication, 32u, iv, input.len + 16u, NULL, 0u, iv + 16u + input.len);
 	payload.used += input.len + 48u;
