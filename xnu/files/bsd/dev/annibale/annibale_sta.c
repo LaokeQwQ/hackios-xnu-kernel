@@ -84,6 +84,7 @@ static struct annibale_sta_scan asked_scans[ASKED_SCANS_MOST];
 static unsigned asked_scans_head, asked_scans_count;
 static unsigned cancelled_scans;                /* accepted scans aborted by power-off; still owe SCAN_DONE */
 static bool scan_current;                       /* only dequeuing a new scan can undo an intervening power-off */
+static bool join_current;                       /* revoked by power-off, leave or a newer join until the next dequeue */
 static struct annibale_sta_join asked_join_what;
 static bool power_report_pending;                /* the "radio on" event, held until the join it asked for is done */
 static struct annibale_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -193,6 +194,7 @@ sta_load_standing(struct annibale_sta_join *out)
 static void
 sta_cancel_join_locked(void)
 {
+	join_current = false;
 	asked_join = false;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	if (standing.ssid_length == 0 && fallback.ssid_length != 0) {
@@ -208,7 +210,7 @@ sta_wait_for_join_retry(const struct annibale_sta_ops *ops)
 	clock_interval_to_deadline(350, NSEC_PER_MSEC, &deadline);
 	lck_mtx_lock(&sta_lock);
 	bool retry = false;
-	while (sta_ops == ops && !asked_leave && !asked_power) {
+	while (sta_ops == ops && join_current && !asked_leave && !asked_power) {
 		if (mach_absolute_time() >= deadline) {
 			retry = true;
 			break;
@@ -307,6 +309,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			asked_leave = false;
 		} else if (asked_join) {
 			do_join = true;
+			join_current = true;
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
@@ -387,34 +390,40 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			for (unsigned r = 0; r < 2 && error != 0 && sta_wait_for_join_retry(ops); r++) {
 				error = ops->join(&join);
 			}
+			/* Commit before notifying IO80211. A replacement inherits both the
+			 * fallback and any power-on notification waiting for association. */
 			lck_mtx_lock(&sta_lock);
-			if (error == 0) {
-				standing = join;
+			bool report_power = false, undo_join = false;
+			if (!join_current) {
+				/* OFF followed by ON can coalesce before power(false) runs.
+				 * The next power(true) must not publish this cancelled link. */
+				undo_join = error == 0 && sta_ops == ops && asked_power && asked_power_on && !asked_leave;
+				error = ECANCELED;
+			} else {
+				report_power = power_report_pending && sta_on && !asked_power;
+				power_report_pending = false;
+				if (error == 0) {
+					standing = join;
+				} else if (fallback.ssid_length != 0) {
+					standing = asked_join_what = fallback;
+					asked_join = true;
+				}
+				bzero(&fallback, sizeof(fallback));
 			}
+			join_current = false;
 			lck_mtx_unlock(&sta_lock);
-			if (error == 0) {
-				sta_save_standing(&join);
+			if (undo_join) {
+				ops->leave();
 			}
-			bzero(&join, sizeof(join));
-			lck_mtx_lock(&sta_lock);
-			bool report_power = power_report_pending && sta_on;
-			power_report_pending = false;
-			lck_mtx_unlock(&sta_lock);
 			if (report_power) {
 				annibale_apple80211_event(ANNIBALE_STA_POWER, 1);
 			}
 			annibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, error);
 			if (error == 0) {
 				annibale_apple80211_event(ANNIBALE_STA_LINK, 1);
+				sta_save_standing(&join);
 			}
-			/* a join that did not come through (a wrong passphrase) leaves things as they were: the standing network again */
-			lck_mtx_lock(&sta_lock);
-			if (error != 0 && fallback.ssid_length != 0 && !asked_join && !asked_leave && !asked_power) {
-				standing = asked_join_what = fallback;
-				asked_join = true;
-			}
-			bzero(&fallback, sizeof(fallback));
-			lck_mtx_unlock(&sta_lock);
+			bzero(&join, sizeof(join));
 		} else if (do_scan) {
 			/*
 			 * Only the scan's end is told, not the link: wifid starts a network session and asks for
@@ -471,7 +480,8 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 		sta_ops = NULL;
 		pending_loss = 0;
 		asked_awdl = 0;
-		asked_power = asked_join = asked_leave = false;
+		sta_cancel_join_locked();
+		asked_power = asked_leave = power_report_pending = false;
 		asked_scans_count = 0;
 		cancelled_scans = 0;
 		thread_wakeup((event_t)&sta_ops);
@@ -595,21 +605,8 @@ annibale_sta_ask_scan(const struct annibale_sta_scan *what)
 	return 0;
 }
 
-int
-annibale_sta_ask_join_standing(const struct annibale_sta_join *what)
-{
-	int error = annibale_sta_ask_join(what);
-
-	lck_mtx_lock(&sta_lock);
-	if (error == 0) {
-		standing = *what;
-	}
-	lck_mtx_unlock(&sta_lock);
-	return error;
-}
-
-int
-annibale_sta_ask_join(const struct annibale_sta_join *what)
+static int
+sta_request_join(const struct annibale_sta_join *what, bool make_standing)
 {
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL || !sta_on) {
@@ -619,7 +616,12 @@ annibale_sta_ask_join(const struct annibale_sta_join *what)
 	if (standing.ssid_length != 0) {
 		fallback = standing;
 	}
-	bzero(&standing, sizeof(standing));     /* (whoever asks for a network now has the say) */
+	if (make_standing) {
+		standing = *what;
+	} else {
+		bzero(&standing, sizeof(standing));
+	}
+	join_current = false;
 	asked_join_what = *what;
 	/* sta_runs gives the join priority; wifid still expects each accepted scan to complete. */
 	asked_join = true;
@@ -627,6 +629,18 @@ annibale_sta_ask_join(const struct annibale_sta_join *what)
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
+}
+
+int
+annibale_sta_ask_join_standing(const struct annibale_sta_join *what)
+{
+	return sta_request_join(what, true);
+}
+
+int
+annibale_sta_ask_join(const struct annibale_sta_join *what)
+{
+	return sta_request_join(what, false);
 }
 
 int

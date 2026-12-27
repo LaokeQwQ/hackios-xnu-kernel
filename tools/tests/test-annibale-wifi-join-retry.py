@@ -23,10 +23,10 @@ enum { NSEC_PER_MSEC = 1000000, LCK_SLEEP_DEFAULT = 0, THREAD_UNINT = 0 };
 struct annibale_sta_ops { int (*join)(int *); };
 static const struct annibale_sta_ops *sta_ops;
 static int sta_lock;
-static bool asked_leave, asked_power;
+static bool asked_leave, asked_power, join_current;
 static unsigned calls, wakes, succeed_at;
 static uint64_t now;
-enum action { timeout, leave, power, detach, unrelated };
+enum action { timeout, leave, power, detach, replace, unrelated };
 static enum action on_wake;
 
 static void lck_mtx_lock(int *lock) { assert(!*lock); *lock = 1; }
@@ -43,6 +43,7 @@ static void lck_mtx_sleep_deadline(int *lock, int mode, event_t event, int how, 
     case leave: asked_leave = true; break;
     case power: asked_power = true; break;
     case detach: sta_ops = NULL; break;
+    case replace: join_current = false; on_wake = timeout; break;
     case unrelated: now++; on_wake = timeout; break;
     case timeout: now = end; break;
     }
@@ -57,6 +58,7 @@ static void run(enum action action, unsigned success, bool pending,
     const struct annibale_sta_ops station = { associate };
     const struct annibale_sta_ops *ops = sta_ops = &station;
     int join = 1, error;
+    join_current = true;
     asked_leave = pending;
     asked_power = false;
     now = calls = wakes = 0;
@@ -73,6 +75,7 @@ int main(void) {
     run(leave, 0, false, 1, 1, 0);
     run(power, 0, false, 1, 1, 0);
     run(detach, 0, false, 1, 1, 0);
+    run(replace, 0, false, 1, 1, 0);
     run(unrelated, 2, false, 2, 2, 350);
 }
 """
@@ -83,4 +86,4 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
                     str(binary.with_suffix(".c")), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print("station join: 8 retry and cancellation cases passed")
+print("station join: 9 retry and cancellation cases passed")

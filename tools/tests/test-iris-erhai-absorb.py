@@ -636,6 +636,56 @@ static size_t build_hvcc(uint8_t *out, uint8_t hdr_prof, uint8_t hdr_chroma, uin
 	return o;
 }
 
+static void check_format_reuse(CFTypeRef dec, VTDecoderSessionRef sess, struct fake_fmt *original) {
+	const struct iris_cm_vtable *vtable = last_vtable;
+	const struct iris_vt_decoder_class *vt = vtable->derived_class;
+	bool avc = original->sub == kCMVideoCodecType_H264;
+	struct fake_fmt next = *original;
+	uint8_t cfg[1024];
+	size_t n = original->cfg.len;
+	assert(n + 4 <= sizeof(cfg));
+	memcpy(cfg, original->cfg.bytes, n);
+	next.cfg.bytes = cfg;
+	assert(vt->can_accept_format(dec, original));
+
+	/* Optional High-profile avcC fields and hvcC average frame rate leave Annex B unchanged. */
+	if (avc) {
+		const uint8_t ext[] = { 0xfd, 0xf8, 0xf8, 0 };
+		memcpy(cfg + n, ext, sizeof(ext));
+		next.cfg.len += sizeof(ext);
+	} else {
+		cfg[19] = 30;
+	}
+	assert(vt->can_accept_format(dec, &next));
+	next.cfg.len = n;
+	memcpy(cfg, original->cfg.bytes, n);
+
+	unsigned nls_offset = avc ? 4 : 21;
+	for (unsigned width = 1; width <= 2; width++) {
+		cfg[nls_offset] = (original->cfg.bytes[nls_offset] & 0xfc) | (width - 1);
+		assert(!vt->can_accept_format(dec, &next));
+	}
+	cfg[nls_offset] = original->cfg.bytes[nls_offset];
+	/* Change the final PPS without changing its size, NAL width or picture geometry. */
+	cfg[n - (avc ? 3 : 2)] ^= 0x10;
+	assert(!vt->can_accept_format(dec, &next));
+	assert(vt->can_accept_format(dec, original));
+
+	cfg[nls_offset] = (cfg[nls_offset] & 0xfc) | 1;
+	assert(vt->reset_format(dec, sess, &next) == noErr);
+	assert(vt->can_accept_format(dec, &next));
+	assert(!vt->can_accept_format(dec, original));
+	const uint8_t idr[] = { 0, 3, avc ? 0x65 : 0x26, avc ? 0x88 : 0x01, 0x84 };
+	struct fake_sample frame = { idr, sizeof(idr), false };
+	assert(vt->decode_frame(dec, (void *)2, &frame, 0, NULL) == noErr);
+	/* The final four-byte PPS immediately precedes the Annex B IDR. */
+	assert(last_bs_len >= 11);
+	const uint8_t *tail = last_bs + last_bs_len - 11;
+	assert(!memcmp(tail, cfg + n - 4, 4));
+	assert(!memcmp(tail + 4, "\0\0\0\1", 4));
+	assert(!memcmp(tail + 8, idr + 2, 3));
+}
+
 int main(void) {
 	uintptr_t sess_mem[4] = {1, 2, 3, 4};
 	VTDecoderSessionRef sess = sess_mem;
@@ -668,6 +718,7 @@ int main(void) {
 	size_t alim = build_avcc_2(avcc_lim, 100, sps_lim, slim, NULL, 0, pps1, sizeof(pps1), NULL, 0);
 	struct fake_fmt fmt_lim = { .sub = kCMVideoCodecType_H264, .w = 854, .h = 480, .cfg = { avcc_lim, alim } };
 	assert(!vt->derived_class->can_accept_format(dec, &fmt_lim));
+	check_format_reuse(dec, sess, &fmt);
 
 	/* 2. Refuse 4:2:2 / 4:4:4 / High 10 (explicit AND mislabelled) with ZERO hw opens */
 	unsigned opens_before = hw_opens;
@@ -710,6 +761,7 @@ int main(void) {
 	assert(vt->derived_class->start_session(dec, sess, &hfmt) == noErr);
 	assert(last_pb_attrs.dict_pixfmt == 0x78663230); /* 'xf20' */
 	assert(last_pb_attrs.dict_bpr == 256 && last_pb_attrs.dict_ext_b == 8 && last_pb_attrs.dict_alloc == 6266880);
+	check_format_reuse(dec, sess, &hfmt);
 
 	/* Main Still Picture (profile 3): 8-bit accepted, 10-bit rejected */
 	size_t hstill = build_hevc_sps(hs1, 0, 3, 1, 8, 640, 480, true, true, false, false, 0);
@@ -740,6 +792,7 @@ int main(void) {
 	static const uint8_t vpcc_p0_full[12] = { 1, 0, 0, 0, 0, 41, (8 << 4) | 1, 1, 1, 1, 0, 0 };
 	struct fake_fmt vfmt = { .sub = (CMVideoCodecType)'vp09', .w = 640, .h = 480, .cfg = { vpcc_p0_full, 12 } };
 	assert(vt->derived_class->start_session(dec, sess, &vfmt) == noErr);
+	assert(vt->derived_class->can_accept_format(dec, &vfmt));
 	assert(last_pb_attrs.dict_pixfmt == 0x34323066);
 	/* VP9 > 36864 MBs (4096x2400) refused */
 	struct fake_fmt vbig = { .sub = (CMVideoCodecType)'vp09', .w = 4096, .h = 2400, .cfg = { vpcc_p0_full, 12 } };
@@ -763,6 +816,7 @@ int main(void) {
 	static const uint8_t av1c_lvl31[] = { 0x81, 0x1f, 0x4c, 0x00, 0x0a, 0x04, 0x00, 0x00, 0x00, 0x00 };
 	struct fake_fmt afmt = { .sub = (CMVideoCodecType)'av01', .w = 1920, .h = 1080, .cfg = { av1c_lvl31, sizeof(av1c_lvl31) } };
 	assert(vt->derived_class->start_session(dec, sess, &afmt) == noErr);
+	assert(vt->derived_class->can_accept_format(dec, &afmt));
 	assert(last_pb_attrs.dict_pixfmt == 0x78343230); /* 10-bit 'x420' */
 	/* OBU_FRAME_HEADER (type 3 -> 0x1a) + OBU_TILE_GROUP (type 4 -> 0x22) must succeed and prepend configOBUs */
 	static const uint8_t av1_au[] = { 0x1a, 0x02, 0x10, 0x00, 0x22, 0x02, 0xaa, 0xbb };

@@ -481,13 +481,13 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 		}
 		fb_pixel_mirror_clear(overlayMirror(), 0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
 		overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+		flip_whole();
 	};
 	if (layers == 0) {
 		/* Removing the last plane empties the display, whichever slot it used.
 		 * A fence-only swap leaves the display untouched. */
 		if ((set & ((1u << SWAP_LAYERS) - 1u)) && fGraphics) {
 			clearPanel();
-			flip_whole();
 			fAllChangedSeq = ++fRowSeq;
 			fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
 			*clearedBlackOut = true;
@@ -547,10 +547,11 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			if (hasUnderlay) {
 				compositeLayerOver(s, src, dst);
 			} else {
-				/* drawLayer clears margins only for a single surface. A
-				 * transparent UI can expose the margins of a smaller base. */
-				if (uiOverZero && layer == 0 && (dst[0] > 0 || dst[1] > 0 ||
-				    (int64_t) dst[0] + dst[2] < fWidth || (int64_t) dst[1] + dst[3] < fHeight)) {
+				/* Transparent UI exposes the first drawn surface's margins in any slot.
+				 * drawLayer clears them for single-layer frames and defaults empty dst to fullscreen. */
+				if (!fSingleLayer && dst[2] > 0 && dst[3] > 0 &&
+				    (dst[0] > 0 || dst[1] > 0 || (int64_t) dst[0] + dst[2] < fWidth ||
+				    (int64_t) dst[1] + dst[3] < fHeight)) {
 					clearPanel();
 					fIslandFresh = true;
 				}

@@ -34,10 +34,10 @@ test = r'''
 #define kalloc_data(size, flags) calloc(1, size)
 #define kfree_data(ptr, size) free(ptr)
 #define AnnibaleAWDLRequested() false
-#define clock_interval_to_deadline(ms, unit, end) abort()
+#define clock_interval_to_deadline(ms, unit, end) (*(end) = retry_ms + (ms))
+#define mach_absolute_time() retry_ms
+#define lck_mtx_sleep_deadline(lock, mode, event, reason, end) (retry_ms = (end))
 #define annibale_wifi_tell(...) abort()
-#define sta_wait_for_join_retry(ops) false
-#define sta_save_standing(what) ((void)0)
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -70,36 +70,57 @@ static int event_kinds[16], event_statuses[16];
 static int stub_power_rc;
 static unsigned stub_power_calls;
 static bool stub_power_last_on;
-static enum { NORMAL, IN_SCAN, IN_HEARD, POWER_OFF, LEAVE } interrupt_at;
+static enum { NORMAL, IN_SCAN, IN_HEARD, POWER_OFF, LEAVE, JOIN_OFF, JOIN_LEAVE, JOIN_CYCLE, JOIN_REPLACE } interrupt_at;
 static bool reopen;
 static int scans_started;
+static unsigned attempts[4], persisted, saves;
+static int join_result[4];
+static uint64_t retry_ms;
+static bool radio_joined;
 
 static void lck_mtx_lock(int *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(int *lock) { assert(*lock == 1); *lock = 0; }
 static void thread_wakeup(event_t ev) { assert(ev == &sta_ops && sta_lock == 0); wakeups++; }
-static void state_stub(struct annibale_sta_state *s) { s->phase = ANNIBALE_STA_IDLE; }
+static void state_stub(struct annibale_sta_state *s) { s->phase = radio_joined ? ANNIBALE_STA_JOINED : ANNIBALE_STA_IDLE; }
+static void sta_save_standing(const struct annibale_sta_join *request) {
+    assert(!sta_lock);
+    persisted = request->ssid_length;
+    saves++;
+}
 static int sta_rejoin(void) { return rejoin_enabled; }
 static void annibale_apple80211_event(int event, int status);
 ''' + section("#define ASKED_SCANS_MOST", "bool\nlx_os_awdl_yield(") + \
     section("static void\nheard_one(", "static void\nsta_save_standing(") + \
-    section("static void\nsta_cancel_join_locked(", "static bool\nsta_wait_for_join_retry(") + \
-    section("int\nannibale_sta_ask_power(", "int\nannibale_sta_ask_join_standing(") + \
-    section("int\nannibale_sta_ask_join(", "static bool sta_powersave_enabled") + \
+    section("static void\nsta_cancel_join_locked(", "static void\nsta_runs(") + \
+    "int annibale_sta_ask_join(const struct annibale_sta_join *);\n" + \
+    section("int\nannibale_sta_ask_power(", "static bool sta_powersave_enabled") + \
     section("bool\nannibale_sta_heard(", "void\nannibale_sta_state(") + r'''
 static int power_stub(bool on) {
     stub_power_calls++;
     stub_power_last_on = on;
+    if (!on) radio_joined = false;
     if (on && interrupt_at == POWER_OFF) assert(annibale_sta_ask_power(false) == 0);
     if (on && interrupt_at == LEAVE) assert(annibale_sta_ask_leave() == 0);
     return stub_power_rc;
 }
 
 static int join_stub(const struct annibale_sta_join *request) {
-    assert(!sta_lock && sta_on && !asked_leave && request->ssid_length == 1);
-    return 0;
+    unsigned id = request->ssid_length;
+    assert(!sta_lock && sta_on && !asked_leave && id > 0 && id < 4);
+    attempts[id]++;
+    if (interrupt_at >= JOIN_OFF) {
+        int action = interrupt_at;
+        interrupt_at = NORMAL;
+        if (action == JOIN_OFF || action == JOIN_CYCLE) assert(!annibale_sta_ask_power(false));
+        if (action == JOIN_CYCLE) assert(!annibale_sta_ask_power(true));
+        if (action == JOIN_LEAVE) assert(!annibale_sta_ask_leave());
+        if (action == JOIN_REPLACE) assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 3 }));
+        radio_joined = !join_result[id];
+    }
+    return join_result[id];
 }
 
-static int leave_stub(void) { assert(!sta_lock); return 0; }
+static int leave_stub(void) { assert(!sta_lock); radio_joined = false; return 0; }
 
 static void interrupt_scan(void) {
     interrupt_at = NORMAL;
@@ -142,6 +163,46 @@ static bool run_worker_turn(void) {
     (void)next_dwell;
     (void)social;
     return true;
+}
+
+/* 1 is the previous network. A request for 3 can arrive before the call for 2 returns. */
+static void check_active_join(int action, int first, int next) {
+    assert(!run_worker_turn());
+    rejoin_enabled = sta_on = true;
+    radio_joined = false;
+    interrupt_at = action;
+    standing.ssid_length = persisted = 1;
+    saves = event_count = retry_ms = 0;
+    bzero(attempts, sizeof(attempts));
+    join_result[2] = first;
+    join_result[3] = next;
+    assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 2 }));
+    assert(run_worker_turn());
+    assert(attempts[2] == 1 && retry_ms == 0 && saves == 0 && persisted == 1);
+    assert(event_count == 1 && event_kinds[0] == ANNIBALE_STA_JOIN_DONE && event_statuses[0] == ECANCELED);
+    while (run_worker_turn()) {}
+    assert(!asked_join && !power_report_pending && !fallback.ssid_length);
+    if (action == JOIN_REPLACE) {
+        assert(event_count == (next ? 4u : 3u));
+        assert(event_kinds[1] == ANNIBALE_STA_JOIN_DONE && event_statuses[1] == next);
+        assert(attempts[3] == (next ? 3u : 1u) && attempts[1] == (next ? 1u : 0u));
+        assert(retry_ms == (next ? 700u : 0u));
+        assert(saves == 1 && persisted == (next ? 1u : 3u));
+    } else if (action == JOIN_CYCLE) {
+        assert(attempts[1] == 1 && event_count == 4);
+        assert(event_kinds[1] == ANNIBALE_STA_POWER && event_statuses[1] == 1);
+        assert(saves == 1 && persisted == 1);
+    } else {
+        assert(!saves && persisted == 1 && !radio_joined);
+        assert(event_count == (action == JOIN_OFF ? 3u : 2u));
+        assert(event_kinds[1] == ANNIBALE_STA_LINK && event_statuses[1] == 0);
+        if (action == JOIN_OFF) assert(event_kinds[2] == ANNIBALE_STA_POWER && !event_statuses[2]);
+    }
+    if (saves) {
+        assert(event_kinds[event_count-2] == ANNIBALE_STA_JOIN_DONE && !event_statuses[event_count-2]);
+        assert(event_kinds[event_count-1] == ANNIBALE_STA_LINK && event_statuses[event_count-1] == 1);
+    }
+    assert(standing.ssid_length == persisted);
 }
 
 static void check_active_scan(bool during_copy, bool cycle) {
@@ -203,6 +264,20 @@ static void check_rejoin(void) {
     assert(event_count == 3 && event_kinds[0] == ANNIBALE_STA_POWER && event_statuses[0] == 1);
     assert(event_kinds[1] == ANNIBALE_STA_JOIN_DONE && event_statuses[1] == 0);
     assert(event_kinds[2] == ANNIBALE_STA_LINK && event_statuses[2] == 1);
+
+    /* A manual choice supersedes an in-flight automatic join. Only the
+     * replacement may finish power-on, and it must do so exactly once. */
+    assert(!annibale_sta_ask_power(false) && run_worker_turn());
+    event_count = saves = 0;
+    assert(!annibale_sta_ask_power(true) && run_worker_turn());
+    interrupt_at = JOIN_REPLACE;
+    assert(run_worker_turn() && asked_join && power_report_pending && !saves);
+    assert(event_count == 1 && event_kinds[0] == ANNIBALE_STA_JOIN_DONE && event_statuses[0] == ECANCELED);
+    assert(run_worker_turn() && !run_worker_turn());
+    assert(event_count == 4 && event_kinds[1] == ANNIBALE_STA_POWER && event_statuses[1] == 1);
+    assert(event_kinds[2] == ANNIBALE_STA_JOIN_DONE && event_statuses[2] == 0);
+    assert(event_kinds[3] == ANNIBALE_STA_LINK && event_statuses[3] == 1);
+    assert(!power_report_pending && saves == 1 && persisted == 3);
 }
 
 int main(void) {
@@ -310,6 +385,11 @@ int main(void) {
     check_active_scan(true, false);
     check_active_scan(true, true);
     check_rejoin();
+    check_active_join(JOIN_REPLACE, ETIMEDOUT, ETIMEDOUT);
+    check_active_join(JOIN_REPLACE, 0, 0);
+    check_active_join(JOIN_LEAVE, 0, 0);
+    check_active_join(JOIN_OFF, 0, 0);
+    check_active_join(JOIN_CYCLE, 0, 0);
     return 0;
 }
 '''
@@ -326,9 +406,13 @@ with tempfile.TemporaryDirectory() as directory:
         ("scan_current && heard_count < HEARD_MOST", "heard_count < HEARD_MOST"),
         ("bool current = sta_ops == ops && !asked_power;", "bool current = sta_ops == ops;"),
         ("sta_ops && sta_on && !asked_power", "sta_ops && !asked_power"),
+        ("if (!join_current) {", "if (false) {"),
+        ("if (undo_join) {", "if (undo_join && false) {"),
     ):
         assert original in test
         path.with_suffix(".c").write_text(test.replace(original, broken, 1))
         subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", str(path.with_suffix(".c")), "-o", str(path)],
                        check=True)
         assert subprocess.run([str(path)], capture_output=True).returncode != 0, original
+
+print("station worker: scan FIFO, interrupted joins, fallback and deferred power-on passed")

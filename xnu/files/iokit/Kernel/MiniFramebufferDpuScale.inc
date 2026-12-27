@@ -213,8 +213,11 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 		return false;
 	}
 
+	/* Bilinear sampling at the last left output needs ceil(seam_pos - step_h).
+	 * Only the input spans may share that column. Leave both display regions intact. */
+	uint32_t last_tap = (uint32_t) ((seam_pos - step_h + FLIP_QSEED3_PHASE_UNIT - 1) >> FLIP_QSEED3_PHASE_SHIFT);
 	out->src_x[0] = 0;
-	out->src_w[0] = split_x;
+	out->src_w[0] = split_x + (last_tap == split_x);
 	out->src_x[1] = split_x;
 	out->src_w[1] = src_w - split_x;
 	out->dst_x[0] = 0;

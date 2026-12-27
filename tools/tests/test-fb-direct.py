@@ -712,6 +712,33 @@ static void test_mapping(void)
 static const int32_t whole_src[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H };
 static const int32_t whole_dst[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H };
 
+static void test_split_input(void)
+{
+    /* A whole surface or a crop can be narrower than the logical display by one pixel. */
+    const int32_t width = DISPLAY_W - 1;
+    for (unsigned crop = 0; crop < 2; crop++) {
+        reset_all();
+        MiniIOSurface *s = make_surface(0, 1, width + crop, DISPLAY_H,
+            crop ? FLIP_FOURCC_L10R : FLIP_FOURCC_BGRA, 0x200000000ull, 0);
+        const int32_t src[4] = { (int32_t)crop, 0, width, DISPLAY_H };
+        bool direct = fbd_show(s, src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 12);
+        assert(direct == !crop);
+        if (crop) {
+            assert(flip_dpu_scale_draw(gSplashA, s->pixels(), DISPLAY_W, DISPLAY_H,
+                s->info.bytesPerRow, s->info.pixelFormat, 1, 0, width, DISPLAY_H,
+                0, 0, PANEL_W, PANEL_H, PANEL_W, PANEL_H));
+        }
+        const uint32_t left = FLIP_MDP + flipPipe[0].base, right = FLIP_MDP + flipPipe[1].base;
+        /* The last sample at x=601.479 uses column 602, which also starts the right pipe. */
+        assert((flip_rd(left + FLIP_SSPP_SRC_SIZE) & 0xffff) == 603);
+        assert((flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == 603);
+        assert((flip_rd(left + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == 603);
+        assert((flip_rd(right + FLIP_SSPP_SRC_XY) & 0xffff) == 602);
+        assert((flip_rd(right + FLIP_SSPP_OUT_XY) & 0xffff) == 578);
+    }
+    puts("  [PASS] direct and cropped surfaces provide both source taps at the split");
+}
+
 static void test_flips(void)
 {
     reset_all();
@@ -1052,12 +1079,13 @@ int main(void)
     test_domain();
     test_bank_choice();
     test_mapping();
+    test_split_input();
     test_flips();
     test_fallbacks();
     test_island();
     test_island_refused();
     test_quiesce();
-    printf("fb_direct host tests: PASS (8/8)\n");
+    printf("fb_direct host tests: PASS (9/9)\n");
     return 0;
 }
 '''

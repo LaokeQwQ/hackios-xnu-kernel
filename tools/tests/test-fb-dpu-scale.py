@@ -372,9 +372,9 @@ static void test_scanout_mode_and_striped_copy(void) {
 /* Compare both pipes with one full-width scaler, including the two taps at
  * their inner edges. Remote capture reads the source before this step. */
 static void test_center_sampling(void) {
-    const unsigned widths[] = {1156, 1206}, heights[] = {2510, 2622};
+    const unsigned widths[] = {1156, 1205, 1206, 1207}, heights[] = {2510, 2622};
     const uint64_t unit = 1ull << 21;
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
         for (unsigned j = 0; j < 2; ++j) {
             struct dpu_scale_plan_t plan = {0};
             assert(dpu_scale_plan(widths[i], heights[j], 578, 578, 2510,
@@ -389,7 +389,7 @@ static void test_center_sampling(void) {
             }
         }
     }
-    puts("  [PASS] dual-pipe horizontal sampling across four K90 scaler configurations");
+    puts("  [PASS] dual-pipe horizontal sampling across even and odd source widths");
 }
 
 int main(void) {
