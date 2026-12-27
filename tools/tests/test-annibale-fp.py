@@ -122,6 +122,12 @@ fp_ta_cmd(uint32_t cmd, void *req, size_t len, void *rsp, size_t size, int32_t *
 	return transport_error;
 }
 
+static inline bool
+fp_ta_db_status_ok(int32_t st)
+{
+	return st == 0 || (uint32_t)(st + 307) < 8u;
+}
+
 #include "annibale_fp_ids.inc"
 
 static void
@@ -134,6 +140,25 @@ test_preserve_existing_identity(void)
 	read_error = ENOENT;
 	assert(fp_ids_load_once() == 0);
 	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == 0 && !writes);
+
+	/* First-boot empty storage: TA cmd 325 non-fatal DB/enrollee-not-found statuses [-307..-300]
+	 * must succeed when local index is empty, while generic/out-of-range errors still fail closed. */
+	uint32_t ta_cnt = 99u;
+	fp_authenticator_id = 0x1234ULL;
+	retrieve_status = -304;
+	assert(fp_verify_enrollee(&fp_ids, &ta_cnt, NULL) == 0 && ta_cnt == 0 && fp_authenticator_id == 0 && !writes);
+	retrieve_status = -307;
+	assert(fp_verify_enrollee(&fp_ids, &ta_cnt, NULL) == 0 && ta_cnt == 0 && !writes);
+	retrieve_status = -300;
+	assert(fp_verify_enrollee(&fp_ids, &ta_cnt, NULL) == 0 && ta_cnt == 0 && !writes);
+	retrieve_status = -1;
+	assert(fp_verify_enrollee(&fp_ids, &ta_cnt, NULL) == EIO && !writes);
+	retrieve_status = -308;
+	assert(fp_verify_enrollee(&fp_ids, &ta_cnt, NULL) == EIO && !writes);
+	retrieve_status = -299;
+	assert(fp_verify_enrollee(&fp_ids, &ta_cnt, NULL) == EIO && !writes);
+	retrieve_status = 0;
+
 	struct fp_id_store next = fp_ids;
 	next.items[0] = (struct annibale_fp_identity_rec){ .uid = 501, .slot_id = 1, .uuid = { 1 } };
 	next.count = 1;
@@ -141,6 +166,8 @@ test_preserve_existing_identity(void)
 	reply[56] = '1';
 	assert(fp_commit_ids(&next) == 0 && writes == 1);
 	struct fp_id_store first = saved_ids;
+	retrieve_status = -304;
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == EIO && !memcmp(&fp_ids, &first, sizeof(first)) && writes == 1);
 	retrieve_status = -1;
 	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) != 0);
 	retrieve_status = 0;

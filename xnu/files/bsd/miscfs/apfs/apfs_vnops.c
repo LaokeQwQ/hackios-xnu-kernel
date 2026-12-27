@@ -373,7 +373,7 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 	 */
 	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
 	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
-		return am->am_w == NULL ? EROFS : EJUSTRETURN;
+		return apfs_wtx_broken(apfs_wtx_of(am)) ? EROFS : EJUSTRETURN;
 	}
 	/*
 	 * A name that is not there is remembered by the name cache, instead of asked for again --

@@ -37,7 +37,7 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	if (vpp != NULL) {
 		*vpp = NULLVP;
 	}
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	error = apfs_wname(cnp);
@@ -174,7 +174,7 @@ apfs_vnop_link(struct vnop_link_args *ap)
 	struct componentname *cnp = ap->a_cnp;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (an->an_mount != am) {
@@ -214,7 +214,7 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
 	uint64_t id = 0;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	error = apfs_wname(cnp);
@@ -266,7 +266,7 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
 	uint64_t replaced = 0;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (tdn->an_mount != am) {
@@ -353,7 +353,7 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	int error;
 
 	*ap->a_vpp = NULLVP;
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (fn->an_mount != am) {

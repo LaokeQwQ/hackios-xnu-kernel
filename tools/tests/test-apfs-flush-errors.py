@@ -127,6 +127,7 @@ static int mock_flush_calls = 0;
 static int mock_tx_commit_calls = 0;
 static int mock_wtx_detach_calls = 0;
 static int mock_vol_close_calls = 0;
+static int mock_warm_calls = 0;
 static uint64_t mock_now = 100;
 
 static uint64_t mach_absolute_time(void) { return mock_now += 5; }
@@ -145,6 +146,8 @@ static void apfs_unlock_exclusive(struct apfs_mount *am) { (void)am; }
 static void thread_call_cancel_wait(thread_call_t tc) { (void)tc; }
 static void thread_call_free(thread_call_t tc) { (void)tc; }
 static void apfs_wpush(struct apfs_mount *am) { (void)am; }
+struct apfs_wmount;
+static void apfs_warm(struct apfs_wmount *wm) { (void)wm; mock_warm_calls++; }
 static int dev_flush_cb(void *ctx) {
     (void)ctx;
     mock_flush_calls++;
@@ -285,13 +288,22 @@ int main(void) {
     assert(apfs_data_flush() == 0);
     assert(mock_drain_calls == 1 && mock_flush_calls == 1);
 
-    /* 5. Failed dev.flush keeps wm_data_dirty=true and propagates error. */
+    /* 5. Failed dev.flush keeps wm_data_dirty=true, records wm_errors, and propagates error. */
     wm.wm_data_dirty = true;
+    uint64_t errs_before = wm.wm_errors;
     mock_flush_err = EIO;
     assert(apfs_data_flush() == EIO);
     assert(apfs_wdata_dirty(&am));
+    assert(wm.wm_errors == errs_before + 1);
     mock_flush_err = 0;
     assert(apfs_wflush(&am) == 0 && !apfs_wdata_dirty(&am));
+
+    /* 5b. Poisoned volume (wtx.broken=true) fails apfs_wflush() with EIO without touching dev.flush. */
+    wtx.broken = true;
+    int flushes_before = mock_flush_calls;
+    assert(apfs_wflush(&am) == EIO);
+    assert(mock_flush_calls == flushes_before);
+    wtx.broken = false;
 
     /* 6. apfs_data_flush() returns vfs_busy error when mount is busy (not silent 0), and 0 when unmounted. */
     mp.busy_fail = true;
@@ -365,8 +377,64 @@ int main(void) {
     wtx.open = false;
     assert(apfs_wflush(&am) == ETIMEDOUT);
     assert(mock_flush_calls == 0);
+
+    /* 9. Non-forced unmount hitting drain ETIMEDOUT keeps wm alive, restores wm_closing=false,
+     *    re-arms periodic tick, and commits cleanly on retry once late I/O finishes. */
+    wtx.open = true;
+    wm_to->wm_io = 1;
+    wm_to->wm_nmap = 1;
+    wm_to->wm_data_dirty = true;
+    mock_wtx_detach_calls = 0;
+    mock_vol_close_calls = 0;
+    mock_tx_commit_calls = 0;
+    mock_warm_calls = 0;
+    mock_drain_timeout = true;
+    assert(apfs_unmount(&mp, 0, NULL) == ETIMEDOUT);
+    assert(am.am_w == wm_to);
+    assert(apfs_data_mount == &am);
+    assert(vfs_fsprivate(&mp) == &am);
+    assert(!wm_to->wm_closing);
+    assert(mock_wtx_detach_calls == 0);
+    assert(mock_vol_close_calls == 0);
+    assert(mock_warm_calls == 1);
+    assert(wtx.open == true);
+
+    /* Late I/O completes; retry unmount commits the preserved transaction and frees wm cleanly. */
     mock_drain_timeout = false;
-    free(wm_to);
+    assert(apfs_unmount(&mp, 0, NULL) == 0);
+    assert(mock_tx_commit_calls == 1);
+    assert(mock_wtx_detach_calls == 1);
+    assert(mock_vol_close_calls == 1);
+    assert(am.am_w == NULL);
+    assert(apfs_data_mount == NULL);
+    assert(vfs_fsprivate(&mp) == NULL);
+
+    /* 10. Non-forced unmount hitting EIO while in-flight I/O remains keeps wm alive until I/O drains. */
+    struct apfs_wmount *wm_inflight = calloc(1, sizeof(*wm_inflight));
+    assert(wm_inflight != NULL);
+    wm_inflight->wm_wtx = &wtx;
+    wm_inflight->wm_io = 1;
+    wtx.open = false;
+    wtx.broken = true;
+    am.am_w = wm_inflight;
+    mp.am = &am;
+    apfs_data_mount = &am;
+    mock_wtx_detach_calls = 0;
+    mock_vol_close_calls = 0;
+    mock_warm_calls = 0;
+    assert(apfs_unmount(&mp, 0, NULL) == EIO);
+    assert(am.am_w == wm_inflight);
+    assert(!wm_inflight->wm_closing);
+    assert(mock_wtx_detach_calls == 0);
+    assert(mock_warm_calls == 0); /* broken volume is not re-armed */
+
+    /* Once in-flight I/O drains, non-forced retry detaches wm cleanly while keeping mp private valid. */
+    wm_inflight->wm_io = 0;
+    assert(apfs_unmount(&mp, 0, NULL) == EIO);
+    assert(am.am_w == NULL);
+    assert(mock_wtx_detach_calls == 1);
+    assert(vfs_fsprivate(&mp) == &am);
+    wtx.broken = false;
     return 0;
 }
 """

@@ -75,6 +75,19 @@ static void check_report(void) {
     buffer[0] = 2;
     report_rom_events();
     assert(strstr(message, "events=0 vendor=0 qca-dump=0"));
+
+    /* discard_startup_rx() detects QCA crash-dump events and reports before taking them. */
+    const uint8_t dump_stream[] = {
+        4, 0xff, 5, 1, 8, 0x00, 0x00, 0,
+        4, 0xff, 5, 1, 8, 0x01, 0x00, 0
+    };
+    memcpy(buffer, dump_stream, sizeof(dump_stream));
+    available = sizeof(dump_stream);
+    assert(discard_startup_rx() == true && available == 0);
+    const uint8_t normal_vendor[] = { 4, 0xff, 5, 2, 0, 0, 0, 0 };
+    memcpy(buffer, normal_vendor, sizeof(normal_vendor));
+    available = sizeof(normal_vendor);
+    assert(discard_startup_rx() == false && available == 0);
 }
 
 int main(void) {
@@ -94,7 +107,7 @@ int main(void) {
                 }
                 memcpy(buffer + available, vendor, split);
                 available += split;
-                discard_startup_rx();
+                assert(!discard_startup_rx());
                 assert(available == (split == n ? 0 : split));
                 memcpy(later, vendor + split, n - split);
                 memcpy(later + n - split, reply, sizeof(reply));
@@ -121,8 +134,8 @@ def function(source, signature):
 source = SOURCE.read_text()
 parts = [STUBS, function(source, "static uint64_t\nhci_deadline("),
          function(source, "static uint32_t\nhci_event("),
-         function(source, "static void\ndiscard_startup_rx("),
-         function(source, "static void\nreport_rom_events("), TEST]
+         function(source, "static void\nreport_rom_events("),
+         function(source, "static bool\ndiscard_startup_rx("), TEST]
 with tempfile.TemporaryDirectory() as directory:
     cfile = Path(directory) / "startup.c"
     binary = cfile.with_suffix("")

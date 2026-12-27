@@ -163,8 +163,42 @@ int main(void)
 	const uint8_t acl[] = {2, 0x40, 0x20, 2, 0, 0x3d, 0x04};
 	rx_frame(acl, sizeof(acl), 400);
 	assert(ring_at(405) == 0x3d);
+
+	/* P7: zero-PII local name, EIR, Classic inquiry, and LE scan parity counters */
+	uint8_t write_name[4 + 248] = {1, 0x13, 0x0c, 248};
+	memcpy(write_name + 4, "TestPhone", 9);
+	assert(tx(write_name, sizeof(write_name)) == 0);
+	assert(bt_hci_adapt.name_writes == 1 && bt_hci_adapt.name_len == 9 && bt_hci_adapt.name_status == 0xff);
+	const uint8_t name_cc[] = {4, 0x0e, 4, 1, 0x13, 0x0c, 0x00};
+	rx_frame(name_cc, sizeof(name_cc), 500);
+	assert(bt_hci_adapt.name_status == 0x00);
+
+	uint8_t write_eir[4 + 241] = {1, 0x52, 0x0c, 241, 0x01};
+	write_eir[5] = 2; write_eir[6] = 0x01; write_eir[7] = 0x06;
+	write_eir[8] = 10; write_eir[9] = 0x09; memcpy(write_eir + 10, "TestPhone", 9);
+	assert(tx(write_eir, sizeof(write_eir)) == 0);
+	assert(bt_hci_adapt.eir_writes == 1 && bt_hci_adapt.eir_name_len == 9);
+	uint8_t bad_eir[4 + 241] = {1, 0x52, 0x0c, 241, 0x00};
+	bad_eir[5] = 250; bad_eir[6] = 0x09; /* malformed length > 240 -> 0 */
+	assert(tx(bad_eir, sizeof(bad_eir)) == 0);
+	assert(bt_hci_adapt.eir_writes == 2 && bt_hci_adapt.eir_name_len == 0);
+
+	const uint8_t inq[] = {1, 0x01, 0x04, 5, 0x33, 0x8b, 0x9e, 0x08, 0x00};
+	const uint8_t le_params[] = {1, 0x0b, 0x20, 7, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x02};
+	const uint8_t le_on[] = {1, 0x0c, 0x20, 2, 0x01, 0x01};
+	const uint8_t le_off[] = {1, 0x0c, 0x20, 2, 0x00, 0x00};
+	assert(tx(inq, sizeof(inq)) == 0 && bt_hci_adapt.inquiry_cmds == 1);
+	assert(tx(le_params, sizeof(le_params)) == 0 && bt_hci_adapt.le_scan_param_cmds == 1);
+	assert(bt_hci_adapt.le_scan_type == 1 && bt_hci_adapt.le_scan_filter == 2);
+	assert(tx(le_on, sizeof(le_on)) == 0 && bt_hci_adapt.le_scan_enables == 1 &&
+	    bt_hci_adapt.le_scan_enabled == 1 && bt_hci_adapt.le_scan_filter_dup == 1);
+	assert(tx(le_off, sizeof(le_off)) == 0 && bt_hci_adapt.le_scan_enables == 1 &&
+	    bt_hci_adapt.le_scan_enabled == 0);
+	assert(tx(le_on, sizeof(le_on)) == 0 && bt_hci_adapt.le_scan_enabled == 1);
+	assert(tx(reset, sizeof(reset)) == 0 && bt_hci_adapt.le_scan_enabled == 0);
+
 	assert(!locked);
-	puts("PASS: LE event mask bit 40, enhanced voice link commands and their status (ASan+UBSan)");
+	puts("PASS: LE event mask bit 40, enhanced voice link commands, P7 name/scan counters (ASan+UBSan)");
 	return 0;
 }
 """

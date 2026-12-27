@@ -236,6 +236,16 @@ static int annibale_cpufreq_thermal_snapshot(struct annibale_thermal_snapshot_v1
     *out = mock_thermal_snap;
     return 0;
 }
+static int mock_ufs_temp_rc = ENODATA;
+static int ufshc_read_case_temp(int32_t *deci_c, uint64_t *at, uint32_t *raw, uint32_t *flags)
+{
+    if (mock_ufs_temp_rc != 0) return mock_ufs_temp_rc;
+    *deci_c = 380;
+    *at = clock_ticks;
+    *raw = 118u;
+    *flags = 1u;
+    return 0;
+}
 
 static int accel_ioctl(unsigned long cmd, void *data)
 {

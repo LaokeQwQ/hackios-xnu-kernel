@@ -106,6 +106,14 @@ fp_verify_enrollee(const struct fp_id_store *ids, uint32_t *ta_count_out, int32_
 		*ta_st_out = st;
 	}
 	if (err != 0 || st != 0) {
+		if (err == 0 && expected == 0 && fp_ta_db_status_ok(st)) {
+			fp_authenticator_id = 0;
+			if (ta_count_out != NULL) {
+				*ta_count_out = 0;
+			}
+			fp_klog("catalog empty-db st=%d\n", st);
+			return 0;
+		}
 		fp_klog("catalog read err=%d st=%d retained=%u\n", err, st, fp_ids.count);
 		return err != 0 ? err : EIO;
 	}

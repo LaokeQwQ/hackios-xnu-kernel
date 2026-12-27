@@ -469,7 +469,7 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	if (error) {
 		return error;
 	}
-	error = apfs_wmount_detach(am);
+	error = apfs_wmount_detach(am, (mntflags & MNT_FORCE) != 0);
 	if (error) {
 		printf("apfs: unmount of \"%s\": the last commit failed (%d)\n", am->am_vol.name, error);
 		if ((mntflags & MNT_FORCE) == 0) {

@@ -202,6 +202,8 @@ static void apfs_lock_exclusive(struct apfs_mount *am) { (void)am; }
 static void apfs_unlock_exclusive(struct apfs_mount *am) { (void)am; }
 static uint64_t apfs_wtx_free_blocks(void *w) { (void)w; return 1000; }
 static void *apfs_wtx_of(struct apfs_mount *am) { return am->am_w; }
+static bool mock_wtx_broken = false;
+static bool apfs_wtx_broken(const void *w) { return w == NULL || mock_wtx_broken; }
 static int apfs_wcommit(struct apfs_mount *am, bool push, uint64_t seq, int why) { (void)am; (void)push; (void)seq; (void)why; return 0; }
 static int apfs_wpush_vnode(vnode_t vp, void *ctx) { (void)vp; (void)ctx; return 0; }
 static void vnode_iterate(mount_t mp, int f, int (*cb)(vnode_t, void *), void *ctx) { (void)mp; (void)f; (void)cb; (void)ctx; }

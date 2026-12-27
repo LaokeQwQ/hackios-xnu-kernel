@@ -18,7 +18,10 @@
  * host sent. Other voice settings pass unchanged.
  */
 
+#define HCI_OP_INQUIRY          0x0401
 #define HCI_OP_RESET            0x0c03
+#define HCI_OP_WRITE_LOCAL_NAME 0x0c13
+#define HCI_OP_WRITE_EIR        0x0c52
 #define HCI_OP_SETUP_SCO        0x0428
 #define HCI_OP_ACCEPT_SCO       0x0429
 #define HCI_OP_ENH_SETUP_SCO    0x043d
@@ -26,6 +29,8 @@
 #define HCI_OP_LE_EVENT_MASK    0x2001
 #define HCI_OP_LOCAL_COMMANDS   0x1002
 #define HCI_OP_LE_FEATURES      0x2003
+#define HCI_OP_LE_SCAN_PARAMS   0x200b
+#define HCI_OP_LE_SCAN_ENABLE   0x200c
 #define HCI_EV_SYNC_COMPLETE    0x2c
 
 struct bt_hci_adapt {
@@ -34,9 +39,32 @@ struct bt_hci_adapt {
 	bool enhanced_sco;              /* both enhanced synchronous commands listed by the controller */
 	uint8_t pending_setup, pending_accept;  /* rewritten commands whose Command Status has not come back */
 	uint64_t le_mask_edits, sco_rewrites;
+	/* Zero-PII P7 local-name / EIR / scan parity counters (lengths and modes only, never device names). */
+	uint32_t name_writes, name_len, name_status;
+	uint32_t eir_writes, eir_name_len;
+	uint32_t inquiry_cmds, le_scan_param_cmds, le_scan_enables;
+	uint8_t le_scan_type, le_scan_filter, le_scan_enabled, le_scan_filter_dup;
 };
 
-static struct bt_hci_adapt bt_hci_adapt;
+static struct bt_hci_adapt bt_hci_adapt = { .name_status = 0xffu };
+
+static uint32_t
+bt_hci_eir_name_len(const uint8_t *eir, uint32_t size)
+{
+	uint32_t at = 0;
+
+	while (at < size && eir[at] != 0) {
+		uint32_t len = eir[at];
+		if (at + 1u + len > size) {
+			break;
+		}
+		if (len >= 1u && (eir[at + 1u] == 0x09u || eir[at + 1u] == 0x08u)) {
+			return len - 1u;
+		}
+		at += 1u + len;
+	}
+	return 0;
+}
 
 static void
 bt_put_le16(uint8_t *p, uint32_t v)
@@ -142,6 +170,29 @@ bt_hci_adapt_command(struct bt_hci_adapt *a, uint8_t *cmd, uint32_t n)
 
 	if (op == HCI_OP_RESET) {
 		a->pending_setup = a->pending_accept = 0;
+		a->le_scan_enabled = 0;
+	} else if (op == HCI_OP_WRITE_LOCAL_NAME && n == 4u + 248u) {
+		uint32_t len = 0;
+		while (len < 248u && cmd[4u + len] != 0) {
+			len++;
+		}
+		a->name_writes++;
+		a->name_len = len;
+	} else if (op == HCI_OP_WRITE_EIR && n == 4u + 241u) {
+		a->eir_writes++;
+		a->eir_name_len = bt_hci_eir_name_len(cmd + 5u, 240u);
+	} else if (op == HCI_OP_INQUIRY && n == 4u + 5u) {
+		a->inquiry_cmds++;
+	} else if (op == HCI_OP_LE_SCAN_PARAMS && n == 4u + 7u) {
+		a->le_scan_param_cmds++;
+		a->le_scan_type = cmd[4];
+		a->le_scan_filter = cmd[10];
+	} else if (op == HCI_OP_LE_SCAN_ENABLE && n == 4u + 2u) {
+		a->le_scan_enabled = cmd[4];
+		a->le_scan_filter_dup = cmd[5];
+		if (cmd[4] != 0) {
+			a->le_scan_enables++;
+		}
 	} else if (op == HCI_OP_LE_EVENT_MASK && n == 12) {
 		return bt_hci_adapt_le_mask(a, cmd) ? n : 0;
 	} else if (op == HCI_OP_SETUP_SCO || op == HCI_OP_ACCEPT_SCO) {
@@ -157,12 +208,14 @@ bt_hci_adapt_event(struct bt_hci_adapt *a, uint8_t *ev, uint32_t n)
 	if (n < 7 || ev[0] != 0x04 || n != 3u + ev[2]) {
 		return false;
 	}
-	if (ev[1] == 0x0e && ev[6] == 0) {
+	if (ev[1] == 0x0e && n >= 7) {
 		uint16_t op = (uint16_t)(ev[4] | ev[5] << 8);
 
-		if (op == HCI_OP_LOCAL_COMMANDS && n == 3 + 0x44) {
+		if (op == HCI_OP_WRITE_LOCAL_NAME) {
+			a->name_status = ev[6];
+		} else if (ev[6] == 0 && op == HCI_OP_LOCAL_COMMANDS && n == 3 + 0x44) {
 			a->enhanced_sco = (ev[7 + 29] & 0x18) == 0x18;
-		} else if (op == HCI_OP_LE_FEATURES && n == 15) {
+		} else if (ev[6] == 0 && op == HCI_OP_LE_FEATURES && n == 15) {
 			memcpy(a->le_features, ev + 7, 8);
 			a->le_features_known = true;
 		}
@@ -226,7 +279,9 @@ bt_hci_adapt_tx(const uint8_t *p, uint32_t n, uint8_t *out)
 		return 0;
 	}
 	op = (uint16_t)(p[1] | p[2] << 8);
-	if (op != HCI_OP_RESET && op != HCI_OP_LE_EVENT_MASK && op != HCI_OP_SETUP_SCO && op != HCI_OP_ACCEPT_SCO) {
+	if (op != HCI_OP_RESET && op != HCI_OP_LE_EVENT_MASK && op != HCI_OP_SETUP_SCO && op != HCI_OP_ACCEPT_SCO &&
+	    op != HCI_OP_WRITE_LOCAL_NAME && op != HCI_OP_WRITE_EIR && op != HCI_OP_INQUIRY &&
+	    op != HCI_OP_LE_SCAN_PARAMS && op != HCI_OP_LE_SCAN_ENABLE) {
 		return 0;
 	}
 	memcpy(out, p, n);

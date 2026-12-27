@@ -203,7 +203,7 @@ apfs_vnop_write(struct vnop_write_args *ap)
 	user_ssize_t resid = uio_resid(uio);
 	off_t old, end, size;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		printf("apfs: write ino %llu refused: no write transaction (EROFS)\n", an->an_id);
 		return EROFS;
 	}
@@ -311,7 +311,7 @@ apfs_vnop_pageout(struct vnop_pageout_args *ap)
 	if (ap->a_pl == NULL) {
 		return EINVAL;
 	}
-	if (w == NULL || !vnode_isreg(vp)) {
+	if (apfs_wtx_broken(w) || !vnode_isreg(vp)) {
 		if (!(ap->a_flags & UPL_NOCOMMIT)) {
 			ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size,
 			    UPL_ABORT_FREE_ON_EMPTY);
@@ -402,7 +402,15 @@ apfs_vnop_strategy(struct vnop_strategy_args *ap)
 		buf_biodone(bp);
 		return error;
 	}
-	if (!(buf_flags(bp) & B_READ) && apfs_wtx_of(am) != NULL) {
+	if (!(buf_flags(bp) & B_READ)) {
+		struct apfs_wtx *w = apfs_wtx_of(am);
+		if (apfs_wtx_broken(w)) {
+			apfs_wio_cancel(am, bp);
+			vnode_put(devvp);
+			buf_seterror(bp, EROFS);
+			buf_biodone(bp);
+			return EROFS;
+		}
 		apfs_wio_start(am, bp);
 	}
 	error = buf_strategy(devvp, ap);
@@ -463,8 +471,13 @@ apfs_vnop_fsync(struct vnop_fsync_args *ap)
 	struct apfs_mount *am = an->an_mount;
 	bool wait = ap->a_waitfor == MNT_WAIT;
 
-	if (apfs_wtx_of(am) == NULL) {
+	struct apfs_wtx *w = apfs_wtx_of(am);
+
+	if (w == NULL) {
 		return 0;
+	}
+	if (apfs_wtx_broken(w)) {
+		return EIO;
 	}
 	int error = apfs_sync_pages(vp, wait);
 	if (error != 0) {
@@ -676,7 +689,7 @@ apfs_dir_stats_op(struct apfs_mount *am, vnode_t vp, struct apfs_node *an, struc
 		if (!vnode_isdir(vp)) {
 			return EINVAL;
 		}
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		error = apfs_dirstat_enable(am, an->an_id);
@@ -769,7 +782,7 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		bool compressible = !(cas->new_flags & UF_COMPRESSED) || apfs_has_decmpfs(am, an);
 		int error = 0;
 
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		apfs_lock_exclusive(am);
@@ -794,7 +807,7 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		if (!vnode_isdir(vp)) {
 			return EINVAL;
 		}
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		return apfs_dirstat_enable(am, an->an_id);
@@ -838,7 +851,7 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		if (!vnode_isdir(vp)) {
 			return ENOTDIR;
 		}
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		a.set = APFS_WA_IFLAGS;
@@ -872,7 +885,7 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	struct apfs_wattr a = { 0 };
 	int error = 0;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
@@ -977,7 +990,7 @@ apfs_vnop_setxattr(struct vnop_setxattr_args *ap)
 	void *data;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (ap->a_name == NULL) {
@@ -1005,7 +1018,7 @@ apfs_vnop_removexattr(struct vnop_removexattr_args *ap)
 	struct apfs_mount *am = an->an_mount;
 	struct apfs_wtx *w = apfs_wtx_of(am);
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (ap->a_name == NULL) {
@@ -1052,7 +1065,7 @@ apfs_vnop_pathconf(struct vnop_pathconf_args *ap)
 static int
 apfs_vnop_open(struct vnop_open_args *ap)
 {
-	if ((ap->a_mode & (FWRITE | O_TRUNC)) && apfs_wtx_of(APFS_VP_MOUNT(ap->a_vp)) == NULL) {
+	if ((ap->a_mode & (FWRITE | O_TRUNC)) && apfs_wtx_broken(apfs_wtx_of(APFS_VP_MOUNT(ap->a_vp)))) {
 		printf("apfs: open ino %llu for write refused: no write transaction (EROFS)\n",
 		    APFS_VP(ap->a_vp)->an_id);
 		return EROFS;

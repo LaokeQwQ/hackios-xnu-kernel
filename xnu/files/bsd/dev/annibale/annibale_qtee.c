@@ -10,6 +10,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <libkern/crypto/sha2.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -1110,6 +1111,7 @@ annibale_qtee_vfs_has_bge_bins(void)
 }
 
 #include "annibale_qtee_compat.inc"
+#include "annibale_qtee_hwkm_probe.inc"
 
 static bool
 qtee_dyn_region_map_info(uint16_t objid, uint64_t *pa_out, uint64_t *len_out, uint32_t *map_h_out)

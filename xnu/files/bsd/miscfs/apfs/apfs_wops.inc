@@ -66,7 +66,7 @@ apfs_wtx_dirty_blocks(const struct apfs_wtx *w)
 uint64_t
 apfs_wtx_free_blocks(const struct apfs_wtx *w)
 {
-	return w->sp.free_count > WOP_RESERVE ? w->sp.free_count - WOP_RESERVE : 0;
+	return (w != NULL && w->sp.free_count > WOP_RESERVE) ? w->sp.free_count - WOP_RESERVE : 0;
 }
 
 void

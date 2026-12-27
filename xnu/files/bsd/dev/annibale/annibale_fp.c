@@ -277,7 +277,11 @@ fp_ensure_session_ready(struct annibale_fp_probe_res *probe_out)
 
 		/* 2. Load 20-basis-vector BGE matrices (auto-calibrate on bare glass if factory 13-vector bins unlinked). */
 		int32_t bge_st = 0;
+		bool had_bge_bins = annibale_qtee_vfs_has_bge_bins();
 		fp_ensure_bge_ready(&fp_ta, &fp_fod_down, &bge_st);
+		if (!had_bge_bins && annibale_qtee_vfs_has_bge_bins()) {
+			(void)annibale_qtee_vfs_flush_apfs();
+		}
 		fp_log_ta_diag(&fp_ta, "init");
 		if (probe_out != NULL) {
 			probe_out->bge_status = bge_st;

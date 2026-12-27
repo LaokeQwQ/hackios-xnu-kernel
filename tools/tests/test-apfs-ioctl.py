@@ -96,6 +96,8 @@ static void apfs_unlock_shared(struct apfs_mount *am) { (void)am; }
 static void apfs_lock_exclusive(struct apfs_mount *am) { (void)am; }
 static void apfs_unlock_exclusive(struct apfs_mount *am) { (void)am; }
 static struct apfs_wtx *apfs_wtx_of(struct apfs_mount *am) { return am->am_w; }
+static bool mock_wtx_broken = false;
+static bool apfs_wtx_broken(const struct apfs_wtx *w) { return w == NULL || mock_wtx_broken; }
 static int apfs_sync_pages(vnode_t vp, bool wait) { (void)vp; (void)wait; return 0; }
 static int apfs_wflush(struct apfs_mount *am) { (void)am; return 0; }
 static bool apfs_has_decmpfs(struct apfs_mount *am, struct apfs_node *an) { (void)am; (void)an; return false; }

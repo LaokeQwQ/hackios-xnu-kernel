@@ -61,6 +61,7 @@ static void clock_interval_to_deadline(uint32_t ms, uint32_t unit, uint64_t *dea
 }
 static void lck_spin_lock(lck_spin_t *s) { assert(s == &active->am_w->wm_spin && !spin); spin = true; }
 static void lck_spin_unlock(lck_spin_t *s) { assert(s == &active->am_w->wm_spin && spin); spin = false; }
+#define printf(...) do { assert(!spin); fprintf(stdout, __VA_ARGS__); } while (0)
 static void apfs_unlock_exclusive(struct apfs_mount *am) {
     assert(am == active && exclusive && !spin);
     exclusive = false;
@@ -151,6 +152,24 @@ int main(void) {
     first.filter(&first, first.arg);
     assert(apfs_wcommit_locked(&am, APFS_WHY_OTHER) == EIO);
     assert(wtx.broken && !wtx.open && ro_calls == 1 && mock_tx_commit_calls == 1);
+
+    /* apfs_wio_cancel releases pending mappings on poisoned/RO rejection and wakes drain waiters. */
+    wm.wm_nmap = 1;
+    wm.wm_map[0].addr = 10; wm.wm_map[0].end = 11; wm.wm_map[0].left = 1;
+    wm.wm_waiting = 1;
+    unsigned wakes_before = wakes;
+    first = (struct buffer){&am, 12, 4096, device_completion, &first, NULL};
+    apfs_wio_cancel(&am, &first);
+    assert(wm.wm_nmap == 0 && wm.wm_io == 0 && wakes == wakes_before + 2);
+    wm.wm_waiting = 0;
+
+    /* Defensive apfs_wio_done when am->am_w is NULL chains completion without dereferencing wm. */
+    unsigned cb_before = callbacks;
+    am.am_w = NULL;
+    first = (struct buffer){&am, 12, 4096, device_completion, &first, &first};
+    apfs_wio_done(&first, (void *)device_completion);
+    assert(callbacks == cb_before + 1);
+    am.am_w = &wm;
     puts("APFS drain: timeout preserved partial map and in-flight write; late completion drained both before a single commit");
 }
 """

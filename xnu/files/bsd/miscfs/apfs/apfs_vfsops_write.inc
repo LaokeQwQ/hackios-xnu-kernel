@@ -225,34 +225,28 @@ apfs_wio_done(buf_t bp, void *arg)
 		error = EIO;
 	}
 	buf_setfsprivate(bp, NULL);
-	lck_spin_lock(&wm->wm_spin);
-	if (error && !wm->wm_write_error) {
-		wm->wm_write_error = error;
+	if (wm != NULL) {
+		lck_spin_lock(&wm->wm_spin);
+		if (error && !wm->wm_write_error) {
+			wm->wm_write_error = error;
+		}
+		if (--wm->wm_io == 0 && wm->wm_waiting) {
+			wakeup((caddr_t)&wm->wm_io);
+		}
+		lck_spin_unlock(&wm->wm_spin);
 	}
-	if (--wm->wm_io == 0 && wm->wm_waiting) {
-		wakeup((caddr_t)&wm->wm_io);
-	}
-	lck_spin_unlock(&wm->wm_spin);
 	if (next != NULL) {
 		next(bp, next_arg);
 	}
 }
 
-/*
- * vnop_strategy, a data write on its way to the device: what it covers of the mappings is
- * sent, and the write counts until it is done.
- */
-void
-apfs_wio_start(struct apfs_mount *am, buf_t bp)
+static void
+apfs_wmap_consume_locked(struct apfs_wmount *wm, buf_t bp)
 {
-	struct apfs_wmount *wm = am->am_w;
 	uint64_t at = (uint64_t)buf_blkno(bp) * wm->wm_devblock;
 	uint64_t a0 = at >= wm->wm_base ? (at - wm->wm_base) / wm->wm_bs : 0;
 	uint64_t a1 = at >= wm->wm_base ? (at - wm->wm_base + buf_count(bp) + wm->wm_bs - 1) / wm->wm_bs : 0;
-	void (*next)(buf_t, void *) = NULL;
-	void *next_arg = NULL;
 
-	lck_spin_lock(&wm->wm_spin);
 	for (uint32_t i = 0; i < wm->wm_nmap;) {
 		uint64_t lo = MAX(a0, wm->wm_map[i].addr), hi = MIN(a1, wm->wm_map[i].end);
 
@@ -266,6 +260,21 @@ apfs_wio_start(struct apfs_mount *am, buf_t bp)
 		}
 		i++;
 	}
+}
+
+/*
+ * vnop_strategy, a data write on its way to the device: what it covers of the mappings is
+ * sent, and the write counts until it is done.
+ */
+void
+apfs_wio_start(struct apfs_mount *am, buf_t bp)
+{
+	struct apfs_wmount *wm = am->am_w;
+	void (*next)(buf_t, void *) = NULL;
+	void *next_arg = NULL;
+
+	lck_spin_lock(&wm->wm_spin);
+	apfs_wmap_consume_locked(wm, bp);
 	wm->wm_io++;
 	if (wm->wm_nmap == 0 && wm->wm_waiting) {
 		wakeup((caddr_t)&wm->wm_io);
@@ -274,6 +283,23 @@ apfs_wio_start(struct apfs_mount *am, buf_t bp)
 	buf_setfilter(bp, apfs_wio_done, NULL, &next, &next_arg);
 	buf_setfilter(bp, apfs_wio_done, (void *)next, NULL, NULL);
 	buf_setfsprivate(bp, next_arg);
+}
+
+/* vnop_strategy rejected a write (poisoned/RO volume): release any pending blockmap entry. */
+void
+apfs_wio_cancel(struct apfs_mount *am, buf_t bp)
+{
+	struct apfs_wmount *wm = am->am_w;
+
+	if (wm == NULL) {
+		return;
+	}
+	lck_spin_lock(&wm->wm_spin);
+	apfs_wmap_consume_locked(wm, bp);
+	if (wm->wm_nmap == 0 && wm->wm_io == 0 && wm->wm_waiting) {
+		wakeup((caddr_t)&wm->wm_io);
+	}
+	lck_spin_unlock(&wm->wm_spin);
 }
 
 /*
@@ -287,6 +313,11 @@ apfs_wio_drain(struct apfs_mount *am, int *err_out)
 {
 	struct apfs_wmount *wm = am->am_w;
 	uint64_t deadline, held, free = 0, gone;
+	bool timed_out = false;
+	uint32_t to_nmap = 0, to_io = 0, to_log_n = 0;
+	struct {
+		uint64_t addr, end, left, id, off;
+	} to_log[4];
 
 	if (err_out != NULL) {
 		*err_out = 0;
@@ -300,12 +331,16 @@ apfs_wio_drain(struct apfs_mount *am, int *err_out)
 
 		if (now >= deadline) {
 			/* Keep wm_nmap intact and fail the commit so metadata never overtakes unsent writes. */
-			printf("apfs: commit: %u mappings and %u data writes still out after %u ms\n",
-			    wm->wm_nmap, wm->wm_io, APFS_WDRAIN_MS);
-			for (uint32_t i = 0; i < wm->wm_nmap && i < 4; i++) {
-				printf("apfs:   file %llu at byte %llu: %llu of %llu blocks (from %llu) unsent\n",
-				    wm->wm_map[i].id, wm->wm_map[i].off, wm->wm_map[i].left,
-				    wm->wm_map[i].end - wm->wm_map[i].addr, wm->wm_map[i].addr);
+			timed_out = true;
+			to_nmap = wm->wm_nmap;
+			to_io = wm->wm_io;
+			to_log_n = MIN(wm->wm_nmap, 4u);
+			for (uint32_t i = 0; i < to_log_n; i++) {
+				to_log[i].addr = wm->wm_map[i].addr;
+				to_log[i].end = wm->wm_map[i].end;
+				to_log[i].left = wm->wm_map[i].left;
+				to_log[i].id = wm->wm_map[i].id;
+				to_log[i].off = wm->wm_map[i].off;
 			}
 			wm->wm_slow_drains++;
 			if (err_out != NULL) {
@@ -339,6 +374,15 @@ apfs_wio_drain(struct apfs_mount *am, int *err_out)
 	wm->wm_waiting--;
 	int error = wm->wm_write_error;
 	lck_spin_unlock(&wm->wm_spin);
+	if (timed_out) {
+		printf("apfs: commit: %u mappings and %u data writes still out after %u ms\n",
+		    to_nmap, to_io, APFS_WDRAIN_MS);
+		for (uint32_t i = 0; i < to_log_n; i++) {
+			printf("apfs:   file %llu at byte %llu: %llu of %llu blocks (from %llu) unsent\n",
+			    to_log[i].id, to_log[i].off, to_log[i].left,
+			    to_log[i].end - to_log[i].addr, to_log[i].addr);
+		}
+	}
 	if (error) {
 		/* A newly detached block can still contain unrelated bytes. */
 		apfs_wtx_poison(wm->wm_wtx, error);
@@ -372,6 +416,7 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
 		int drain_err = 0;
 		(void)apfs_wio_drain(am, &drain_err);
 		if (drain_err != 0) {
+			wm->wm_errors++;
 			return drain_err;
 		}
 		error = am->am_nx.dev.flush != NULL ? am->am_nx.dev.flush(am->am_nx.dev.ctx) : 0;
@@ -379,6 +424,8 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
 			lck_spin_lock(&wm->wm_spin);
 			wm->wm_data_dirty = wm->wm_nmap > 0 || wm->wm_io > 0;
 			lck_spin_unlock(&wm->wm_spin);
+		} else {
+			wm->wm_errors++;
 		}
 		return error;
 	}
@@ -510,12 +557,15 @@ apfs_wflush(struct apfs_mount *am)
 	apfs_lock_exclusive(am);
 	if (apfs_wtx_dirty(am->am_w->wm_wtx)) {
 		error = apfs_wcommit_locked(am, APFS_WHY_FULLFSYNC);
+	} else if (apfs_wtx_broken(am->am_w->wm_wtx)) {
+		error = EIO;
 	} else {
 		struct apfs_wmount *wm = am->am_w;
 		int drain_err = 0;
 
 		(void)apfs_wio_drain(am, &drain_err);
 		if (drain_err != 0) {
+			wm->wm_errors++;
 			apfs_unlock_exclusive(am);
 			return drain_err;
 		}
@@ -524,6 +574,8 @@ apfs_wflush(struct apfs_mount *am)
 			lck_spin_lock(&wm->wm_spin);
 			wm->wm_data_dirty = wm->wm_nmap > 0 || wm->wm_io > 0;
 			lck_spin_unlock(&wm->wm_spin);
+		} else {
+			wm->wm_errors++;
 		}
 	}
 	apfs_unlock_exclusive(am);
@@ -659,9 +711,10 @@ apfs_wmount_attach(struct apfs_mount *am, struct apfs_devctx *dc)
 
 /* At unmount, once vflush has pushed every file: the last commit, then the transaction goes. */
 static int
-apfs_wmount_detach(struct apfs_mount *am)
+apfs_wmount_detach(struct apfs_mount *am, bool force)
 {
 	struct apfs_wmount *wm = am->am_w;
+	bool in_flight = false;
 	int error;
 
 	if (wm == NULL) {
@@ -672,6 +725,22 @@ apfs_wmount_detach(struct apfs_mount *am)
 	apfs_unlock(am);
 	thread_call_cancel_wait(wm->wm_tick);
 	error = apfs_wcommit(am, true, 0, APFS_WHY_OTHER);
+	if (!force && error != 0) {
+		lck_spin_lock(&wm->wm_spin);
+		in_flight = wm->wm_io > 0 || wm->wm_nmap > 0;
+		lck_spin_unlock(&wm->wm_spin);
+		if (error == ETIMEDOUT || in_flight) {
+			/* Keep wm alive while in-flight I/O or retryable drain timeout keeps mount live. */
+			apfs_lock_exclusive(am);
+			wm->wm_closing = false;
+			if (!apfs_wtx_broken(wm->wm_wtx) &&
+			    (apfs_wtx_dirty(wm->wm_wtx) || apfs_wdata_dirty(am))) {
+				apfs_warm(wm);
+			}
+			apfs_unlock_exclusive(am);
+			return error;
+		}
+	}
 	lck_mtx_lock(&apfs_pool_lock);
 	if (apfs_data_mount == am) {
 		apfs_data_mount = NULL;
