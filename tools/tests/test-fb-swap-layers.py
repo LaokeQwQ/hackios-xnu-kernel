@@ -100,10 +100,25 @@ static void check_set_then_clear() {
  * flight. No image bytes are copied into the per-connection state. */
 static void check_video_cadence() {
     Queue q = {};
+    IOMobileFramebuffer fb = {};
+    uint32_t panel[W*H] = {}, frames[2][(W+8)*(H/2+1)], comments[3][W*H] = {};
+    fb.fBase = reinterpret_cast<uint8_t *>(panel);
+    fb.fWidth = fb.fPanelWidth = W;
+    fb.fHeight = fb.fPanelHeight = H;
+    fb.fRowBytes = W*4;
+    fb.fGraphics = true;
+    constexpr unsigned header = H/2 - 12;
     MiniIOSurface movie[2] = {}, ui[3] = {};
-    registry[1] = &movie[0];
-    registry[2] = &movie[1];
-    for (unsigned i = 0; i < 3; ++i) registry[3+i] = &ui[i];
+    for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned p = 0; p < (W+8)*(H/2+1); ++p) frames[i][p] = px_bgra(90+i, p%(W+8), 45, 255);
+        movie[i] = bgra_surface(W+8, H/2+1, frames[i]);
+        registry[1+i] = &movie[i];
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned p = header*W; p < W*H; ++p) comments[i][p] = px_bgra(210, 10+i, 42, 255);
+        ui[i] = bgra_surface(W, H, comments[i]);
+        registry[3+i] = &ui[i];
+    }
     auto take = [&](unsigned i, MiniIOSurface *expected) {
         uint8_t swap[SWAP_SIZE];
         MiniIOSurface *surfaces[SWAP_LAYERS] = {};
@@ -118,6 +133,13 @@ static void check_video_cadence() {
         } else {
             assert(!swapWord(swap, SWAP_SURFACE(0)) && !swapWord(swap, SWAP_SOURCE(0)));
         }
+        MiniIOSurface *recorded = nullptr;
+        bool cleared = false;
+        unsigned layers = 0;
+        fb.showLayers(swap, surfaces, swapWord(swap, SWAP_LAYERS_SET), false, &layers, &recorded, &cleared, nullptr);
+        assert(!cleared && layers == (expected ? 3u : 2u));
+        assert(panel[W/2] == (expected ? px_bgra(90+i/4, W/2+6+i/4, 45, 255) : 0));
+        assert(panel[header*W+W/2] == px_bgra(210, 10+i%3, 42, 255));
         q.finish();
         drop_surfaces(surfaces);
     };
@@ -128,6 +150,7 @@ static void check_video_cadence() {
         if (i == 0 || i == 4) {
             req.layer(0, 1 + i / 4, H / 2 + i / 4);
             req.words[0xac/4] = 6 + i / 4;
+            req.words[0xac/4 + 3] = H / 2 + i / 4;
             req.layer(2, 0);
         }
         assert(q.submit(req.words, sizeof(req.words)) == kIOReturnSuccess);

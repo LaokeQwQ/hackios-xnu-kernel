@@ -90,7 +90,20 @@ struct IOMobileFramebuffer {
     void overlayMarkMirrorValid(int32_t, int32_t, int32_t, int32_t) {}
     bool islandCovers(int32_t, int32_t, int32_t, int32_t) { return false; }
     void islandPanel() {}
-    void drawLayer(MiniIOSurface *, const int32_t *, const int32_t *, RowTiming *) { abort(); }
+    void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *) {
+        /* Unscaled BGRA base rows follow drawRows(). All blending runs in the driver. */
+        assert(!fSingleLayer && s->info.pixelFormat == 0x42475241);
+        assert(src[2] == dst[2] && src[3] == dst[3] && src[2] > 0 && src[3] > 0);
+        assert(src[0] >= 0 && src[1] >= 0 && dst[0] >= 0 && dst[1] >= 0);
+        assert(src[0] + src[2] <= (int)s->info.width && src[1] + src[3] <= (int)s->info.height);
+        assert(dst[0] + dst[2] <= (int)fPanelWidth && dst[1] + dst[3] <= (int)fPanelHeight);
+        for (int y = 0; y < dst[3]; ++y) {
+            auto *row = (uint32_t *)(s->pixels() + (src[1] + y) * s->info.bytesPerRow) + src[0];
+            memcpy(fBase + (dst[1] + y) * fRowBytes + dst[0] * 4, row, dst[2] * 4);
+            fb_pixel_mirror_row(mirror, dst[1] + y, row, dst[0], dst[2]);
+        }
+        flip_whole();
+    }
     void drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
@@ -177,7 +190,7 @@ static void test_scaling_and_bounds(void) {
         .yBase = yBuf, .uvBase = uvBuf,
         .yW = yW, .yH = yH, .yBPR = yBPR,
         .uvW = uvW, .uvH = uvH, .uvBPR = uvBPR,
-        .fullRange = false, .matrix = 6
+        .fullRange = false, .matrix = 6, .p010 = false
     };
 
     const uint32_t pW = 20, pH = 12, pBPR = pW * 4;
@@ -228,7 +241,7 @@ static void test_multilayer_safari_composite(void) {
         .yBase = yBuf, .uvBase = uvBuf,
         .yW = yW, .yH = yH, .yBPR = yBPR,
         .uvW = uvW, .uvH = uvH, .uvBPR = uvBPR,
-        .fullRange = false, .matrix = 6
+        .fullRange = false, .matrix = 6, .p010 = false
     };
 
     uint32_t *ui = (uint32_t *)malloc(pH * pBPR);
@@ -284,6 +297,7 @@ struct Slot {
     uint32_t sid;
     MiniIOSurface *surface;
     uint32_t dstHeight;
+    uint32_t dstX = 0, dstY = 0, dstWidth = 0;
 };
 
 /* The driver draws and records each frame. The host supplies 23G90 swaps and two panel buffers. */
@@ -330,9 +344,11 @@ struct Capture {
             if (s.sid) {
                 put(0x9c + 4 * slot, s.sid);
                 put(0xec + 4 * slot, 1);
-                put(0xac + 16 * slot + 8, fb.fWidth);
-                put(0xac + 16 * slot + 12, fb.fHeight);
-                put(0x10c + 16 * slot + 8, fb.fWidth);
+                put(0xac + 16 * slot + 8, s.surface ? s.surface->info.width : fb.fWidth);
+                put(0xac + 16 * slot + 12, s.surface ? s.surface->info.height : fb.fHeight);
+                put(0x10c + 16 * slot, s.dstX);
+                put(0x10c + 16 * slot + 4, s.dstY);
+                put(0x10c + 16 * slot + 8, s.dstWidth ? s.dstWidth : fb.fWidth);
                 put(0x10c + 16 * slot + 12, s.dstHeight);
                 surfaces[slot] = s.surface;
             }
@@ -448,6 +464,51 @@ static MiniIOSurface gray_surface(uint32_t w, uint32_t h, uint8_t *pixels, uint8
     memset(pixels, gray, w * h);
     memset(pixels + w * h, 128, w * h / 2);
     return s;
+}
+
+/* The video rectangle extends 13 rows past the transparent window in the UI. */
+static void test_video_window() {
+    constexpr unsigned w = 144, h = 312, left = 36, top = 2, vw = 72, vh = 128, header = 117;
+    const uint32_t chrome = px_bgra(222, 160, 96, 255);
+    std::vector<uint32_t> pixels(w * h, chrome), base(vw * vh, px_bgra(96, 96, 96, 255));
+    pixels[w + 1] = 0;  // Outside the video. Nothing from the previous frame should show through.
+    std::vector<uint8_t> luma(vw * vh * 3 / 2);
+    for (unsigned y = top; y < header; ++y) {
+        for (unsigned x = left; x < left + vw; ++x)
+            pixels[y * w + x] = y == 97 ? px_bgra(110, 0, 0, 128) : 0;
+    }
+    auto controls = bgra_surface(w, h, pixels.data());
+    auto yuv = gray_surface(vw, vh, luma.data(), 96);
+    auto bgra = bgra_surface(vw, vh, base.data());
+    std::vector<uint32_t> mirror(w * h);
+    fb_pixel_mirror view{mirror.data(), 0, 0, w, h};
+    Capture capture(w, h, 3, "window.log");
+    capture.fb.mirror = &view;
+    auto check = [&](unsigned id, unsigned slot, MiniIOSurface *movie) {
+        Slot ui{1, &controls, h}, video{2, movie, vh, left, top, vw}, none{};
+        memset(flip.va[flip.shown ^ 1], 0xcd, w * h * 4);
+        memset(mirror.data(), 0xa5, w * h * 4);
+        const uint8_t *rgb = slot == 0 ? capture.submit(id, 7, 4, {video, ui, none}) :
+                                        capture.submit(id, 7, 1, {none, ui, video});
+        const auto &panel = capture.panel[flip.shown];
+        assert(panel == mirror);
+        auto sample = [&](unsigned x, unsigned y) {
+            const uint8_t *p = rgb + 3 * ((y / REC_STEP) * (w / REC_STEP) + x / REC_STEP);
+            uint32_t px = px_bgra(p[0], p[1], p[2], 255);
+            assert(px == panel[y * w + x]);
+            return px;
+        };
+        assert(sample(73, 64) == px_bgra(96, 96, 96, 255));
+        assert(sample(34, 118) == chrome && sample(109, 118) == chrome && sample(73, 130) == chrome);
+        check_rgb(sample(73, 118), 222, 160, 96, 255, 0, "opaque-comment-header");
+        check_rgb(sample(73, 97), 158, 48, 48, 255, 0, "premultiplied-marker");
+        assert(panel[w + 1] == 0);
+        printf("video slot %u fmt=%08x, UI slot 1: window, marker and header matched\n", slot, movie->info.pixelFormat);
+    };
+    check(620, 2, &yuv);
+    check(621, 0, &bgra);
+    check(622, 0, &yuv);
+    capture.finish("window.bin");
 }
 
 enum class Scene { Marker, Split, SplitWhite };
@@ -582,6 +643,7 @@ int main(void) {
     test_scaling_and_bounds();
     test_multilayer_safari_composite();
     test_single_layer_recording();
+    test_video_window();
     test_two_slot_sequence(Scene::Marker, "loader.log", "recording.bin");
     test_two_slot_sequence(Scene::Split, "normal.log", "normal.bin");
     test_two_slot_sequence(Scene::SplitWhite, "white.log", "white.bin");

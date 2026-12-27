@@ -369,12 +369,36 @@ static void test_scanout_mode_and_striped_copy(void) {
     printf("  [PASS] live scanout metadata + striped dpu_scale_copy_rows + fallback\n");
 }
 
+/* Compare both pipes with one full-width scaler, including the two taps at
+ * their inner edges. Remote capture reads the source before this step. */
+static void test_center_sampling(void) {
+    const unsigned widths[] = {1156, 1206}, heights[] = {2510, 2622};
+    const uint64_t unit = 1ull << 21;
+    for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned j = 0; j < 2; ++j) {
+            struct dpu_scale_plan_t plan = {0};
+            assert(dpu_scale_plan(widths[i], heights[j], 578, 578, 2510,
+                widths[i] * 4, FLIP_FOURCC_BGRA, 0, 0, &plan));
+            assert(plan.scale_enable == (i || j));
+            uint64_t step = widths[i] * unit / 1156;
+            for (unsigned x = 0; x < 1156; ++x) {
+                unsigned pipe = x >= 578;
+                uint64_t local = plan.init_phase_x[pipe] + (uint64_t)(x - plan.dst_x[pipe]) * plan.phase_step_h;
+                assert(plan.src_x[pipe] * unit + local == (step - unit) / 2 + x * step);
+                assert((local + unit - 1) / unit < plan.src_w[pipe]);
+            }
+        }
+    }
+    puts("  [PASS] dual-pipe horizontal sampling across four K90 scaler configurations");
+}
+
 int main(void) {
     test_default_off();
     test_bgra_and_l10r_programming();
     test_guards_and_quiesce();
     test_scanout_mode_and_striped_copy();
-    printf("MiniFramebufferDpuScale host tests: PASS (4/4)\n");
+    test_center_sampling();
+    printf("MiniFramebufferDpuScale host tests: PASS (5/5)\n");
     return 0;
 }
 '''
