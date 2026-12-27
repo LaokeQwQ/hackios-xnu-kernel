@@ -3,6 +3,7 @@
 static bool fp_ids_loaded;
 static struct fp_id_store fp_ids;
 static bool fp_bio_hash_valid;
+static uint32_t fp_bio_hash_primed;
 static uint8_t fp_bio_hash[32];
 
 /* Matches bkdm1_catacomb.inc performGetCatacombHashCommand: SHA-256 over packed
@@ -34,6 +35,49 @@ fp_ids_publish_bio_hash(const struct fp_id_store *ids)
 #endif
 	memcpy(fp_bio_hash, digest, sizeof(fp_bio_hash));
 	fp_bio_hash_valid = true;
+	__atomic_store_n(&fp_bio_hash_primed, 1u, __ATOMIC_RELEASE);
+#ifndef ANNIBALE_FP_HOST_TEST
+	lck_mtx_unlock(&fp_lock);
+#endif
+}
+
+static int fp_ids_mask(const struct fp_id_store *ids, uint32_t *mask);
+
+/*
+ * Cold-boot biometric DB hash primer for MiniACM / MiniAKSRefKey before
+ * biometrickitd has invoked ANNIBALE_FP_IOC_LIST. Reads persisted identities.bin
+ * strictly without holding ACM, AKS, or FP locks, and publishes under fp_lock
+ * only if no live fp_ids_publish_bio_hash() has already superseded it.
+ */
+static void
+fp_ids_prime_bio_hash_from_disk(void)
+{
+	if (__atomic_load_n(&fp_bio_hash_primed, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
+	struct fp_id_store disk = { 0 };
+	int err = fp_apfs_rw_exact(FP_IDENTITIES_FILE_PATH, false, &disk, sizeof(disk));
+	uint32_t mask = 0u;
+	if (err == ENOENT) {
+		disk.magic = FP_ID_RECORD_MAGIC;
+		disk.count = 0u;
+	} else if (err != 0) {
+		return;
+	} else if (disk.magic != FP_ID_RECORD_MAGIC ||
+	    crc32(0u, &disk, offsetof(struct fp_id_store, crc)) != disk.crc ||
+	    fp_ids_mask(&disk, &mask) != 0) {
+		return;
+	}
+	uint8_t digest[32];
+	fp_ids_compute_bio_hash(&disk, FP_IOS_GK_UID, digest);
+#ifndef ANNIBALE_FP_HOST_TEST
+	lck_mtx_lock(&fp_lock);
+#endif
+	if (!fp_bio_hash_valid) {
+		memcpy(fp_bio_hash, digest, sizeof(fp_bio_hash));
+		fp_bio_hash_valid = true;
+		__atomic_store_n(&fp_bio_hash_primed, 1u, __ATOMIC_RELEASE);
+	}
 #ifndef ANNIBALE_FP_HOST_TEST
 	lck_mtx_unlock(&fp_lock);
 #endif

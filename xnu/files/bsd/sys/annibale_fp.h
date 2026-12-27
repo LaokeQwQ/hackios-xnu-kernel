@@ -179,6 +179,7 @@ extern "C" {
 void annibale_fp_init(void);
 void annibale_fp_panel(bool on);
 void annibale_fp_notify_touch(uint32_t type, uint32_t finger, uint32_t x_norm, uint32_t y_norm);
+void annibale_fp_prime_bio_hash(void);
 bool annibale_fp_current_bio_hash(uint8_t out_hash[32]);
 void annibale_fp_stop(void);
 void annibale_fp_quiesce(void);

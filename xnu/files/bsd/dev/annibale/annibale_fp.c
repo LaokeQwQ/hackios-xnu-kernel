@@ -1154,6 +1154,15 @@ annibale_fp_quiesce(void)
 	fp_hw_quiesce_raw();
 }
 
+void
+annibale_fp_prime_bio_hash(void)
+{
+	if (!fp_initialized || fp_stopping) {
+		return;
+	}
+	fp_ids_prime_bio_hash_from_disk();
+}
+
 bool
 annibale_fp_current_bio_hash(uint8_t out_hash[32])
 {

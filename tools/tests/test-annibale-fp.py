@@ -231,6 +231,36 @@ test_preserve_existing_identity(void)
 	fp_ids_compute_bio_hash(&zero_ids, 501u, empty_hash);
 	CC_SHA256(NULL, 0, expect_empty);
 	assert(memcmp(empty_hash, expect_empty, 32u) == 0);
+
+	/* S34 cold-boot bio hash priming before biometrickitd invokes ANNIBALE_FP_IOC_LIST. */
+	fp_ids_loaded = false;
+	fp_bio_hash_valid = false;
+	fp_bio_hash_primed = 0u;
+	memset(fp_bio_hash, 0, sizeof(fp_bio_hash));
+	/* Transient read error must not poison the primed flag. */
+	read_error = EIO;
+	fp_ids_prime_bio_hash_from_disk();
+	assert(!fp_bio_hash_valid && fp_bio_hash_primed == 0u && !fp_ids_loaded);
+	/* Persisted identities.bin primes exact SHA-256 without mutating fp_ids_loaded. */
+	read_error = 0;
+	fp_ids_prime_bio_hash_from_disk();
+	assert(fp_bio_hash_valid && fp_bio_hash_primed == 1u && !fp_ids_loaded);
+	assert(memcmp(fp_bio_hash, expect_hash, 32u) == 0);
+	/* Fast path does not re-read once primed. */
+	read_error = EIO;
+	fp_ids_prime_bio_hash_from_disk();
+	assert(memcmp(fp_bio_hash, expect_hash, 32u) == 0);
+	/* ENOENT (0 enrolled fingers) primes SHA-256("") cleanly. */
+	fp_bio_hash_valid = false;
+	fp_bio_hash_primed = 0u;
+	read_error = ENOENT;
+	fp_ids_prime_bio_hash_from_disk();
+	assert(fp_bio_hash_valid && fp_bio_hash_primed == 1u);
+	assert(memcmp(fp_bio_hash, expect_empty, 32u) == 0);
+	/* Live fp_ids_publish_bio_hash() unconditionally supersedes a primed value. */
+	fp_ids_publish_bio_hash(&next);
+	assert(fp_bio_hash_valid && fp_bio_hash_primed == 1u && memcmp(fp_bio_hash, two_hash, 32u) == 0);
+	read_error = 0;
 }
 
 /* Mock split-firmware segments for qtee_split_mbn_populate test. */

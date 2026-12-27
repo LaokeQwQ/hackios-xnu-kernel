@@ -25,6 +25,7 @@ using BagAvailability = MiniAKSRefAcl::BagAvailability;
 using Cipher          = MiniAKSRefAcl::Cipher;
 using AclVerifier     = MiniAKSRefAcl::AclVerifier;
 
+using MiniAKSRefAcl::kMaxReplyBytes;
 using MiniAKSRefAcl::classAccessible;
 using MiniAKSRefAcl::process;
 

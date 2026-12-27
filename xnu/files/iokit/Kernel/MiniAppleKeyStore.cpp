@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include "../../bsd/sys/annibale_fp.h"
 
 #include "MiniDrivers.h"
 #include "MiniAppleKeyStoreCore.h"
@@ -724,7 +725,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		if (args->scalarInputCount != 1 || !in || in[0] != 0 || !gRefLock || !MiniAKSRef::isKeychainService()) {
 			return kIOReturnUnsupported;
 		}
-		uint8_t input[1024], output[640], root[32];
+		uint8_t input[1024], output[MiniAKSRef::kMaxReplyBytes], root[32];
 		size_t length = 0;
 		MiniAKSRef::Writer reply = {output, sizeof(output), 0};
 		MiniAKSRef::Request request = {};
@@ -733,6 +734,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			result = request.parse({input, length});
 		}
 		if (!result) {
+			/* Prime persisted biometric DB hash strictly before taking gRefLock (no VFS I/O under lock). */
+			annibale_fp_prime_bio_hash();
 			uint64_t now = aksNowSec();
 			IOLockLock(gRefLock);
 			IOLockLock(gAKSLock);

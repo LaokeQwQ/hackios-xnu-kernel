@@ -493,6 +493,15 @@ int main(void) {
 		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0 && mini_acm_rd32(resp) == 0);
 		benv.bio_allowed = true;
 
+		/* 11b. Passcode-only policy rejects biometry; unsatisfied DeviceOwnerAuthentication emits Or(Passcode, Biometry) */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithPassword", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 4 && mini_acm_rd32(resp + 0) == 0);
+		assert(mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
+		assert(mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+
 		/* Revocation clears all context grants */
 		mini_acm_clear_all_biometry(&bst);
 		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometrics", 0, 0);
@@ -509,13 +518,35 @@ int main(void) {
 		};
 		MiniACMCallbacks bioCB = kCB;
 		bioCB.get_bio_hash = cb_hash;
+
+		/* Unsatisfied DeviceOwnerAuthentication with bio_allowed emits Or(PasscodeValidated, BiometryMatched) with pbioh at +0x34 */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 20 + 20 + 16 + 221 && mini_acm_rd32(resp + 0) == 0);
+		assert(mini_acm_rd32(resp + 4) == kACMReqOr && mini_acm_rd32(resp + 20) == 2);
+		assert(mini_acm_rd32(resp + 24) == kACMReqPasscodeValidated);
+		assert(mini_acm_rd32(resp + 44) == kACMReqBiometryMatched);
+		assert(memcmp(resp + 44 + 0x34, kBioHash, 32) == 0);
+
+		/* Unsatisfied DeviceOwnerAuthentication when bio_allowed=false falls back to single PasscodeValidated */
+		benv.bio_allowed = false;
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 4 && mini_acm_rd32(resp + 0) == 0 && mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
+		benv.bio_allowed = true;
+
 		assert(mini_acm_grant_biometry(&bst, &bioCB, &benv, bh, 16));
 		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometricsOrCompanion", 0, 0);
 		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
 		olen = sizeof(resp);
 		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
 		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp) == 1);
-		assert(memcmp(resp + 20 + 0x34, kBioHash, 32) == 0);
+		/* 23G90 ModuleACM ACMRequirementGetPropertyData(req, 301) reads pbioh at req + 0x34 (resp + 4 + 0x34); prop 303 (+0x54) stays zero. */
+		assert(memcmp(resp + 4 + 0x34, kBioHash, 32) == 0);
+		uint8_t zero80[80] = {};
+		assert(memcmp(resp + 4 + 0x54, zero80, sizeof(zero80)) == 0);
 
 		/* cmd 31 GetAclAuthMethod returns -7 (NotFound) before any ACL processed on bh */
 		rlen = build_cmd(req, kACMCmdGetAclAuthMethod, bh, 16);
@@ -565,7 +596,11 @@ def main():
         with open(src, "w", encoding="utf-8") as f:
             f.write(HARNESS)
         subprocess.check_call(
-            ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe]
+            [
+                "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-I", INC_DIR, src, "-o", exe,
+            ]
         )
         subprocess.check_call([exe])
 

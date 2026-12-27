@@ -265,6 +265,9 @@ AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMe
 		}
 	}
 
+	/* Prime persisted biometric DB hash strictly before taking gACMLock (no VFS I/O under lock). */
+	annibale_fp_prime_bio_hash();
+
 	size_t outLen = outCap;
 	IOLockLock(gACMLock);
 	int32_t status = mini_acm_dispatch(gACMState, &gACMCallbacks, NULL,

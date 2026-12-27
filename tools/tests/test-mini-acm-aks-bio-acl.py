@@ -420,7 +420,61 @@ static void test_key_classes_and_legacy_compatibility(void) {
 	assert(MiniAKSRefAcl::process(nreq, locked_afu, root, kAKSCB, host_ctr, nullptr, nullptr, nw) == 0);
 	assert(Buffer(new_out, new_out + nw.used) == tlv(0x04, plain));
 
-	/* 3. Negative & fuzz checks: invalid pkofn k>n / k==0, deny false, unsupported kt=4, oversize >384B */
+	/* 3. Wrapped externalized acmh (<=256B) matches active context identically to grant_biometry,
+	 * and ocwe with compound biometric ACL fits within MiniAKSRef::kMaxReplyBytes (672B). */
+	{
+		MiniACMState wacm;
+		mini_acm_init(&wacm);
+		uint8_t whash[32];
+		for (size_t i = 0; i < 32; i++) whash[i] = (uint8_t)(0xA0 + i);
+		MiniACMAclBioState wbio = {};
+		wbio.has_db_hash = true;
+		memcpy(wbio.db_hash, whash, 32);
+		Env wenv = { true, "123456", 0x55, true, &wacm, &wbio };
+		MiniACMContext * wctx = &wacm.contexts[0];
+		wctx->in_use = true;
+		wctx->cs_id = 11u;
+		for (size_t i = 0; i < 16; i++) wctx->handle[i] = (uint8_t)(0x90 + i);
+		uint8_t wrapped_acmh[40] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04 };
+		memcpy(wrapped_acmh + 8, wctx->handle, 16);
+		assert(mini_acm_grant_biometry(&wacm, &kACMCB, &wenv, wrapped_acmh, sizeof(wrapped_acmh)));
+
+		Buffer cbio_any = der_dict({{"cbio", der_bool(true)}});
+		assert(mini_acm_acl_check_keychain_op(&wacm, &kACMCB, &wenv, &wbio,
+		    wrapped_acmh, sizeof(wrapped_acmh), cbio_any.data(), cbio_any.size()) == kACMAclKeychainAllow);
+
+		/* Verify BiometryAny (cbio: true without pbioh) populates pbioh (+0x34) from bio_state.db_hash. */
+		MiniACMAclAuthMethodStore wauth = {};
+		Buffer v32 = build_verify_acl32(wctx->handle, cbio_any, "od");
+		uint8_t vresp[512] = {};
+		size_t volen = sizeof(vresp);
+		assert(mini_acm_acl_handle_verify(&wacm, &kACMCB, &wenv, &wbio, &wauth, true,
+		    v32.data(), v32.size(), vresp, &volen) == kACMStatusSuccess);
+		assert(volen == 4u + 16u + 221u && mini_acm_rd32(vresp) == 1u);
+		assert(memcmp(vresp + 4u + 0x34u, whash, 32u) == 0);
+
+		/* Verify ocwe with compound BiometryCurrentSet | DevicePasscode succeeds into kMaxReplyBytes. */
+		Buffer pbioc(16, 0x44), pbioh(whash, whash + 32);
+		Buffer compound = der_dict({
+			{"pkofn", der_u8(1)},
+			{"cbio", der_dict({{"pbioc", tlv(0x04, pbioc)}, {"pbioh", tlv(0x04, pbioh)}})},
+			{"cup", der_bool(true)},
+		});
+		Buffer ext_cmp = der_dict({{"acl", der_dict({{"od", compound}, {"oe", der_bool(true)}, {"odel", der_bool(true)}})}});
+		Buffer plain64(64, 0x3C);
+		Buffer ocwe = der_dict({
+			{"o", der_str("ocwe")}, {"bc", der_u8(12)}, {"kt", der_u8(0)},
+			{"ed", ext_cmp}, {"d", tlv(0x04, plain64)},
+		});
+		MiniAKSRef::Request oreq = {};
+		assert(oreq.parse({ ocwe.data(), ocwe.size() }) == 0);
+		uint8_t ocwe_out[MiniAKSRef::kMaxReplyBytes];
+		MiniAKSRef::Writer ow = { ocwe_out, sizeof(ocwe_out), 0 };
+		assert(MiniAKSRef::process(oreq, unlocked_pass, root, kAKSCB, host_ctr, nullptr, nullptr, ow) == 0);
+		assert(ow.used > 0 && ow.used <= MiniAKSRef::kMaxReplyBytes);
+	}
+
+	/* 4. Negative & fuzz checks: invalid pkofn k>n / k==0, deny false, unsupported kt=4, oversize >384B */
 	MiniACMAclEvalContext dry = {};
 	MiniACMAclEvalResult res = {};
 	Buffer bad_k0 = der_dict({{"pkofn", der_u8(0)}, {"cup", der_bool(true)}});
