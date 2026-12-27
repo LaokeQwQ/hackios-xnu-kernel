@@ -316,7 +316,7 @@ static int
 usbc_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char text[768];
+	char text[1536];
 	struct annibale_usbc_glink_obs obs;
 	struct annibale_otg_source_state otg_st;
 	struct mca_answer otg_b, otg_g;
@@ -355,11 +355,16 @@ usbc_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 	s8_fn = usbc_s8_status_fn;
 	lck_mtx_unlock(&usbc_sw_lock);
 	if (s8_fn != NULL && used + 2u < sizeof(text)) {
-		char s8_line[224];
-		s8_line[0] = '\0';
-		s8_fn(s8_line, sizeof(s8_line));
-		if (s8_line[0] != '\0') {
-			used += (size_t)scnprintf(text + used, sizeof(text) - used, "%s\n", s8_line);
+		size_t before = used;
+		text[before] = '\0';
+		s8_fn(text + before, sizeof(text) - before - 1u);
+		size_t added = strlen(text + before);
+		if (added > 0u) {
+			used += added;
+			if (text[used - 1u] != '\n' && used + 1u < sizeof(text)) {
+				text[used++] = '\n';
+				text[used] = '\0';
+			}
 		}
 	}
 	return SYSCTL_OUT(req, text, used + 1u);

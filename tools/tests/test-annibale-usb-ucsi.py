@@ -42,6 +42,11 @@ struct sim_peer {
 
     /* Fault / race injection knobs. */
     bool     early_notify;        /* deliver 0x13 BEFORE 0x12 write reply */
+    bool     suppress_reset_notify; /* SM8750 real behavior: no 0x13 on PPM_RESET or NTFY(0) */
+    bool     suppress_all_notify; /* test CCI polling fallback when 0x13 is absent */
+    bool     hang_cci_zero;       /* keep CCI=0 after WRITE_RSP to test sync timeout */
+    uint32_t reset_delay_reads;   /* return CCI=0 for N reads after PPM_RESET before RESET_COMPLETE */
+    bool     reset_delay_active;
     uint32_t busy_count;          /* number of CCI_BUSY reads before completion */
     bool     drop_next_write_rsp; /* trigger timeout */
     bool     inject_cci_error;
@@ -191,7 +196,13 @@ sim_tx(void *opaque, const uint8_t *buf, size_t len)
             sim_queue_read_rsp(s, (1U << 1), s->cur_msg_in, 0U);
             return 0;
         }
-        if (s->busy_count > 0U) {
+        if (s->hang_cci_zero) {
+            cci = 0U;
+        } else if (s->reset_delay_active && s->reset_delay_reads > 0U &&
+            (s->cur_cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
+            s->reset_delay_reads--;
+            cci = 0U;
+        } else if (s->busy_count > 0U) {
             s->busy_count--;
             cci = UCSI_CCI_BUSY;
         } else if (s->inject_merged_post_ack && (s->cur_cci & UCSI_CCI_ACK_COMPLETE) != 0U) {
@@ -230,6 +241,9 @@ sim_tx(void *opaque, const uint8_t *buf, size_t len)
             next_cci = UCSI_CCI_CMD_COMPLETE | UCSI_CCI_ERROR;
         } else if (cmd == ANNIBALE_UCSI_CMD_PPM_RESET) {
             next_cci = UCSI_CCI_RESET_COMPLETE;
+            if (s->reset_delay_reads > 0U) {
+                s->reset_delay_active = true;
+            }
         } else if (cmd == ANNIBALE_UCSI_CMD_ACK_CC_CI) {
             next_cci = UCSI_CCI_ACK_COMPLETE;
         } else if (cmd == ANNIBALE_UCSI_CMD_GET_CAPABILITY) {
@@ -248,12 +262,18 @@ sim_tx(void *opaque, const uint8_t *buf, size_t len)
             sim_queue_write_rsp(s, rc);
             return 0;
         }
-        if (s->early_notify) {
+        bool is_async_reset_cmd = (cmd == ANNIBALE_UCSI_CMD_PPM_RESET) ||
+            (cmd == ANNIBALE_UCSI_CMD_SET_NOTIFICATION_ENABLE && (ctrl >> 16) == 0ULL);
+        bool send_notify = !s->suppress_all_notify && !s->hang_cci_zero &&
+            !(s->suppress_reset_notify && is_async_reset_cmd);
+        if (s->early_notify && send_notify) {
             sim_queue_notify(s, next_cci);
             sim_queue_write_rsp(s, 0U);
         } else {
             sim_queue_write_rsp(s, 0U);
-            sim_queue_notify(s, next_cci);
+            if (send_notify) {
+                sim_queue_notify(s, next_cci);
+            }
         }
         return 0;
     }
@@ -488,12 +508,71 @@ test_errors_timeout_and_resync(void)
     assert(ctx.stale_isolated && ctx.faulted && !annibale_ucsi_device_mode_ready(&ctx));
 }
 
+static void
+test_sm8750_k90_reset_and_poll_fallback(void)
+{
+    /* 1. Exact Wave 15 K90 silicon scenario: ver=0x0110, initial CCI=RESET_COMPLETE (0x08000000),
+     *    ZERO 0x13 NOTIFY on pre-reset SET_NOTIFICATION_ENABLE(0) and PPM_RESET, delayed
+     *    RESET_COMPLETE across 2 READ polls, connected Mac USB DFP partner. */
+    struct annibale_ucsi_ctx ctx;
+    struct sim_peer sim;
+    memset(&sim, 0, sizeof(sim));
+    sim.ucsi = &ctx;
+    sim.now_ms = 5000ULL;
+    sim.version = 0x0110U;
+    sim.cur_cci = UCSI_CCI_RESET_COMPLETE;
+    sim.num_connectors = 1U;
+    sim.suppress_reset_notify = true;
+    sim.reset_delay_reads = 2U;
+    sim.conn_change = 0U;
+    sim.conn_flags = make_conn_flags(true, false, true, UCSI_PARTNER_DFP);
+
+    struct annibale_ucsi_ops ops = { sim_tx, sim_wait, sim_now, &sim };
+    annibale_ucsi_init(&ctx);
+    annibale_ucsi_on_link_change(&ctx, true);
+    assert(annibale_ucsi_ppm_init(&ctx, &ops, sim.now_ms + 10000ULL) == UCSI_SM_OK);
+    assert(ctx.ppm_ready);
+    assert(ctx.ucsi_version == 0x0110U);
+    assert(ctx.num_connectors == 1U);
+    assert(annibale_ucsi_device_mode_ready(&ctx));
+    /* First two writes must be SET_NOTIFICATION_ENABLE(0) clear then PPM_RESET. */
+    assert(sim.cmd_log_cnt >= 4U);
+    assert(sim.cmd_log[0] == ANNIBALE_UCSI_CMD_SET_NOTIFICATION_ENABLE);
+    assert(sim.cmd_log[1] == ANNIBALE_UCSI_CMD_PPM_RESET);
+    assert((sim.cmd_log[2] & 0xffULL) == ANNIBALE_UCSI_CMD_SET_NOTIFICATION_ENABLE);
+    assert((sim.cmd_log[2] >> 16) == (ANNIBALE_UCSI_NTFY_CMD_COMPLETE | ANNIBALE_UCSI_NTFY_ERROR));
+
+    /* 2. Full polling fallback when firmware omits 0x13 NOTIFY on EVERY command (incl. sync writes). */
+    memset(&sim, 0, sizeof(sim));
+    sim.ucsi = &ctx;
+    sim.now_ms = 100ULL;
+    sim.version = 0x0110U;
+    sim.cur_cci = UCSI_CCI_RESET_COMPLETE;
+    sim.num_connectors = 1U;
+    sim.suppress_all_notify = true;
+    sim.conn_flags = make_conn_flags(true, false, true, UCSI_PARTNER_DFP);
+    annibale_ucsi_init(&ctx);
+    annibale_ucsi_on_link_change(&ctx, true);
+    assert(annibale_ucsi_ppm_init(&ctx, &ops, sim.now_ms + 10000ULL) == UCSI_SM_OK);
+    assert(ctx.stats.rx_notifies == 0U);
+    assert(ctx.ppm_ready && annibale_ucsi_device_mode_ready(&ctx));
+
+    /* 3. Hung PPM after WRITE_RSP (no 0x13 NOTIFY and CCI stays 0) must still time out cleanly. */
+    uint64_t t_before = sim.now_ms;
+    sim.hang_cci_zero = true;
+    assert(annibale_ucsi_poll_connector(&ctx, &ops, 1U, false, t_before + 999999ULL) ==
+        UCSI_SM_ERR_TIMEOUT);
+    assert(sim.now_ms >= t_before + ANNIBALE_UCSI_WAIT_TIME_MS);
+    assert(ctx.stale_isolated && ctx.faulted && !annibale_ucsi_device_mode_ready(&ctx));
+}
+
 int
 main(void)
 {
     test_wire_and_demux();
     test_full_ppm_and_partner_transitions();
     test_errors_timeout_and_resync();
+    test_sm8750_k90_reset_and_poll_fallback();
     puts("AnnibaleUsbUcsi.h C11/C++17 ASan+UBSan checks: passed");
     return 0;
 }

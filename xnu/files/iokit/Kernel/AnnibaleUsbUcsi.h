@@ -51,6 +51,7 @@ extern "C" {
 #define ANNIBALE_UCSI_NTFY_CMD_COMPLETE             (1ULL << 0)
 #define ANNIBALE_UCSI_NTFY_PARTNER_CHANGE           (1ULL << 11)
 #define ANNIBALE_UCSI_NTFY_CONNECT_CHANGE           (1ULL << 14)
+#define ANNIBALE_UCSI_NTFY_ERROR                    (1ULL << 15)
 
 /* GET_CONNECTOR_STATUS change bits (message_in[0..1]). */
 #define ANNIBALE_UCSI_CONN_CHG_PARTNER              (1U << 11)
@@ -59,9 +60,13 @@ extern "C" {
 /* Per-transaction upper bound (Qualcomm UCSI_WAIT_TIME_MS, design doc §6.1 #1). */
 #define ANNIBALE_UCSI_READ_REQ_SIZE                 UCSI_GLINK_HDR_SIZE /* 12 B */
 #define ANNIBALE_UCSI_WAIT_TIME_MS                  5000ULL
+#define ANNIBALE_UCSI_RESET_CLEAR_MS                1000ULL
+#define ANNIBALE_UCSI_RESET_POLL_MS                 20ULL
 #define ANNIBALE_UCSI_BUSY_POLL_MS                  20ULL
+#define ANNIBALE_UCSI_NOTIFY_POLL_GRACE_MS          250ULL
+#define ANNIBALE_UCSI_NOTIFY_POLL_STEP_MS           100ULL
 #define ANNIBALE_UCSI_MAX_CONNECTORS                4U
-#define ANNIBALE_UCSI_MAX_BUSY_POLLS                16U
+#define ANNIBALE_UCSI_MAX_BUSY_POLLS                64U
 
 enum annibale_ucsi_headset_kind {
 	UCSI_HEADSET_NONE               = 0,
@@ -405,17 +410,16 @@ annibale_ucsi_do_read(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi_
 }
 
 /*
- * Send one UCSI CONTROL write (0x12), wait independently for WRITE ACK + CCI completion
- * (tolerating early 0x13 notify before 0x12 reply and BUSY retries within the deadline),
- * then read the authoritative UCSI response buffer (0x11).
+ * Send one asynchronous UCSI CONTROL write (0x12) and wait ONLY for the GLINK WRITE
+ * reply (0x12), mirroring Qualcomm ucsi_qti_async_write(). Leaves any early 0x13
+ * NOTIFY latched in ctx->notify_seen for synchronous callers.
  */
 static inline enum annibale_ucsi_sm_status
-annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi_ops *ops,
-    uint64_t control, uint32_t wait_cci_mask, uint64_t overall_deadline_ms,
-    struct annibale_ucsi_packet *out_pkt)
+annibale_ucsi_do_write(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi_ops *ops,
+    uint64_t control, uint64_t overall_deadline_ms)
 {
 	if (ctx == NULL || ops == NULL || ops->tx == NULL || ops->wait_step == NULL ||
-	    ops->now_ms == NULL || out_pkt == NULL) {
+	    ops->now_ms == NULL) {
 		return UCSI_SM_ERR_ARG;
 	}
 	if (!ctx->link_up) {
@@ -454,17 +458,11 @@ annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 		return UCSI_SM_ERR_TX_FAILED;
 	}
 
-	/* Wait for WRITE reply (0x12) AND either a matching NOTIFY (0x13) or error. */
-	while (!ctx->write_acked || !ctx->notify_seen) {
+	while (!ctx->write_acked) {
 		if (!ctx->link_up || ctx->glink_gen != gen) {
 			ctx->expect_write_ack = false;
 			ctx->in_flight = false;
 			return UCSI_SM_ERR_LINK_RESET;
-		}
-		if (ctx->write_acked && ctx->write_ret_code != 0U) {
-			ctx->expect_write_ack = false;
-			ctx->in_flight = false;
-			return UCSI_SM_ERR_REMOTE_STATUS;
 		}
 		if (now >= dl) {
 			ctx->expect_write_ack = false;
@@ -486,8 +484,142 @@ annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 	if (ctx->write_ret_code != 0U) {
 		return UCSI_SM_ERR_REMOTE_STATUS;
 	}
+	return UCSI_SM_OK;
+}
 
-	/* Read authoritative UCSI buffer (0x11), waiting out transient CCI_BUSY or merged notify. */
+/*
+ * Reset the PPM using async WRITE (0x12) + CCI polling (0x11), matching Xiaomi
+ * SM8750 ucsi.c::ucsi_reset_ppm(). PPM_RESET clears notification enable bits and
+ * does NOT emit a 0x13 NOTIFY packet on Qualcomm ADSP firmware.
+ */
+static inline enum annibale_ucsi_sm_status
+annibale_ucsi_reset_ppm(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi_ops *ops,
+    uint32_t initial_cci, uint64_t overall_deadline_ms)
+{
+	if (ctx == NULL || ops == NULL || ops->now_ms == NULL || ops->wait_step == NULL) {
+		return UCSI_SM_ERR_ARG;
+	}
+	uint32_t gen = ctx->glink_gen;
+	struct annibale_ucsi_packet pkt;
+	enum annibale_ucsi_sm_status rc;
+
+	/*
+	 * If UCSI_CCI_RESET_COMPLETE is already latched from boot, clear it first
+	 * via async SET_NOTIFICATION_ENABLE(0) + bounded CCI poll (ignore clear timeout
+	 * and proceed to PPM_RESET, matching ucsi.c::ucsi_reset_ppm()).
+	 */
+	if ((initial_cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
+		rc = annibale_ucsi_do_write(ctx, ops, ANNIBALE_UCSI_CMD_SET_NOTIFICATION_ENABLE,
+		    overall_deadline_ms);
+		if (rc != UCSI_SM_OK) {
+			return rc;
+		}
+		uint64_t now = ops->now_ms(ops->opaque);
+		uint64_t clear_dl = (now <= UINT64_MAX - ANNIBALE_UCSI_RESET_CLEAR_MS)
+		    ? (now + ANNIBALE_UCSI_RESET_CLEAR_MS) : UINT64_MAX;
+		if (clear_dl > overall_deadline_ms) {
+			clear_dl = overall_deadline_ms;
+		}
+		for (;;) {
+			rc = annibale_ucsi_do_read(ctx, ops, overall_deadline_ms, &pkt);
+			if (rc != UCSI_SM_OK) {
+				return rc;
+			}
+			if ((pkt.cci & UCSI_CCI_CMD_COMPLETE) != 0U) {
+				break;
+			}
+			now = ops->now_ms(ops->opaque);
+			if (now >= clear_dl) {
+				break;
+			}
+			uint64_t step_dl = (clear_dl > now && (clear_dl - now) > ANNIBALE_UCSI_RESET_POLL_MS)
+			    ? (now + ANNIBALE_UCSI_RESET_POLL_MS) : clear_dl;
+			(void)ops->wait_step(ops->opaque, step_dl);
+			if (!ctx->link_up || ctx->glink_gen != gen) {
+				return UCSI_SM_ERR_LINK_RESET;
+			}
+		}
+	}
+
+	rc = annibale_ucsi_do_write(ctx, ops, ANNIBALE_UCSI_CMD_PPM_RESET, overall_deadline_ms);
+	if (rc != UCSI_SM_OK) {
+		return rc;
+	}
+
+	uint64_t now = ops->now_ms(ops->opaque);
+	uint64_t dl = annibale_ucsi_txn_deadline(now, overall_deadline_ms);
+	for (;;) {
+		rc = annibale_ucsi_do_read(ctx, ops, overall_deadline_ms, &pkt);
+		if (rc != UCSI_SM_OK) {
+			return rc;
+		}
+		if ((pkt.cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
+			return UCSI_SM_OK;
+		}
+		if ((pkt.cci & ~UCSI_CCI_RESET_COMPLETE) != 0U) {
+			rc = annibale_ucsi_do_write(ctx, ops, ANNIBALE_UCSI_CMD_PPM_RESET,
+			    overall_deadline_ms);
+			if (rc != UCSI_SM_OK) {
+				return rc;
+			}
+		}
+		now = ops->now_ms(ops->opaque);
+		if (now >= dl) {
+			ctx->stale_isolated = true;
+			ctx->faulted = true;
+			ctx->stats.timeouts++;
+			annibale_ucsi_revoke_partner(ctx);
+			return UCSI_SM_ERR_TIMEOUT;
+		}
+		uint64_t step_dl = (dl > now && (dl - now) > ANNIBALE_UCSI_RESET_POLL_MS)
+		    ? (now + ANNIBALE_UCSI_RESET_POLL_MS) : dl;
+		(void)ops->wait_step(ops->opaque, step_dl);
+		if (!ctx->link_up || ctx->glink_gen != gen) {
+			return UCSI_SM_ERR_LINK_RESET;
+		}
+	}
+}
+
+/*
+ * Send one synchronous UCSI CONTROL write (0x12), wait for WRITE ACK (0x12) plus
+ * CCI completion via 0x13 NOTIFY (with bounded CCI READ polling fallback if firmware
+ * completes a command without emitting 0x13, e.g. initial SET_NOTIFICATION_ENABLE),
+ * then return the authoritative UCSI response buffer (0x11).
+ */
+static inline enum annibale_ucsi_sm_status
+annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi_ops *ops,
+    uint64_t control, uint32_t wait_cci_mask, uint64_t overall_deadline_ms,
+    struct annibale_ucsi_packet *out_pkt)
+{
+	if (ctx == NULL || ops == NULL || ops->tx == NULL || ops->wait_step == NULL ||
+	    ops->now_ms == NULL || out_pkt == NULL) {
+		return UCSI_SM_ERR_ARG;
+	}
+
+	uint32_t gen = ctx->glink_gen;
+	uint64_t start_ms = ops->now_ms(ops->opaque);
+	uint64_t dl = annibale_ucsi_txn_deadline(start_ms, overall_deadline_ms);
+
+	enum annibale_ucsi_sm_status wrc = annibale_ucsi_do_write(ctx, ops, control, dl);
+	if (wrc != UCSI_SM_OK) {
+		return wrc;
+	}
+
+	/* Fast path: wait up to NOTIFY_POLL_GRACE_MS for 0x13 NOTIFY before polling 0x11. */
+	uint64_t now = ops->now_ms(ops->opaque);
+	uint64_t grace_dl = (dl > now && (dl - now) > ANNIBALE_UCSI_NOTIFY_POLL_GRACE_MS)
+	    ? (now + ANNIBALE_UCSI_NOTIFY_POLL_GRACE_MS) : dl;
+	while (!ctx->notify_seen && now < grace_dl) {
+		if (!ctx->link_up || ctx->glink_gen != gen) {
+			return UCSI_SM_ERR_LINK_RESET;
+		}
+		now = ops->wait_step(ops->opaque, grace_dl);
+	}
+	if (!ctx->link_up || ctx->glink_gen != gen) {
+		return UCSI_SM_ERR_LINK_RESET;
+	}
+
+	/* Read authoritative UCSI buffer (0x11), handling BUSY, merged notify, or poll fallback. */
 	for (uint32_t polls = 0U; polls < ANNIBALE_UCSI_MAX_BUSY_POLLS; polls++) {
 		/* Clear notify_seen BEFORE reading 0x11 so any 0x13 arriving mid-read is preserved. */
 		ctx->notify_seen = false;
@@ -518,7 +650,7 @@ annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 				return UCSI_SM_ERR_TIMEOUT;
 			}
 			if (!ctx->notify_seen) {
-				uint64_t step_dl = (now <= dl - ANNIBALE_UCSI_BUSY_POLL_MS)
+				uint64_t step_dl = (dl > now && (dl - now) > ANNIBALE_UCSI_BUSY_POLL_MS)
 				    ? (now + ANNIBALE_UCSI_BUSY_POLL_MS) : dl;
 				(void)ops->wait_step(ops->opaque, step_dl);
 				if (!ctx->link_up || ctx->glink_gen != gen) {
@@ -527,7 +659,7 @@ annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 			}
 			continue;
 		}
-		/* Merged connector-change notify woke us before command completion; wait only if no new 0x13 arrived. */
+		/* Merged notify or poll-fallback wait: sleep one bounded step unless 0x13 arrived. */
 		if (!ctx->notify_seen) {
 			now = ops->now_ms(ops->opaque);
 			if (now >= dl) {
@@ -537,7 +669,9 @@ annibale_ucsi_exec_cmd(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 				annibale_ucsi_revoke_partner(ctx);
 				return UCSI_SM_ERR_TIMEOUT;
 			}
-			(void)ops->wait_step(ops->opaque, dl);
+			uint64_t step_dl = (dl > now && (dl - now) > ANNIBALE_UCSI_NOTIFY_POLL_STEP_MS)
+			    ? (now + ANNIBALE_UCSI_NOTIFY_POLL_STEP_MS) : dl;
+			(void)ops->wait_step(ops->opaque, step_dl);
 			if (!ctx->link_up || ctx->glink_gen != gen) {
 				return UCSI_SM_ERR_LINK_RESET;
 			}
@@ -684,14 +818,13 @@ annibale_ucsi_ppm_init(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 	}
 	ctx->ucsi_version = pkt.ucsi_version;
 
-	rc = annibale_ucsi_exec_cmd(ctx, ops, ANNIBALE_UCSI_CMD_PPM_RESET,
-	    UCSI_CCI_RESET_COMPLETE, overall_deadline_ms, &pkt);
+	rc = annibale_ucsi_reset_ppm(ctx, ops, pkt.cci, overall_deadline_ms);
 	if (rc != UCSI_SM_OK) {
 		return rc;
 	}
 
 	uint64_t ntfy_cmd = ANNIBALE_UCSI_CMD_SET_NOTIFICATION_ENABLE |
-	    (ANNIBALE_UCSI_NTFY_CMD_COMPLETE << 16);
+	    ((ANNIBALE_UCSI_NTFY_CMD_COMPLETE | ANNIBALE_UCSI_NTFY_ERROR) << 16);
 	rc = annibale_ucsi_exec_cmd(ctx, ops, ntfy_cmd, UCSI_CCI_CMD_COMPLETE,
 	    overall_deadline_ms, &pkt);
 	if (rc != UCSI_SM_OK) {
@@ -720,7 +853,7 @@ annibale_ucsi_ppm_init(struct annibale_ucsi_ctx *ctx, const struct annibale_ucsi
 
 	uint64_t ntfy_all = ANNIBALE_UCSI_CMD_SET_NOTIFICATION_ENABLE |
 	    ((ANNIBALE_UCSI_NTFY_CMD_COMPLETE | ANNIBALE_UCSI_NTFY_PARTNER_CHANGE |
-	      ANNIBALE_UCSI_NTFY_CONNECT_CHANGE) << 16);
+	      ANNIBALE_UCSI_NTFY_CONNECT_CHANGE | ANNIBALE_UCSI_NTFY_ERROR) << 16);
 	rc = annibale_ucsi_exec_cmd(ctx, ops, ntfy_all, UCSI_CCI_CMD_COMPLETE,
 	    overall_deadline_ms, &pkt);
 	if (rc != UCSI_SM_OK) {

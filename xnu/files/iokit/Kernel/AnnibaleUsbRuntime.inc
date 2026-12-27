@@ -164,8 +164,12 @@ static struct {
 	uint32_t ucsi_ring_tail;
 	uint32_t ucsi_ring_drops;
 	uint32_t ucsi_wait_event;
+	uint32_t ucsi_glink_gen;
 	bool     ucsi_stop;
 	struct annibale_ucsi_ctx ucsi_ctx;
+
+	/* Cached R1 stop-test JSON report (survives proc_kmsgbuf wrap for s8-usb-stop-report.py). */
+	char     r1_stop_json[768];
 } gUsbRt;
 
 /* ---- Status formatter hooked into kern.annibale.usbc_state ---- */
@@ -177,7 +181,7 @@ annibale_usb_format_s8_status(char *buf, size_t cap)
 		return;
 	}
 	uint32_t own = gUsbRt.xdci_ps != NULL ? gUsbRt.xdci_ps->owner_state : gUsbRt.owner_state;
-	(void)snprintf(buf, cap,
+	int n = snprintf(buf, cap,
 	    "s8 stage=%u ho=%u own=%u cls=%u gsnpsid=%#x tcsr=%#x smmu=%u/%u/%u "
 	    "ucsi=%u/%u cable=%u irq=%u gen=%u q=%u",
 	    gUsbRt.stage, gUsbRt.handoff_err, own, gUsbRt.classes_ready ? 1U : 0U,
@@ -185,6 +189,11 @@ annibale_usb_format_s8_status(char *buf, size_t cap)
 	    gUsbRt.smmu_cb, gUsbRt.ucsi_err, gUsbRt.ucsi_allow_dev ? 1U : 0U,
 	    gUsbRt.cable_published ? 1U : 0U, gUsbRt.irq_count, gUsbRt.conn_gen,
 	    gUsbRt.quiesced ? 1U : 0U);
+	if (n > 0 && (size_t)n < cap &&
+	    gUsbRt.stage == USB_STAGE_R1_STOP_TEST && gUsbRt.r1_stop_json[0] != '\0') {
+		(void)snprintf(buf + (size_t)n, cap - (size_t)n,
+		    "\ns8_stop_report %s", gUsbRt.r1_stop_json);
+	}
 }
 
 /* ---- MMIO mapping & Apps SMMU helpers ---- */
@@ -592,13 +601,14 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 {
 	thread_set_thread_name(current_thread(), "annibale-usb-ucsi");
 	struct annibale_ucsi_ops uops = { usb_ucsi_tx_op, usb_ucsi_wait_step_op, usb_ucsi_now_ms_op, NULL };
-	uint32_t last_gen = 0U;
+	uint32_t last_gen = gUsbRt.ucsi_glink_gen;
 
 	while (!gUsbRt.ucsi_stop && !gUsbRt.quiesced) {
 		uint32_t gen = 0U;
 		bool up = annibale_usbc_glink_ready(&gen);
 		if (!up || gen != last_gen) {
 			last_gen = gen;
+			gUsbRt.ucsi_glink_gen = up ? gen : 0U;
 			annibale_ucsi_on_link_change(&gUsbRt.ucsi_ctx, up);
 			usb_ucsi_sync_partner_to_xdci();
 		}
@@ -606,11 +616,12 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 			uint64_t dl = usb_now_ms() + 10000ULL;
 			enum annibale_ucsi_sm_status rc = annibale_ucsi_ppm_init(&gUsbRt.ucsi_ctx, &uops, dl);
 			gUsbRt.ucsi_err = (uint32_t)rc;
-			IOLog("annibale_usb: UCSI ppm_init rc=%u ver=%#x nconn=%u conn=%u ptype=%u allow_dev=%u\n",
+			IOLog("annibale_usb: UCSI ppm_init rc=%u ver=%#x nconn=%u conn=%u ptype=%u flg=%#x allow_dev=%u\n",
 			    (unsigned)rc, (unsigned)gUsbRt.ucsi_ctx.ucsi_version,
 			    (unsigned)gUsbRt.ucsi_ctx.num_connectors,
 			    gUsbRt.ucsi_ctx.conn.connected ? 1U : 0U,
 			    (unsigned)gUsbRt.ucsi_ctx.conn.partner_type,
+			    (unsigned)gUsbRt.ucsi_ctx.conn.flags,
 			    gUsbRt.ucsi_ctx.conn.allow_device_mode ? 1U : 0U);
 			usb_ucsi_sync_partner_to_xdci();
 		} else if (up && gUsbRt.ucsi_ctx.ppm_ready && gUsbRt.ucsi_ctx.conn_change_pending) {
@@ -619,9 +630,10 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 			enum annibale_ucsi_sm_status rc = annibale_ucsi_poll_connector(
 			    &gUsbRt.ucsi_ctx, &uops, cidx, true, dl);
 			gUsbRt.ucsi_err = (uint32_t)rc;
-			IOLog("annibale_usb: UCSI conn[%u] rc=%u conn=%u ptype=%u allow_dev=%u gen=%u\n",
+			IOLog("annibale_usb: UCSI conn[%u] rc=%u conn=%u ptype=%u flg=%#x allow_dev=%u gen=%u\n",
 			    (unsigned)cidx, (unsigned)rc, gUsbRt.ucsi_ctx.conn.connected ? 1U : 0U,
 			    (unsigned)gUsbRt.ucsi_ctx.conn.partner_type,
+			    (unsigned)gUsbRt.ucsi_ctx.conn.flags,
 			    gUsbRt.ucsi_ctx.conn.allow_device_mode ? 1U : 0U,
 			    gUsbRt.ucsi_ctx.cable_gen);
 			usb_ucsi_sync_partner_to_xdci();
@@ -734,10 +746,10 @@ annibale_usb_run_r1_stop_test(const struct annibale_usb_handoff_dt *dt)
 	gUsbRt.rx_nump = ps.rx_nump;
 
 	uint64_t stop_status = (rc == DWC3_OK) ? 0ULL : ((1ULL << 63) | (uint64_t)(uint32_t)rc);
-	char json[768];
+	gUsbRt.r1_stop_json[0] = '\0';
 	if (annibale_usb_format_stop_report(stop_status, &ps.halt_before,
-	    &ps.halt_after[0], &ps.halt_after[1], json, sizeof(json))) {
-		IOLog("annibale_usb: S8_STOP_REPORT %s\n", json);
+	    &ps.halt_after[0], &ps.halt_after[1], gUsbRt.r1_stop_json, sizeof(gUsbRt.r1_stop_json))) {
+		IOLog("annibale_usb: S8_STOP_REPORT %s\n", gUsbRt.r1_stop_json);
 	}
 	IOLog("annibale_usb: R1 stop-test rc=%d owner=%u inst=%#llx (awaiting bounded reset)\n",
 	    rc, ps.owner_state, (unsigned long long)dt->instance);
@@ -838,15 +850,18 @@ annibale_usb_run_d1_device_hs(const struct annibale_usb_stamp *st,
 		delay_for_interval(50, NSEC_PER_MSEC);
 	}
 	if (annibale_usbc_glink_ready(&glink_gen)) {
+		gUsbRt.ucsi_glink_gen = glink_gen;
 		annibale_ucsi_on_link_change(&gUsbRt.ucsi_ctx, true);
 		struct annibale_ucsi_ops uops = { usb_ucsi_tx_op, usb_ucsi_wait_step_op, usb_ucsi_now_ms_op, NULL };
 		enum annibale_ucsi_sm_status urc = annibale_ucsi_ppm_init(&gUsbRt.ucsi_ctx, &uops, usb_now_ms() + 8000ULL);
 		gUsbRt.ucsi_err = (uint32_t)urc;
 		gUsbRt.ucsi_allow_dev = annibale_ucsi_device_mode_ready(&gUsbRt.ucsi_ctx);
-		IOLog("annibale_usb: D1 initial UCSI rc=%u ver=%#x conn=%u ptype=%u allow_dev=%u\n",
+		IOLog("annibale_usb: D1 initial UCSI rc=%u ver=%#x nconn=%u conn=%u ptype=%u flg=%#x allow_dev=%u\n",
 		    (unsigned)urc, (unsigned)gUsbRt.ucsi_ctx.ucsi_version,
+		    (unsigned)gUsbRt.ucsi_ctx.num_connectors,
 		    gUsbRt.ucsi_ctx.conn.connected ? 1U : 0U,
 		    (unsigned)gUsbRt.ucsi_ctx.conn.partner_type,
+		    (unsigned)gUsbRt.ucsi_ctx.conn.flags,
 		    gUsbRt.ucsi_allow_dev ? 1U : 0U);
 	} else {
 		IOLog("annibale_usb: D1 PMIC GLINK not yet up; UCSI monitor will arm on link-up\n");
