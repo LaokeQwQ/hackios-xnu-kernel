@@ -220,11 +220,31 @@ static struct {
     struct annibale_usbc_glink_obs usbc_obs;
     struct annibale_otg_source_state otg_state;
     struct mca_answer mca[2];
+    uint32_t glink_gen;
+    int (*tx_fn)(const void *data, uint32_t len);
 } pmic_glink_state;
 static bool fake_otg_sourcing;
 static bool mca_otg_sourcing_locked(uint64_t now) { (void)now; return fake_otg_sourcing; }
 static bool fake_is_annibale = true;
 static bool annibale_platform_is_annibale(void) { return fake_is_annibale; }
+static uint32_t fake_ucsi_cb_hits;
+static uint32_t fake_ucsi_cb_last_len;
+static void fake_ucsi_rx_cb(const void *data, uint32_t len) {
+    (void)data;
+    fake_ucsi_cb_hits++;
+    fake_ucsi_cb_last_len = len;
+}
+static uint32_t fake_tx_calls;
+static int fake_glink_tx(const void *data, uint32_t len) {
+    (void)data; (void)len;
+    /* Verify pmic_glink_lock is NOT held during TX so inline glink_poll_rx() cannot deadlock. */
+    assert(pmic_glink_lock == 0);
+    fake_tx_calls++;
+    return 0;
+}
+static void fake_s8_status(char *buf, size_t cap) {
+    snprintf(buf, cap, "s8 stage=1 ho=1 own=0 cls=1");
+}
 
 /* Minimal fake TLMM GPIO44/45 pages for sysctl probe verification. */
 static uint32_t fake_tlmm_sda[4];
@@ -259,6 +279,29 @@ static void test_usbc_sysctls(void) {
     assert(strstr(req.text, "otg src=1 notify=1 cp_cfg=0 boost=1 gate=-1") != NULL);
     assert(strstr(req.text, "ucsi_conn valid=1 conn=1") != NULL);
     assert(strstr(req.text, "ptype=2 hs=1") != NULL);
+
+    /* 1b. S8 UCSI RX hook, lock-free TX bridge, and optional s8 status line. */
+    uint32_t ggen = 99u;
+    assert(!annibale_usbc_glink_ready(&ggen) && ggen == 0u);
+    assert(annibale_usbc_glink_send("abc", 3u) == -1);
+    pmic_glink_state.glink_gen = 7u;
+    pmic_glink_state.tx_fn = fake_glink_tx;
+    assert(annibale_usbc_glink_ready(&ggen) && ggen == 7u);
+    assert(annibale_usbc_glink_send("abc", 3u) == 0 && fake_tx_calls == 1u);
+    assert(annibale_usbc_glink_send(NULL, 3u) == -1 && annibale_usbc_glink_send("a", 513u) == -1);
+    annibale_usbc_set_ucsi_rx(fake_ucsi_rx_cb);
+    uint8_t ntfy[24] = { 0 };
+    put_le32(ntfy + 0, ANNIBALE_GLINK_OWNER_UCSI);
+    put_le32(ntfy + 4, 2u);
+    put_le32(ntfy + 8, ANNIBALE_UCSI_OP_NOTIFY);
+    annibale_usbc_glink_observe(&pmic_glink_state.usbc_obs, ntfy, sizeof(ntfy));
+    assert(fake_ucsi_cb_hits == 1u && fake_ucsi_cb_last_len == 24u);
+    annibale_usbc_set_ucsi_rx(NULL);
+    annibale_usbc_set_s8_status_fn(fake_s8_status);
+    memset(&req, 0, sizeof(req));
+    assert(usbc_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "s8 stage=1 ho=1 own=0 cls=1\n") != NULL);
+    annibale_usbc_set_s8_status_fn(NULL);
 
     /* 2. usbc_switch_probe_sysctl returns unsupported on non-K90 platforms without touching TLMM. */
     fake_is_annibale = false;

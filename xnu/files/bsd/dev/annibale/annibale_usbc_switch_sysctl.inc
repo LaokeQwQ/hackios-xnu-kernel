@@ -24,6 +24,62 @@ static LCK_GRP_DECLARE(usbc_sw_lck_grp, "annibale-usbc-sw");
 static LCK_MTX_DECLARE(usbc_sw_lock, &usbc_sw_lck_grp);
 static vm_offset_t usbc_sw_tlmm_sda;
 static vm_offset_t usbc_sw_tlmm_scl;
+static void (*usbc_s8_status_fn)(char *buf, size_t cap);
+
+/* S8 UCSI & telemetry bridges (zero-overhead when unused; never hold pmic_glink_lock across TX). */
+void annibale_usbc_set_ucsi_rx(void (*cb)(const void *data, uint32_t len));
+bool annibale_usbc_glink_ready(uint32_t *gen_out);
+int  annibale_usbc_glink_send(const void *data, uint32_t len);
+void annibale_usbc_set_s8_status_fn(void (*fn)(char *buf, size_t cap));
+
+void
+annibale_usbc_set_ucsi_rx(void (*cb)(const void *data, uint32_t len))
+{
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.usbc_obs.ucsi_rx_cb = cb;
+	lck_mtx_unlock(&pmic_glink_lock);
+}
+
+bool
+annibale_usbc_glink_ready(uint32_t *gen_out)
+{
+	bool ready;
+	uint32_t gen;
+
+	lck_mtx_lock(&pmic_glink_lock);
+	ready = pmic_glink_state.tx_fn != NULL;
+	gen = pmic_glink_state.glink_gen;
+	lck_mtx_unlock(&pmic_glink_lock);
+	if (gen_out != NULL) {
+		*gen_out = gen;
+	}
+	return ready;
+}
+
+int
+annibale_usbc_glink_send(const void *data, uint32_t len)
+{
+	int (*tx_fn)(const void *, uint32_t);
+
+	if (data == NULL || len == 0u || len > 512u) {
+		return -1;
+	}
+	lck_mtx_lock(&pmic_glink_lock);
+	tx_fn = pmic_glink_state.tx_fn;
+	lck_mtx_unlock(&pmic_glink_lock);
+	if (tx_fn == NULL) {
+		return -1;
+	}
+	return tx_fn(data, len);
+}
+
+void
+annibale_usbc_set_s8_status_fn(void (*fn)(char *buf, size_t cap))
+{
+	lck_mtx_lock(&usbc_sw_lock);
+	usbc_s8_status_fn = fn;
+	lck_mtx_unlock(&usbc_sw_lock);
+}
 
 struct usbc_sw_hw_ctx {
 	vm_offset_t sda_base;
@@ -260,11 +316,12 @@ static int
 usbc_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char text[512];
+	char text[768];
 	struct annibale_usbc_glink_obs obs;
 	struct annibale_otg_source_state otg_st;
 	struct mca_answer otg_b, otg_g;
 	bool otg_src;
+	void (*s8_fn)(char *, size_t);
 
 	lck_mtx_lock(&pmic_glink_lock);
 	obs = pmic_glink_state.usbc_obs;
@@ -293,6 +350,18 @@ usbc_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 	    obs.altmode_rx_count, obs.altmode_last_op, obs.altmode_last_len,
 	    obs.altmode_last_w3, obs.altmode_last_w4, obs.altmode_last_w5,
 	    obs.other_rx_count, obs.other_last_owner);
+
+	lck_mtx_lock(&usbc_sw_lock);
+	s8_fn = usbc_s8_status_fn;
+	lck_mtx_unlock(&usbc_sw_lock);
+	if (s8_fn != NULL && used + 2u < sizeof(text)) {
+		char s8_line[224];
+		s8_line[0] = '\0';
+		s8_fn(s8_line, sizeof(s8_line));
+		if (s8_line[0] != '\0') {
+			used += (size_t)scnprintf(text + used, sizeof(text) - used, "%s\n", s8_line);
+		}
+	}
 	return SYSCTL_OUT(req, text, used + 1u);
 }
 

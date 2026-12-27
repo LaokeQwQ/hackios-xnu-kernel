@@ -310,7 +310,8 @@ def test_init_cpp_zero_ctors_and_flow():
 
         obj = root / "AnnibaleUsbInit.o"
         subprocess.run(
-            ["clang++", "-arch", "arm64", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            ["clang++", "-arch", "arm64", "-std=c++17", "-DANNIBALE_USB_INIT_HOST_TEST",
+             "-Wall", "-Wextra", "-Werror",
              "-Wshorten-64-to-32", "-Wimplicit-int-conversion", "-fno-exceptions", "-fno-rtti",
              "-I", str(inc), "-I", str(IOKIT), "-c", str(IOKIT / "AnnibaleUsbInit.cpp"), "-o", str(obj)],
             check=True,

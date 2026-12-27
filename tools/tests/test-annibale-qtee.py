@@ -16,7 +16,7 @@ def section(file: str, start: str, end: str) -> str:
 
 
 rpmb_wl = section("annibale_ufshc_rpmb.inc", "#define UPIU_QUERY_REQUEST", "static int\nhc_wait_slot_done(")
-rpmb_io = section("annibale_ufshc_rpmb.inc", "int\nufshc_rpmb_get_info(", "#endif /* _ANNIBALE_UFSHC_RPMB_INC_")
+rpmb_io = section("annibale_ufshc_rpmb.inc", "int\nufshc_rpmb_get_info(", "/* ---- Read-only JEDEC UFS 3.1/4.0 bCaseRoughTemp")
 hc_refusal_src = section("annibale_ufshc_rw.inc", "static const char *\nhc_refusal(", "static bool\nufshc_permitted(")
 qtee_fs_src = (ANN / "annibale_qtee_fs.inc").read_text()
 qtee_persist_src = (ANN / "annibale_qtee_persist.inc").read_text()

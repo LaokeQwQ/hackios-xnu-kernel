@@ -37,6 +37,11 @@ extern "C" {
 /* Offsets within XDCI's __TEXT_EXEC segment (23G90: 0xfffffe000a10ced0 base). */
 #define ANNIBALE_XDCI_C2_TEXT_OFF        0x28bcU   /* AppleUSBXDCI::AppleUSBXDCI(const OSMetaClass *) */
 #define ANNIBALE_XDCI_D2_TEXT_OFF        0x28f0U   /* AppleUSBXDCI::~AppleUSBXDCI() */
+#define ANNIBALE_XDCI_START_TEXT_OFF     0x32f4U   /* slot 86: AppleUSBXDCI::start(IOService *) */
+#define ANNIBALE_XDCI_STOP_TEXT_OFF      0x3f34U   /* slot 87: AppleUSBXDCI::stop(IOService *) */
+#define ANNIBALE_XDCI_FREE_TEXT_OFF      0x404cU   /* slot 14: AppleUSBXDCI::free() */
+#define ANNIBALE_XDCI_RESET_TEXT_OFF     0x1055cU  /* slot 275: AppleUSBXDCI::controllerReset() */
+#define ANNIBALE_XDCI_D1_TEXT_OFF        0x1e32cU  /* slot 0: AppleUSBXDCI::~AppleUSBXDCI() (D1) */
 #define ANNIBALE_XDCI_VTABLE_CONST_OFF   0x06f0U   /* __ZTV12AppleUSBXDCI + 16 inside XDCI __DATA_CONST */
 
 enum annibale_xdci_vt_err {
@@ -48,6 +53,7 @@ enum annibale_xdci_vt_err {
 	XDCI_VT_ERR_PURE_MISMATCH     = 5,
 	XDCI_VT_ERR_UNEXPECTED_PURE   = 6,
 	XDCI_VT_ERR_NULL_SLOT         = 7,
+	XDCI_VT_ERR_TEXT_MISMATCH     = 8,
 };
 
 struct annibale_xdci_overrides {
@@ -191,6 +197,51 @@ annibale_xdci_build_vtable(uintptr_t const_base, uint32_t const_used, uint32_t x
 			return XDCI_VT_ERR_UNEXPECTED_PURE;
 		}
 	}
+	return XDCI_VT_OK;
+}
+
+/*
+ * Resolve AppleUSBXDCI::AppleUSBXDCI(const OSMetaClass *) (C2) and
+ * AppleUSBXDCI::~AppleUSBXDCI() (D2) from the relocated 23G90 vtable with 4-way
+ * cross-verification against slots 0 (D1), 14 (free), 86 (start), 87 (stop),
+ * and 275 (controllerReset). Keeps stamp v1 ABI unchanged while rejecting any
+ * layout or build drift.
+ */
+static inline int
+annibale_xdci_resolve_c2_d2(uintptr_t const_base, uint32_t const_used, uint32_t xdci_vtable_off,
+    uintptr_t text_base, uint32_t text_used, uintptr_t *c2_out, uintptr_t *d2_out)
+{
+	if (const_base == 0U || text_base == 0U || c2_out == NULL || d2_out == NULL) {
+		return XDCI_VT_ERR_NULL;
+	}
+	if ((const_base & 7U) != 0U || (xdci_vtable_off & 7U) != 0U) {
+		return XDCI_VT_ERR_BAD_ALIGN;
+	}
+	uint64_t vt_bytes = (uint64_t)ANNIBALE_XDCI_VTABLE_SLOTS * sizeof(uintptr_t);
+	if ((uint64_t)xdci_vtable_off + vt_bytes > (uint64_t)const_used) {
+		return XDCI_VT_ERR_OUT_OF_RANGE;
+	}
+	const uintptr_t *src = (const uintptr_t *)(const_base + (uintptr_t)xdci_vtable_off);
+	uintptr_t d1 = src[0];
+	if (d1 < text_base + (uintptr_t)ANNIBALE_XDCI_D1_TEXT_OFF) {
+		return XDCI_VT_ERR_TEXT_MISMATCH;
+	}
+	uintptr_t xdci_text = d1 - (uintptr_t)ANNIBALE_XDCI_D1_TEXT_OFF;
+	if (src[14] != xdci_text + (uintptr_t)ANNIBALE_XDCI_FREE_TEXT_OFF ||
+	    src[86] != xdci_text + (uintptr_t)ANNIBALE_XDCI_START_TEXT_OFF ||
+	    src[87] != xdci_text + (uintptr_t)ANNIBALE_XDCI_STOP_TEXT_OFF ||
+	    src[ANNIBALE_XDCI_SLOT_CTRL_RESET] != xdci_text + (uintptr_t)ANNIBALE_XDCI_RESET_TEXT_OFF) {
+		return XDCI_VT_ERR_TEXT_MISMATCH;
+	}
+	uintptr_t c2 = xdci_text + (uintptr_t)ANNIBALE_XDCI_C2_TEXT_OFF;
+	uintptr_t d2 = xdci_text + (uintptr_t)ANNIBALE_XDCI_D2_TEXT_OFF;
+	uintptr_t text_end = text_base + (uintptr_t)text_used;
+	if (c2 < text_base || c2 >= text_end || d2 < text_base || d2 >= text_end ||
+	    (c2 & 3U) != 0U || (d2 & 3U) != 0U) {
+		return XDCI_VT_ERR_OUT_OF_RANGE;
+	}
+	*c2_out = c2;
+	*d2_out = d2;
 	return XDCI_VT_OK;
 }
 

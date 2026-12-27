@@ -1,21 +1,27 @@
 /*
- * AnnibaleUsbInit: runtime registration skeleton for locally injected native USB classes
- * and matching dictionaries (S8 K1/K2/D0).
+ * AnnibaleUsbInit: runtime registration and S8 D0 / R1 / D1 native USB integration
+ * for locally injected 23G90 Apple USB Device kexts on REDMI K90 (annibale / SM8750).
  *
- * Design invariants (docs/plan/2026-12-20-native-usb-design.md §4.1):
+ * Design invariants (docs/plan/2026-12-20-native-usb-design.md §4.1 & §5):
  *   1. ZERO file-scope C++ dynamic static constructors (emits zero __mod_init_func
- *      entries) so an uninjected kernel or a run with annibale_usb=0 executes zero code.
- *   2. Gated by explicit boot-arg annibale_usb=1 (default 0 until D3 acceptance).
- *   3. Validates stamp CRC, runtime VAs, bounds, matching XML, mod_init targets, and all
- *      66 kalloc_type + 13 kalloc_var untouched views before invoking any injected ctor.
- *   4. Registers classes via OSMetaClass::preModLoad / 22 ctors / postModLoad, verifies
- *      IOUSBDeviceController (0x430), AppleUSBXDCI (0x2638), and AppleUSBDeviceMux, then
- *      publishes the 6 stripped personalities via gIOCatalogue->addDrivers().
- *   5. Does NOT touch DWC3 registers or create any controller nub (K2/D0 stops here).
+ *      entries) so an uninjected kernel or an everyday boot executes zero code.
+ *   2. Default annibale_usb=0 with no /chosen/annibale-usb-handoff keeps Fastboot
+ *      completely untouched.
+ *   3. D0 (annibale_usb=1, no handoff): registers the 4 injected kexts + 6 personalities
+ *      and runs a strictly read-only DWC3 + Apps SMMU SID 0x40 survey.
+ *   4. R1 (/chosen/annibale-usb-handoff mode=stop-test): halts firmware DWC3, isolates
+ *      SID 0x40 via XNU-DRAM-only Stage-1 identity map, logs s8-usb-stop-report.py JSON,
+ *      and awaits bounded one-way loader reset without starting AppleUSBXDCI.
+ *   5. D1 (/chosen/annibale-usb-handoff mode=device-hs + annibale_usb=1): completes R1,
+ *      executes CSFTRST, starts UCSI partner authorization, instantiates AnnibaleUsbNub
+ *      and runtime-cloned 280-slot AnnibaleDwc3Xdci, and schedules pre-deadline quiesce.
  */
 extern "C" {
 #include <kern/thread_call.h>
 #include <mach/kmod.h>
+#ifndef ANNIBALE_USB_INIT_HOST_TEST
+#include <pexpert/device_tree.h>
+#endif
 #include <pexpert/pexpert.h>
 extern kmod_info_t g_kernel_kmod_info;
 }
@@ -42,6 +48,10 @@ extern uint8_t       annibale_usb_data_end[];
 
 void AnnibaleUsbScheduleInit(void);
 }
+
+#ifndef ANNIBALE_USB_INIT_HOST_TEST
+#include "AnnibaleUsbRuntime.inc"
+#endif
 
 typedef void (*annibale_usb_ctor_t)(void);
 
@@ -74,21 +84,28 @@ annibale_usb_verify_class(const char *name, uint32_t expected_size)
 	return true;
 }
 
-static void
-annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
+#ifndef ANNIBALE_USB_INIT_HOST_TEST
+static int
+annibale_usb_read_handoff_dt(struct annibale_usb_handoff_dt *out)
 {
-	(void)param0;
-	(void)param1;
+	DTEntry chosen = NULL;
+	const void *prop = NULL;
+	unsigned int prop_len = 0;
 
-	uint32_t expected = 0;
-	if (!__atomic_compare_exchange_n(&gAnnibaleUsbRegistered, &expected, 1u, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return;
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "annibale-usb-handoff", &prop, &prop_len) != kSuccess) {
+		return USB_HO_ABSENT;
 	}
+	return annibale_usb_validate_handoff_dt(prop, (size_t)prop_len, usb_read_cntvct(), out);
+}
+#endif
 
+static bool
+annibale_usb_register_injected_classes(const struct annibale_usb_stamp **stamp_out)
+{
 	if (gIOCatalogue == NULL) {
 		IOLog("annibale_usb: gIOCatalogue not ready; aborting native USB registration\n");
-		return;
+		return false;
 	}
 
 	uintptr_t ro_span    = (uintptr_t)(annibale_usb_ro_end - annibale_usb_ro_start);
@@ -100,7 +117,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 		IOLog("annibale_usb: reserved section sizes unexpected (%lu/%lu/%lu/%lu)\n",
 		    (unsigned long)ro_span, (unsigned long)text_span,
 		    (unsigned long)const_span, (unsigned long)data_span);
-		return;
+		return false;
 	}
 
 	const struct annibale_usb_stamp *st =
@@ -115,7 +132,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 	    annibale_usb_const_start,
 	    &err)) {
 		IOLog("annibale_usb: skipping native USB init (%s)\n", err != NULL ? err : "invalid stamp");
-		return;
+		return false;
 	}
 
 	IOLog("annibale_usb: valid stamp ios=%s ctors=%u kt=%u kv=%u xml=%u B\n",
@@ -125,7 +142,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 	void *load_handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
 	if (load_handle == NULL) {
 		IOLog("annibale_usb: OSMetaClass::preModLoad failed\n");
-		return;
+		return false;
 	}
 
 	bool ctors_ok = true;
@@ -149,7 +166,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 	if (!ctors_ok || post_ret != kOSReturnSuccess) {
 		IOLog("annibale_usb: class registration failed (ran=%u postModLoad=0x%x)\n",
 		    ran, (unsigned)post_ret);
-		return;
+		return false;
 	}
 
 	bool classes_ok = true;
@@ -161,7 +178,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 	classes_ok &= annibale_usb_verify_class("IOUSBDeviceInterfaceReserved", 0);
 	if (!classes_ok) {
 		IOLog("annibale_usb: class verification failed; skipping personality registration\n");
-		return;
+		return false;
 	}
 
 	const char *xml = (const char *)(annibale_usb_ro_start + st->xml_off);
@@ -172,7 +189,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 		IOLog("annibale_usb: OSUnserializeXML failed: %s\n",
 		    parse_err != NULL ? parse_err->getCStringNoCopy() : "unknown");
 		OSSafeReleaseNULL(parse_err);
-		return;
+		return false;
 	}
 	OSSafeReleaseNULL(parse_err);
 
@@ -182,7 +199,7 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 		    drivers != NULL ? (unsigned)drivers->getCount() : 0u,
 		    st->expected_personalities);
 		parsed->release();
-		return;
+		return false;
 	}
 
 	bool added = gIOCatalogue->addDrivers(drivers, true);
@@ -190,19 +207,98 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 	parsed->release();
 	if (!added) {
 		IOLog("annibale_usb: gIOCatalogue->addDrivers failed\n");
+		return false;
+	}
+
+#ifndef ANNIBALE_USB_INIT_HOST_TEST
+	gUsbRt.classes_ready = true;
+#endif
+	if (stamp_out != NULL) {
+		*stamp_out = st;
+	}
+	IOLog("annibale_usb: registration complete (ctors=%u personalities=%u controller=0x%x xdci=0x%x)\n",
+	    ran, n_added, st->expected_controller_sz, st->expected_xdci_sz);
+	return true;
+}
+
+static void
+annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
+{
+	(void)param0;
+	(void)param1;
+
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&gAnnibaleUsbRegistered, &expected, 1u, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 
-	IOLog("annibale_usb: registration complete (ctors=%u personalities=%u controller=0x%x xdci=0x%x)\n",
-	    ran, n_added, st->expected_controller_sz, st->expected_xdci_sz);
+	uint32_t enable = 0;
+	bool usb_arg = PE_parse_boot_argn("annibale_usb", &enable, sizeof(enable)) && enable != 0;
+#ifdef ANNIBALE_USB_INIT_HOST_TEST
+	if (!usb_arg) {
+		return;
+	}
+	(void)annibale_usb_register_injected_classes(NULL);
+#else
+	bool is_annibale = annibale_platform_is_annibale();
+
+	struct annibale_usb_handoff_dt dt;
+	bzero(&dt, sizeof(dt));
+	int ho_err = annibale_usb_read_handoff_dt(&dt);
+	enum annibale_usb_stage stage = annibale_usb_stage_decide(usb_arg, is_annibale, ho_err, &dt);
+
+	gUsbRt.stage = (uint32_t)stage;
+	gUsbRt.handoff_err = (uint32_t)ho_err;
+	if (ho_err == USB_HO_OK) {
+		gUsbRt.handoff = dt;
+	}
+	annibale_usbc_set_s8_status_fn(annibale_usb_format_s8_status);
+
+	if (stage == USB_STAGE_OFF) {
+		return;
+	}
+	if (stage == USB_STAGE_REJECTED) {
+		IOLog("annibale_usb: handoff rejected (ho_err=%d mode=%u annibale_usb=%u is_annibale=%u)\n",
+		    ho_err, dt.mode, usb_arg ? 1U : 0U, is_annibale ? 1U : 0U);
+		return;
+	}
+	if (stage == USB_STAGE_R1_STOP_TEST) {
+		annibale_usb_run_r1_stop_test(&dt);
+		return;
+	}
+
+	const struct annibale_usb_stamp *st = NULL;
+	if (!annibale_usb_register_injected_classes(&st)) {
+		return;
+	}
+	if (stage == USB_STAGE_D0_SURVEY) {
+		annibale_usb_run_d0_survey();
+		return;
+	}
+	if (stage == USB_STAGE_D1_DEVICE_HS) {
+		annibale_usb_run_d1_device_hs(st, &dt);
+	}
+#endif
 }
 
 extern "C" void
 AnnibaleUsbScheduleInit(void)
 {
 	uint32_t enable = 0;
+	bool usb_arg = PE_parse_boot_argn("annibale_usb", &enable, sizeof(enable)) && enable != 0;
+#ifdef ANNIBALE_USB_INIT_HOST_TEST
+	bool has_handoff = false;
+#else
+	DTEntry chosen = NULL;
+	const void *prop = NULL;
+	unsigned int prop_len = 0;
+	bool has_handoff = (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	    SecureDTGetProperty(chosen, "annibale-usb-handoff", &prop, &prop_len) == kSuccess &&
+	    prop_len > 0U);
+#endif
 
-	if (!PE_parse_boot_argn("annibale_usb", &enable, sizeof(enable)) || enable == 0) {
+	if (!usb_arg && !has_handoff) {
 		return;
 	}
 	uint32_t expected = 0;

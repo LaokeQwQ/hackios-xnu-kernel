@@ -105,6 +105,7 @@ struct annibale_usbc_glink_obs {
 	uint32_t altmode_last_w5;
 	uint32_t other_rx_count;
 	uint32_t other_last_owner;
+	void     (*ucsi_rx_cb)(const void *data, uint32_t len);
 };
 
 static inline uint16_t
@@ -273,6 +274,9 @@ annibale_usbc_glink_observe(struct annibale_usbc_glink_obs *obs, const void *dat
 			}
 		} else {
 			obs->ucsi_bad_count++;
+		}
+		if (obs->ucsi_rx_cb != NULL) {
+			obs->ucsi_rx_cb(data, len);
 		}
 		return;
 	}

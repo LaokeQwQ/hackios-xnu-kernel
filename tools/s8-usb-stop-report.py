@@ -29,8 +29,11 @@ def exact_keys(value, fields):
 def sample(record):
     exact_keys(record, ("tick", *REGISTERS))
     data = {key: uint(record[key], 32) for key in REGISTERS}
-    # DWC3 signature protects interpretation of gated/absent MMIO and other IP.
-    if data["gsnpsid"] >> 16 != 0x5533 or any(x == 0xFFFFFFFF for x in data.values()):
+    # DWC3 (0x5533), DWC3.1 (0x3331), and DWC3.2 (0x3332, SM8750) signatures protect
+    # interpretation of gated/absent MMIO and other IP.
+    if (data["gsnpsid"] >> 16) not in (0x5533, 0x3331, 0x3332) or any(
+        x == 0xFFFFFFFF for x in data.values()
+    ):
         raise ValueError("invalid DWC3 signature or unreadable registers")
     running = bool(data["dctl"] & (1 << 31))
     halted = bool(data["dsts"] & (1 << 22))

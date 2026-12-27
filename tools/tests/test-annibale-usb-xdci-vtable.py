@@ -42,7 +42,13 @@ def load_280_slots():
         return True, pure_va, slots
 
     pure_set = {179, 267, 268, 269, 270, 277, 278}
-    slots = [pure_va if i in pure_set else (0xfffffe000a100000 + i * 0x10) for i in range(280)]
+    tbase = 0xfffffe000a10ced0
+    slots = [pure_va if i in pure_set else (tbase + i * 0x10) for i in range(280)]
+    slots[0] = tbase + 0x1e32c
+    slots[14] = tbase + 0x404c
+    slots[86] = tbase + 0x32f4
+    slots[87] = tbase + 0x3f34
+    slots[275] = tbase + 0x1055c
     return False, pure_va, slots
 
 
@@ -185,6 +191,26 @@ int main(void)
 	memcpy(fake_obj + 0x574, &pcnt, sizeof(pcnt));
 	CHECK(annibale_xdci_load_periodic_cnt(fake_obj) == 3U);
 	CHECK(annibale_xdci_platform_tail(fake_obj) == (void *)(fake_obj + 0x2638));
+
+	/* 4-way cross-verified C2/D2 resolution against 23G90 XDCI __TEXT_EXEC offsets. */
+	uintptr_t c2 = 0U, d2 = 0U;
+	uintptr_t text_base = k_src_slots[0] - (uintptr_t)ANNIBALE_XDCI_D1_TEXT_OFF;
+	CHECK(annibale_xdci_resolve_c2_d2((uintptr_t)k_src_slots, (uint32_t)sizeof(k_src_slots),
+	    0U, text_base, 0x20000U, &c2, &d2) == XDCI_VT_OK);
+	CHECK(c2 == text_base + (uintptr_t)ANNIBALE_XDCI_C2_TEXT_OFF);
+	CHECK(d2 == text_base + (uintptr_t)ANNIBALE_XDCI_D2_TEXT_OFF);
+
+	/* Negative mutations: shifted slot 14/86/87/275 or text range too small must fail. */
+	uint32_t bad_slots[4] = { 14U, 86U, 87U, ANNIBALE_XDCI_SLOT_CTRL_RESET };
+	for (size_t i = 0; i < 4U; i++) {
+		uintptr_t mut[ANNIBALE_XDCI_VTABLE_SLOTS];
+		memcpy(mut, k_src_slots, sizeof(mut));
+		mut[bad_slots[i]] += 4U;
+		CHECK(annibale_xdci_resolve_c2_d2((uintptr_t)mut, (uint32_t)sizeof(mut),
+		    0U, text_base, 0x20000U, &c2, &d2) == XDCI_VT_ERR_TEXT_MISMATCH);
+	}
+	CHECK(annibale_xdci_resolve_c2_d2((uintptr_t)k_src_slots, (uint32_t)sizeof(k_src_slots),
+	    0U, text_base, 0x2800U, &c2, &d2) == XDCI_VT_ERR_OUT_OF_RANGE);
 
 	printf("test-annibale-usb-xdci-vtable: all checks passed (real_23G90_kc=%d)\n", __REAL_KC__);
 	return 0;
