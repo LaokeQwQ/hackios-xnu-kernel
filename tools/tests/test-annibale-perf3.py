@@ -206,6 +206,13 @@ c_harness = rf'''
 #define SCHED_PERFCONTROL_CALLBACKS_VERSION_7 7
 #define QUANTUM_EXPIRY 1
 #define PERFCONTROL_CLASS_IDLE 1
+#define PERFCONTROL_CLASS_KERNEL 2
+#define PERFCONTROL_CLASS_REALTIME 3
+#define PERFCONTROL_CLASS_BACKGROUND 4
+#define PERFCONTROL_CLASS_UTILITY 5
+#define PERFCONTROL_CLASS_NONUI 6
+#define PERFCONTROL_CLASS_UI 7
+#define PERFCONTROL_CLASS_ABOVEUI 8
 #define PERFCONTROL_CLASS_USER_INITIATED 9
 #define PERFCONTROL_CLASS_MAX 10
 
@@ -330,11 +337,34 @@ int main(void) {{
     mock_now += 100000000ULL; parked = false;
     perfctl_maybe_wake(mock_now, false); assert(wakeups == before + 1);
 
-    // IRQ-off state_update tracks UI quantum expiries cleanly.
-    struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_USER_INITIATED, 0 }};
-    perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &ui_thr, NULL);
-    perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &ui_thr, NULL);
-    assert(ui_quantum_expiries == 2);
+    // IRQ-off state_update tracks RT/UI/AboveUI/User-Initiated quantum expiries and ignores lower/kernel classes.
+    const unsigned interactive_classes[] = {{
+        PERFCONTROL_CLASS_REALTIME,
+        PERFCONTROL_CLASS_UI,
+        PERFCONTROL_CLASS_ABOVEUI,
+        PERFCONTROL_CLASS_USER_INITIATED,
+    }};
+    const unsigned ignored_classes[] = {{
+        PERFCONTROL_CLASS_IDLE,
+        PERFCONTROL_CLASS_KERNEL,
+        PERFCONTROL_CLASS_BACKGROUND,
+        PERFCONTROL_CLASS_UTILITY,
+        PERFCONTROL_CLASS_NONUI,
+    }};
+    ui_quantum_expiries = 0;
+    for (size_t i = 0; i < sizeof(interactive_classes) / sizeof(interactive_classes[0]); i++) {{
+        struct perfcontrol_thread_data thr = {{ interactive_classes[i], 0 }};
+        perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &thr, NULL);
+        assert(ui_quantum_expiries == (uint32_t)(i + 1));
+    }}
+    for (size_t i = 0; i < sizeof(ignored_classes) / sizeof(ignored_classes[0]); i++) {{
+        struct perfcontrol_thread_data thr = {{ ignored_classes[i], 0 }};
+        perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &thr, NULL);
+    }}
+    struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_UI, 0 }};
+    perfctl_state_update(QUANTUM_EXPIRY + 1, 0, mock_now, 0, &ui_thr, NULL);
+    perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, NULL, NULL);
+    assert(ui_quantum_expiries == 4);
     assert(annibale_perfctl_cbs.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_7);
     assert(annibale_perfctl_cbs.work_interval_notify != NULL && annibale_perfctl_cbs.state_update != NULL);
 

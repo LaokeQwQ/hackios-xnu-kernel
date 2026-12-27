@@ -311,11 +311,13 @@ psci_smp_set_idle(int depth)
 static inline void
 psci_sleep_lock_acquire(void)
 {
-	while (os_atomic_xchg(&psci_sleep_lock, 1u, acq_rel) != 0u) {
+	while (os_atomic_load(&psci_sleep_lock, relaxed) != 0u ||
+	    os_atomic_xchg(&psci_sleep_lock, 1u, acq_rel) != 0u) {
 		/* (its holder may have panicked in a driver's answer, and then the boot processor has to get past) */
 		if (os_atomic_load(&psci_smp_stopping, relaxed) || os_atomic_load(&psci_smp_boot_wanted, relaxed)) {
 			return;
 		}
+		__builtin_arm_yield();
 	}
 }
 

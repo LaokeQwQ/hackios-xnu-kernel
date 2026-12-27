@@ -109,14 +109,18 @@ link_sleep(bool on)
 }
 
 /* A vote for the card to be awake, without waiting until it is: a doorbell of MHI's reaches it in M2 as well. */
-static void
+static bool
 card_vote(void)
 {
+	bool asleep;
+
 	lck_spin_lock(&sleep_lock);
 	if (card_sleep.votes++ == 0 && wake_doorbell != 0) {
 		doorbell(wake_doorbell, 1);
 	}
+	asleep = card_sleep.given;
 	lck_spin_unlock(&sleep_lock);
+	return asleep;
 }
 
 static void
@@ -136,8 +140,7 @@ mhi_pcie_awake(void)
 	uint64_t began = mach_absolute_time(), us = 0;
 	uint32_t state = MHI_M0;
 
-	card_vote();
-	if (!card_sleep.given) {
+	if (!card_vote()) {
 		return;
 	}
 	while ((state = MHI_STATE(rd(bar + MHI_STATUS))) != MHI_M0 && us < WAKE_LIMIT_US) {
@@ -184,23 +187,30 @@ card_state(uint32_t state)
 	lck_spin_unlock(&sleep_lock);
 }
 
+static LCK_MTX_DECLARE(sleep_change, &sleep_lock_group);
+
+/* qcom,pdc-ranges <130 717 12>. It only has to wake the processors: the card's own interrupt follows. */
+static struct annibale_wake_pin clkreq = { .gpio = 103, .pdc = 131, .intid = 32 + 717 + 1 };
+
 /* The firmware has just started: awake, whatever was the case with the one before it. */
 void
 mhi_pcie_wake(void)
 {
+	bool was_linked;
+
 	lck_spin_lock(&sleep_lock);
+	was_linked = card_sleep.link;
 	card_sleep.votes = 1;
 	card_sleep.given = card_sleep.failed = card_sleep.link = false;
 	wake_doorbell = MHI_CHDB(WAKE_CHANNEL);
 	doorbell(wake_doorbell, 1);
 	lck_spin_unlock(&sleep_lock);
+	if (was_linked) {
+		annibale_wake_pin_disarm(&clkreq);
+		annibale_busy(ANNIBALE_BUSY_PCIE, true);
+	}
 	printf("pcie: the card is asked to stay awake (the wake doorbell)\n");
 }
-
-static LCK_MTX_DECLARE(sleep_change, &sleep_lock_group);
-
-/* qcom,pdc-ranges <130 717 12>. It only has to wake the processors: the card's own interrupt follows. */
-static struct annibale_wake_pin clkreq = { .gpio = 103, .pdc = 131, .intid = 32 + 717 + 1 };
 
 /* The last processor to sleep, interrupts off: whether the link can do without its clocks. The pin is a source of wakeups then. */
 bool
@@ -284,12 +294,16 @@ mhi_pcie_sleep_end(void)
 		card_sleep.clkref_gated = false;
 		(void)mhi_pcie_clkref_set(true);
 	}
+	annibale_wake_pin_disarm(&clkreq);
 	if (!card_sleep.link) {
 		return;
 	}
-	doorbell(wake_doorbell, 1);
-	while (card_sleep.given && MHI_STATE(rd(bar + MHI_STATUS)) != MHI_M0 && ns < 50 * NSEC_PER_MSEC) {
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	if (wake_doorbell != 0 && bar != 0) {
+		doorbell(wake_doorbell, 1);
+		while (card_sleep.given && MHI_STATE(rd(bar + MHI_STATUS)) != MHI_M0 && ns < 50 * NSEC_PER_MSEC) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		}
+		card_sleep.given = false;
 	}
 	(void)link_sleep(false);
 	card_sleep.link = false;

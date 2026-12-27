@@ -233,13 +233,28 @@ perfctl_csw(__unused perfcontrol_event event, uint32_t cpu_id, uint64_t timestam
 	}
 }
 
+/*
+ * XNU's perfcontrol_class_t is not priority-ordered: REALTIME is 3, UI is 7,
+ * ABOVEUI is 8, and USER_INITIATED was appended at 9 (osfmk/kern/kern_types.h).
+ * Match interactive and real-time classes explicitly so UI/AboveUI/RT quantum
+ * expiries are counted while idle/kernel/background/utility/non-UI stay excluded.
+ */
+static bool
+perfctl_class_is_interactive(unsigned cls)
+{
+	return cls == PERFCONTROL_CLASS_REALTIME ||
+	    cls == PERFCONTROL_CLASS_UI ||
+	    cls == PERFCONTROL_CLASS_ABOVEUI ||
+	    cls == PERFCONTROL_CLASS_USER_INITIATED;
+}
+
 /* Interrupts may be disabled and scheduler locks held here; atomic counters only. */
 static void
 perfctl_state_update(perfcontrol_event event, __unused uint32_t cpu_id, __unused uint64_t timestamp,
     __unused uint32_t flags, struct perfcontrol_thread_data *thr_data, __unused uint64_t *timeout_ticks)
 {
 	if (event == QUANTUM_EXPIRY && thr_data != NULL &&
-	    thr_data->perfctl_class >= PERFCONTROL_CLASS_USER_INITIATED) {
+	    perfctl_class_is_interactive((unsigned)thr_data->perfctl_class)) {
 		os_atomic_inc(&ui_quantum_expiries, relaxed);
 	}
 }

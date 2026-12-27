@@ -195,18 +195,26 @@ int main(void)
     pin_drop_on_clkref_off = true;
     assert(!mhi_pcie_link_may_sleep() && clkref_on && !card_sleep.clkref_gated && !clkreq.armed && clkref_off_calls == 2 && clkref_on_calls == 2);
     pin_drop_on_clkref_off = false; pin_high = true;
-    /* sleep_end() restores clkref if left gated */
-    assert(mhi_pcie_link_may_sleep() && !clkref_on && card_sleep.clkref_gated);
+    /* sleep_end() restores clkref, disarms clkreq, and clears card_sleep.given */
+    state = 3; card_state(3); assert(card_sleep.given);
+    assert(mhi_pcie_link_may_sleep() && !clkref_on && card_sleep.clkref_gated && clkreq.armed);
     mhi_pcie_sleep_end();
-    assert(clkref_on && !card_sleep.clkref_gated);
+    assert(clkref_on && !card_sleep.clkref_gated && !clkreq.armed && !card_sleep.given);
     sleep_mode_bits = 0;
+
+    /* mhi_pcie_wake() during firmware restart while linked disarms clkreq and restores busy_pcie */
+    fresh(); mhi_pcie_may_sleep(true); assert(!busy_pcie && card_sleep.link);
+    assert(mhi_pcie_link_may_sleep() && clkreq.armed);
+    mhi_pcie_wake();
+    assert(!card_sleep.link && !clkreq.armed && busy_pcie && card_sleep.votes == 1);
+
     fresh(); mhi_pcie_may_sleep(true);
     mhi_pcie_may_sleep(false); assert(busy_pcie && !mhi_pcie_link_may_sleep());
     fresh(); pin_wakes = false; mhi_pcie_may_sleep(true); assert(l1(root) && busy_pcie);    /* a pin that cannot wake */
 
     /* the end of a run, from sleep, with the lock held by a processor that was stopped */
     fresh(); mhi_pcie_may_sleep(true); state = 3; card_state(3); locked = 1;
-    mhi_pcie_sleep_end(); assert(state == 2 && !l1(root) && !l1(card)); locked = 0;
+    mhi_pcie_sleep_end(); assert(state == 2 && !card_sleep.given && !l1(root) && !l1(card)); locked = 0;
 
     /* a card that does not wake is waited for once, and never let to sleep again */
     fresh(); mhi_pcie_may_sleep(true); state = 3; card_state(3); dead = true; said = 0;

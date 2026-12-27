@@ -106,6 +106,7 @@ typedef struct { unsigned int num_cpus; ml_topology_cpu_t cpus[8]; } ml_topology
 #define WORK_INTERVAL_TYPE_FRAME_COMPOSITOR 0x80000000u
 #define QUANTUM_EXPIRY 4
 #define PERFCONTROL_CLASS_IDLE 1
+#define PERFCONTROL_CLASS_REALTIME 3
 #define PERFCONTROL_CLASS_BACKGROUND 4
 #define PERFCONTROL_CLASS_UTILITY 5
 #define PERFCONTROL_CLASS_NONUI 6
