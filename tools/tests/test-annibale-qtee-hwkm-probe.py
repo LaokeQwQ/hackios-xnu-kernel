@@ -571,6 +571,10 @@ test_phase0c_cross_reboot(void)
     char out1[512], out2[512];
     const uint8_t batch_salt[8] = { 0x10, 0x22, 0x34, 0x46, 0x58, 0x6a, 0x7c, 0x8e };
 
+    /* 0. Blob must live in /private/var/db (persists across iOS reboots, unlike /private/var/tmp). */
+    assert(strcmp(QTEE_HWKM_P0C_DIR_PATH, "/private/var/db") == 0);
+    assert(strcmp(QTEE_HWKM_P0C_BLOB_PATH, "/private/var/db/.annibale-s23-hwkm-p0c.bin") == 0);
+
     /* 1. Boot 1: persist_init generates lt_key, verifies prepare->derive x2, writes 100 B blob off-lock. */
     reset_state(0);
     struct qtee_hwkm_selftest_snapshot s1 = qtee_hwkm_selftest_exec(

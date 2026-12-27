@@ -17,11 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#ifdef KERNEL
-#include <sys/annibale_ext_hid.h>
-#else
-#include "sys/annibale_ext_hid.h"
-#endif
+#include "../../sys/annibale_ext_hid.h"
 
 #ifdef __cplusplus
 extern "C" {

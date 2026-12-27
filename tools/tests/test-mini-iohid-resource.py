@@ -260,6 +260,21 @@ def run_host_harness() -> None:
         subprocess.run([str(exe)], check=True)
 
 
+def run_static_contract_check() -> None:
+    src = (IOKIT_DIR / "MiniIOHIDResource.cpp").read_text()
+    required = (
+        "IOHIDResourceDeviceUserClient::getService(void)",
+        "return this;",
+        "IOMallocData(sizeof(*parsed))",
+        "fAttaching",
+    )
+    for token in required:
+        if token not in src:
+            print(f"FAIL: missing required contract token in MiniIOHIDResource.cpp: {token}", file=sys.stderr)
+            sys.exit(1)
+    print("OK   MiniIOHIDResource.cpp static contract tokens verified (getService/heap/fAttaching)")
+
+
 def run_xnu_compile_check() -> None:
     if not IOKIT_BUILD_JSON.is_file():
         print("NOTE: XNU iokit build json absent; skipping real arm64 compile check")
@@ -278,7 +293,7 @@ def run_xnu_compile_check() -> None:
             continue
         args.append(a)
 
-    base = [args[0], f"-I{IOKIT_DIR.resolve()}", f"-I{SYS_DIR.resolve()}", "-Wshadow"] + args[1:]
+    base = [args[0], f"-I{IOKIT_DIR.resolve()}", "-Wshadow", "-Wframe-larger-than=2048"] + args[1:]
     with tempfile.TemporaryDirectory() as td:
         for name in ("MiniIOHIDResource.cpp", "GenericARMPE.cpp"):
             src = str((IOKIT_DIR / name).resolve())
@@ -289,11 +304,12 @@ def run_xnu_compile_check() -> None:
             if p.returncode != 0 or warns or errs:
                 print(p.stderr, file=sys.stderr)
                 sys.exit(1)
-    print("OK   real XNU 12377 arm64 clang -Wshadow -c on MiniIOHIDResource.cpp & GenericARMPE.cpp: rc=0 warns=0")
+    print("OK   real XNU 12377 arm64 clang -Wshadow -Wframe-larger-than=2048 -c on MiniIOHIDResource.cpp & GenericARMPE.cpp: rc=0 warns=0")
 
 
 def main() -> int:
     run_host_harness()
+    run_static_contract_check()
     run_xnu_compile_check()
     return 0
 

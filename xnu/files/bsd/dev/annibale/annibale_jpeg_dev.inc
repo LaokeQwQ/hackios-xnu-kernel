@@ -3,9 +3,10 @@
  * (Live Photo M10 / #121, included by bsd/dev/annibale/annibale_iris.c).
  *
  * Design invariants:
- *   1. Controlled via boot-arg apple_jpeg=0|1 (enabled by default on K90 via
- *      ANNIBALE_BOOT_DEFAULTS; apple_jpeg=0 or boot_defaults=0 creates zero
- *      devfs node, zero queues, and zero idle wakeups).
+ *   1. Controlled via boot-arg apple_jpeg=0|1 (C default 1 on normal boot;
+ *      boot_defaults=0 or explicit apple_jpeg=0 creates zero devfs node, zero
+ *      queues, and zero idle wakeups; explicit apple_jpeg=1 overrides
+ *      boot_defaults=0).
  *   2. Zero codec logic and zero untrusted JPEG parsing in kernel space.
  *   3. Root-only access (0600, suser() check in open()).
  *   4. Single leaf mutex (jpeg_lock) with bounded job slots; msleep() releases
@@ -66,7 +67,11 @@ bool
 annibale_jpeg_is_enabled(void)
 {
 	if (!jpeg_enabled_probed) {
-		uint32_t val = 0u;
+		uint32_t val = 1u;
+		uint32_t boot_def = 1u;
+		if (PE_parse_boot_argn("boot_defaults", &boot_def, sizeof(boot_def)) && boot_def == 0u) {
+			val = 0u;
+		}
 		(void)PE_parse_boot_argn("apple_jpeg", &val, sizeof(val));
 		jpeg_enabled_cached = (val != 0u);
 		jpeg_enabled_probed = true;

@@ -17,7 +17,7 @@
  *   all stack and ShmBridge buffers unconditionally on both pass and error paths.
  * - Writing "persist_init:<hex_salt>" / "persist_check:<hex_salt>" / "persist_clean"
  *   (Phase 0C cross-reboot HWKM repeatability check) operates ONLY on a single
- *   temporary 100-byte hardware-wrapped test blob at /private/var/tmp/.annibale-s23-hwkm-p0c.bin
+ *   temporary 100-byte hardware-wrapped test blob at /private/var/db/.annibale-s23-hwkm-p0c.bin
  *   (0600, VNOP_FSYNC, all APFS VFS I/O strictly outside qtee_lock), logs ONLY salted
  *   128-bit tags, and never touches live keybags, Keychain, NVRAM, RPMB, or Android.
  * - Zero raw key, wrapped-key, or derived-secret bytes logged or emitted.
@@ -60,8 +60,8 @@
 #define QTEE_HWKM_TAG_BYTES             16u
 #define QTEE_HWKM_MAX_SALT_BYTES        32u
 #define QTEE_HWKM_RAND_SALT_BYTES       16u
-#define QTEE_HWKM_P0C_DIR_PATH          "/private/var/tmp"
-#define QTEE_HWKM_P0C_BLOB_PATH         "/private/var/tmp/.annibale-s23-hwkm-p0c.bin"
+#define QTEE_HWKM_P0C_DIR_PATH          "/private/var/db"
+#define QTEE_HWKM_P0C_BLOB_PATH         "/private/var/db/.annibale-s23-hwkm-p0c.bin"
 
 #ifndef ANNIBALE_QTEE_HWKM_HOST_TEST
 extern void read_random(void *buffer, unsigned int numBytes);

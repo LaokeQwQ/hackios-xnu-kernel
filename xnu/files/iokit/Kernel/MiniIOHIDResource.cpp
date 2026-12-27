@@ -83,6 +83,7 @@ public:
 	virtual bool initWithTask(task_t owningTask, void * securityToken, UInt32 type,
 	    OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+	virtual IOService * getService(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
@@ -324,6 +325,18 @@ IOHIDResourceDeviceUserClient::start(IOService * provider)
 	return IOUserClient::start(provider);
 }
 
+IOService *
+IOHIDResourceDeviceUserClient::getService(void)
+{
+	/*
+	 * 23G90 IOHIDUserDeviceCreateWithOptions (0x197f4b380) calls
+	 * IOConnectGetService() immediately after selector 0 (Create) and
+	 * returns NULL if getService() returns NULL. Returning this gives each
+	 * user device its own IORegistryEntry ID and property table.
+	 */
+	return this;
+}
+
 IOReturn
 IOHIDResourceDeviceUserClient::clientClose(void)
 {
@@ -392,6 +405,8 @@ IOHIDResourceDeviceUserClient::setProperties(OSObject * properties)
 	}
 	struct annibale_ext_hid_device_desc updated = {};
 	bool pushUpdate = false;
+	bool hasBatt = false;
+	uint8_t battPct = ANNIBALE_EXT_HID_BATTERY_UNKNOWN;
 
 	IOLockLock(fLock);
 	if (fCreated) {
@@ -399,6 +414,8 @@ IOHIDResourceDeviceUserClient::setProperties(OSObject * properties)
 		if (batt != NULL) {
 			uint32_t pct = batt->unsigned32BitValue();
 			uint8_t nextPct = (pct <= 100u) ? (uint8_t)pct : ANNIBALE_EXT_HID_BATTERY_UNKNOWN;
+			hasBatt = true;
+			battPct = nextPct;
 			if (nextPct != fDesc.battery_pct) {
 				fDesc.battery_pct = nextPct;
 				if (fStarted) {
@@ -410,6 +427,9 @@ IOHIDResourceDeviceUserClient::setProperties(OSObject * properties)
 	}
 	IOLockUnlock(fLock);
 
+	if (hasBatt && battPct <= 100u) {
+		setProperty("BatteryPercent", (unsigned long long)battPct, 32);
+	}
 	if (pushUpdate) {
 		(void)annibale_ext_hid_dev_set_device(&updated);
 	}
@@ -574,6 +594,17 @@ IOHIDResourceDeviceUserClient::handleCreate(IOExternalMethodArguments * args)
 	readDictString(dict, "PhysicalDeviceUniqueID", desc.unique_id, sizeof(desc.unique_id));
 	if (desc.unique_id[0] == '\0') {
 		readDictString(dict, "SerialNumber", desc.unique_id, sizeof(desc.unique_id));
+	}
+	static const char * const kMirrorKeys[] = {
+		"VendorID", "ProductID", "Transport", "Product",
+		"PhysicalDeviceUniqueID", "SerialNumber",
+		"PrimaryUsagePage", "PrimaryUsage", "BatteryPercent", "ReportDescriptor",
+	};
+	for (size_t i = 0; i < sizeof(kMirrorKeys) / sizeof(kMirrorKeys[0]); i++) {
+		OSObject * val = dict->getObject(kMirrorKeys[i]);
+		if (val != NULL) {
+			setProperty(kMirrorKeys[i], val);
+		}
 	}
 	dict->release();
 

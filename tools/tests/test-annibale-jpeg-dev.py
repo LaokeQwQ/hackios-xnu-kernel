@@ -30,10 +30,23 @@ struct proc { int uid; };
 #define PZERO     0
 #define PCATCH    0x100
 
+static bool g_has_apple_jpeg = false;
 static uint32_t g_boot_apple_jpeg = 0u;
+static bool g_has_boot_defaults = false;
+static uint32_t g_boot_defaults = 1u;
 static int PE_parse_boot_argn(const char *name, void *arg, int size) {
 	if (strcmp(name, "apple_jpeg") == 0 && size == (int)sizeof(uint32_t)) {
+		if (!g_has_apple_jpeg) {
+			return 0;
+		}
 		*(uint32_t *)arg = g_boot_apple_jpeg;
+		return 1;
+	}
+	if (strcmp(name, "boot_defaults") == 0 && size == (int)sizeof(uint32_t)) {
+		if (!g_has_boot_defaults) {
+			return 0;
+		}
+		*(uint32_t *)arg = g_boot_defaults;
 		return 1;
 	}
 	return 0;
@@ -128,15 +141,41 @@ int main(void) {
 	ext.base.height = 64u;
 	ext.base.version = 1u;
 
-	/* 1. Default apple_jpeg=0: disabled and submit returns NOT_READY immediately */
+	/* 1a. Normal boot (omitted boot-args): C default enables apple_jpeg */
+	g_has_boot_defaults = false;
+	g_has_apple_jpeg = false;
+	jpeg_enabled_probed = false;
+	assert(annibale_jpeg_is_enabled());
+
+	/* 1b. Minimal boot (boot_defaults=0, omitted apple_jpeg): disabled */
+	g_has_boot_defaults = true;
+	g_boot_defaults = 0u;
+	g_has_apple_jpeg = false;
+	jpeg_enabled_probed = false;
+	assert(!annibale_jpeg_is_enabled());
+	assert(annibale_jpeg_submit_job(APPLEJPEG_SEL_ENCODE, &ext, APPLEJPEG_PARAMS_SIZE, 100u)
+	    == APPLEJPEG_IORET_NOT_READY);
+
+	/* 1c. Minimal boot with explicit opt-in (boot_defaults=0 apple_jpeg=1): enabled */
+	g_has_boot_defaults = true;
+	g_boot_defaults = 0u;
+	g_has_apple_jpeg = true;
+	g_boot_apple_jpeg = 1u;
+	jpeg_enabled_probed = false;
+	assert(annibale_jpeg_is_enabled());
+
+	/* 1d. Explicit opt-out (apple_jpeg=0): disabled and submit returns NOT_READY immediately */
+	g_has_boot_defaults = false;
+	g_has_apple_jpeg = true;
 	g_boot_apple_jpeg = 0u;
 	jpeg_enabled_probed = false;
 	assert(!annibale_jpeg_is_enabled());
 	assert(annibale_jpeg_submit_job(APPLEJPEG_SEL_ENCODE, &ext, APPLEJPEG_PARAMS_SIZE, 100u)
 	    == APPLEJPEG_IORET_NOT_READY);
 
-	/* 2. Enable apple_jpeg=1 */
-	g_boot_apple_jpeg = 1u;
+	/* 2. Enable via default normal boot */
+	g_has_boot_defaults = false;
+	g_has_apple_jpeg = false;
 	jpeg_enabled_probed = false;
 	assert(annibale_jpeg_is_enabled());
 

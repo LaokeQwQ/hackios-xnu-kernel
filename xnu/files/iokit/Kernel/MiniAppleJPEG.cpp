@@ -1,7 +1,8 @@
 /*
- * MiniAppleJPEG: opt-in stand-in for AppleJPEGDriver (Live Photo M10 / #121).
+ * MiniAppleJPEG: stand-in for AppleJPEGDriver (Live Photo M10 / #121).
  *
- * Strictly gated on boot-arg apple_jpeg=1 (default 0: service not published).
+ * Controlled via boot-arg apple_jpeg=0|1 (default 1 on normal boot; disabled
+ * when apple_jpeg=0 or boot_defaults=0 is set, publishing no service).
  * Performs zero codec work and zero untrusted JPEG parsing in kernel space;
  * validates the 23G90 CMPhoto/JPEGH1 external-method struct, holds both
  * MiniIOSurface references across the call (draining prior GPU work on src and
