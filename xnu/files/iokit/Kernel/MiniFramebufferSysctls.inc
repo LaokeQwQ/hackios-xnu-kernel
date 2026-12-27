@@ -102,11 +102,13 @@ fb_display_activity SYSCTL_HANDLER_ARGS
 	}
 	int m = snprintf(text + n, sizeof(text) - (size_t)n,
 	    " ctrl=%d mdss_readable=%u intf=%u gdsc=%u ahb=%u mdp=%u frames=%u tear=%u autorefresh=%u paused=%u/%u slow=%u/%u"
-	    " relbuf_clients=%u relbuf_sent=%llu relbuf_dropped=%llu",
+	    " relbuf_clients=%u relbuf_sent=%llu relbuf_dropped=%llu hbm=%u hbm_rej=%u",
 	    ctrl, (unsigned)readable, intf, gdsc, ahb, mdp, frames, tear, autorefresh,
 	    still.paused, still.pauses, still.slow, still.slows, relbuf_clients,
 	    (unsigned long long)__atomic_load_n(&gRelbufSent, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gRelbufDropped, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&gRelbufDropped, __ATOMIC_RELAXED),
+	    MiniIOMobileFramebufferDCSHbmActive() ? 1u : 0u,
+	    MiniIOMobileFramebufferDCSHbmRejected());
 	if (m < 0 || (size_t)m >= sizeof(text) - (size_t)n) {
 		return EOVERFLOW;
 	}
@@ -378,7 +380,12 @@ fb_pcc_control SYSCTL_HANDLER_ARGS
 	fb_pcc_ensure_init();
 	__atomic_store_n(&gFBPccMode, (uint32_t)value, __ATOMIC_RELEASE);
 	fb_pcc_apply_tunable_locked((uint32_t)value);
-	fb_pcc_apply_now_locked(owner->fPowerOffRequested);
+	bool wake_swap = fb_pcc_apply_now_locked(owner->fPowerOffRequested);
+	if (wake_swap && owner->fSwapLock != NULL) {
+		IOLockLock(owner->fSwapLock);
+		IOLockWakeup(owner->fSwapLock, owner->fSwap, false);
+		IOLockUnlock(owner->fSwapLock);
+	}
 	IOLockUnlock(owner->fLock);
 	return 0;
 }

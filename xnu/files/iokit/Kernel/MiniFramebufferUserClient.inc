@@ -302,7 +302,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		int64_t matrix[FB_MATRIX_ELEMENTS];
 		memcpy(matrix, args->structureInput, FB_MATRIX_BYTES);
 		IOLockLock(fOwner->fLock);
-		bool ok = fb_pcc_set_matrix_locked(fOwner->fPowerOffRequested, (uint32_t)in[0], matrix);
+		bool wake_swap = false;
+		bool ok = fb_pcc_set_matrix_locked(fOwner->fPowerOffRequested, (uint32_t)in[0], matrix, &wake_swap);
+		if (wake_swap && fOwner->fSwapLock != NULL) {
+			IOLockLock(fOwner->fSwapLock);
+			IOLockWakeup(fOwner->fSwapLock, fOwner->fSwap, false);
+			IOLockUnlock(fOwner->fSwapLock);
+		}
 		IOLockUnlock(fOwner->fLock);
 		return ok ? kIOReturnSuccess : kIOReturnBadArgument;
 	}

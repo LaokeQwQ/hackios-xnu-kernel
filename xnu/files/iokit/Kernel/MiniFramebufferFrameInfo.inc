@@ -363,7 +363,11 @@ void
 IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latched)
 {
 	struct FrameInfo * info = &fFrameInfo[swap % FRAME_INFO_SWAPS];
+	IOMobileFramebufferUserClient * fi_clients[FRAME_INFO_CLIENTS];
+	IOMobileFramebufferUserClient * rb_clients[FRAME_INFO_CLIENTS];
+	unsigned fi_count = 0, rb_count = 0;
 	uint64_t now, lead, shown = 0, values[kFBFrameInfoTags];
+	uint64_t t1_cont = 0, t2_cont = 0;
 
 	if (!fFrameInfoOffered && !fRelbufOffered) {
 		return;
@@ -389,7 +393,17 @@ IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latch
 		}
 		lead = frame_info_lead_locked(NULL);
 		/* (without the panel's clock there is only the time at which the flush was seen to be taken) */
-		for (shown = info->taken != 0 ? info->taken - lead : now; shown > now; shown -= fbPanel.period) {
+		shown = info->taken != 0 ? (info->taken > lead ? info->taken - lead : 0) : now;
+		if (fbPanel.period != 0) {
+			while (shown > now) {
+				if (shown <= fbPanel.period) {
+					shown = 0;
+					break;
+				}
+				shown -= fbPanel.period;
+			}
+		} else if (shown > now) {
+			shown = now;
 		}
 	}
 	if (want_fi) {
@@ -398,7 +412,8 @@ IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latch
 		values[kFBFrameInfoFence] = info->ready != 0 ? absolutetime_to_continuoustime(info->ready) : values[kFBFrameInfoPresented];
 		for (unsigned i = 0; i < FRAME_INFO_CLIENTS; i++) {
 			if (fFrameInfoClients[i] != NULL) {
-				fFrameInfoClients[i]->frameInfo(swap, values);
+				fFrameInfoClients[i]->retain();
+				fi_clients[fi_count++] = fFrameInfoClients[i];
 			}
 		}
 		if (gTouchLat) {
@@ -413,34 +428,49 @@ IOMobileFramebuffer::frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latch
 		if (t1_abs > t2_abs) {
 			t1_abs = t2_abs;
 		}
-		uint64_t t1_cont = absolutetime_to_continuoustime(t1_abs);
-		uint64_t t2_cont = absolutetime_to_continuoustime(t2_abs);
+		t1_cont = absolutetime_to_continuoustime(t1_abs);
+		t2_cont = absolutetime_to_continuoustime(t2_abs);
 		for (unsigned i = 0; i < FRAME_INFO_CLIENTS; i++) {
 			if (fRelbufClients[i] != NULL) {
-				fRelbufClients[i]->relbufInfo(swap, t1_cont, t2_cont);
+				fRelbufClients[i]->retain();
+				rb_clients[rb_count++] = fRelbufClients[i];
 			}
 		}
 	}
 	info->swap = 0;
 	IOLockUnlock(fFrameInfoLock);
+
+	/* Deliver outside fFrameInfoLock so IPC sends never nest fFrameInfoLock -> fLock or stall SwapEnd. */
+	for (unsigned i = 0; i < fi_count; i++) {
+		fi_clients[i]->frameInfo(swap, values);
+		fi_clients[i]->release();
+	}
+	for (unsigned i = 0; i < rb_count; i++) {
+		rb_clients[i]->relbufInfo(swap, t1_cont, t2_cont);
+		rb_clients[i]->release();
+	}
 }
 
-/* The owner's fFrameInfoLock is held, which keeps this client from being closed meanwhile. */
+/* Delivered outside fFrameInfoLock with a retained client and a copied mqueue send right. */
 void
 IOMobileFramebufferUserClient::frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags])
 {
 	OSAsyncReference64 ref;
 	io_user_reference_t args[2 + 2 * kFBFrameInfoTags];
+	mach_port_t port = MACH_PORT_NULL;
 	uint32_t mask = 0, count = 2;
 
 	IOLockLock(fLock);
-	if (!fClosed && fCallbacks[kFBNotifyFrameInfo] != 0 && fPorts[kFBNotifyFrameInfo] != NULL) {
-		mask = fFrameInfoMask;
-		setAsyncReference64(ref, fPorts[kFBNotifyFrameInfo], fCallbacks[kFBNotifyFrameInfo],
-		    fRefcons[kFBNotifyFrameInfo], fTask);
+	if (!fClosed && fCallbacks[kFBNotifyFrameInfo] != 0 && fb_port_valid(fPorts[kFBNotifyFrameInfo]) && fFrameInfoMask != 0) {
+		port = ipc_port_copy_send_mqueue(fPorts[kFBNotifyFrameInfo]);
+		if (fb_port_valid(port)) {
+			mask = fFrameInfoMask;
+			setAsyncReference64(ref, port, fCallbacks[kFBNotifyFrameInfo],
+			    fRefcons[kFBNotifyFrameInfo], fTask);
+		}
 	}
 	IOLockUnlock(fLock);
-	if (mask == 0) {
+	if (!fb_port_valid(port)) {
 		return;
 	}
 	args[0] = mask | kFBFrameInfoSplit;
@@ -453,6 +483,7 @@ IOMobileFramebufferUserClient::frameInfo(uint32_t swap, const uint64_t values[kF
 	}
 	bool sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, count,
 	    kIOUserNotifyOptionCanDrop) == kIOReturnSuccess;
+	ipc_port_release_send(port);
 	__atomic_fetch_add(sent ? &gFrameInfoSent : &gFrameInfoUnsent, 1, __ATOMIC_RELAXED);
 }
 

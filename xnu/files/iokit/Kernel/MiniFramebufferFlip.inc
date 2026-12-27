@@ -763,6 +763,7 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false, true);
+	dcs_quiesce();
 	if (!flip_restore_autorefresh() || !dim_quiesce() || !fb_pcc_quiesce_hw(true)) {
 		annibale_tl("fb return: refresh, mixer or pcc restore unconfirmed\n");
 		return false;
@@ -821,6 +822,7 @@ extern "C" void
 MiniIOMobileFramebufferPowerOff(void)
 {
 	flip_resume_probe_locked("poweroff", false, true);
+	dcs_quiesce();
 	flip_restore_autorefresh();
 	dim_poweroff();
 	(void)fb_pcc_quiesce_hw(false);

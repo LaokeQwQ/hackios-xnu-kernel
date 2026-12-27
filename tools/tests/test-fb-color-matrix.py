@@ -164,6 +164,17 @@ static void test_night_shift_srgb_diagonal(void) {
         0, 0, dbl_to_s3132(gains[2]),
     };
 
+    /* Tiny float-rounding overshoot (+4096 <= FB_MATRIX_IDENTITY_TOL) stays on 2nd-order sRGB quadratic curve. */
+    int64_t ns_overshoot[FB_MATRIX_ELEMENTS] = {
+        FB_MATRIX_S3132_ONE + 4096, 0, 0,
+        0, dbl_to_s3132(0.72), 0,
+        0, 0, dbl_to_s3132(0.42),
+    };
+    struct fb_pcc_regs ov_regs;
+    fb_pcc_encode_matrix(ns_overshoot, false, &ov_regs);
+    assert(!ov_regs.bypass && ov_regs.quad[1] > 0u && ov_regs.quad[2] > 0u);
+    assert(s315_unpack(ov_regs.lin[0][0]) == FB_PCC_S315_ONE && ov_regs.quad[0] == 0u);
+
     /* Policy=0 (safe default): stores matrix, zero MMIO flush needed, zero writes. */
     assert(fb_color_pcc_set_matrix(&st, FB_MATRIX_TYPE_COLOR, ns));
     assert(!fb_color_pcc_needs_hw_flush(&st));
@@ -478,9 +489,18 @@ static bool PE_parse_boot_argn(const char *name, void *out, int bytes) {
 
 struct IOMobileFramebuffer {
     IOLock *fLock;
+    IOLock *fSwapLock;
+    uint8_t fSwap[8];
     bool fPowerOffRequested;
 };
 static IOMobileFramebuffer *gFBInstance;
+static unsigned gSwapWakeups;
+static void IOLockWakeup(IOLock *l, void *ev, bool one) {
+    (void)ev;
+    (void)one;
+    assert(l->locked == 1);
+    gSwapWakeups++;
+}
 
 struct sysctl_req {
     bool is_write;
@@ -509,9 +529,10 @@ static int SYSCTL_OUT(struct sysctl_req *req, const void *ptr, size_t len) {
 __SYSCTL_FUNCS__
 
 int main(void) {
-    IOLock fLock = { 0 }, dcsLock = { 0 };
-    IOMobileFramebuffer owner = { &fLock, false };
+    IOLock fLock = { 0 }, dcsLock = { 0 }, swapLock = { 0 };
+    IOMobileFramebuffer owner = { &fLock, &swapLock, { 0 }, false };
     gFBInstance = &owner;
+    gSwapWakeups = 0;
     dcs.lock = &dcsLock;
     flip.mdss = 1;
     flip.dispcc = (vm_offset_t)gDispCC;
@@ -569,7 +590,32 @@ int main(void) {
     req.new_val = 0;
     assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
     assert(!gColorPCC.hw_active && fb_pcc_mode_get() == 0u);
-    assert(fLock.locked == 0 && dcsLock.locked == 0);
+
+    /* Static-screen autorefresh restore (still.paused == true) wakes fSwapLock so still_due() re-pauses. */
+    still.paused = true;
+    flip.probe_auto = 0x80000001u;
+    gSwapWakeups = 0;
+    memset(&req, 0, sizeof(req));
+    req.is_write = true;
+    req.new_val = 1;
+    assert(fb_pcc_control(NULL, NULL, 0, &req) == 0);
+    assert(!still.paused && flip.probe_auto == 0u && gSwapWakeups == 1u && gColorPCC.hw_active);
+
+    /* Pending flip defers immediate flush; latching (flip.pending=false) flushes via fb_pcc_apply_now_locked(). */
+    int64_t cooler[FB_MATRIX_ELEMENTS] = {
+        FB_MATRIX_S3132_ONE, 0, 0,
+        0, (FB_MATRIX_S3132_ONE * 7) / 8, 0,
+        0, 0, (FB_MATRIX_S3132_ONE * 3) / 4,
+    };
+    flip.pending = true;
+    gLastCtlFlush = 0;
+    bool woke = false;
+    assert(fb_pcc_set_matrix_locked(false, FB_MATRIX_TYPE_COLOR, cooler, &woke));
+    assert(!woke && gLastCtlFlush == 0u && gColorPCC.dirty);
+    flip.pending = false;
+    assert(!fb_pcc_apply_now_locked(false));
+    assert(!gColorPCC.dirty && (gLastCtlFlush & FB_DPU_CTL_FLUSH_DSPP_SUBBLK) != 0u);
+    assert(fLock.locked == 0 && dcsLock.locked == 0 && swapLock.locked == 0);
     return 0;
 }
 """

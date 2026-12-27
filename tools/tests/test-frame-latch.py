@@ -200,6 +200,8 @@ static struct flip_refresh_sample flip_sample_refresh(uint32_t base)
     return (struct flip_refresh_sample){1, 1, 0};
 }
 static bool dim_quiesce(void) { return true; }
+static unsigned dcs_quiesce_calls;
+static void dcs_quiesce(void) { dcs_quiesce_calls++; }
 static uint32_t pcc_flush_bits;
 static uint32_t hud_flush_bits;
 static bool pcc_quiesce_ok;
@@ -229,6 +231,7 @@ static void reset(void)
     hud_flush_bits = 0;
     pcc_quiesce_ok = true;
     pcc_quiesce_calls = 0;
+    dcs_quiesce_calls = 0;
 }
 
 int main(void)
@@ -325,7 +328,7 @@ int main(void)
     brightness_wanted = 573;
     clear_after = 1;
     assert(MiniIOMobileFramebufferQuiesce());
-    assert(pcc_quiesce_calls == 1);
+    assert(pcc_quiesce_calls == 1 && dcs_quiesce_calls == 1);
     assert(!still.paused && hardware_auto == 0x80000001u && brightness_retries == 0 && handed_back && !flip.ready && scanout_reset);
     direct = false;
 

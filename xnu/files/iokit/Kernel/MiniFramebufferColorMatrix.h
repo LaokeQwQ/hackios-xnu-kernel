@@ -233,7 +233,7 @@ fb_pcc_encode_matrix(const int64_t m[FB_MATRIX_ELEMENTS], bool linear_domain,
 					unit_diagonal = false;
 					break;
 				}
-			} else if (v < 0 || v > FB_MATRIX_S3132_ONE) {
+			} else if (v < -FB_MATRIX_IDENTITY_TOL || v > FB_MATRIX_S3132_ONE + FB_MATRIX_IDENTITY_TOL) {
 				unit_diagonal = false;
 				break;
 			}

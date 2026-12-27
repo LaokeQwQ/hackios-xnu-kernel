@@ -74,12 +74,14 @@ def extract(source, cap_source=""):
         if "bl_thermal_read_temp_unlocked" in cap_source:
             definitions += "#define BL_HAS_DISPLAY_THERM 1\n"
             cap_names = (
-                "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
-                "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked", "bl_thermal_disarm_locked",
-                "bl_reapply_locked", "bl_thermal_read_temp_unlocked", "bl_thermal_apply_temp_locked",
-                "bl_thermal_tick", "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
-                "annibale_backlight_thermal_test_set",
+                "publish_fixed16_raw", "publish_fixed16", "publish_calibration", "bl_thermal_next_tier",
+                "bl_thermal_cap_for_tier", "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked",
+                "bl_thermal_disarm_locked", "bl_reapply_locked", "bl_thermal_read_temp_unlocked",
+                "bl_thermal_apply_temp_locked", "bl_thermal_tick", "annibale_backlight_format_cap",
+                "annibale_backlight_thermal_test_get", "annibale_backlight_thermal_test_set",
             )
+            if "publish_fixed16_raw" not in cap_source:
+                cap_names = tuple(n for n in cap_names if n != "publish_fixed16_raw")
         else:
             cap_names = (
                 "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
@@ -97,7 +99,15 @@ def extract(source, cap_source=""):
         definitions += "#define BL_HAS_PANEL_TABLE 1\n"
         table_start = source.index("static const struct {\n\tuint32_t        value, millinits;")
         definitions += source[table_start:source.index("\n};", table_start) + 3] + "\n"
-        scale = ("panel_value", "panel_millinits", "fixed_nits", "clamped_millinits")
+        definitions += "#define kBLPanelPoints (sizeof(kBLPanel) / sizeof(kBLPanel[0]))\n"
+        if "bl_hbm_enabled(" in source:
+            definitions += "#define BL_HAS_HBM 1\n"
+            scale = (
+                "bl_hbm_enabled", "bl_active_max_v", "bl_active_max_mn", "bl_active_panel_points",
+                "panel_value", "panel_millinits", "fixed_nits", "clamped_millinits",
+            )
+        else:
+            scale = ("panel_value", "panel_millinits", "fixed_nits", "clamped_millinits")
         policy += ("nvram_number", "annibale_backlight_load")
     names = (
         "millinits_to_slider16", "range", "AppleARMBacklight::publish", "list_keys", "bl_print",
@@ -115,9 +125,10 @@ def replace(source, before, after):
 
 
 def mutations(source):
-    plain = "millinits = n16 <= kBLMilliNitsMax / 1000 ? n16 * 1000 : kBLMilliNitsMax;"
+    plain = "millinits = n16 <= max_mn / 1000 ? n16 * 1000 : max_mn;"
     fixed = "millinits = clamped_millinits(n16);"
-    clamp = "n16 < fixed_nits(kBLMilliNitsMax) ? n16 * 1000 >> 16 : kBLMilliNitsMax;"
+    clamp = "n16 < fixed_nits(max_mn) ? n16 * 1000 >> 16 : max_mn;"
+    save_call = "annibale_backlight_save((uint32_t) save_v, (uint32_t) save_mn);"
     linear = (
         "\tif (slider_moved) {\n"
         "\t\tmillinits = kBLMilliNitsMin + slider_pos * (kBLMilliNitsMax - kBLMilliNitsMin) / 65536;\n"
@@ -140,7 +151,7 @@ def mutations(source):
             'db_dict->getObject("Nits")', 'db_dict->getObject("NitsPhysical")').replace(
             'db_dict->getObject("TEMP")', 'db_dict->getObject("Nits")'),
         "plain_wrong_scale": replace(source, plain, plain.replace("n16 * 1000", "n16 * 100")),
-        "fixed_uses_plain": replace(source, fixed, plain),
+        "fixed_uses_plain": replace(source, fixed, "millinits = n16 <= kBLMilliNitsMax / 1000 ? n16 * 1000 : kBLMilliNitsMax;"),
         "plain_clamp_removed": replace(source, plain, "millinits = n16 * 1000;"),
         "fixed_clamp_removed": replace(source, clamp, "n16 * 1000 >> 16;"),
         "panel_scale_linear": replace(source, "\t\tv = panel_value(millinits);",
@@ -151,8 +162,7 @@ def mutations(source):
             "if (value_key != NULL && nits == NULL && value == NULL)", "if (value_key != NULL)"),
         "off_treated_as_min": replace(source, "if (s16 <= 0)", "if (false)"),
         "persist_idle": replace(source, "if (touch_save)", "if (true)"),
-        "persist_removed": replace(source,
-            "annibale_backlight_save((uint32_t) v, (uint32_t) millinits);", "(void) v;"),
+        "persist_removed": replace(source, save_call, "(void) v;"),
         "mid_brightness_guess_restored": replace(source, fixed,
             fixed + "\n\t\t\tif (n16 == fixed_nits(kBLMilliNitsMid)) millinits = kBLMilliNitsMin;"),
         "slider_linear_override_restored": replace(source,

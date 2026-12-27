@@ -110,12 +110,16 @@ fb_pcc_flip_prepare(void)
  * Flush pending PCC update immediately when the panel is awake and idle (no flip
  * currently pending), so Night Shift / True Tone changes on a static screen apply
  * on the very next TE without waiting for a new swap. Caller holds fLock.
+ * Returns true if autorefresh was restored from still.paused so the caller can wake
+ * fSwapLock (outside dcs.lock) to re-arm still_due() after the PCC frame latches.
  */
-static void
+static bool
 fb_pcc_apply_now_locked(bool power_off_requested)
 {
+	bool woke_still = false;
+
 	if (!gColorPCCInitialized || !flip.ready || !fb_color_pcc_needs_hw_flush(&gColorPCC)) {
-		return;
+		return false;
 	}
 	if (dcs.lock != NULL) {
 		IOLockLock(dcs.lock);
@@ -124,7 +128,7 @@ fb_pcc_apply_now_locked(bool power_off_requested)
 		if (!panel.dark && (still.paused || (!power_off_requested && flip.probe_deadline == 0 &&
 		    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0))) {
 			panel_rate(false);
-			(void)flip_restore_autorefresh();
+			woke_still = flip_restore_autorefresh();
 			__atomic_store_n(&still.busy, mach_absolute_time(), __ATOMIC_RELAXED);
 		}
 		if (!flip.pending && __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
@@ -141,19 +145,24 @@ fb_pcc_apply_now_locked(bool power_off_requested)
 	if (dcs.lock != NULL) {
 		IOLockUnlock(dcs.lock);
 	}
+	return woke_still;
 }
 
 /* Called under fLock from externalMethod selector 55. */
 static bool
 fb_pcc_set_matrix_locked(bool power_off_requested, uint32_t matrix_type,
-    const int64_t matrix[FB_MATRIX_ELEMENTS])
+    const int64_t matrix[FB_MATRIX_ELEMENTS], bool * wake_swap_out = NULL)
 {
 	fb_pcc_ensure_init();
 	if (!fb_color_pcc_set_matrix(&gColorPCC, matrix_type, matrix)) {
 		return false;
 	}
+	bool woke = false;
 	if (matrix_type == FB_MATRIX_TYPE_COLOR) {
-		fb_pcc_apply_now_locked(power_off_requested);
+		woke = fb_pcc_apply_now_locked(power_off_requested);
+	}
+	if (wake_swap_out != NULL) {
+		*wake_swap_out = woke;
 	}
 	return true;
 }

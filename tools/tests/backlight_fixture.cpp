@@ -87,6 +87,7 @@ using thread_call_t = void *;
 using thread_call_param_t = void *;
 static uint32_t gBLArb, gBLDedup, annibale_bl_trace;
 static uint32_t gBLThermalCap = 1;
+static uint32_t gFBHbm = 0;
 static int gBLThermalTestC = -273;
 static int host_batt_temp_c = 25;
 extern "C" int annibale_battery_temperature(void) { return host_batt_temp_c; }
@@ -198,6 +199,7 @@ static void reset()
     gBLArb = 0;
     gBLDedup = 0;
     gBLThermalCap = 1;
+    gFBHbm = 0;
     gBLThermalTestC = -273;
     host_batt_temp_c = 25;
     host_adc5_err = ANN_ADC5_ERR_DISABLED;
@@ -255,8 +257,13 @@ static void applied(uint64_t millinits, uint64_t value)
     auto nits = OSDynamicCast(OSDictionary, parameters->getObject("BrightnessMilliNits"));
     check(brightness != nullptr && raw != nullptr && nits != nullptr, "published ranges missing");
     check(getNumber(brightness, "min") == 0 && getNumber(brightness, "max") == 65536, "slider range changed");
+#ifdef BL_HAS_HBM
+    check(getNumber(raw, "min") == 5 && getNumber(raw, "max") == bl_active_max_v(), "panel range changed");
+    check(getNumber(nits, "min") == 1000 && getNumber(nits, "max") == bl_active_max_mn(), "nits range changed");
+#else
     check(getNumber(raw, "min") == 5 && getNumber(raw, "max") == 6750, "panel range changed");
     check(getNumber(nits, "min") == 1000 && getNumber(nits, "max") == 776640, "nits range changed");
+#endif
     check(getNumber(brightness, "value") == millinits_to_slider16((uint32_t)millinits), "published slider mismatch");
     check(getNumber(raw, "value") == value && getNumber(nits, "value") == millinits, "published state mismatch");
 }
@@ -841,6 +848,117 @@ static std::vector<Case> cases()
             check(host_adc5_calls == calls_before, "dark screen called annibale_adc5_read");
 #endif
         }},
+#ifdef BL_HAS_HBM
+        {"thermal_capped_hbm_curve_calibration_and_failsafe", [] {
+            /* Default fb_hbm=0 clamps to SDR and omits EDR headroom > 1.0 */
+            publish_calibration(&service);
+            check(!bl_hbm_enabled() && bl_active_max_v() == kBLValueMax && bl_active_max_mn() == kBLMilliNitsMax,
+                  "HBM active when fb_hbm=0");
+            check(service.properties.count("EDRPotentialHeadroom") == 0 &&
+                  service.properties.count("EDRReferenceHeadroom") == 0,
+                  "EDR headroom published when fb_hbm=0");
+
+            /* Safety gate: fb_hbm=1 without bl_thermal_cap=1 must stay clamped to SDR */
+            gFBHbm = 1;
+            gBLThermalCap = 0;
+            check(!bl_hbm_enabled() && bl_active_max_v() == kBLValueMax && bl_active_max_mn() == kBLMilliNitsMax,
+                  "HBM allowed with bl_thermal_cap=0");
+
+            /* Armed: fb_hbm=1 && bl_thermal_cap=1 exposes 40-point K90 OTA curve up to 0x34bc / 1999.71 nits */
+            gBLThermalCap = 1;
+            check(bl_hbm_enabled() && bl_active_max_v() == kBLValueHBMMax && bl_active_max_mn() == kBLMilliNitsHBMMax,
+                  "HBM did not arm");
+            static const std::pair<uint64_t, uint64_t> hbm_pts[] = {
+                {7644, 908530}, {8316, 1010820}, {9632, 1224480}, {10744, 1412560},
+                {11820, 1614980}, {12784, 1817180}, {13500, 1999710},
+            };
+            for (auto &pt : hbm_pts) {
+                check(panel_value(pt.second) == pt.first && panel_millinits(pt.first) == pt.second,
+                      "HBM OTA point mismatch");
+            }
+            uint64_t prev_v = 0;
+            for (uint64_t mn = kBLMilliNitsMax; mn <= kBLMilliNitsHBMMax; mn += 1000) {
+                uint64_t v = panel_value(mn);
+                check(v >= prev_v && v >= kBLValueMax && v <= kBLValueHBMMax, "HBM curve non-monotonic");
+                prev_v = v;
+            }
+
+            /* 4-byte LE 16.16 OSData EDR properties + CoreBrightness upper-half marketing-table inverse */
+            service.properties.clear();
+            publish_calibration(&service);
+            auto read_le32 = [&](const char *key) -> uint32_t {
+                auto d = OSDynamicCast(OSData, service.properties[key]);
+                check(d != nullptr && d->getLength() == 4, (std::string("bad 4-byte OSData: ") + key).c_str());
+                uint32_t v = 0;
+                memcpy(&v, d->getBytesNoCopy(), 4);
+                return v;
+            };
+            check(read_le32("user-accessible-max-nits") == (uint32_t)fixed_nits(kBLMilliNitsMax),
+                  "user-accessible-max-nits mismatch");
+            check(read_le32("edr-max-nits") == 0x07cfb5c2u, "edr-max-nits != 1999.71 nits");
+            check(read_le32("EDRPotentialHeadroom") == kBLEDRPotentialQ16, "EDRPotentialHeadroom mismatch");
+            check(read_le32("EDRReferenceHeadroom") == kBLEDRPotentialQ16, "EDRReferenceHeadroom mismatch");
+            auto cal = OSDynamicCast(OSDictionary, service.properties["backlight-calibration-parameters"]);
+            check(cal != nullptr && getNumber(cal, "lMaxPanel") == fixed_nits(kBLMilliNitsHBMMax) &&
+                  getNumber(cal, "lMaxProduct") == fixed_nits(kBLMilliNitsHBMMax), "calibration lMax != HBM");
+            auto mt = OSDynamicCast(OSData, service.properties["backlight-marketing-table"]);
+            const unsigned n = sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0]);
+            const unsigned half = n / 2;
+            check(mt != nullptr && mt->getLength() == n * 4, "marketing table length mismatch");
+            const uint32_t *entries = (const uint32_t *)mt->getBytesNoCopy();
+            for (unsigned i = 1; i < n; i++) {
+                check(entries[i] > entries[i - 1], "HBM marketing table not strictly increasing");
+            }
+            /* Simulate CoreBrightness (23G90, 0x1e274309c) upper-half rescale back to user-accessible SDR */
+            for (unsigned i = half; i < n; i++) {
+                double pub_nits = (double)entries[i] / 65536.0;
+                double t = (double)(i - half) / (double)(n - 1 - half);
+                double scale = 1.0 + t * ((double)kBLMilliNitsMax / (double)kBLMilliNitsHBMMax - 1.0);
+                double rescaled_mn = pub_nits * scale * 1000.0;
+                double want_mn = (double)kBLMarketingMilliNits[i];
+                check(rescaled_mn >= want_mn - 25.0 && rescaled_mn <= want_mn + 25.0,
+                      "CoreBrightness upper-half rescale diverged from SDR curve");
+            }
+
+            /* Fail-safe: unknown temp (-273 C) clamps HBM request to SDR 776.64 nits (0x1a5e) */
+            host_touch = host_now;
+            bl.thermal_last_temp_c = -273;
+            backlight(fixed("brightness-nits", fixed_nits(1800000)));
+            applied(kBLMilliNitsMax, kBLValueMax);
+            check(bl.user_target_mn == 1800000, "HBM user_target_mn lost under unknown-temp fail-safe");
+            /* NVRAM save must always clamp to SDR <= 0x1a5e / 776640 */
+            check(saves.size() == 1 && saves.back().first == kBLValueMax && saves.back().second == kBLMilliNitsMax,
+                  "NVRAM saved HBM > 0x1a5e");
+
+            /* Valid cool temp (28 C) unlocks HBM to 1800 nits; slider stays clamped at 65536 */
+            host_batt_temp_c = 28;
+            bl_thermal_tick(nullptr, nullptr);
+            applied(1800000, panel_value(1800000));
+            check(bl.last_v > kBLValueMax && bl.last_v < kBLValueHBMMax && millinits_to_slider16(1800000) == 65536u,
+                  "HBM unlock or slider clamp failed");
+            char hbuf[220];
+            check(annibale_backlight_format_cap(hbuf, sizeof(hbuf)) > 0 && strstr(hbuf, "hbm=1") != nullptr,
+                  "bl_nits_cap missing hbm=1");
+
+            /* Thermal tier 1 (36 C after 1000 ms debounce) pulls 1800 nits HBM down to 600 nits SDR */
+            host_batt_temp_c = 36;
+            bl_thermal_tick(nullptr, nullptr);
+            host_now += 1000 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            applied(600000, panel_value(600000));
+            check(bl.thermal_tier == 1 && bl.thermal_cap_mn == 600000, "thermal tier 1 did not cap HBM");
+
+            /* Cooling to 34 C restores 1800 nits HBM; losing sensor (-273 C) drops back to SDR 776.64 nits */
+            host_batt_temp_c = 34;
+            bl_thermal_tick(nullptr, nullptr);
+            host_now += 1000 * NSEC_PER_MSEC;
+            bl_thermal_tick(nullptr, nullptr);
+            applied(1800000, panel_value(1800000));
+            host_batt_temp_c = -273;
+            bl_thermal_tick(nullptr, nullptr);
+            applied(kBLMilliNitsMax, kBLValueMax);
+        }},
+#endif
 #endif
     };
 }

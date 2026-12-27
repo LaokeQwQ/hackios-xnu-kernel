@@ -107,15 +107,18 @@ class IOMobileFramebuffer { public:
 struct Message { uint64_t cb; std::vector<uint64_t> args; };
 class IOMobileFramebufferUserClient { public:
     IOMobileFramebuffer *fOwner; IOLock *fLock = IOLockAlloc(); int fTask = 0; bool fClosed = false;
+    int refs = 1;
+    void retain() { assert(refs > 0); refs++; }
+    void release() { assert(refs > 0); refs--; }
     void *fPorts[kFBNotifyTypes] = {}; uint64_t fCallbacks[kFBNotifyTypes] = {}, fRefcons[kFBNotifyTypes] = {};
     uint32_t fFrameInfoMask = 0; std::vector<Message> got; bool full = false;
     void setAsyncReference64(OSAsyncReference64 ref, void *port, uint64_t cb, uint64_t refcon, int) {
         ref[0] = (uint64_t)port; ref[1] = cb; ref[2] = refcon;
     }
     IOReturn sendAsyncResult64WithOptions(OSAsyncReference64 ref, IOReturn, io_user_reference_t *a, uint32_t n, uint32_t options) {
-        assert(fLock->held == 0 && fOwner->fFrameInfoLock->held == 1 && options == kIOUserNotifyOptionCanDrop &&
-               (ref[1] == 0x1234 || ref[1] == 0x5678) && n <= 16);
-        if (ref[1] == 0x5678) assert(port_refs > 0);
+        assert(fLock->held == 0 && fOwner->fFrameInfoLock->held == 0 && refs >= 2 &&
+               options == kIOUserNotifyOptionCanDrop && (ref[1] == 0x1234 || ref[1] == 0x5678) && n <= 16);
+        assert(port_refs > 0);
         if (full) return 1;
         got.push_back({ref[1], std::vector<uint64_t>(a, a + n)}); return kIOReturnSuccess;
     }
@@ -311,10 +314,27 @@ int main() {
     size_t n = c.got.size(); change[1] = 2; c.dispatch(73, &args); swap++;
     fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); auto one = decode(c.got.back(), &seen);
     assert(one.size() == 1 && one["Requested_presentation"] == 9 && c.got.size() == n + 1);
-    c.full = true; swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(gFrameInfoUnsent == 1); c.full = false;
+    /* Dead / non-mqueue port rejection on Type 3 FrameInfo (matches RelbufInfo send-right safety). */
+    size_t prev_fi = c.got.size();
+    c.fPorts[3] = dead_port;
+    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0);
+    assert(c.got.size() == prev_fi && port_refs == 0 && c.refs == 1);
+    c.fPorts[3] = non_mqueue_port;
+    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0);
+    assert(c.got.size() == prev_fi && port_refs == 0 && c.refs == 1);
+    c.fPorts[3] = &c;
+    /* Early boot underflow & zero-period safety: info->taken < lead and fbPanel.period == 0 never loop or wrap. */
+    uint64_t saved_now = now_ticks, saved_period = fbPanel.period;
+    gFrameInfoLeadUs = 5000; now_ticks = 2000; fbPanel.period = 0;
+    swap++; fb.frameInfoRequested(swap, 0); fb.fFrameInfo[swap % FRAME_INFO_SWAPS].taken = 500;
+    fb.frameInfoDone(swap, 0);
+    assert(c.got.size() == prev_fi + 1 && port_refs == 0 && c.refs == 1);
+    now_ticks = saved_now; fbPanel.period = saved_period; gFrameInfoLeadUs = 0;
+    n = c.got.size();
+    c.full = true; swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(gFrameInfoUnsent == 1 && port_refs == 0); c.full = false;
     gFrameInfo = 0; swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); gFrameInfo = 1;
     assert(fb.frameInfoClient(&c, false) == kIOReturnSuccess && fb.fFrameInfoClients[0] == nullptr);
-    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(c.got.size() == n + 1);
+    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(c.got.size() == n);
     Client more[FRAME_INFO_CLIENTS + 1];
     for (unsigned i = 0; i <= FRAME_INFO_CLIENTS; i++)
         assert(fb.frameInfoClient(&more[i], true) == (i < FRAME_INFO_CLIENTS ? kIOReturnSuccess : kIOReturnNoResources));
@@ -445,6 +465,7 @@ int main() {
     }
     assert(fb_frame_phase_lead(&fbFramePhase, static_lead) > adapted);
     assert(fb_frame_phase_lead(&fbFramePhase, static_lead) <= static_lead);
+    assert(c.refs == 1 && c7.refs == 1 && c7o.refs == 1 && cp.refs == 1 && port_refs == 0);
     gFramePhase = 0;
 
     printf("frame info: %u selector 74 scenarios, 4000 swaps + type-7 RelbufInfo + FramePhase suite passed\n", scenarios);

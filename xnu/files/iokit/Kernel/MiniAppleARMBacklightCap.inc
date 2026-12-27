@@ -5,15 +5,20 @@
 
 /* 4-byte LE signed 16.16 fixed-point OSData, matching BrightnessControl and CoreBrightness (23G90). */
 static void
-publish_fixed16(IOService * service, const char * key, uint64_t millinits)
+publish_fixed16_raw(IOService * service, const char * key, int32_t fixed)
 {
-	int32_t fixed = (int32_t) fixed_nits(millinits);
 	OSData * data = OSData::withBytes(&fixed, sizeof(fixed));
 
 	if (data != NULL) {
 		service->setProperty(key, data);
 		data->release();
 	}
+}
+
+static void
+publish_fixed16(IOService * service, const char * key, uint64_t millinits)
+{
+	publish_fixed16_raw(service, key, (int32_t) fixed_nits(millinits));
 }
 
 /*
@@ -53,6 +58,7 @@ static uint64_t
 bl_apply_cap(uint64_t target_mn)
 {
 	uint64_t mn = target_mn;
+	uint64_t max_mn = bl_active_max_mn();
 
 	if (bl.user_cap_mn != 0 && mn > bl.user_cap_mn) {
 		mn = bl.user_cap_mn;
@@ -60,10 +66,14 @@ bl_apply_cap(uint64_t target_mn)
 	if (bl.thermal_cap_mn != 0 && mn > bl.thermal_cap_mn) {
 		mn = bl.thermal_cap_mn;
 	}
+	/* Fail-safe: never drive HBM (> 776.64 nits) without a live display/battery thermal reading. */
+	if (bl_hbm_enabled() && bl.thermal_last_temp_c <= -200 && mn > kBLMilliNitsMax) {
+		mn = kBLMilliNitsMax;
+	}
 	if (mn < kBLMilliNitsMin) {
 		mn = kBLMilliNitsMin;
-	} else if (mn > kBLMilliNitsMax) {
-		mn = kBLMilliNitsMax;
+	} else if (mn > max_mn) {
+		mn = max_mn;
 	}
 	return mn;
 }
@@ -128,7 +138,7 @@ bl_reapply_locked(const char * why)
 	if (eff_mn == bl.last_millinits && eff_v == bl.last_v) {
 		return;
 	}
-	uint32_t level = (uint32_t) (eff_mn * kBLLevelFull / kBLMilliNitsMax);
+	uint32_t level = (uint32_t) (eff_mn * kBLLevelFull / bl_active_max_mn());
 	uint32_t want_before = MiniIOMobileFramebufferDCSWanted();
 	uint32_t mixed = MiniIOMobileFramebufferDCS((uint32_t) eff_v) ? kBLLevelFull : level;
 
@@ -187,11 +197,16 @@ bl_thermal_read_temp_unlocked(int * disp_c_out)
 static void
 bl_thermal_apply_temp_locked(uint64_t now, int temp_c, bool immediate)
 {
+	bool was_unknown = bl.thermal_last_temp_c <= -200;
+	bool is_unknown = temp_c <= -200;
 	uint8_t desired = gBLThermalCap != 0 ? bl_thermal_next_tier(bl.thermal_tier, temp_c) : 0;
 
 	bl.thermal_last_temp_c = temp_c;
 	if (desired == bl.thermal_tier) {
 		bl.thermal_pending = false;
+		if (bl_hbm_enabled() && was_unknown != is_unknown) {
+			bl_reapply_locked("thermal");
+		}
 		return;
 	}
 	if (!immediate) {
@@ -263,9 +278,9 @@ annibale_backlight_format_cap(char * buf, size_t size)
 		IOLockUnlock(bl.lock);
 	}
 	return snprintf(buf, size,
-	    "temp_c=%d tier=%u thermal_cap_mn=%llu user_cap_mn=%llu user_target_mn=%llu effective_mn=%llu disp_c=%d",
+	    "temp_c=%d tier=%u thermal_cap_mn=%llu user_cap_mn=%llu user_target_mn=%llu effective_mn=%llu disp_c=%d hbm=%u",
 	    temp_c, tier, (unsigned long long) tcap, (unsigned long long) ucap,
-	    (unsigned long long) target, (unsigned long long) eff, disp_c);
+	    (unsigned long long) target, (unsigned long long) eff, disp_c, bl_hbm_enabled() ? 1u : 0u);
 }
 
 extern "C" int

@@ -1096,6 +1096,7 @@ IOMobileFramebuffer::flipWatchdog(void)
 	if (flip_taken(0, false)) {
 		flip.pending = false;
 		noteLatch(now);
+		(void)fb_pcc_apply_now_locked(fPowerOffRequested);
 		flip.watch_began = 0;
 		IOLockUnlock(fLock);
 		return;

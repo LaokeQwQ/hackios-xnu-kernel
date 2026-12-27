@@ -113,21 +113,28 @@ static bool fb_pcc_get_matrix_locked(uint32_t matrix_type, int64_t out[FB_MATRIX
     }
     return fb_color_pcc_get_matrix(&gTestPCC, matrix_type, out);
 }
+static bool gForceMatrixWakeSwap = false;
+static unsigned gMatrixSwapWakeups = 0;
 static bool fb_pcc_set_matrix_locked(bool power_off_requested, uint32_t matrix_type,
-    const int64_t matrix[FB_MATRIX_ELEMENTS])
+    const int64_t matrix[FB_MATRIX_ELEMENTS], bool *wake_swap_out = NULL)
 {
     if (!gTestPCCInit) {
         fb_color_pcc_init(&gTestPCC);
         gTestPCCInit = true;
     }
     gLastMatrixPowerOff = power_off_requested;
-    return fb_color_pcc_set_matrix(&gTestPCC, matrix_type, matrix);
+    bool ok = fb_color_pcc_set_matrix(&gTestPCC, matrix_type, matrix);
+    if (wake_swap_out != NULL) {
+        *wake_swap_out = ok && gForceMatrixWakeSwap;
+    }
+    return ok;
 }
 static constexpr uint32_t kMillisecondScale = 1000000u;
 struct FakeCall { uint64_t pendingDeadline; };
 
 static void IOLockLock(IOLock *l) { (void)l; }
 static void IOLockUnlock(IOLock *l) { (void)l; }
+static void IOLockWakeup(IOLock *l, void *ev, bool one) { (void)l; (void)ev; (void)one; gMatrixSwapWakeups++; }
 static uint64_t mach_absolute_time(void) { return 12345678ULL; }
 static inline int cpu_number(void) { return 0; }
 static uint64_t micros(uint64_t t) { return t; }
@@ -154,6 +161,8 @@ static uint32_t swapWord(const uint8_t *, unsigned) { return 0; }
 
 struct FakeOwner {
     IOLock *fLock;
+    IOLock *fSwapLock;
+    uint8_t fSwap[8];
     uint32_t fLastFrameRefresh;
     uint64_t fLastFrame;
     bool fTraceNextPowerLatch;
