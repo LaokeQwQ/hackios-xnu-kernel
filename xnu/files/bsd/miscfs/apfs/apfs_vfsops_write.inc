@@ -25,6 +25,8 @@
 #include "apfs_write.h"
 
 static void apfs_fill_statfs(struct apfs_mount *am, struct vfsstatfs *sp);
+struct apfs_wmount;
+static void apfs_warm(struct apfs_wmount *wm);
 
 #define APFS_WMAP_MAX     256           /* mappings for writing whose buffers are not yet sent */
 #define APFS_WPUSH_MAX    512           /* files written since the last commit */
@@ -417,6 +419,9 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
 		(void)apfs_wio_drain(am, &drain_err);
 		if (drain_err != 0) {
 			wm->wm_errors++;
+			if (!wm->wm_closing && !apfs_wtx_broken(wm->wm_wtx) && apfs_wdata_dirty(am)) {
+				apfs_warm(wm);
+			}
 			return drain_err;
 		}
 		error = am->am_nx.dev.flush != NULL ? am->am_nx.dev.flush(am->am_nx.dev.ctx) : 0;
@@ -426,6 +431,9 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
 			lck_spin_unlock(&wm->wm_spin);
 		} else {
 			wm->wm_errors++;
+			if (!wm->wm_closing && !apfs_wtx_broken(wm->wm_wtx) && apfs_wdata_dirty(am)) {
+				apfs_warm(wm);
+			}
 		}
 		return error;
 	}
@@ -439,6 +447,10 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
 	wm->wm_drain_held_max = MAX(wm->wm_drain_held_max, t1 - t0 - free);
 	if (drain_err != 0) {
 		wm->wm_errors++;
+		if (!wm->wm_closing && !apfs_wtx_broken(wm->wm_wtx) &&
+		    (apfs_wtx_dirty(wm->wm_wtx) || apfs_wdata_dirty(am))) {
+			apfs_warm(wm);
+		}
 		return drain_err;
 	}
 	if (!apfs_wtx_dirty(wm->wm_wtx)) {       /* committed by another thread while the lock was let go */

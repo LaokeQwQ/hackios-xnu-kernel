@@ -601,8 +601,12 @@ wsp_ip_commit_need(const struct apfs_wtx *w, uint64_t extra_chunks)
 			dirty_cibs++;
 		}
 	}
+	uint64_t total_extra = extra_chunks;
+	if (sp->nfreed > 0) {
+		total_extra = (total_extra > UINT64_MAX - sp->nfreed) ? UINT64_MAX : total_extra + sp->nfreed;
+	}
 	uint64_t clean_chunks = sp->chunk_count > dirty_chunks ? sp->chunk_count - dirty_chunks : 0;
-	uint64_t new_chunks = extra_chunks < clean_chunks ? extra_chunks : clean_chunks;
+	uint64_t new_chunks = total_extra < clean_chunks ? total_extra : clean_chunks;
 	uint64_t clean_cibs = sp->cib_count > dirty_cibs ? sp->cib_count - dirty_cibs : 0;
 	uint64_t new_cibs = new_chunks < clean_cibs ? new_chunks : clean_cibs;
 	uint64_t cabs = (dirty_cibs + new_cibs) > 0 ? sp->cab_count : 0;
@@ -824,17 +828,35 @@ wsp_commit(struct apfs_wtx *w)
 		uint16_t head = w_le16(sp->sm + SM_IP_FREE_HEAD);
 		uint16_t tail = w_le16(sp->sm + SM_IP_FREE_TAIL);
 		uint16_t old = w_le16(sp->sm + bm_off);
-		uint16_t after = w_le16(sp->sm + next_off + 2 * head);
+		uint16_t new_head;
 
-		if (head == old) {
-			apfs_log("write: spaceman ip bitmap ring exhausted (slot %u)\n", old);
+		if (head >= sp->ip_bm_blocks || tail >= sp->ip_bm_blocks ||
+		    old >= sp->ip_bm_blocks || head == old) {
+			apfs_log("write: spaceman ip bitmap ring exhausted or corrupt (h=%u t=%u old=%u n=%u)\n",
+			    head, tail, old, sp->ip_bm_blocks);
 			error = EIO;
 			goto out;
 		}
-		w_put_le16(sp->sm + next_off + 2 * head, 0xffff);
-		w_put_le16(sp->sm + next_off + 2 * tail, old);
-		w_put_le16(sp->sm + next_off + 2 * old, 0xffff);
-		w_put_le16(sp->sm + SM_IP_FREE_HEAD, after);
+		if (head == tail) {
+			/* 2-slot ring (singleton free list): old becomes the sole free slot. */
+			new_head = old;
+			w_put_le16(sp->sm + next_off + 2 * head, 0xffff);
+			w_put_le16(sp->sm + next_off + 2 * old, 0xffff);
+		} else {
+			uint16_t after = w_le16(sp->sm + next_off + 2 * head);
+
+			if (after >= sp->ip_bm_blocks || after == head || after == old) {
+				apfs_log("write: spaceman ip bitmap ring next link corrupt (h=%u after=%u n=%u)\n",
+				    head, after, sp->ip_bm_blocks);
+				error = EIO;
+				goto out;
+			}
+			new_head = after;
+			w_put_le16(sp->sm + next_off + 2 * head, 0xffff);
+			w_put_le16(sp->sm + next_off + 2 * tail, old);
+			w_put_le16(sp->sm + next_off + 2 * old, 0xffff);
+		}
+		w_put_le16(sp->sm + SM_IP_FREE_HEAD, new_head);
 		w_put_le16(sp->sm + SM_IP_FREE_TAIL, old);
 		w_put_le16(sp->sm + bm_off, head);
 		w_put_le64(sp->sm + w_le32(sp->sm + SM_IP_XID_OFF), w->xid);

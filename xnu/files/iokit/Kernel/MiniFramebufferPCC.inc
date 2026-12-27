@@ -10,12 +10,12 @@
 /*
  * Boot-arg default (read-only __DATA_CONST via TUNABLE) and writable runtime mode
  * (in __DATA, mutated by kern.annibale.fb_pcc sysctl):
- *   0 = store/get matrices only (safe default until SM8750 CPU-MMIO PCC flush is confirmed on K90)
- *   1 = enabled, auto-detect linear (IGC+GC on) vs sRGB gamma-aware encoding
+ *   0 = store/get matrices only (explicit fb_pcc=0, boot_defaults=0, or safe graphics boot)
+ *   1 = enabled (default on normal boot), auto-detect linear (IGC+GC on) vs sRGB gamma-aware encoding
  *   2 = enabled, force sRGB gamma-aware encoding
  *   3 = enabled, force direct linear s3.15 encoding
  */
-static TUNABLE(uint32_t, gFBPccBoot, "fb_pcc", 0);
+static TUNABLE(uint32_t, gFBPccBoot, "fb_pcc", 1);
 static uint32_t gFBPccMode;
 
 static struct fb_color_pcc_state gColorPCC;
@@ -46,7 +46,18 @@ static uint32_t
 fb_pcc_mode_get(void)
 {
 	if (!__atomic_load_n(&gColorPCCInitialized, __ATOMIC_ACQUIRE)) {
-		return !annibale_safe_graphics_boot() && gFBPccBoot <= 3u ? gFBPccBoot : 0u;
+		if (annibale_safe_graphics_boot()) {
+			return 0u;
+		}
+		uint32_t boot_def = 1u;
+		if (PE_parse_boot_argn("boot_defaults", &boot_def, sizeof(boot_def)) && boot_def == 0u) {
+			uint32_t explicit_mode = 0u;
+			if (!PE_parse_boot_argn("fb_pcc", &explicit_mode, sizeof(explicit_mode))) {
+				return 0u;
+			}
+			return explicit_mode <= 3u ? explicit_mode : 0u;
+		}
+		return gFBPccBoot <= 3u ? gFBPccBoot : 0u;
 	}
 	uint32_t mode = __atomic_load_n(&gFBPccMode, __ATOMIC_ACQUIRE);
 	return mode <= 3u ? mode : 0u;

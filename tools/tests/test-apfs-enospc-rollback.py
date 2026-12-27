@@ -236,6 +236,7 @@ static int wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count) {
 static void apfs_wtx_poison(struct apfs_wtx *w, int error) { (void)error; w->broken = true; }
 
 static int mock_cluster_err = 0;
+static int mock_wresize_tail_err = 0;
 static user_ssize_t mock_cluster_consume = 0;
 static int mock_setattr_calls = 0;
 static int mock_wnote_calls = 0;
@@ -263,6 +264,7 @@ static int apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wat
 }
 static int apfs_wresize(vnode_t vp, struct apfs_node *an, uint64_t size, int ioflag) {
     (void)ioflag;
+    uint64_t old_size_before = an->an_size;
     mock_wresize_calls++;
     struct apfs_wtx *w = an->an_mount->am_w;
     if (size > an->an_size) {
@@ -294,7 +296,7 @@ static int apfs_wresize(vnode_t vp, struct apfs_node *an, uint64_t size, int iof
     an->an_ino.mod_time = apfs_now_ns();
     an->an_wseq = w->commits + 1;
     ubc_setsize(vp, (off_t)size);
-    return 0;
+    return (size > old_size_before && mock_wresize_tail_err != 0) ? mock_wresize_tail_err : 0;
 }
 static int cluster_write(vnode_t vp, struct uio *uio, off_t old, off_t size, off_t h, off_t t, int flags) {
     (void)vp; (void)old; (void)size; (void)h; (void)t; (void)flags;
@@ -444,6 +446,34 @@ int main(void) {
     assert(wsp_ip_free_blocks(&w) == 2);
     assert(wop_begin(&w, 1) == ENOSPC);
     assert(!w.broken);
+
+    /* 7. Overflow guard in wop_begin and deferred-free (sp->nfreed) IP-pool precheck. */
+    assert(wop_begin(&w, UINT64_MAX - 10) == ENOSPC);
+    assert(!w.broken);
+    chunks[0].dirty = false;
+    cib_dirty[0] = false;
+    /* 3 free IP blocks: 0 dirty chunks + 2 chunks needed for nfreed=1 + 1 new chunk = 2 chunks + 1 cib = 3..4 */
+    memset(ip_bm, 0, sizeof(ip_bm));
+    for (uint32_t i = 0; i < 6; i++) bit_set(ip_bm, i, true); /* 2 free IP blocks */
+    w.sp.nfreed = 2; /* deferred frees across 2 clean chunks need 2 bitmaps + 1 cib = 3 > 2 */
+    assert(wsp_ip_commit_need(&w, 0) == 3);
+    assert(wop_begin(&w, 0) == ENOSPC);
+    w.sp.nfreed = 0;
+
+    /* 8. apfs_wresize tail-zero failure after growing file rolls back solo tx cleanly. */
+    memset(ip_bm, 0, sizeof(ip_bm));
+    vp.node.an_size = 4096;
+    vp.ubc_size = 4096;
+    vp.node.an_ino.mod_time = 222;
+    w.open = false;
+    free_before = w.sp.free_count;
+    mock_wresize_tail_err = ENOSPC;
+    struct uio u_tail = { .offset = 4096, .resid = 512 };
+    wap.a_uio = &u_tail;
+    assert(apfs_vnop_write(&wap) == ENOSPC);
+    assert(!w.open && !w.broken && w.nblk == 0 && w.sp.free_count == free_before);
+    assert(vp.node.an_size == 4096 && vp.ubc_size == 4096 && vp.node.an_ino.mod_time == 222);
+    mock_wresize_tail_err = 0;
 
     free(w.hash);
     return 0;

@@ -17,10 +17,12 @@ wop_begin(struct apfs_wtx *w, uint64_t data_blocks)
 	if (w->broken) {
 		return EIO;
 	}
-	if (wsp_free_blocks(w) < WOP_RESERVE + data_blocks) {
+	if (data_blocks > UINT64_MAX - WOP_RESERVE || wsp_free_blocks(w) < WOP_RESERVE + data_blocks) {
 		return ENOSPC;
 	}
-	uint64_t max_chunks = 1 + (data_blocks + WOP_RESERVE + w->sp.per_chunk - 1) / w->sp.per_chunk;
+	uint64_t need = WOP_RESERVE + data_blocks;
+	uint64_t max_chunks = 1 + (need > UINT64_MAX - w->sp.per_chunk ? w->sp.chunk_count :
+	    (need + w->sp.per_chunk - 1) / w->sp.per_chunk);
 	if (wsp_ip_free_blocks(w) < wsp_ip_commit_need(w, max_chunks)) {
 		return ENOSPC;
 	}
@@ -1105,7 +1107,7 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
 	uint8_t *blk = apfs_alloc(w->bs);
 	uint64_t size, alloced, end = off + len;
 	const uint8_t *src = buf;
-	int error = (i == NULL || blk == NULL) ? ENOMEM : wop_begin(w, (len + w->bs - 1) / w->bs + 1);
+	int error = (i == NULL || blk == NULL) ? ENOMEM : wop_begin(w, (len + w->bs - 1) / w->bs + 16);
 
 	if (error == 0) {
 		error = wi_load(w, id, i);
@@ -1178,6 +1180,8 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
 			}
 			error = wi_store(w, i);
 		}
+		error = wop_end(w, error);
+	} else if (w->open) {
 		error = wop_end(w, error);
 	}
 out:

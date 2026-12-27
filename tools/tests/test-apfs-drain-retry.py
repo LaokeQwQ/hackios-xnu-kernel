@@ -46,8 +46,9 @@ static struct apfs_mount *active;
 static struct buffer first, second;
 static bool spin, exclusive;
 static unsigned releases, acquires, wakes, callbacks, sleeps;
-static unsigned ro_calls;
+static unsigned ro_calls, warm_calls;
 static int sequence;
+static void apfs_warm(struct apfs_wmount *wm) { (void)wm; warm_calls++; }
 static int checked_commit(struct apfs_wtx *w) {
     assert(exclusive && !spin && active->am_w->wm_waiting == 0);
     assert(active->am_w->wm_nmap == 0 && active->am_w->wm_io == 0 && callbacks == 2);
@@ -135,7 +136,7 @@ int main(void) {
     assert(wm.wm_nmap == 1 && wm.wm_map[0].addr == 10 && wm.wm_map[0].end == 12 && wm.wm_map[0].left == 1);
     assert(wm.wm_map[0].id == 42 && wm.wm_map[0].off == 4096);
     assert(wm.wm_io == 1 && wm.wm_data_dirty && wtx.open && wm.wm_errors == 1 && wm.wm_slow_drains == 1);
-    assert(mock_tx_commit_calls == 0 && callbacks == 0 && ro_calls == 0);
+    assert(mock_tx_commit_calls == 0 && callbacks == 0 && ro_calls == 0 && warm_calls == 1);
 
     sequence = 1;  /* allow the missing submission after the next lock release */
     assert(apfs_wcommit_locked(&am, APFS_WHY_OTHER) == 0);

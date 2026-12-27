@@ -144,6 +144,10 @@ struct apfs_wtx {
 	struct apfs_vol  saved_vol;
 	uint64_t         saved_nx_omap_root;
 	uint64_t         saved_next_oid;
+	uint64_t         saved_vol_omap_obj;
+	uint64_t         saved_nx_omap_obj;
+	uint64_t         saved_vsb_addr;
+	uint64_t         saved_free_count;
 	uint8_t         *saved_vsb;
 
 	/* counters */

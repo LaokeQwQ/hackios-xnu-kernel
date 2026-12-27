@@ -208,6 +208,8 @@ static int apfs_wcommit(struct apfs_mount *am, bool push, uint64_t seq, int why)
 static int apfs_wpush_vnode(vnode_t vp, void *ctx) { (void)vp; (void)ctx; return 0; }
 static void vnode_iterate(mount_t mp, int f, int (*cb)(vnode_t, void *), void *ctx) { (void)mp; (void)f; (void)cb; (void)ctx; }
 #define MNT_WAIT 1
+#define MNT_RDONLY 0x1
+static void vfs_setflags(mount_t mp, int flags) { (void)mp; (void)flags; }
 #define APFS_WHY_SYNC 1
 #define APFS_ROOT_DIR_INO_NUM 2
 #define APFS_PRIV_DIR_INO_NUM 3
@@ -288,6 +290,7 @@ struct apfs_wtx {
     struct apfs_vol *vol;
     struct mock_nx *nx;
     uint32_t bs;
+    bool open;
     bool broken;
     bool in_op;
     uint64_t ops;

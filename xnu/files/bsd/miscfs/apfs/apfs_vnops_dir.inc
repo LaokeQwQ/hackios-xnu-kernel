@@ -111,6 +111,8 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	if (error == 0) {
 		apfs_node_refresh(am, dn);
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (error) {
@@ -230,6 +232,8 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
 			an->an_orphan = an->an_ino.nchildren == 0;
 		}
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (error == 0) {
@@ -299,6 +303,8 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
 			tn->an_orphan = !swap && !vnode_isdir(tvp) && tn->an_ino.nchildren == 0;
 		}
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (error == 0) {
@@ -407,6 +413,8 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 		apfs_node_refresh(am, fn);
 		apfs_node_refresh(am, dn);
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (!vnode_isdir(fvp)) {

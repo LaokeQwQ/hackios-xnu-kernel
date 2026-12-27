@@ -431,10 +431,11 @@ SYSCTL_HARNESS = r"""
 #include <string.h>
 
 /* Enforce XNU __DATA_CONST read-only semantics on TUNABLE at compile time! */
-#ifndef TEST_BOOT_FB_PCC
-#define TEST_BOOT_FB_PCC 0u
-#endif
+#ifdef TEST_BOOT_FB_PCC
 #define TUNABLE(type, name, arg, def) const type name = (TEST_BOOT_FB_PCC)
+#else
+#define TUNABLE(type, name, arg, def) const type name = (def)
+#endif
 
 typedef uintptr_t vm_offset_t;
 typedef struct { int locked; } IOLock;
@@ -479,10 +480,24 @@ static void panel_rate(bool slow) { (void)slow; }
 static bool flip_restore_autorefresh(void) { still.paused = false; flip.probe_auto = 0; return true; }
 
 static bool PE_parse_boot_argn(const char *name, void *out, int bytes) {
-    if (strcmp(name, "annibale_safemode") && strcmp(name, "annibale_safe_gfx")) return false;
     assert(bytes == sizeof(uint32_t));
-    *(uint32_t *)out = TEST_SAFE_GRAPHICS;
-    return true;
+    if (strcmp(name, "annibale_safemode") == 0 || strcmp(name, "annibale_safe_gfx") == 0) {
+        *(uint32_t *)out = TEST_SAFE_GRAPHICS;
+        return true;
+    }
+#ifdef TEST_BOOT_DEFAULTS
+    if (strcmp(name, "boot_defaults") == 0) {
+        *(uint32_t *)out = TEST_BOOT_DEFAULTS;
+        return true;
+    }
+#endif
+#ifdef TEST_EXPLICIT_FB_PCC
+    if (strcmp(name, "fb_pcc") == 0) {
+        *(uint32_t *)out = TEST_EXPLICIT_FB_PCC;
+        return true;
+    }
+#endif
+    return false;
 }
 #include "../../bsd/sys/annibale_graphics_boot.h"
 #include "MiniFramebufferPCC.inc"
@@ -540,7 +555,7 @@ int main(void) {
     flip.ready = true;
     gMdss[(FB_DPU_CTL(0) + FB_DPU_CTL_LAYER_ACTIVE) / 4u] = 0x3u;
 
-    int expected = !TEST_SAFE_GRAPHICS && TEST_BOOT_FB_PCC <= 3u ? TEST_BOOT_FB_PCC : 0u;
+    int expected = TEST_EXPECTED_FB_PCC;
     assert((int)fb_pcc_mode_get() == expected);
     fb_pcc_attach(0u);
 
@@ -775,14 +790,25 @@ def main():
         sysctl_src = os.path.join(tmp, "test_pcc_sysctl.cpp")
         with open(sysctl_src, "w", encoding="utf-8") as f:
             f.write(SYSCTL_HARNESS.replace("__SYSCTL_FUNCS__", sysctl_funcs))
-        for boot_val, safe in ((0, 0), (2, 0), (2, 1)):
-            bin_path = os.path.join(tmp, f"test_pcc_sysctl_{boot_val}_{safe}")
+        # (label, extra_defines, expected_mode)
+        boot_cases = [
+            ("default_on", ["-DTEST_SAFE_GRAPHICS=0"], 1),
+            ("minimal_off", ["-DTEST_SAFE_GRAPHICS=0", "-DTEST_BOOT_DEFAULTS=0u"], 0),
+            ("explicit_off", ["-DTEST_SAFE_GRAPHICS=0", "-DTEST_BOOT_FB_PCC=0u", "-DTEST_EXPLICIT_FB_PCC=0u"], 0),
+            ("minimal_explicit_1", ["-DTEST_SAFE_GRAPHICS=0", "-DTEST_BOOT_DEFAULTS=0u", "-DTEST_BOOT_FB_PCC=1u", "-DTEST_EXPLICIT_FB_PCC=1u"], 1),
+            ("minimal_explicit_2", ["-DTEST_SAFE_GRAPHICS=0", "-DTEST_BOOT_DEFAULTS=0u", "-DTEST_BOOT_FB_PCC=2u", "-DTEST_EXPLICIT_FB_PCC=2u"], 2),
+            ("explicit_2", ["-DTEST_SAFE_GRAPHICS=0", "-DTEST_BOOT_FB_PCC=2u", "-DTEST_EXPLICIT_FB_PCC=2u"], 2),
+            ("safe_default", ["-DTEST_SAFE_GRAPHICS=1"], 0),
+            ("safe_explicit_2", ["-DTEST_SAFE_GRAPHICS=1", "-DTEST_BOOT_FB_PCC=2u", "-DTEST_EXPLICIT_FB_PCC=2u"], 0),
+        ]
+        for label, defs, expected in boot_cases:
+            bin_path = os.path.join(tmp, f"test_pcc_sysctl_{label}")
             run_cmd([
                 "clang++", "-std=c++17", "-O2", "-fsanitize=address,undefined",
                 "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-                f"-DTEST_BOOT_FB_PCC={boot_val}u", f"-DTEST_SAFE_GRAPHICS={safe}", f"-I{inc_dir}", sysctl_src, "-o", bin_path,
-            ], f"compile const-TUNABLE fb_pcc_control (boot={boot_val})")
-            run_cmd([bin_path], f"run const-TUNABLE fb_pcc_control (boot={boot_val})")
+                *defs, f"-DTEST_EXPECTED_FB_PCC={expected}", f"-I{inc_dir}", sysctl_src, "-o", bin_path,
+            ], f"compile const-TUNABLE fb_pcc_control ({label})")
+            run_cmd([bin_path], f"run const-TUNABLE fb_pcc_control ({label})")
         # Negative compile mutation: writing to read-only TUNABLE gFBPccBoot must fail to compile!
         bad_src = os.path.join(tmp, "test_pcc_sysctl_mut.cpp")
         bad_funcs = sysctl_funcs.replace(
@@ -794,12 +820,13 @@ def main():
         with open(bad_src, "w", encoding="utf-8") as f:
             f.write(SYSCTL_HARNESS.replace("__SYSCTL_FUNCS__", bad_funcs))
         mut_res = subprocess.run([
-            "clang++", "-std=c++17", "-DTEST_SAFE_GRAPHICS=0", "-fsyntax-only", f"-I{inc_dir}", bad_src,
+            "clang++", "-std=c++17", "-DTEST_SAFE_GRAPHICS=0", "-DTEST_EXPECTED_FB_PCC=1",
+            "-fsyntax-only", f"-I{inc_dir}", bad_src,
         ], capture_output=True, text=True)
         if mut_res.returncode == 0:
             sys.stderr.write("FAIL [const-TUNABLE mutation compiled instead of failing!]\n")
             sys.exit(1)
-        print("const-TUNABLE fb_pcc_control (boot=0,2 + write-mutation rejected): PASS")
+        print(f"const-TUNABLE fb_pcc_control ({len(boot_cases)} boot cases + write-mutation rejected): PASS")
 
 
 if __name__ == "__main__":

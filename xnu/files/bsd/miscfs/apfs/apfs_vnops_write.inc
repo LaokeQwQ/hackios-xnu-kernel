@@ -119,6 +119,14 @@ apfs_timespec_ns(struct timespec ts)
 	return ts.tv_sec < 0 ? 0 : (uint64_t)ts.tv_sec * NSEC_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 
+static inline void
+apfs_wcheck_ro(struct apfs_mount *am)
+{
+	if (apfs_wtx_broken(apfs_wtx_of(am))) {
+		vfs_setflags(am->am_mp, MNT_RDONLY);
+	}
+}
+
 /* One call into apfs_write.c that changes `an` (and `other`, when not NULL). */
 #define APFS_WCALL(am, an, other, call) ({                              \
 	int __e;                                                        \
@@ -128,6 +136,8 @@ apfs_timespec_ns(struct timespec ts)
 	        apfs_node_refresh((am), (an));                          \
 	        apfs_node_refresh((am), (other));                       \
 	        apfs_wdirty(am, true);                                  \
+	} else {                                                        \
+	        apfs_wcheck_ro((am));                                   \
 	}                                                               \
 	apfs_unlock_exclusive(am);                                      \
 	__e;                                                            \
@@ -234,7 +244,8 @@ apfs_vnop_write(struct vnop_write_args *ap)
 	size = MAX(old, end);
 	uint64_t bs = am->am_nx.block_size;
 	uint64_t need_blocks = ((uint64_t)uio_offset(uio) % bs + (uint64_t)resid + bs - 1) / bs;
-	if (apfs_wtx_free_blocks(w) < need_blocks + APFS_WSPARE_BLOCKS) {
+	if (need_blocks > UINT64_MAX - APFS_WSPARE_BLOCKS ||
+	    apfs_wtx_free_blocks(w) < need_blocks + APFS_WSPARE_BLOCKS) {
 		error = ENOSPC;
 		goto out;
 	}
@@ -246,12 +257,28 @@ apfs_vnop_write(struct vnop_write_args *ap)
 		was_open = apfs_wtx_dirty(w);
 		apfs_unlock(am);
 		error = apfs_wresize(vp, an, (uint64_t)size, 0);
-		if (error) {
-			goto out;
-		}
 		apfs_lock(am);
 		after_ops = apfs_wtx_ops(w);
 		apfs_unlock(am);
+		if (error) {
+			if (an->an_size > (uint64_t)old) {
+				bool reverted = false;
+
+				apfs_lock_exclusive(am);
+				if (!was_open && apfs_wtx_discard_solo(w, after_ops)) {
+					ubc_setsize(vp, (off_t)old);
+					an->an_size = (uint64_t)old;
+					an->an_ino = saved_ino;
+					an->an_wseq = saved_wseq;
+					reverted = true;
+				}
+				apfs_unlock_exclusive(am);
+				if (!reverted) {
+					(void)apfs_wresize(vp, an, (uint64_t)old, 0);
+				}
+			}
+			goto out;
+		}
 	}
 	error = cluster_write(vp, uio, old, size, 0, 0,
 	    ioflag & ~(IO_TAILZEROFILL | IO_HEADZEROFILL | IO_NOZEROVALID | IO_NOZERODIRTY));
@@ -363,6 +390,8 @@ apfs_vnop_blockmap(struct vnop_blockmap_args *ap)
 		if (!error && apfs_wtx_ops(w) != before) { /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
 			apfs_node_refresh(am, an);
 			apfs_wdirty(am, false);
+		} else if (error) {
+			apfs_wcheck_ro(am);
 		}
 		apfs_unlock_exclusive(am);
 	} else {
@@ -973,6 +1002,8 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	if (error == 0) {
 		apfs_node_refresh(am, an);
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	return error;
