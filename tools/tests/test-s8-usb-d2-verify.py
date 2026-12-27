@@ -47,19 +47,29 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 class MockDeviceServer:
-    """In-process mock usbmuxd + lockdownd (real mutual TLS) + AFC server."""
+    """In-process mock usbmuxd + lockdownd (real mutual TLS) + AFC + DiagnosticsRelay server."""
 
-    def __init__(self, tmpdir: Path, deny_pair: bool = False, corrupt_afc: bool = False):
+    def __init__(
+        self,
+        tmpdir: Path,
+        deny_pair: bool = False,
+        corrupt_afc: bool = False,
+        activation_state: str = "Activated",
+    ):
         self.tmpdir = tmpdir
         self.deny_pair = deny_pair
         self.corrupt_afc = corrupt_afc
+        self.activation_state = activation_state
         self.sock_path = str(tmpdir / "m.sock")
         self.afc_port = 51234
+        self.diag_port = 51235
         self.pair_attempts = 0
         self.unpaired = False
         self.stopped_session = False
         self.afc_files: dict[str, bytes] = {}
         self.afc_removed: list[str] = []
+        self.diag_rx_wire_sizes: list[int] = []
+        self.diag_goodbye = False
         self._handles: dict[int, tuple[str, int, int]] = {}
         self._next_handle = 1
         self._stop = threading.Event()
@@ -144,6 +154,8 @@ class MockDeviceServer:
                     self._handle_lockdown(conn)
                 elif port == self.afc_port:
                     self._handle_afc(conn)
+                elif port == self.diag_port:
+                    self._handle_diag(conn)
         except Exception:
             pass
         finally:
@@ -178,6 +190,7 @@ class MockDeviceServer:
                         "ProductType": "iPhone18,3",
                         "ProductVersion": "26.6.2",
                         "BuildVersion": "23G90",
+                        "ActivationState": self.activation_state,
                         "DevicePublicKey": self.dev_pub_pkcs1,
                     }
                     self._ld_send(tls_conn, {"Request": "GetValue", "Key": k, "Value": vals[k]})
@@ -209,12 +222,23 @@ class MockDeviceServer:
                     ctx.load_cert_chain(certfile=str(dev_crt), keyfile=str(self.dev_key_path))
                     tls_conn = ctx.wrap_socket(tls_conn, server_side=True)
                 elif r == "StartService":
-                    self._ld_send(tls_conn, {
-                        "Request": "StartService",
-                        "Service": req["Service"],
-                        "Port": self.afc_port,
-                        "EnableServiceSSL": False,
-                    })
+                    svc = req["Service"]
+                    if svc == "com.apple.afc":
+                        self._ld_send(tls_conn, {
+                            "Request": "StartService",
+                            "Service": svc,
+                            "Port": self.afc_port,
+                            "EnableServiceSSL": False,
+                        })
+                    elif svc == "com.apple.mobile.diagnostics_relay":
+                        self._ld_send(tls_conn, {
+                            "Request": "StartService",
+                            "Service": svc,
+                            "Port": self.diag_port,
+                            "EnableServiceSSL": True,
+                        })
+                    else:
+                        self._ld_send(tls_conn, {"Request": "StartService", "Error": "InvalidService"})
                 elif r == "StopSession":
                     self.stopped_session = True
                     self._ld_send(tls_conn, {"Request": "StopSession"})
@@ -248,6 +272,8 @@ class MockDeviceServer:
                 self._afc_send(conn, pnum, MOD.AFC_OP_DATA, b"Model\x00iPhone18,3\x00FSFreeBytes\x001000000\x00")
             elif op == MOD.AFC_OP_READ_DIR:
                 self._afc_send(conn, pnum, MOD.AFC_OP_DATA, b".\x00..\x00DCIM\x00Downloads\x00")
+            elif op == MOD.AFC_OP_GET_FILE_INFO:
+                self._afc_send(conn, pnum, MOD.AFC_OP_DATA, b"st_ifmt\x00S_IFDIR\x00st_nlink\x002\x00")
             elif op == MOD.AFC_OP_FILE_OPEN:
                 mode = struct.unpack_from("<Q", hdr_body, 0)[0]
                 path = hdr_body[8:].rstrip(b"\x00").decode("utf-8")
@@ -258,6 +284,10 @@ class MockDeviceServer:
                 self._handles[h] = (path, mode, 0)
                 self._afc_send(conn, pnum, MOD.AFC_OP_FILE_OPEN_RES, struct.pack("<Q", h))
             elif op == MOD.AFC_OP_FILE_WRITE:
+                if self.activation_state not in ("Activated", "FactoryActivated"):
+                    # Exact stock 23G90 libafc.dylib behavior: return status 1 and drop connection.
+                    self._afc_send(conn, pnum, MOD.AFC_OP_STATUS, struct.pack("<Q", 1))
+                    return
                 h = struct.unpack_from("<Q", hdr_body, 0)[0]
                 path, mode, off = self._handles[h]
                 self.afc_files[path] += data_body
@@ -280,6 +310,50 @@ class MockDeviceServer:
                 self.afc_files.pop(path, None)
                 self.afc_removed.append(path)
                 self._afc_send(conn, pnum, MOD.AFC_OP_STATUS, struct.pack("<Q", 0))
+
+    def _handle_diag(self, conn: socket.socket) -> None:
+        dev_crt = self.tmpdir / "srv_dev.crt"
+        root_crt = self.tmpdir / "srv_root.crt"
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=str(root_crt))
+        ctx.load_cert_chain(certfile=str(dev_crt), keyfile=str(self.dev_key_path))
+        tls_conn = ctx.wrap_socket(conn, server_side=True)
+        try:
+            while not self._stop.is_set():
+                try:
+                    n = struct.unpack(">I", _recv_exact(tls_conn, 4))[0]
+                    raw = _recv_exact(tls_conn, n)
+                except EOFError:
+                    return
+                self.diag_rx_wire_sizes.append(4 + n)
+                req = plistlib.loads(raw)
+                r = req.get("Request")
+                if r == "IORegistry":
+                    if req.get("EntryClass") == "IOPlatformExpert":
+                        self._ld_send(tls_conn, {
+                            "Status": "Success",
+                            "Diagnostics": {"IORegistry": {"IOClass": "GenericARMPE", "IOPlatformExpert": True}},
+                        })
+                    elif req.get("CurrentPlane") == "IOService":
+                        children = [{"IORegistryEntryName": f"Node{i}", "IOClass": "IOService"} for i in range(120)]
+                        self._ld_send(tls_conn, {
+                            "Status": "Success",
+                            "Diagnostics": {"IORegistry": {"IORegistryEntryName": "Root", "IORegistryEntryChildren": children}},
+                        })
+                    else:
+                        self._ld_send(tls_conn, {"Status": "InvalidRequest"})
+                elif r == "Goodbye":
+                    self.diag_goodbye = True
+                    self._ld_send(tls_conn, {"Status": "Success"})
+                    return
+                else:
+                    self._ld_send(tls_conn, {"Status": "UnknownRequest"})
+        finally:
+            try:
+                tls_conn.close()
+            except Exception:
+                pass
 
 
 class TestS8UsbD2Verify(unittest.TestCase):
@@ -338,12 +412,93 @@ class TestS8UsbD2Verify(unittest.TestCase):
             self.assertEqual(summary["query_type"], "com.apple.mobile.lockdown")
             self.assertEqual(summary["product_type"], "iPhone18,3")
             self.assertEqual(summary["build_version"], "23G90")
+            self.assertEqual(summary["activation_state"], "Activated")
             self.assertTrue(summary["paired"])
             self.assertEqual(summary["escrow_bag_bytes"], 32)
             self.assertIn("TLS", summary["tls_version"])
+            self.assertEqual(summary["afc_root_ifmt"], "S_IFDIR")
+            self.assertEqual(summary["afc_rw_mode"], "rw_roundtrip")
             self.assertEqual(len(summary["afc_zlp_4096_sha256"]), 64)
             self.assertEqual(len(summary["afc_bulk_65537_sha256"]), 64)
+            self.assertEqual(summary["diag_zlp_tx_bytes"], MOD.ZLP_TEST_SIZE)
+            self.assertEqual(summary["diag_bulk_tx_bytes"], MOD.BULK_TEST_SIZE)
+            self.assertGreaterEqual(summary["diag_ioreg_rx_bytes"], MOD.ZLP_TEST_SIZE)
+            self.assertEqual(len(summary["diag_ioreg_rx_sha256"]), 64)
+            self.assertEqual(srv.diag_rx_wire_sizes[:2], [MOD.ZLP_TEST_SIZE, MOD.BULK_TEST_SIZE])
+            self.assertTrue(srv.diag_goodbye)
             self.assertNotIn("SECRET_TEST_SERIAL_DO_NOT_LEAK", json_out.read_text())
+
+    def test_unactivated_device_uses_diagnostics_relay_without_afc_orphan(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="s8d2-") as td:
+            p = Path(td)
+            srv = MockDeviceServer(p, activation_state="Unactivated")
+            json_out = p / "summary_unact.json"
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH),
+                     "--usbmuxd-sock", srv.sock_path,
+                     "--wait-device", "5",
+                     "--pair-timeout", "10",
+                     "--pair-poll", "0.05",
+                     "--json-out", str(json_out)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+            finally:
+                srv.close()
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("ActivationState=Unactivated", proc.stdout)
+            self.assertIn("AFC FileWrite skipped", proc.stdout)
+            self.assertIn("DiagnosticsRelay ZLP/Bulk PASS", proc.stdout)
+            self.assertEqual(srv.afc_files, {})
+            self.assertTrue(srv.diag_goodbye)
+            self.assertTrue(srv.unpaired)
+            summary = json.loads(json_out.read_text())
+            self.assertEqual(summary["activation_state"], "Unactivated")
+            self.assertEqual(summary["afc_rw_mode"], "ro_unactivated")
+            self.assertEqual(summary["afc_root_ifmt"], "S_IFDIR")
+            self.assertEqual(summary["afc_zlp_4096_sha256"], "")
+            self.assertEqual(summary["diag_zlp_tx_bytes"], MOD.ZLP_TEST_SIZE)
+            self.assertEqual(summary["diag_bulk_tx_bytes"], MOD.BULK_TEST_SIZE)
+            self.assertGreaterEqual(summary["diag_ioreg_rx_bytes"], MOD.ZLP_TEST_SIZE)
+            self.assertEqual(srv.diag_rx_wire_sizes[:2], [MOD.ZLP_TEST_SIZE, MOD.BULK_TEST_SIZE])
+
+    def test_afc_file_write_error_not_masked_by_close_eof(self) -> None:
+        c_sock, s_sock = socket.socketpair()
+
+        def server() -> None:
+            try:
+                # 1. FileOpen -> handle 1
+                raw_hdr = _recv_exact(s_sock, MOD.AFC_HDR_STRUCT.size)
+                _, entire, this_len, pnum, op = MOD.AFC_HDR_STRUCT.unpack(raw_hdr)
+                assert op == MOD.AFC_OP_FILE_OPEN
+                _recv_exact(s_sock, entire - MOD.AFC_HDR_STRUCT.size)
+                resp = struct.pack("<Q", 1)
+                tot = MOD.AFC_HDR_STRUCT.size + len(resp)
+                s_sock.sendall(MOD.AFC_HDR_STRUCT.pack(MOD.AFC_MAGIC, tot, tot, pnum, MOD.AFC_OP_FILE_OPEN_RES) + resp)
+                # 2. FileWrite -> return status 1 without draining payload, then close socket.
+                raw_hdr = _recv_exact(s_sock, MOD.AFC_HDR_STRUCT.size)
+                _, _, this_len, pnum, op = MOD.AFC_HDR_STRUCT.unpack(raw_hdr)
+                assert op == MOD.AFC_OP_FILE_WRITE
+                _recv_exact(s_sock, this_len - MOD.AFC_HDR_STRUCT.size)
+                resp = struct.pack("<Q", 1)
+                tot = MOD.AFC_HDR_STRUCT.size + len(resp)
+                s_sock.sendall(MOD.AFC_HDR_STRUCT.pack(MOD.AFC_MAGIC, tot, tot, pnum, MOD.AFC_OP_STATUS) + resp)
+            finally:
+                s_sock.close()
+
+        t = threading.Thread(target=server, daemon=True)
+        t.start()
+        try:
+            afc = MOD.AfcClient(c_sock)
+            with self.assertRaises(RuntimeError) as ctx:
+                afc.roundtrip_verify("/s8-d2-zlp-4096.tmp", b"A" * 4096)
+            self.assertIn("AFC FileWrite failed with status 1", str(ctx.exception))
+        finally:
+            c_sock.close()
+            t.join(timeout=2.0)
 
     def test_user_denied_pairing_fails_fast(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="s8d2-") as td:

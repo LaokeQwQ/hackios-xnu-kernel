@@ -11,9 +11,14 @@ End-to-end sequence:
   3. Generate ephemeral RSA-2048 X.509 v3 Root/Host/Device certificates (DER + openssl dgst)
   4. lockdownd Pair (prints TRUST_DIALOG_PENDING & retries until tapped or timeout)
   5. lockdownd StartSession -> mutual-TLS upgrade on the existing socket
-  6. lockdownd StartService("com.apple.afc") -> usbmuxd Connect(afc_port)
-  7. AFC GetDeviceInfo, ReadDirectory("/"), 4096 B (ZLP) & 65537 B (bulk) SHA-256 round-trips
-  8. Cleanly delete temporary AFC files, StopSession, and Unpair (unless --keep-pair)
+  6. lockdownd StartService("com.apple.afc") -> GetDeviceInfo, ReadDirectory("/"),
+     GetFileInfo("/"), and (when Activated/FactoryActivated) 4096 B ZLP & 65537 B bulk
+     SHA-256 round-trips; on Unactivated devices stock 23G90 libafc.dylib blocks FileWrite
+     with status 1, so no orphan file is created
+  7. lockdownd StartService("com.apple.mobile.diagnostics_relay") (AllowUnactivatedService)
+     -> 4096 B exact-ZLP TX (EntryClass=IOPlatformExpert), 65537 B bulk TX + multi-packet bulk
+     RX (CurrentPlane=IOService IORegistry), and clean Goodbye
+  8. Cleanly StopSession and Unpair (unless --keep-pair)
 """
 from __future__ import annotations
 
@@ -44,6 +49,7 @@ AFC_OP_STATUS = 0x00000001
 AFC_OP_DATA = 0x00000002
 AFC_OP_READ_DIR = 0x00000003
 AFC_OP_REMOVE_PATH = 0x00000008
+AFC_OP_GET_FILE_INFO = 0x0000000A
 AFC_OP_GET_DEV_INFO = 0x0000000B
 AFC_OP_FILE_OPEN = 0x0000000D
 AFC_OP_FILE_OPEN_RES = 0x0000000E
@@ -567,6 +573,14 @@ class AfcClient:
             raise RuntimeError(f"AFC ReadDir({path}) returned op={op:#x}")
         return [p.decode("utf-8", errors="replace") for p in payload.split(b"\x00") if p]
 
+    def get_file_info(self, path: str) -> dict[str, str]:
+        self._send(AFC_OP_GET_FILE_INFO, path.encode("utf-8") + b"\x00")
+        _pnum, op, payload = self._recv()
+        if op != AFC_OP_DATA:
+            raise RuntimeError(f"AFC GetFileInfo({path}) returned op={op:#x}")
+        parts = [p.decode("utf-8", errors="replace") for p in payload.split(b"\x00") if p]
+        return {parts[i]: parts[i + 1] for i in range(0, len(parts) - 1, 2)}
+
     def file_open(self, path: str, mode: int) -> int:
         self._send(AFC_OP_FILE_OPEN, struct.pack("<Q", mode) + path.encode("utf-8") + b"\x00")
         _pnum, op, payload = self._recv()
@@ -601,26 +615,39 @@ class AfcClient:
     def roundtrip_verify(self, remote_path: str, data: bytes) -> str:
         want_sha = hashlib.sha256(data).hexdigest()
         h = self.file_open(remote_path, AFC_FOPEN_WRONLY)
+        write_ok = False
         try:
             off = 0
             while off < len(data):
                 chunk = data[off:off + 32768]
                 self.file_write(h, chunk)
                 off += len(chunk)
+            write_ok = True
         finally:
-            self.file_close(h)
+            try:
+                self.file_close(h)
+            except Exception:
+                # Preserve the original FileWrite error if afcd closed the socket without draining.
+                if write_ok:
+                    raise
 
         got = bytearray()
         try:
             h = self.file_open(remote_path, AFC_FOPEN_RDONLY)
+            read_ok = False
             try:
                 while len(got) < len(data):
                     chunk = self.file_read(h, min(32768, len(data) - len(got)))
                     if not chunk:
                         break
                     got.extend(chunk)
+                read_ok = True
             finally:
-                self.file_close(h)
+                try:
+                    self.file_close(h)
+                except Exception:
+                    if read_ok:
+                        raise
         finally:
             try:
                 self.remove_path(remote_path)
@@ -633,6 +660,92 @@ class AfcClient:
         if got_sha != want_sha:
             raise RuntimeError(f"AFC roundtrip SHA-256 mismatch for {remote_path}: got {got_sha} want {want_sha}")
         return got_sha
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def build_padded_xml_plist(payload: dict, total_wire_bytes: int) -> bytes:
+    """Serialize an XML plist padded with valid XML whitespace so 4 + len(xml) == total_wire_bytes."""
+    raw = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
+    target_xml = total_wire_bytes - 4
+    pad = target_xml - len(raw)
+    if pad < 0:
+        raise ValueError(f"plist already {len(raw) + 4} B, exceeds target {total_wire_bytes} B")
+    marker = b"</plist>"
+    idx = raw.rfind(marker)
+    if idx < 0:
+        raise ValueError("missing </plist> closing tag")
+    padded = raw[:idx] + (b" " * pad) + raw[idx:]
+    if len(padded) + 4 != total_wire_bytes:
+        raise AssertionError("padded plist wire length mismatch")
+    return padded
+
+
+class DiagnosticsRelayClient:
+    """Client for stock com.apple.mobile.diagnostics_relay (AllowUnactivatedService=true)."""
+
+    MAX_RX_FRAME = 32 * 1024 * 1024
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+
+    def request(self, payload: dict, pad_wire_bytes: int | None = None) -> tuple[dict, int, int, str]:
+        if pad_wire_bytes is not None:
+            raw = build_padded_xml_plist(payload, pad_wire_bytes)
+        else:
+            raw = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
+        frame = struct.pack(">I", len(raw)) + raw
+        self.sock.sendall(frame)
+        rlen = struct.unpack(">I", _recv_exact(self.sock, 4))[0]
+        if rlen == 0 or rlen > self.MAX_RX_FRAME:
+            raise RuntimeError(f"invalid diagnostics_relay frame length {rlen}")
+        rbody = _recv_exact(self.sock, rlen)
+        rsp = plistlib.loads(rbody)
+        if not isinstance(rsp, dict):
+            raise RuntimeError(f"unexpected diagnostics_relay response type: {type(rsp).__name__}")
+        return rsp, len(frame), 4 + rlen, hashlib.sha256(rbody).hexdigest()
+
+    def verify_zlp_and_bulk(self) -> dict[str, object]:
+        # 1. Exact 4096 B (8 * 512 B HS MPS -> ZLP) bulk-OUT request against live IOPlatformExpert entry.
+        rsp_zlp, zlp_tx, zlp_rx, _ = self.request(
+            {"Request": "IORegistry", "EntryClass": "IOPlatformExpert"},
+            pad_wire_bytes=ZLP_TEST_SIZE,
+        )
+        if rsp_zlp.get("Status") != "Success":
+            raise RuntimeError(f"diagnostics_relay IORegistry(IOPlatformExpert) failed: {rsp_zlp.get('Status')!r}")
+        diag_zlp = rsp_zlp.get("Diagnostics")
+        if not isinstance(diag_zlp, dict) or not isinstance(diag_zlp.get("IORegistry"), dict):
+            raise RuntimeError("diagnostics_relay ZLP response missing Diagnostics.IORegistry dict")
+
+        # 2. Multi-TRB 65537 B (> 64 KiB + short tail) bulk-OUT + full IOService plane bulk-IN.
+        rsp_bulk, bulk_tx, bulk_rx, bulk_rx_sha = self.request(
+            {"Request": "IORegistry", "CurrentPlane": "IOService"},
+            pad_wire_bytes=BULK_TEST_SIZE,
+        )
+        if rsp_bulk.get("Status") != "Success":
+            raise RuntimeError(f"diagnostics_relay IORegistry(IOService) failed: {rsp_bulk.get('Status')!r}")
+        diag_bulk = rsp_bulk.get("Diagnostics")
+        if not isinstance(diag_bulk, dict) or not isinstance(diag_bulk.get("IORegistry"), dict):
+            raise RuntimeError("diagnostics_relay bulk response missing Diagnostics.IORegistry dict")
+        if bulk_rx < ZLP_TEST_SIZE:
+            raise RuntimeError(f"diagnostics_relay IOService response too small ({bulk_rx} B < {ZLP_TEST_SIZE} B)")
+
+        # 3. Clean Goodbye handshake.
+        rsp_bye, _, _, _ = self.request({"Request": "Goodbye"})
+        if rsp_bye.get("Status") != "Success":
+            raise RuntimeError(f"diagnostics_relay Goodbye failed: {rsp_bye.get('Status')!r}")
+
+        return {
+            "diag_zlp_tx_bytes": zlp_tx,
+            "diag_zlp_rx_bytes": zlp_rx,
+            "diag_bulk_tx_bytes": bulk_tx,
+            "diag_ioreg_rx_bytes": bulk_rx,
+            "diag_ioreg_rx_sha256": bulk_rx_sha,
+        }
 
     def close(self) -> None:
         try:
@@ -680,14 +793,23 @@ def run_d2_verification(args: argparse.Namespace) -> dict[str, object]:
         "product_type": "",
         "product_version": "",
         "build_version": "",
+        "activation_state": "",
         "device_pubkey_bytes": 0,
         "paired": False,
         "escrow_bag_bytes": 0,
         "tls_version": "",
         "afc_port": 0,
         "afc_root_entries": 0,
+        "afc_root_ifmt": "",
+        "afc_rw_mode": "",
         "afc_zlp_4096_sha256": "",
         "afc_bulk_65537_sha256": "",
+        "diag_port": 0,
+        "diag_zlp_tx_bytes": 0,
+        "diag_zlp_rx_bytes": 0,
+        "diag_bulk_tx_bytes": 0,
+        "diag_ioreg_rx_bytes": 0,
+        "diag_ioreg_rx_sha256": "",
     }
 
     session_id = ""
@@ -706,13 +828,18 @@ def run_d2_verification(args: argparse.Namespace) -> dict[str, object]:
                 ("build_version", "BuildVersion"),
             ):
                 summary[field] = str(ld.get_value(key) or "")
+            try:
+                summary["activation_state"] = str(ld.get_value("ActivationState") or "")
+            except RuntimeError:
+                summary["activation_state"] = ""
             dev_pub = ld.get_value("DevicePublicKey")
             if not isinstance(dev_pub, (bytes, bytearray)) or len(dev_pub) < 64:
                 raise RuntimeError("missing or invalid DevicePublicKey")
             summary["device_pubkey_bytes"] = len(dev_pub)
             print(
                 f"[s8-d2] lockdownd {summary['product_type']} {summary['product_version']} "
-                f"({summary['build_version']}), DevicePublicKey={len(dev_pub)} B",
+                f"({summary['build_version']}), ActivationState={summary['activation_state'] or 'unknown'}, "
+                f"DevicePublicKey={len(dev_pub)} B",
                 flush=True,
             )
 
@@ -742,21 +869,62 @@ def run_d2_verification(args: argparse.Namespace) -> dict[str, object]:
             try:
                 info = afc.get_device_info()
                 entries = afc.read_dir("/")
+                root_stat = afc.get_file_info("/")
                 summary["afc_root_entries"] = len(entries)
+                summary["afc_root_ifmt"] = root_stat.get("st_ifmt", "")
                 summary["afc_model"] = info.get("Model", "")
-                print(f"[s8-d2] AFC info Model={info.get('Model', '?')}, root_entries={len(entries)}", flush=True)
+                print(
+                    f"[s8-d2] AFC info Model={info.get('Model', '?')}, "
+                    f"root_entries={len(entries)}, root_ifmt={summary['afc_root_ifmt']}",
+                    flush=True,
+                )
 
-                zlp_data = make_deterministic_payload(ZLP_TEST_SIZE, 0x5A4C5001)
-                zlp_sha = afc.roundtrip_verify("/s8-d2-zlp-4096.tmp", zlp_data)
-                summary["afc_zlp_4096_sha256"] = zlp_sha
-                print(f"[s8-d2] AFC ZLP 4096 B roundtrip PASS (sha256={zlp_sha[:16]}...)", flush=True)
+                activated = summary["activation_state"] in ("Activated", "FactoryActivated")
+                if activated:
+                    summary["afc_rw_mode"] = "rw_roundtrip"
+                    zlp_data = make_deterministic_payload(ZLP_TEST_SIZE, 0x5A4C5001)
+                    zlp_sha = afc.roundtrip_verify("/s8-d2-zlp-4096.tmp", zlp_data)
+                    summary["afc_zlp_4096_sha256"] = zlp_sha
+                    print(f"[s8-d2] AFC ZLP 4096 B roundtrip PASS (sha256={zlp_sha[:16]}...)", flush=True)
 
-                bulk_data = make_deterministic_payload(BULK_TEST_SIZE, 0x42554C4B)
-                bulk_sha = afc.roundtrip_verify("/s8-d2-bulk-65537.tmp", bulk_data)
-                summary["afc_bulk_65537_sha256"] = bulk_sha
-                print(f"[s8-d2] AFC bulk 65537 B roundtrip PASS (sha256={bulk_sha[:16]}...)", flush=True)
+                    bulk_data = make_deterministic_payload(BULK_TEST_SIZE, 0x42554C4B)
+                    bulk_sha = afc.roundtrip_verify("/s8-d2-bulk-65537.tmp", bulk_data)
+                    summary["afc_bulk_65537_sha256"] = bulk_sha
+                    print(f"[s8-d2] AFC bulk 65537 B roundtrip PASS (sha256={bulk_sha[:16]}...)", flush=True)
+                else:
+                    summary["afc_rw_mode"] = "ro_unactivated"
+                    print(
+                        f"[s8-d2] AFC FileWrite skipped (ActivationState={summary['activation_state'] or 'unknown'}; "
+                        f"stock libafc.dylib blocks FileWrite when unactivated)",
+                        flush=True,
+                    )
             finally:
                 afc.close()
+
+            diag_port, diag_ssl = ld.start_service("com.apple.mobile.diagnostics_relay")
+            summary["diag_port"] = diag_port
+            print(
+                f"[s8-d2] StartService(com.apple.mobile.diagnostics_relay) PASS "
+                f"(port={diag_port}, ssl={diag_ssl})",
+                flush=True,
+            )
+            diag_sock = mux.connect(dev_id, diag_port)
+            if diag_ssl:
+                diag_sock = ssl_ctx.wrap_socket(diag_sock, server_side=False)
+            diag = DiagnosticsRelayClient(diag_sock)
+            try:
+                diag_res = diag.verify_zlp_and_bulk()
+                summary.update(diag_res)
+                print(
+                    f"[s8-d2] DiagnosticsRelay ZLP/Bulk PASS "
+                    f"(zlp_tx={diag_res['diag_zlp_tx_bytes']} B, "
+                    f"bulk_tx={diag_res['diag_bulk_tx_bytes']} B, "
+                    f"ioreg_rx={diag_res['diag_ioreg_rx_bytes']} B, "
+                    f"sha256={str(diag_res['diag_ioreg_rx_sha256'])[:16]}...)",
+                    flush=True,
+                )
+            finally:
+                diag.close()
         finally:
             if session_id:
                 ld.stop_session(session_id)
@@ -792,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = run_d2_verification(args)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    print("[s8-d2] PASS: D2-Full (QueryType -> GetValue -> Pair -> StartSession TLS -> AFC ZLP/Bulk)", flush=True)
+    print("[s8-d2] PASS: D2-Full (QueryType -> GetValue -> Pair -> StartSession TLS -> AFC -> DiagnosticsRelay ZLP/Bulk)", flush=True)
     return 0
 
 
