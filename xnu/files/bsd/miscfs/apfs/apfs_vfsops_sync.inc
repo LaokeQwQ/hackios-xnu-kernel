@@ -174,6 +174,13 @@ apfs_sync(mount_t mp, int waitfor, __unused vfs_context_t ctx)
 static int
 apfs_init(__unused struct vfsconf *vfsc)
 {
+	/* Advertise native VNODE_READDIR_EXTENDED so vnode_readdir64 skips dirent repacking. */
+	for (struct vfstable *vfsp = vfsconf; vfsp != NULL; vfsp = vfsp->vfc_next) {
+		if (vfsp->vfc_vfsops == &apfs_vfsops) {
+			vfsp->vfc_vfsflags |= VFC_VFSREADDIR_EXTENDED;
+			break;
+		}
+	}
 	return 0;
 }
 
