@@ -803,6 +803,97 @@ annibale_ext_hid_apply_output(struct annibale_ext_hid_table *tbl,
 	}
 }
 
+/* ---- Multi-slot ordered drain, transport detach & aggregate telemetry ---- */
+
+/*
+ * Pop the oldest pending event across all 22 slots (lowest timestamp_mach,
+ * breaking ties by lowest flat slot index) for strict causal read() delivery.
+ */
+static inline bool
+annibale_ext_hid_table_pop_oldest(struct annibale_ext_hid_table *tbl,
+    struct annibale_ext_hid_event *out)
+{
+	if (tbl == NULL || out == NULL) {
+		return false;
+	}
+	uint32_t best = ANNIBALE_EXT_HID_TOTAL_SLOTS;
+	uint64_t best_ts = 0u;
+	for (uint32_t i = 0u; i < ANNIBALE_EXT_HID_TOTAL_SLOTS; i++) {
+		const struct annibale_ext_hid_ring *r = &tbl->slots[i].ring;
+		if (r->count == 0u) {
+			continue;
+		}
+		uint64_t ts = r->items[r->head].timestamp_mach;
+		if (best == ANNIBALE_EXT_HID_TOTAL_SLOTS || ts < best_ts) {
+			best = i;
+			best_ts = ts;
+		}
+	}
+	if (best >= ANNIBALE_EXT_HID_TOTAL_SLOTS) {
+		return false;
+	}
+	return annibale_ext_hid_ring_pop(&tbl->slots[best].ring, out);
+}
+
+static inline uint64_t
+annibale_ext_hid_table_attached_mask(const struct annibale_ext_hid_table *tbl)
+{
+	uint64_t mask = 0u;
+	if (tbl == NULL) {
+		return 0u;
+	}
+	for (uint32_t i = 0u; i < ANNIBALE_EXT_HID_TOTAL_SLOTS; i++) {
+		if (tbl->slots[i].attached) {
+			mask |= (1ULL << i);
+		}
+	}
+	return mask;
+}
+
+/*
+ * Cleanly detach all slots owned by `transport` (e.g. on USB Host or Bluetooth
+ * link drop), synthesizing held-key/button/stylus releases before OP_DETACH.
+ */
+static inline uint32_t
+annibale_ext_hid_table_detach_transport(struct annibale_ext_hid_table *tbl,
+    uint8_t transport, uint64_t ts)
+{
+	if (tbl == NULL || transport == ANNIBALE_EXT_HID_TRANSPORT_UNKNOWN) {
+		return 0u;
+	}
+	uint32_t detached = 0u;
+	for (uint32_t i = 0u; i < ANNIBALE_EXT_HID_TOTAL_SLOTS; i++) {
+		struct annibale_ext_hid_slot *s = &tbl->slots[i];
+		if (!s->attached || s->desc.transport != transport) {
+			continue;
+		}
+		struct annibale_ext_hid_device_desc gone = s->desc;
+		gone.present = 0u;
+		(void)annibale_ext_hid_set_device(tbl, &gone, ts);
+		detached++;
+	}
+	return detached;
+}
+
+static inline void
+annibale_ext_hid_table_ring_totals(const struct annibale_ext_hid_table *tbl,
+    uint64_t *coalesced_out, uint64_t *dropped_out)
+{
+	uint64_t c = 0u, d = 0u;
+	if (tbl != NULL) {
+		for (uint32_t i = 0u; i < ANNIBALE_EXT_HID_TOTAL_SLOTS; i++) {
+			c += tbl->slots[i].ring.coalesced_count;
+			d += tbl->slots[i].ring.dropped_count;
+		}
+	}
+	if (coalesced_out != NULL) {
+		*coalesced_out = c;
+	}
+	if (dropped_out != NULL) {
+		*dropped_out = d;
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif

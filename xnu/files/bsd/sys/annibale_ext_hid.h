@@ -335,6 +335,66 @@ struct annibale_ext_hid_output {
 ANNIBALE_EXT_HID_STATIC_ASSERT(sizeof(struct annibale_ext_hid_output) == 32u,
     "annibale_ext_hid_output ABI size");
 
+/* ---- Phase 1 character device (/dev/annibale-ext-hid) ioctl records ------ */
+
+#define ANNIBALE_EXT_HID_DEVICE "/dev/annibale-ext-hid"
+
+struct annibale_ext_hid_slot_query {
+	uint8_t                             kind;
+	uint8_t                             slot;
+	uint16_t                            reserved0;
+	uint32_t                            reserved1;
+	uint64_t                            generation;
+	uint32_t                            attached;
+	uint32_t                            opened;
+	struct annibale_ext_hid_device_desc desc;
+};
+
+ANNIBALE_EXT_HID_STATIC_ASSERT(sizeof(struct annibale_ext_hid_slot_query) == 216u,
+    "annibale_ext_hid_slot_query ABI size");
+
+struct annibale_ext_hid_mark_opened {
+	uint64_t generation;
+	uint8_t  kind;
+	uint8_t  slot;
+	uint16_t reserved0;
+	uint32_t reserved1;
+};
+
+ANNIBALE_EXT_HID_STATIC_ASSERT(sizeof(struct annibale_ext_hid_mark_opened) == 16u,
+    "annibale_ext_hid_mark_opened ABI size");
+
+struct annibale_ext_hid_stats {
+	uint64_t attached_mask;
+	uint64_t events_in;
+	uint64_t events_out;
+	uint64_t coalesced;
+	uint64_t dropped;
+	uint64_t output_accepted;
+	uint64_t output_rejected;
+};
+
+ANNIBALE_EXT_HID_STATIC_ASSERT(sizeof(struct annibale_ext_hid_stats) == 56u,
+    "annibale_ext_hid_stats ABI size");
+
+struct annibale_ext_hid_set_device_req {
+	struct annibale_ext_hid_device_desc desc;
+	uint64_t                            generation;
+	uint64_t                            reserved;
+};
+
+ANNIBALE_EXT_HID_STATIC_ASSERT(sizeof(struct annibale_ext_hid_set_device_req) == 208u,
+    "annibale_ext_hid_set_device_req ABI size");
+
+#if defined(_IOR) && defined(_IOW) && defined(_IOWR)
+#define ANNIBALE_EXT_HID_IOC_GET_SLOT     _IOWR('H', 1, struct annibale_ext_hid_slot_query)
+#define ANNIBALE_EXT_HID_IOC_MARK_OPENED  _IOW('H',  2, struct annibale_ext_hid_mark_opened)
+#define ANNIBALE_EXT_HID_IOC_SEND_OUTPUT  _IOW('H',  3, struct annibale_ext_hid_output)
+#define ANNIBALE_EXT_HID_IOC_GET_STATS    _IOR('H',  4, struct annibale_ext_hid_stats)
+#define ANNIBALE_EXT_HID_IOC_SET_DEVICE   _IOWR('H', 5, struct annibale_ext_hid_set_device_req)
+#define ANNIBALE_EXT_HID_IOC_INJECT_EVENT _IOW('H',  6, struct annibale_ext_hid_event)
+#endif
+
 /* ---- Freestanding validation & classification helpers -------------------- */
 
 static inline int32_t
@@ -501,6 +561,25 @@ annibale_ext_hid_desc_valid(const struct annibale_ext_hid_device_desc *d)
 	}
 	return true;
 }
+
+#ifdef KERNEL
+typedef void (*annibale_ext_hid_output_fn_t)(void *ctx,
+    const struct annibale_ext_hid_output *cmd);
+
+void     annibale_ext_hid_dev_register_output_cb(uint8_t transport,
+             annibale_ext_hid_output_fn_t cb, void *ctx);
+uint64_t annibale_ext_hid_dev_set_device(const struct annibale_ext_hid_device_desc *desc);
+uint32_t annibale_ext_hid_dev_detach_transport(uint8_t transport);
+bool     annibale_ext_hid_dev_submit_key(uint8_t slot, uint16_t page, uint16_t usage, bool down);
+bool     annibale_ext_hid_dev_submit_pointer(uint8_t slot, uint32_t buttons,
+             int32_t dx_q16, int32_t dy_q16, int32_t scroll_x_q16, int32_t scroll_y_q16);
+bool     annibale_ext_hid_dev_submit_gamepad(uint8_t slot, uint32_t buttons_mask,
+             const int32_t axes_q16[ANNIBALE_EXT_HID_MAX_GAMEPAD_AXES]);
+bool     annibale_ext_hid_dev_submit_gamepad_imu(uint8_t slot, bool is_gyro,
+             const int32_t xyz_q16[3], uint32_t seq);
+bool     annibale_ext_hid_dev_submit_stylus(uint8_t slot,
+             const struct annibale_ext_hid_stylus_data *sample);
+#endif
 
 #ifdef __cplusplus
 }

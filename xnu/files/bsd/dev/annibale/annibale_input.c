@@ -447,6 +447,8 @@ static const struct cdevsw touch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+#include "annibale_ext_hid_dev.inc"
+
 void
 annibale_input_init(void)
 {
@@ -456,6 +458,7 @@ annibale_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-touch") == NULL) {
 		printf("annibale-touch: cannot create the device\n");
 	}
+	annibale_ext_hid_init();
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	if (annibale_platform_is_annibale()) {
 		annibale_llcc_init();           /* before anything that turns a slice of the system cache on */
