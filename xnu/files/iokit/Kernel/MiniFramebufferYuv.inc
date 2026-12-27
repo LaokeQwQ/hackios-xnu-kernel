@@ -435,7 +435,9 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	*layersOut = layers;
 
 	if (layers == 0) {
-		if ((set & 1) && fGraphics) {
+		/* Removing the last plane empties the display, whichever slot it used.
+		 * A fence-only swap leaves the display untouched. */
+		if ((set & ((1u << SWAP_LAYERS) - 1u)) && fGraphics) {
 			flip_dpu_scale_fallback();
 			for (uint32_t y = 0; y < fPanelHeight; y++) {
 				bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);

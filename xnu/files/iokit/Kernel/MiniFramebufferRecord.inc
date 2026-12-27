@@ -119,8 +119,8 @@ IOMobileFramebuffer::recordScanout(uint8_t * to, uint32_t width, uint32_t height
  * after the one before it to be recorded (rec_stream) and no frame has come since.
  */
 void
-IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool clearedBlack,
-    bool drewPanel, uint64_t now)
+IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIOSurface ** surfaces,
+    bool clearedBlack, bool drewPanel, uint64_t now)
 {
 	bool tail = swap == NULL;
 	struct rec_header * header = (struct rec_header *) fRecBase;
@@ -226,13 +226,31 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 		FlushPoC_DcacheRegion((vm_offset_t) header, sizeof(*header));
 		return;
 	}
-	annibale_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u\n",
+	if (tail || surfaces == NULL) {
+		return;  /* No per-swap layer metadata for a tail sample. */
+	}
+	/* A submitted ID can survive an empty rectangle or fail lookup. Keep these
+	 * observations separate from the wire masks and the decision to draw. */
+	uint32_t resolved = 0, enabled = 0, empty_src = 0, empty_dst = 0;
+	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
+		if (!swapWord(swap, SWAP_SURFACE(i))) continue;
+		uint32_t bit = 1u << i;
+		if (surfaces[i]) resolved |= bit;
+		if (swapWord(swap, SWAP_ENABLED(i))) enabled |= bit;
+		if ((int32_t)swapWord(swap, SWAP_SOURCE(i) + 8) <= 0 ||
+		    (int32_t)swapWord(swap, SWAP_SOURCE(i) + 12) <= 0) empty_src |= bit;
+		if ((int32_t)swapWord(swap, SWAP_DEST(i) + 8) <= 0 ||
+		    (int32_t)swapWord(swap, SWAP_DEST(i) + 12) <= 0) empty_dst |= bit;
+	}
+	annibale_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u"
+	    " resolved=0x%x en=0x%x empty_src=0x%x empty_dst=0x%x\n",
 	    rec_idx, swapWord(swap, SWAP_ID), (unsigned long long) micros(now),
 	    flip.ready ? flip.shown : 0, drewPanel ? 1u : 0u,
 	    swapWord(swap, SWAP_LAYERS_SET), swapWord(swap, SWAP_LAYERS_CLEARED),
 	    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 	    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)),
-	    fLastBy0, fLastBy1, fLastBufSeqBefore, fLastBufSeqAfter, fLastAllDirty ? 1u : 0u);
+	    fLastBy0, fLastBy1, fLastBufSeqBefore, fLastBufSeqAfter, fLastAllDirty ? 1u : 0u,
+	    resolved, enabled, empty_src, empty_dst);
 }
 
 extern "C" int
@@ -310,7 +328,7 @@ IOMobileFramebuffer::recTailMain(thread_call_param_t self, thread_call_param_t u
 
 	IOLockLock(fb->fLock);
 	if (fb->fRecHeld && fb->fRecStreamFps != 0) {
-		fb->recordFrame(NULL, NULL, false, true, mach_absolute_time());
+		fb->recordFrame(NULL, NULL, NULL, false, true, mach_absolute_time());
 	}
 	IOLockUnlock(fb->fLock);
 }

@@ -44,6 +44,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 void
 IOMobileFramebufferUserClient::free(void)
 {
+	fLayers.reset();
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
@@ -255,7 +256,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			memcpy(&requested, args->structureInput, sizeof(requested));
 		}
 		fOwner->frameInfoRequested(swapWord(swap, SWAP_ID), requested);
-		fOwner->present(swap);
+		fOwner->present(swap, fLayers);
 		return kIOReturnSuccess;
 	}
 

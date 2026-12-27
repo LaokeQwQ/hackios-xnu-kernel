@@ -263,6 +263,8 @@ surfacePixelsZero(MiniIOSurface * s)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include "MiniFramebufferLayers.inc"
+
 class IOMobileFramebufferUserClient;
 struct FrameInfo {
 	uint32_t swap;                          /* 0: none */
@@ -361,7 +363,6 @@ public:
 	uint64_t        fStatBandRows;          /* panel rows drawn */
 	uint64_t        fStatChangedRows;       /* source rows that actually changed (not the first..last span) */
 	int32_t         fStatRowsFrom, fStatRowsTo;     /* the source rows that changed, first and last */
-	/* the screen recording, if one was asked for */
 	uint32_t *      fColumn;                /* drawLayer(): source column for every panel column */
 	uint16_t *      fColumnWeight;          /* ... with fb_filter: how much of the column after it, of 256 */
 	int32_t         fColumnGeometry[5];
@@ -435,7 +436,7 @@ public:
 	}
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
-	void present(const uint8_t * swap);
+	void present(const uint8_t * swap, MiniFramebufferLayers & layers);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t began, uint64_t ready,
 	    uint64_t copy_began), waitDrawn(MiniIOSurface * surface);
@@ -471,7 +472,8 @@ public:
 	void resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, bool scanout);
 	uint64_t recBytes(void) const;
 	void flushRecCache(void);
-	void recordFrame(const uint8_t * swap, MiniIOSurface * s, bool clearedBlack, bool drewPanel, uint64_t now);
+	void recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIOSurface ** surfaces,
+	    bool clearedBlack, bool drewPanel, uint64_t now);
 	void recordScanout(uint8_t * to, uint32_t width, uint32_t height);
 	static void recTailMain(thread_call_param_t self, thread_call_param_t unused);
 };
@@ -700,7 +702,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
-IOMobileFramebuffer::present(const uint8_t * swap)
+IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayers & layers)
 {
 	AbsoluteTime deadline;
 
@@ -733,12 +735,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
-	memcpy(fSwap[slot], swap, SWAP_SIZE);
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
-	}
+	layers.snapshot(swap, fSwap[slot], fSwapSurfaces[slot]);
 	fSwapsWaiting++;
 	if (fInFlightCount < SWAPS_IN_FLIGHT) {
 		fInFlight[fInFlightCount++] = swapWord(swap, SWAP_ID);
@@ -821,7 +818,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL) {
+		if ((set & (1u << layer)) && surfaces[layer] != NULL) {
 			if (surfaces[layer]->drawn != 0 && surfaces[layer]->drawnSince != 0 &&
 			    (frame_since == 0 || surfaces[layer]->drawnSince < frame_since)) {
 				frame_since = surfaces[layer]->drawnSince;
@@ -965,7 +962,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	if (fGraphics) {
-		recordFrame(swap, recorded, cleared_black, drew_panel, drawn);
+		recordFrame(swap, recorded, surfaces, cleared_black, drew_panel, drawn);
 	}
 	/* its pixels copied (and recorded): the swap after it may be handed over */
 	IOLockLock(fSwapLock);
@@ -1166,6 +1163,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 
 	task_t                  fTask;
 	IOMobileFramebuffer *   fOwner;
+	MiniFramebufferLayers   fLayers{};
 	IOLock *                fLock;
 	mach_port_t             fPorts[kFBNotifyTypes];
 	mach_vm_address_t       fCallbacks[kFBNotifyTypes];

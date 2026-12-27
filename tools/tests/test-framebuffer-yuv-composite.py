@@ -94,7 +94,7 @@ struct IOMobileFramebuffer {
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
     void recordScanout(uint8_t *, uint32_t, uint32_t);
-    void recordFrame(const uint8_t *, MiniIOSurface *, bool, bool, uint64_t);
+    void recordFrame(const uint8_t *, MiniIOSurface *, MiniIOSurface **, bool, bool, uint64_t);
 };
 #include "MiniFramebufferYuv.inc"
 // DRIVER_RECORD
@@ -353,7 +353,7 @@ struct Capture {
         fb.fLayersShown = layers;
         uint32_t index = header->frames;
         size_t offset = fb.fRecUsed;
-        fb.recordFrame(swap, recorded, cleared, flip.drew, NSEC_PER_SEC + index * 16667000ull);
+        fb.recordFrame(swap, recorded, surfaces, cleared, flip.drew, NSEC_PER_SEC + index * 16667000ull);
         assert(header->frames == index + 1);
         return recording.data() + offset + sizeof(rec_frame);
     }

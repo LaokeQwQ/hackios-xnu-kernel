@@ -168,7 +168,7 @@ struct FakeOwner {
     void overlayNoteSwapBegin(uint32_t sid, uint64_t at) { assert(at == mach_absolute_time()); overlaySwap = sid; }
     MiniIOSurface *defaultSurface(void) { return NULL; }
     bool fFrameInfoOffered;
-    void present(const uint8_t *s) { (void)s; }
+    void present(const uint8_t *s, int &) { (void)s; }
     uint32_t waitedFor, waitedHow;
     int waitAnswer;
     int swapWait(uint32_t swap, uint32_t how) { waitedFor = swap; waitedHow = how; return waitAnswer; }
@@ -180,6 +180,7 @@ struct FakeOwner {
 };
 
 struct IOMobileFramebufferUserClient {
+    int fLayers;
     void *fTask;
     FakeOwner *fOwner;
     IOLock *fLock;
