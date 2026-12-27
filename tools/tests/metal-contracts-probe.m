@@ -17,6 +17,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #include <math.h>
 #include <stdint.h>
@@ -109,6 +110,21 @@ fragment float4 frag_const(constant float4 &color [[buffer(0)]]) {
 
 fragment float4 frag_fbfetch_add_blue(float4 cur [[color(0)]]) {
     return float4(cur.r, cur.g, cur.b + 0.25, 1.0);
+}
+
+vertex VOut tri_center_rect(uint vid [[vertex_id]]) {
+    float2 p[6] = {
+        float2(-0.5, -0.5), float2( 0.5, -0.5), float2(-0.5,  0.5),
+        float2( 0.5, -0.5), float2( 0.5,  0.5), float2(-0.5,  0.5),
+    };
+    VOut o;
+    o.pos = float4(p[vid], 0.0, 1.0);
+    return o;
+}
+
+fragment float4 frag_sample_center(texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, filter::nearest);
+    return tex.sample(s, float2(0.5, 0.5));
 }
 )MSL";
 
@@ -534,6 +550,252 @@ test_rotated_srgb_view(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> 
     return 0;
 }
 
+static int
+test_stencil_mask_color(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    /* #71 Contract 1: Draw 1 disables color writes and writes stencil=1 in the center rect;
+     * Draw 2 draws bright green across the full attachment with stencilCompare == Equal (ref 1)
+     * vs Always control. Exercises both combined Depth32Float_Stencil8 and stencil-only Stencil8
+     * (including depthCompareFunction=Less on the stencil-only pass). */
+    const struct {
+        const char *label;
+        MTLPixelFormat depthFmt;
+        MTLPixelFormat stencilFmt;
+        MTLCompareFunction depthCmp;
+    } modes[] = {
+        { "d32s8", MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth32Float_Stencil8, MTLCompareFunctionAlways },
+        { "s8-only", MTLPixelFormatInvalid, MTLPixelFormatStencil8, MTLCompareFunctionAlways },
+        { "s8-only-depth-less", MTLPixelFormatInvalid, MTLPixelFormatStencil8, MTLCompareFunctionLess },
+    };
+
+    id<MTLTexture> color = make_tex(dev, MTLPixelFormatBGRA8Unorm, 64, 64, 1,
+                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!color) {
+        printf("FAIL stencil-mask-color: color alloc failed\n");
+        return 1;
+    }
+
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        id<MTLTexture> zs = make_tex(dev, modes[m].stencilFmt, 64, 64, 1, MTLTextureUsageRenderTarget);
+        MTLRenderPipelineDescriptor *maskDesc = [[MTLRenderPipelineDescriptor alloc] init];
+        maskDesc.vertexFunction = [lib newFunctionWithName:@"tri_center_rect"];
+        maskDesc.fragmentFunction = [lib newFunctionWithName:@"frag_const"];
+        maskDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        maskDesc.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        maskDesc.depthAttachmentPixelFormat = modes[m].depthFmt;
+        maskDesc.stencilAttachmentPixelFormat = modes[m].stencilFmt;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> maskPso = [dev newRenderPipelineStateWithDescriptor:maskDesc error:&err];
+        id<MTLRenderPipelineState> fillPso =
+            make_render_pso(dev, lib, @"tri_full", @"frag_const",
+                            MTLPixelFormatBGRA8Unorm, 1, modes[m].depthFmt, modes[m].stencilFmt);
+        if (!zs || !maskPso || !fillPso) {
+            printf("FAIL stencil-mask-color (%s): setup failed\n", modes[m].label);
+            return 1;
+        }
+
+        MTLDepthStencilDescriptor *wdsd = [[MTLDepthStencilDescriptor alloc] init];
+        wdsd.depthCompareFunction = modes[m].depthCmp;
+        wdsd.depthWriteEnabled = NO;
+        wdsd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        wdsd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        wdsd.frontFaceStencil.readMask = 0xFF;
+        wdsd.frontFaceStencil.writeMask = 0xFF;
+        wdsd.backFaceStencil = wdsd.frontFaceStencil;
+        id<MTLDepthStencilState> writeDs = [dev newDepthStencilStateWithDescriptor:wdsd];
+
+        MTLDepthStencilDescriptor *tdsd = [[MTLDepthStencilDescriptor alloc] init];
+        tdsd.depthCompareFunction = modes[m].depthCmp;
+        tdsd.depthWriteEnabled = NO;
+        tdsd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+        tdsd.frontFaceStencil.readMask = 0xFF;
+        tdsd.frontFaceStencil.writeMask = 0x00;
+        tdsd.backFaceStencil = tdsd.frontFaceStencil;
+        id<MTLDepthStencilState> testDs = [dev newDepthStencilStateWithDescriptor:tdsd];
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = color;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        if (modes[m].depthFmt != MTLPixelFormatInvalid) {
+            rp.depthAttachment.texture = zs;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.clearDepth = 1.0;
+            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+        }
+        rp.stencilAttachment.texture = zs;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.clearStencil = 0;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+
+        float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:maskPso];
+        [enc setDepthStencilState:writeDs];
+        [enc setStencilReferenceValue:1];
+        [enc setFragmentBytes:white length:sizeof(white) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setRenderPipelineState:fillPso];
+        [enc setDepthStencilState:testDs];
+        [enc setStencilReferenceValue:1];
+        [enc setFragmentBytes:green length:sizeof(green) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        uint8_t px[64 * 64 * 4] = { 0 };
+        [color getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+        const uint8_t *center = &px[(32 * 64 + 32) * 4];
+        const uint8_t *outer = &px[(8 * 64 + 8) * 4];
+        bool ok = (center[1] >= 250 && center[0] <= 5 && center[2] <= 5) &&
+                  (outer[0] <= 5 && outer[1] <= 5 && outer[2] <= 5);
+        if (!ok) {
+            printf("FAIL stencil-mask-color (%s): center=(%u,%u,%u,%u) outer=(%u,%u,%u,%u)\n",
+                   modes[m].label, center[0], center[1], center[2], center[3],
+                   outer[0], outer[1], outer[2], outer[3]);
+            return 1;
+        }
+    }
+    printf("PASS stencil-mask-color: d32s8 + s8-only + s8-only-depth-less\n");
+    return 0;
+}
+
+static int
+test_iosurface_swizzle_alias(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    /* #71 Contract 2: Write into a black-initialized IOSurface routed through
+     * rw_surface_through_copy (RGBA16Float bpr=320 % 128 != 0 with ShaderWrite, and
+     * BGRA8Unorm bpr=160 % 64 != 0), then sample in the SAME command buffer via both
+     * identity and R/B-swapped swizzles (plus a second IOSurfaceLookup handle). */
+    const struct {
+        const char *label;
+        MTLPixelFormat fmt;
+        uint32_t fourcc;
+        NSUInteger width, height, bpp, bpr;
+    } cases[] = {
+        { "rgba16f-bpr320", MTLPixelFormatRGBA16Float, 'RGhA', 38, 38, 8, 320 },
+        { "bgra8-bpr160",   MTLPixelFormatBGRA8Unorm,  'BGRA', 34, 34, 4, 160 },
+    };
+
+    id<MTLRenderPipelineState> samplePso =
+        make_render_pso(dev, lib, @"tri_full", @"frag_sample_center",
+                        MTLPixelFormatBGRA8Unorm, 1, MTLPixelFormatInvalid, MTLPixelFormatInvalid);
+    id<MTLTexture> outId = make_tex(dev, MTLPixelFormatBGRA8Unorm, 16, 16, 1,
+                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> outSw = make_tex(dev, MTLPixelFormatBGRA8Unorm, 16, 16, 1,
+                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!samplePso || !outId || !outSw) {
+        printf("FAIL iosurface-swizzle-alias: output setup failed\n");
+        return 1;
+    }
+
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        IOSurfaceRef sf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (__bridge id)kIOSurfaceWidth: @(cases[c].width),
+            (__bridge id)kIOSurfaceHeight: @(cases[c].height),
+            (__bridge id)kIOSurfaceBytesPerElement: @(cases[c].bpp),
+            (__bridge id)kIOSurfaceBytesPerRow: @(cases[c].bpr),
+            (__bridge id)kIOSurfacePixelFormat: @(cases[c].fourcc),
+            (__bridge id)kIOSurfaceAllocSize: @(cases[c].bpr * cases[c].height),
+        });
+        if (!sf) {
+            printf("FAIL iosurface-swizzle-alias (%s): IOSurfaceCreate failed\n", cases[c].label);
+            return 1;
+        }
+        IOSurfaceLock(sf, 0, NULL);
+        memset(IOSurfaceGetBaseAddress(sf), 0, IOSurfaceGetAllocSize(sf));
+        IOSurfaceUnlock(sf, 0, NULL);
+
+        id<MTLRenderPipelineState> writePso =
+            make_render_pso(dev, lib, @"tri_full", @"frag_const",
+                            cases[c].fmt, 1, MTLPixelFormatInvalid, MTLPixelFormatInvalid);
+        MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cases[c].fmt
+                                                                                      width:cases[c].width
+                                                                                     height:cases[c].height
+                                                                                  mipmapped:NO];
+        wd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
+        id<MTLTexture> wtex = [dev newTextureWithDescriptor:wd iosurface:sf plane:0];
+
+        MTLTextureDescriptor *rdId = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cases[c].fmt
+                                                                                        width:cases[c].width
+                                                                                       height:cases[c].height
+                                                                                    mipmapped:NO];
+        rdId.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> rtexId = [dev newTextureWithDescriptor:rdId iosurface:sf plane:0];
+
+        MTLTextureDescriptor *rdSw = [rdId copy];
+        rdSw.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen,
+                                                     MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
+        IOSurfaceRef sf2 = IOSurfaceLookup(IOSurfaceGetID(sf));
+        id<MTLTexture> rtexSw = [dev newTextureWithDescriptor:rdSw iosurface:(sf2 ? sf2 : sf) plane:0];
+        if (sf2) CFRelease(sf2);
+        if (!writePso || !wtex || !rtexId || !rtexSw) {
+            CFRelease(sf);
+            printf("FAIL iosurface-swizzle-alias (%s): texture/pipeline setup failed\n", cases[c].label);
+            return 1;
+        }
+
+        /* Asymmetric color (R=0.25, G=0.50, B=0.75, A=1.0): identity reads (B=191,G=128,R=64),
+         * R/B-swapped view reads (B=64,G=128,R=191) in BGRA8 output. */
+        float fill[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+
+        MTLRenderPassDescriptor *rpW = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpW.colorAttachments[0].texture = wtex;
+        rpW.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpW.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rpW.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encW = [cb renderCommandEncoderWithDescriptor:rpW];
+        [encW setRenderPipelineState:writePso];
+        [encW setFragmentBytes:fill length:sizeof(fill) atIndex:0];
+        [encW drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encW endEncoding];
+
+        MTLRenderPassDescriptor *rpId = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpId.colorAttachments[0].texture = outId;
+        rpId.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpId.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rpId.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encId = [cb renderCommandEncoderWithDescriptor:rpId];
+        [encId setRenderPipelineState:samplePso];
+        [encId setFragmentTexture:rtexId atIndex:0];
+        [encId drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encId endEncoding];
+
+        MTLRenderPassDescriptor *rpSw = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpSw.colorAttachments[0].texture = outSw;
+        rpSw.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpSw.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rpSw.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encSw = [cb renderCommandEncoderWithDescriptor:rpSw];
+        [encSw setRenderPipelineState:samplePso];
+        [encSw setFragmentTexture:rtexSw atIndex:0];
+        [encSw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encSw endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        CFRelease(sf);
+
+        uint8_t pId[4] = { 0 }, pSw[4] = { 0 };
+        [outId getBytes:pId bytesPerRow:16 * 4 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        [outSw getBytes:pSw bytesPerRow:16 * 4 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        bool okId = abs((int)pId[0] - 191) <= 8 && abs((int)pId[1] - 128) <= 8 && abs((int)pId[2] - 64) <= 8;
+        bool okSw = abs((int)pSw[0] - 64) <= 8 && abs((int)pSw[1] - 128) <= 8 && abs((int)pSw[2] - 191) <= 8;
+        if (!okId || !okSw) {
+            printf("FAIL iosurface-swizzle-alias (%s): id=(%u,%u,%u,%u) sw=(%u,%u,%u,%u)\n",
+                   cases[c].label, pId[0], pId[1], pId[2], pId[3], pSw[0], pSw[1], pSw[2], pSw[3]);
+            return 1;
+        }
+    }
+    printf("PASS iosurface-swizzle-alias: rgba16f-bpr320 + bgra8-bpr160\n");
+    return 0;
+}
+
 int
 main(int argc, const char **argv)
 {
@@ -562,6 +824,8 @@ main(int argc, const char **argv)
             { "separate-depth-stencil", test_separate_depth_stencil },
             { "late-msaa-resolve", test_late_msaa_resolve },
             { "rotated-srgb-view", test_rotated_srgb_view },
+            { "stencil-mask-color", test_stencil_mask_color },
+            { "iosurface-swizzle-alias", test_iosurface_swizzle_alias },
         };
         int failures = 0;
         int ran = 0;

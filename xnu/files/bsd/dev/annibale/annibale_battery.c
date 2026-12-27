@@ -258,8 +258,11 @@ static int battery_trace;
 static uint32_t trace_refused;
 static int battery_power_capture;
 static int battery_only;
+static bool chg_hv_enabled;
+static uint64_t adc5_abs_to_ms(uint64_t abs_time);
 
 #include "annibale_charger_mca.inc"
+#include "annibale_charger_hv.inc"
 #include "annibale_battery_trace.inc"
 #include "annibale_battery_power.inc"
 
@@ -443,6 +446,7 @@ sample_note_invalid(void)
 	    pmic_glink_state.stop_unconfirmed ? CHG_STATE_FAULT : CHG_STATE_HOLD;
 	lck_mtx_unlock(&pmic_glink_lock);
 	pmic_glink_poll_and_control(NULL);
+	pmic_glink_hv_fallback_if_active();
 
 	lck_mtx_lock(&pmic_glink_lock);
 	uint32_t faults = pmic_glink_state.fault_mask |
@@ -698,8 +702,13 @@ sample(void)
 	struct charger_chls_eval chls_eval;
 	charger_chls_evaluate(chls.written != 0u, chls.soc, chls.flags, percent, true, battery_only != 0,
 	    &chls_eval);
+	uint32_t hv_icl_cap_ma = 0u;
+	bool hv_hold_9v_cap = pmic_glink_hv_precheck_icl_cap(state.temperature_hundredths, type, &prev_pdos,
+	    faults, chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT, battery_only != 0,
+	    prev_vbus_valid, prev_vbus_uv, &hv_icl_cap_ma);
 	struct charge_policy_constraints policy_c = {
-		.confirmed_volt_mv = (prev_vbus_5v && pdo0_is_5v) ? CHARGE_PD_5V_MV : 0u,
+		.confirmed_volt_mv = (!hv_hold_9v_cap && prev_vbus_5v && pdo0_is_5v) ? CHARGE_PD_5V_MV : 0u,
+		.port_icl_cap_ma = hv_hold_9v_cap ? hv_icl_cap_ma : 0u,
 		.fault_mask = faults,
 		.battery_only = battery_only != 0,
 		.force_stop = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT,
@@ -774,6 +783,11 @@ sample(void)
 	}
 	stage2_adc5_observe_unlocked(state.external != 0);
 	faults = mca_fault_mask_snapshot();
+	if (pmic_glink_hv_step(state.external != 0, otg_sourcing, state.temperature_hundredths,
+	    cur_type_valid, cur_type, &pdos, vbus_now || vbus_known, vbus_uv, limits.enable,
+	    chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT, faults)) {
+		battery_soon = true;
+	}
 	uint64_t recent_win = 0, hud_now = mach_absolute_time(), recent_min;
 	nanoseconds_to_absolutetime(MCA_RECENT_NS, &recent_win);
 	recent_min = hud_now > recent_win ? hud_now - recent_win : 0;
@@ -1123,6 +1137,8 @@ annibale_battery_init(void)
 	if (!AnnibaleSPUStart()) { printf("battery: the AppleSPUHIDDevice provider failed to register\n"); }
 	if (!AnnibaleBatteryStart()) { printf("battery: the power source service failed to register\n"); }
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) { return; }
+	uint32_t hv_arg = 0;
+	chg_hv_enabled = PE_parse_boot_argn("chg_hv", &hv_arg, sizeof(hv_arg)) && hv_arg == 1u;
 	battery_trace_boot();
 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) { thread_deallocate(thread); }
 }

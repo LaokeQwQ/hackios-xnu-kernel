@@ -680,7 +680,7 @@ bb_policy_pending(void)
 			return true;
 		}
 	}
-	return false;
+	return bb_dms_pending();
 }
 
 static void

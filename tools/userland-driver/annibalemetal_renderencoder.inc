@@ -207,7 +207,7 @@ rw_texture_has_iosurface(id texture)
 	id ztex = [za texture];
 	id stex = [sa texture];
 
-	if (ztex != nil && stex != nil && ztex != stex) {
+	if (ztex != nil && stex != nil && !rw_same_texture(ztex, stex)) {
 		/*
 		 * Metal's two textures over one pass. This GPU keeps stencil nowhere but
 		 * beside a depth channel, so the library renders the pass into the depth

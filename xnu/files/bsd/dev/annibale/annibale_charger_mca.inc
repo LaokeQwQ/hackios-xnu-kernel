@@ -208,6 +208,9 @@ static struct {
 	struct annibale_otg_source_state otg_state;
 	struct annibale_usbc_glink_obs usbc_obs;
 	bool     otg_write_skip_logged;
+	/* Stage 3A opt-in fixed 9 V PD (14.4 W Buck) state and counters. */
+	struct charger_hv_state hv;
+	uint32_t hv_req_ok, hv_req_err, hv_rev_ok, hv_rev_err;
 } pmic_glink_state;
 
 static LCK_GRP_DECLARE(pmic_glink_lck_grp, "pmic-glink");
@@ -234,6 +237,7 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 	bzero(&pmic_glink_state.pdos, sizeof(pmic_glink_state.pdos));
 	bzero(&pmic_glink_state.diag_contract, sizeof(pmic_glink_state.diag_contract));
 	bzero(&pmic_glink_state.otg_state, sizeof(pmic_glink_state.otg_state));
+	bzero(&pmic_glink_state.hv, sizeof(pmic_glink_state.hv));
 	pmic_glink_state.otg_write_skip_logged = false;
 	thread_wakeup((event_t)&pmic_glink_state.pending);
 	lck_mtx_unlock(&pmic_glink_lock);
@@ -269,6 +273,7 @@ mca_invalidate_supply(bool vbus_safe)
 	pmic_glink_state.mca[MCA_IBUS].at = 0;
 	bzero(&pmic_glink_state.pdos, sizeof(pmic_glink_state.pdos));
 	bzero(&pmic_glink_state.diag_contract, sizeof(pmic_glink_state.diag_contract));
+	bzero(&pmic_glink_state.hv, sizeof(pmic_glink_state.hv));
 	mca_clear_recovered_faults_locked(vbus_safe);
 	lck_mtx_unlock(&pmic_glink_lock);
 }
@@ -983,6 +988,9 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	struct mca_answer otg_g = pmic_glink_state.mca[MCA_OTG_GATE_EN];
 	struct annibale_otg_source_state otg_st = pmic_glink_state.otg_state;
 	bool otg_src = mca_otg_sourcing_locked(mach_absolute_time());
+	struct charger_hv_state hv = pmic_glink_state.hv;
+	uint32_t hv_req_ok = pmic_glink_state.hv_req_ok, hv_req_err = pmic_glink_state.hv_req_err;
+	uint32_t hv_rev_ok = pmic_glink_state.hv_rev_ok, hv_rev_err = pmic_glink_state.hv_rev_err;
 	lck_mtx_unlock(&pmic_glink_lock);
 
 	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
@@ -1037,11 +1045,16 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 		    "adc5 active=0 err=%d\n", (int)adc5_err);
 	}
 	used += scnprintf(text + used, CHARGER_STATE_REPORT_SIZE - used,
-	    "otg src=%u notify=%u cp_cfg=%u boost=%d gate=%d n_cnt=%u/%u\n",
+	    "otg src=%u notify=%u cp_cfg=%u boost=%d gate=%d n_cnt=%u/%u\n"
+	    "hv en=%u req=%u conf=%u rev=%u blk=%u reason=%u pdo=%u icl=%u ok=%u/%u err=%u/%u\n",
 	    otg_src ? 1u : 0u, otg_st.notify_enable_boost ? 1u : 0u,
 	    otg_st.notify_otg_cp_cfg ? 1u : 0u,
 	    otg_b.valid ? otg_b.value : -1, otg_g.valid ? otg_g.value : -1,
-	    otg_st.notify_boost_count, otg_st.notify_cp_count);
+	    otg_st.notify_boost_count, otg_st.notify_cp_count,
+	    chg_hv_enabled ? 1u : 0u, hv.requested_mv, hv.confirmed_mv,
+	    hv.revert_pending ? 1u : 0u, hv.session_blocked ? 1u : 0u,
+	    hv.last_reason, hv.pdo_slot, hv.target_icl_ma,
+	    hv_req_ok, hv_rev_ok, hv_req_err, hv_rev_err);
 	int error = SYSCTL_OUT(req, text, used + 1);
 	kfree_data(text, CHARGER_STATE_REPORT_SIZE);
 	return error;

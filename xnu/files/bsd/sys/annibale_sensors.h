@@ -172,6 +172,23 @@ struct annibale_thermal_snapshot_v1 {
 };
 #define ANNIBALE_SENSORS_GET_THERMAL_V1 _IOR('S', 14, struct annibale_thermal_snapshot_v1)
 
+/* Read-only UFS storage case temperature (JEDEC bCaseRoughTemp 0x18) for TN0n HID.
+ * Fixed 32-byte little-endian arm64 ABI; returns ENODATA/EAGAIN when unavailable. */
+#define ANNIBALE_STORAGE_THERMAL_VERSION 1u
+#define ANNIBALE_STORAGE_THERMAL_VALID   (1u << 0)
+#define ANNIBALE_STORAGE_THERMAL_CACHED  (1u << 1)
+
+struct annibale_storage_thermal_v1 {
+	uint32_t version;               /* offset  0: ANNIBALE_STORAGE_THERMAL_VERSION (1) */
+	uint32_t size;                  /* offset  4: sizeof(struct annibale_storage_thermal_v1) (32) */
+	uint64_t captured_at;           /* offset  8: mach_absolute_time() of UFS query */
+	int32_t  temp_deci_c;           /* offset 16: UFS bCaseRoughTemp in 0.1 C */
+	uint32_t raw_attr;              /* offset 20: raw UFS attribute 0x18 (0 = unsupported) */
+	uint32_t flags;                 /* offset 24: ANNIBALE_STORAGE_THERMAL_* */
+	uint32_t reserved;              /* offset 28: zero */
+};
+#define ANNIBALE_SENSORS_GET_STORAGE_THERMAL_V1 _IOR('S', 16, struct annibale_storage_thermal_v1)
+
 #ifdef KERNEL
 #ifdef __cplusplus
 extern "C" {

@@ -11,10 +11,18 @@
 #define UPIU_QUERY_RESPONSE     0x36u
 #define UPIU_QUERY_FUNC_STD_RD  0x01u
 #define UPIU_QUERY_OP_READ_DESC 0x01u
+#define UPIU_QUERY_OP_READ_ATTR 0x03u
 
 #define UFS_DESC_IDN_DEVICE     0x00u
 #define UFS_DESC_IDN_UNIT       0x02u
 #define UFS_DESC_IDN_GEOMETRY   0x07u
+#define UFS_ATTR_IDN_CASE_ROUGH_TEMP 0x18u
+#define UFS_TEMP_OFFSET_C       80
+#define UFS_TEMP_MIN_RAW        40u     /* -40 C */
+#define UFS_TEMP_MAX_RAW        205u    /* +125 C */
+#define UFS_TEMP_CACHE_US       4000000ULL
+#define UFS_TEMP_STALE_US       15000000ULL
+#define UFS_TEMP_UNSUP_US       60000000ULL
 
 #define UFS_WLUN_RPMB           0xc4u
 #define UFS_RPMB_FRAME_SIZE     512u
@@ -45,13 +53,26 @@ hc_refusal_rpmb_or_query(const uint8_t *upiu, uint32_t dw0)
 		uint8_t qop = upiu[12];
 		uint8_t idn = upiu[13];
 		uint8_t idx = upiu[14];
+		uint8_t sel = upiu[15];
 		uint16_t dlen = ((uint16_t)upiu[18] << 8) | upiu[19];
 
 		if (dd != UTRD_DD_NONE) {
 			return "QUERY REQUEST with unexpected data direction";
 		}
-		if (qfunc != UPIU_QUERY_FUNC_STD_RD || qop != UPIU_QUERY_OP_READ_DESC) {
-			return "QUERY REQUEST other than standard READ DESCRIPTOR";
+		if (qfunc != UPIU_QUERY_FUNC_STD_RD) {
+			return "QUERY REQUEST with non-read query function";
+		}
+		if (qop == UPIU_QUERY_OP_READ_ATTR) {
+			if (dlen != 0u) {
+				return "QUERY READ ATTR with non-zero length";
+			}
+			if (idn == UFS_ATTR_IDN_CASE_ROUGH_TEMP && idx == 0u && sel == 0u) {
+				return NULL;
+			}
+			return "QUERY READ ATTR for unpermitted IDN/index/selector";
+		}
+		if (qop != UPIU_QUERY_OP_READ_DESC) {
+			return "QUERY REQUEST other than standard READ DESCRIPTOR or READ ATTRIBUTE";
 		}
 		if (dlen == 0 || dlen > 255u) {
 			return "QUERY READ DESCRIPTOR with invalid length";
@@ -405,5 +426,172 @@ ufshc_rpmb_spi(uint8_t *buf, uint32_t len)
 {
 	return ufshc_rpmb_xfer(false, buf, len);
 }
+
+/* ---- Read-only JEDEC UFS 3.1/4.0 bCaseRoughTemp (IDN 0x18) for P10 TN0n ---- */
+
+static LCK_MTX_DECLARE(ufs_temp_lock, &hc_lck_grp);
+static bool ufs_temp_have;
+static int32_t ufs_temp_deci_c;
+static uint32_t ufs_temp_raw;
+static uint64_t ufs_temp_at;
+static uint64_t ufs_temp_unsup_at;
+
+static inline int
+ufshc_decode_case_temp(uint32_t raw_attr, int32_t *deci_c_out)
+{
+	if (raw_attr == 0u) {
+		return ENODATA;
+	}
+	if (raw_attr > 0xffu || raw_attr < UFS_TEMP_MIN_RAW || raw_attr > UFS_TEMP_MAX_RAW) {
+		return ERANGE;
+	}
+	if (deci_c_out != NULL) {
+		*deci_c_out = ((int32_t)raw_attr - UFS_TEMP_OFFSET_C) * 10;
+	}
+	return 0;
+}
+
+static int
+ufshc_query_read_attr_temp(uint32_t *raw_out)
+{
+	struct hc_slot *s;
+	struct hc_cmd c;
+	volatile const uint8_t *r;
+	int e;
+
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	if (raw_out == NULL) {
+		return EINVAL;
+	}
+	/* Non-blocking slot take so temperature telemetry never stalls APFS I/O. */
+	s = hc_take(false);
+	if (s == NULL) {
+		return EAGAIN;
+	}
+
+	bzero(&c, sizeof(c));
+	c.upiu[0] = UPIU_QUERY_REQUEST;
+	c.upiu[3] = (uint8_t)s->number;
+	c.upiu[5] = UPIU_QUERY_FUNC_STD_RD;
+	c.upiu[12] = UPIU_QUERY_OP_READ_ATTR;
+	c.upiu[13] = UFS_ATTR_IDN_CASE_ROUGH_TEMP;
+	c.upiu[14] = 0u;
+	c.upiu[15] = 0u;
+	c.dw0 = UTRD_CT_UFS | UTRD_DD_NONE | UTRD_INT;
+
+	e = hc_place(s, &c, 0);
+	if (e == 0) {
+		e = hc_ring(s);
+	}
+	if (e == 0) {
+		e = hc_wait_slot_done(s, "QUERY READ ATTR");
+	}
+	if (e == 0) {
+		uint32_t ocs = s->utrd[2] & 0xffu;
+		r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+		if (ocs != OCS_SUCCESS || (r[0] & 0x3fu) != UPIU_QUERY_RESPONSE ||
+		    r[3] != s->number || r[6] != 0) {
+			e = EIO;
+		} else {
+			*raw_out = ((uint32_t)r[20] << 24) | ((uint32_t)r[21] << 16) |
+			    ((uint32_t)r[22] << 8) | (uint32_t)r[23];
+		}
+	}
+	if (e != ETIMEDOUT) {
+		lck_mtx_lock(&hc_lock);
+		hc_give(s);
+		lck_mtx_unlock(&hc_lock);
+	}
+	return e;
+}
+
+int
+ufshc_read_case_temp(int32_t *deci_c_out, uint64_t *captured_at_out,
+    uint32_t *raw_out, uint32_t *flags_out)
+{
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&ufs_temp_lock);
+	if (ufs_temp_have && hc_us_since(ufs_temp_at) < UFS_TEMP_CACHE_US) {
+		if (deci_c_out != NULL) *deci_c_out = ufs_temp_deci_c;
+		if (captured_at_out != NULL) *captured_at_out = ufs_temp_at;
+		if (raw_out != NULL) *raw_out = ufs_temp_raw;
+		if (flags_out != NULL) *flags_out = UFSHC_TEMP_FLAG_VALID | UFSHC_TEMP_FLAG_CACHED;
+		lck_mtx_unlock(&ufs_temp_lock);
+		return 0;
+	}
+	if (ufs_temp_unsup_at != 0ULL && hc_us_since(ufs_temp_unsup_at) < UFS_TEMP_UNSUP_US) {
+		if (raw_out != NULL) *raw_out = 0u;
+		if (flags_out != NULL) *flags_out = 0u;
+		lck_mtx_unlock(&ufs_temp_lock);
+		return ENODATA;
+	}
+	/* Never wake UFS out of Hibern8 / screen-off rest just to poll temperature. */
+	if (annibale_panel_is_off() || os_atomic_load(&ufs_gated, acquire)) {
+		if (ufs_temp_have && hc_us_since(ufs_temp_at) < UFS_TEMP_STALE_US) {
+			if (deci_c_out != NULL) *deci_c_out = ufs_temp_deci_c;
+			if (captured_at_out != NULL) *captured_at_out = ufs_temp_at;
+			if (raw_out != NULL) *raw_out = ufs_temp_raw;
+			if (flags_out != NULL) *flags_out = UFSHC_TEMP_FLAG_VALID | UFSHC_TEMP_FLAG_CACHED;
+			lck_mtx_unlock(&ufs_temp_lock);
+			return 0;
+		}
+		lck_mtx_unlock(&ufs_temp_lock);
+		return EAGAIN;
+	}
+	lck_mtx_unlock(&ufs_temp_lock);
+
+	uint32_t raw = 0u;
+	int e = ufshc_query_read_attr_temp(&raw);
+	if (e != 0) {
+		return e;
+	}
+	int32_t deci_c = 0;
+	int dec_err = ufshc_decode_case_temp(raw, &deci_c);
+	uint64_t now = mach_absolute_time();
+
+	lck_mtx_lock(&ufs_temp_lock);
+	if (dec_err == 0) {
+		ufs_temp_have = true;
+		ufs_temp_deci_c = deci_c;
+		ufs_temp_raw = raw;
+		ufs_temp_at = now;
+		ufs_temp_unsup_at = 0ULL;
+		if (deci_c_out != NULL) *deci_c_out = deci_c;
+		if (captured_at_out != NULL) *captured_at_out = now;
+		if (raw_out != NULL) *raw_out = raw;
+		if (flags_out != NULL) *flags_out = UFSHC_TEMP_FLAG_VALID;
+	} else if (dec_err == ENODATA) {
+		ufs_temp_unsup_at = now;
+		if (raw_out != NULL) *raw_out = 0u;
+		if (flags_out != NULL) *flags_out = 0u;
+	} else {
+		if (raw_out != NULL) *raw_out = raw;
+		if (flags_out != NULL) *flags_out = 0u;
+	}
+	lck_mtx_unlock(&ufs_temp_lock);
+	return dec_err;
+}
+
+static int
+ufs_temp_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int32_t deci_c = 0;
+	uint64_t at = 0;
+	uint32_t raw = 0, flags = 0;
+	int err = ufshc_read_case_temp(&deci_c, &at, &raw, &flags);
+	char buf[96];
+	int len = snprintf(buf, sizeof(buf), "valid=%u deci_c=%d raw=%#x flags=%#x err=%d",
+	    (err == 0 && (flags & UFSHC_TEMP_FLAG_VALID) != 0u) ? 1u : 0u,
+	    deci_c, raw, flags, err);
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, ufs_temp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, ufs_temp_sysctl, "A", "Read-only UFS bCaseRoughTemp (0x18) storage temperature");
 
 #endif /* _ANNIBALE_UFSHC_RPMB_INC_ */

@@ -830,11 +830,12 @@ int main(void)
     run(12);
     assert(park_parked(1) && park.outs == 0 && perf_domain[1].now == 0);
 
-    /* BUG-3b: while battery == 42 C (warm cap = boost = level 6 = 2438 MHz), unparking fast cores must NOT exceed boost. */
+    /* BUG-3b: while battery == 42 C (warm cap = boost = level 6 = 2438 MHz), unparking fast cores must NOT exceed boost
+     * and must preserve the SPI/LPI anchor core CPU 0 (fast | 0x21 = {0,1,3,5}). */
     batt_temp_c = 42;
     unsigned before_warm = sets;
     run(12);
-    assert(recommended == (fast | 0x24) && park.outs == 1);
+    assert(recommended == (fast | 0x21) && park.outs == 1);
     for (unsigned i = before_warm; i < sets; i++) {
         if (set_domain[i % 256] == 1) {
             assert(set_key[i % 256] <= perf_domain[1].boost);
@@ -844,19 +845,19 @@ int main(void)
     for (unsigned i = 0; i < 6; i++) busy_of[i] = 50;
     run(30); assert(park_parked(1));
 
-    /* two medium cores at their limit: fast ones take over at >= 3000 MHz when cool */
+    /* two medium cores at their limit: fast ones take over at >= 3000 MHz when cool, preserving SPI/LPI CPU 0 */
     busy_of[0] = busy_of[4] = 1000;
     unsigned before = sets, highest = 0;
-    run(12); assert(recommended == (fast | 0x24) && park.outs == 2);
+    run(12); assert(recommended == (fast | 0x21) && park.outs == 2);
     for (unsigned i = before; i < sets; i++) highest = set_domain[i % 256] == 1 && set_key[i % 256] > highest ? set_key[i % 256] : highest;
     assert(device_khz[highest] >= 3000000);
 
     /* fast ones keep work while it lasts, then re-park after 1 s light */
     park_enabled = 0; run(1); park_enabled = 1;
     busy_of[0] = busy_of[4] = 1000; busy_script = (busy_step){ 30, 0x0a, 1000 };
-    run(60); assert(recommended == (fast | 0x24) && park.outs == 3);
+    run(60); assert(recommended == (fast | 0x21) && park.outs == 3);
     busy_of[0] = busy_of[4] = 1000; busy_of[1] = busy_of[3] = 50; busy_script = (busy_step){ 30, 0, 0 };
-    run(48); assert(recommended == (fast | 0x24) && park.outs == 4);
+    run(48); assert(recommended == (fast | 0x21) && park.outs == 4);
     busy_of[0] = busy_of[4] = 1000; busy_script = (busy_step){ 30, 0, 0 };
     run(80); assert(recommended == medium && park.outs == 5 && perf_domain[1].now == 0);
     busy_script.tick = 0;
@@ -1149,10 +1150,10 @@ int main(void)
     assert(mock_lb_refs == 1 && wakeups >= 1);
     run(1);
     assert(!park_parked(1) && (mock_lb_placed_cpu == 2 || mock_lb_placed_cpu == 3));
-    /* Thermal emergency (95 C) immediately unplaces thread and restores thermal ceiling priority. */
+    /* Thermal emergency (95 C) immediately unplaces thread, re-parks cluster 1, and restores thermal ceiling priority. */
     temp_now = 950;
     run(2);
-    assert(mock_lb_placed_cpu == -1 && mock_lb_unplaced == 1 && mock_lb_refs == 0);
+    assert(mock_lb_placed_cpu == -1 && mock_lb_unplaced == 1 && mock_lb_refs == 0 && park_parked(1));
     assert(perf_domain[1].cap == 0);
     topology = (ml_topology_info_t){ 2, { { 0x10100 }, { 0x10000 } } };
 

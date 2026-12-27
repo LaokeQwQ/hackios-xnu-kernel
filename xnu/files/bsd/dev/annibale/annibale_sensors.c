@@ -43,6 +43,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
+#include "annibale_ufshc.h"
 #include <sys/annibale_rpmh.h>
 #include <sys/annibale_rest.h>
 #include <sys/annibale_sensors.h>
@@ -861,6 +862,25 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 	case ANNIBALE_SENSORS_GET_THERMAL_V1:
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return annibale_cpufreq_thermal_snapshot((struct annibale_thermal_snapshot_v1 *)(void *)data);
+	case ANNIBALE_SENSORS_GET_STORAGE_THERMAL_V1: {
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		struct annibale_storage_thermal_v1 *out = (struct annibale_storage_thermal_v1 *)(void *)data;
+		int32_t deci_c = 0;
+		uint64_t at = 0;
+		uint32_t raw = 0, flags = 0;
+		int err = ufshc_read_case_temp(&deci_c, &at, &raw, &flags);
+		if (err != 0) {
+			return err;
+		}
+		bzero(out, sizeof(*out));
+		out->version = ANNIBALE_STORAGE_THERMAL_VERSION;
+		out->size = (uint32_t)sizeof(*out);
+		out->captured_at = at;
+		out->temp_deci_c = deci_c;
+		out->raw_attr = raw;
+		out->flags = flags;
+		return 0;
+	}
 	default:
 		return ENOTTY;
 	}

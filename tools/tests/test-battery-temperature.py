@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 POLICY = "xnu/files/bsd/dev/annibale/annibale_charger_policy.inc"
 MCA = "xnu/files/bsd/dev/annibale/annibale_charger_mca.inc"
+HV = "xnu/files/bsd/dev/annibale/annibale_charger_hv.inc"
 SMC_HDR = "xnu/files/bsd/dev/annibale/annibale_smc.h"
 PROBE_HDR = "xnu/files/bsd/dev/annibale/annibale_charger_probe.h"
 USBC_DIAG_HDR = "xnu/files/bsd/dev/annibale/annibale_usbc_diag.h"
@@ -45,6 +46,7 @@ def build(revision, work_dir):
     split_mode = '#include "annibale_charger_policy.inc"' in battery
     has_chls = '#include "annibale_smc.h"' in battery
     has_adc5 = '#include <sys/annibale_spmi_adc5.h>' in battery
+    has_hv = '#include "annibale_charger_hv.inc"' in battery
     mca_src = source(MCA, revision) if split_mode else ""
     has_usbc_diag = split_mode and '#include "annibale_usbc_diag.h"' in mca_src
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
@@ -54,6 +56,8 @@ def build(revision, work_dir):
     if split_mode:
         (work_dir / "annibale_charger_policy.inc").write_text(source(POLICY, revision))
         (work_dir / "annibale_charger_mca.inc").write_text(mca_src)
+        if has_hv:
+            (work_dir / "annibale_charger_hv.inc").write_text(source(HV, revision))
         if has_usbc_diag:
             (work_dir / "annibale_usbc_diag.h").write_text(source(USBC_DIAG_HDR, revision))
         if has_chls:
@@ -190,6 +194,8 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
         code += "\n#define HAS_CHLS_STAGE4 1\n"
     if has_adc5:
         code += "\n#define HAS_ADC5_STAGE2 1\n"
+    if has_hv:
+        code += "\n#define HAS_HV_STAGE3A 1\n"
     if has_usbc_diag:
         code += "\n#define HAS_OTG_USBC_GUARD 1\n"
     code += r'''
@@ -227,6 +233,7 @@ static void thread_wakeup(event_t ev);
     return 0;
 }
 static int battery_only;
+[[maybe_unused]] static bool chg_hv_enabled;
 static bool battery_soon;
 static int battery_trace;
 #ifdef HAS_POWER_CAPTURE
@@ -273,6 +280,9 @@ extern "C" enum annibale_adc5_err annibale_adc5_read(enum annibale_adc5_chan_id 
 }
 '''
         code += '#include "annibale_charger_mca.inc"\n'
+        if has_hv:
+            code += 'static uint64_t adc5_abs_to_ms(uint64_t abs_time);\n'
+            code += '#include "annibale_charger_hv.inc"\n'
     else:
         code += "\nstatic int pmic_glink_lock;\n" + "\n".join(mca) + "\n"
     code += r'''
@@ -332,7 +342,13 @@ static void deliver_reply(uint32_t op, uint32_t property, uint32_t result, int32
         pmic_glink_state.pending = {true, false, pmic_glink_state.glink_gen, op, property, seq, 0, 0};
     }
     uint32_t message[70] = {owner, 1, op, property, result, seq, (uint32_t)value};
-    if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
+    if (property == 0x21011) {
+        message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value;
+        if (value == 90002000) {
+            message[8] = 3000;
+            message[9] = 9000; message[10] = 9000; message[11] = 2000;
+        }
+    }
     annibale_pmic_glink_rx(message, sizeof(message));
     pmic_glink_state.pending.active = false;
 #else

@@ -430,18 +430,18 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 
 /* The router: ports of node 1; the test hands the modem's messages to a port's receive callback. */
 struct annibale_qrtr_port { annibale_qrtr_receive_t receive; void *context; bool open; };
-static annibale_qrtr_port ports[64];
+static annibale_qrtr_port ports[128];
 static unsigned opens, closes, sends;
 static int send_error;
 struct sent_t { annibale_qrtr_port *port; uint32_t node, to, len; uint8_t data[96]; };
-static sent_t sent[256];
+static sent_t sent[512];
 static annibale_qrtr_port *fake_open(annibale_qrtr_receive_t receive, annibale_qrtr_server_t, void *context) {
-    assert(!locked && opens < 64);
+    assert(!locked && opens < 128);
     ports[opens] = { receive, context, true };
     return &ports[opens++];
 }
 static int fake_send(annibale_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length) {
-    assert(!locked && port->open && length <= sizeof(sent[0].data) && sends < 256);
+    assert(!locked && port->open && length <= sizeof(sent[0].data) && sends < 512);
     if (send_error != 0) return send_error;
     sent[sends].port = port; sent[sends].node = node; sent[sends].to = to; sent[sends].len = (uint32_t)length;
     memcpy(sent[sends++].data, data, length);
@@ -1120,6 +1120,12 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "uint32_t mlen = rat_off ? (BBQ_SDU_HDR + 9u) : (BBQ_SDU_HDR + 16u);", "uint32_t mlen = BBQ_SDU_HDR + 16u;"),
     ("AnnibaleBaseband.cpp", "bbq_wr16(tlvs + off + 3, mode & ~BB_MODE_NR5G_BIT);", "(void)mode;"),
     ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
+    ("AnnibaleBaseband.cpp", "if (bb_dms_mode_tlv(sdu, n, 0x14u) != 1) {", "if (false) {"),
+    ("AnnibaleBaseband.cpp", "\tbb_dms_cancel_locked(true);\n\tuint32_t size = 0;", "\tuint32_t size = 0;"),
+    ("AnnibaleBaseband.cpp", "bb_dms_restore.mode = (uint8_t)bb_dms.previous;", "bb_dms_restore.mode = 0u;"),
+    ("AnnibaleBaseband.cpp", "bb_dms_restore.armed && !bb_dms_restore.in_flight && now >= bb_dms_restore.ready_at", "bb_dms_restore.armed && !bb_dms_restore.in_flight"),
+    ("AnnibaleBaseband.cpp", "if (result == 0 && error == 0 && bb_dms.server == bb_dms_restore.server) {", "if (bb_dms.server == bb_dms_restore.server) {"),
+    ("AnnibaleBaseband.cpp", "if (bb_dms_restore.in_flight && now >= bb_dms_restore.timeout_at) {", "if (false) {"),
 )
 
 

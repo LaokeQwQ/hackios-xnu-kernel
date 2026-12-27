@@ -479,6 +479,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 		    bb_nas_sub_local(channel, r, data + BBQ_HDR)) {
 			break;
 		}
+		bb_dms_event_report(r, data + BBQ_HDR, len - BBQ_HDR);
 		bb_sim_request(qmux, r, data + BBQ_HDR);
 		bb_queue_tx(r, (r.rewritten ? bb_out : data) + BBQ_HDR);
 		break;
@@ -866,6 +867,7 @@ annibale_bb_poll(void)
 		IOFreeData(tx.data, tx.len);
 	}
 	bb_usage_poll();
+	bb_dms_poll();
 	IOLockLock(bb_lock);
 	if ((++bb_polls & 7u) == 0) {
 		bb_check_servers();

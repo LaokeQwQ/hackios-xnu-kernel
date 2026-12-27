@@ -59,11 +59,18 @@ static int battery_trace;
 static uint32_t trace_refused;
 static int battery_power_capture;
 static int battery_only;
+static bool chg_hv_enabled;
 static int ext_flag;
 static int annibale_battery_external(void) { return ext_flag; }
+static uint64_t adc5_abs_to_ms(uint64_t abs_time) {
+    uint64_t ms = abs_time / NSEC_PER_MSEC;
+    return ms != 0ULL ? ms : 1ULL;
+}
 
 #include "annibale_charger_policy.inc"
+#include "annibale_charger_probe.h"
 #include "annibale_charger_mca.inc"
+#include "annibale_charger_hv.inc"
 
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xffu);
@@ -717,6 +724,173 @@ static void test_power_hud_getter(void) {
     assert(annibale_battery_power_hud(&h, sizeof(h)) && h.seq == 1);
 }
 
+/* ---- Row 12: Stage 3A opt-in fixed 9 V PD state machine & MCA wire tests ---- */
+static uint32_t g_hv_writes;
+static uint32_t g_hv_last_mv;
+static uint32_t g_hv_tx_result;
+
+static int mock_hv_tx(const void *data, uint32_t len) {
+    assert(len == sizeof(struct pmic_mca_request));
+    const struct pmic_mca_request *req = (const struct pmic_mca_request *)data;
+    struct pmic_mca_response resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.owner = BATTMGR_OWNER;
+    resp.type = BATTMGR_TYPE_REQ;
+    resp.opcode = req->opcode;
+    resp.property = req->property;
+    resp.seq = req->seq;
+    if (req->opcode == BATTMGR_OP_CHG_CTRL && req->property == MCA_PROP_FIXED_PD_VOLT) {
+        g_hv_writes++;
+        g_hv_last_mv = charger_read_le32(req->data);
+        resp.result = g_hv_tx_result;
+    }
+    annibale_pmic_glink_rx(&resp, sizeof(resp));
+    return 0;
+}
+
+static void test_stage3a_hv_fixed_9v(void) {
+    struct charger_hv_state st;
+    struct charger_hv_input in;
+    struct charger_hv_decision dec;
+    charger_hv_state_reset(&st);
+
+    struct charger_fixed_9v_pdo pdos[2] = {
+        { 5000, 5000, 3000 },
+        { 9000, 9000, 2000 },
+    };
+    memset(&in, 0, sizeof(in));
+    in.external = true;
+    in.adc5_active = true;
+    in.antiburn_hv_allowed = true;
+    in.limits_enable = true;
+    in.applied_ok = true;
+    in.applied_icl_ma = 2500;
+    in.vbus_valid = true;
+    in.vbus_mv = 5050;
+    in.now_ms = 10000;
+    charger_fixed_9v_evaluate(XM_PD, pdos, 2, true, 2500, false, true, false, 5050, true, &in.eval9v);
+    assert(in.eval9v.eligible && in.eval9v.pdo_slot == 1 && in.eval9v.target_icl_ma == 1600);
+
+    /* 1. Default opt_in_enabled=false (chg_hv=0): strictly zero HV action. */
+    in.opt_in_enabled = false;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_NONE && dec.reason == CHARGER_HV_REASON_DISABLED && !dec.keep_9v_icl_cap);
+
+    /* 2. Opt-in without pmic_adc5=2 active: refused fail-closed. */
+    in.opt_in_enabled = true;
+    in.adc5_active = false;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_NONE && dec.reason == CHARGER_HV_REASON_NO_ADC5);
+
+    /* 3. Active ADC5 but antiburn !hv_allowed: refused fail-closed. */
+    in.adc5_active = true;
+    in.antiburn_hv_allowed = false;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_NONE && dec.reason == CHARGER_HV_REASON_ANTIBURN);
+
+    /* 4. Pre-9V Buck ICL clamp ordering: 2500 mA applied must clamp ICL FIRST, never request 9 V. */
+    in.antiburn_hv_allowed = true;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_CLAMP_ICL && dec.reason == CHARGER_HV_REASON_WAIT_ICL);
+    assert(dec.keep_9v_icl_cap && dec.icl_cap_ma == 1600 && dec.want_fast_poll);
+
+    /* 5. Once Buck ICL <= 1600 is confirmed applied: request 9000 mV. */
+    in.applied_icl_ma = 1600;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_REQ_9V && dec.reason == CHARGER_HV_REASON_OK && dec.want_fast_poll);
+
+    /* 6. Waiting for VBUS rise -> confirm at 9000 mV -> steady state. */
+    st.requested_mv = 9000;
+    st.req_ms = 10000;
+    in.now_ms = 12000;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_NONE && st.confirmed_mv == 0 && dec.want_fast_poll);
+
+    in.vbus_mv = 9020;
+    charger_fixed_9v_evaluate(XM_PD, pdos, 2, true, 2500, false, true, false, 9020, true, &in.eval9v);
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_NONE && st.confirmed_mv == 9000 && !dec.want_fast_poll);
+
+    /* 7. VBUS > 9800 mV OVP immediately reverts to 5000 mV and blocks session. */
+    in.vbus_mv = 9850;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_REVERT_5V && dec.reason == CHARGER_HV_REASON_VBUS_OVP);
+    assert(st.session_blocked && st.revert_pending && st.confirmed_mv == 0 && dec.want_fast_poll);
+
+    /* 8. Detach clears session block and pending state. */
+    in.external = false;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_NONE && !st.session_blocked && !st.revert_pending && st.requested_mv == 0);
+
+    /* 9. 5 s confirmation timeout reverts to 5000 mV and blocks session. */
+    in.external = true;
+    in.vbus_mv = 5050;
+    in.now_ms = 20000;
+    charger_fixed_9v_evaluate(XM_PD, pdos, 2, true, 2500, false, true, false, 5050, true, &in.eval9v);
+    st.requested_mv = 9000;
+    st.req_ms = 20000;
+    in.now_ms = 25000;
+    charger_hv_stage3a_decide(&st, &in, &dec);
+    assert(dec.action == CHARGER_HV_ACT_REVERT_5V && dec.reason == CHARGER_HV_REASON_TIMEOUT && st.session_blocked);
+
+    /* 10. Live MCA wire orchestration through pmic_glink_hv_step() & fallback on gauge loss. */
+    g_hv_writes = 0; g_hv_last_mv = 0; g_hv_tx_result = 0;
+    annibale_pmic_glink_set_tx(mock_hv_tx);
+    pmic_glink_state.diag_adc5_active = true;
+    pmic_glink_state.diag_ab_active = false;
+    pmic_glink_state.diag_ab_hv_allowed = true;
+    pmic_glink_state.applied_set = true;
+    pmic_glink_state.applied_gen = pmic_glink_state.glink_gen;
+    pmic_glink_state.applied = (struct charge_limits){ .enable = true, .icl_ma = 1200, .ichg_ma = 3000, .fv_mv = 4480, .iterm_ma = 374 };
+
+    struct mca_pdo_table tbl;
+    memset(&tbl, 0, sizeof(tbl));
+    tbl.slots[0] = (struct mca_pdo){ 5000, 5000, 3000, true, false };
+    tbl.slots[1] = (struct mca_pdo){ 9000, 9000, 1200, true, false }; /* 1.2 A 9 V PDO caps ICL to 1200 mA */
+    tbl.valid_count = 2;
+
+    /* Default chg_hv_enabled=false emits zero 0x21018 writes. */
+    chg_hv_enabled = false;
+    uint32_t pre_cap = 0;
+    assert(!pmic_glink_hv_precheck_icl_cap(2500, XM_PD, &tbl, 0, false, false, true, 5050000, &pre_cap));
+    assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(g_hv_writes == 0);
+
+    /* Opt-in chg_hv_enabled=true caps ICL to 1200 mA and sends 9000 mV over 0x21018. */
+    chg_hv_enabled = true;
+    assert(pmic_glink_hv_precheck_icl_cap(2500, XM_PD, &tbl, 0, false, false, true, 5050000, &pre_cap));
+    assert(pre_cap == 1200);
+    fake_now = 30000ULL * NSEC_PER_MSEC;
+    assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(g_hv_writes == 1 && g_hv_last_mv == 9000 && pmic_glink_state.hv.requested_mv == 9000);
+    assert(pmic_glink_state.hv_req_ok == 1);
+
+    /* VBUS rises to 9010 mV -> confirmed 9000 mV; charger_state sysctl reports hv line. */
+    fake_now += NSEC_PER_SEC;
+    assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 9010000, true, false, 0));
+    assert(pmic_glink_state.hv.confirmed_mv == 9000 && g_hv_writes == 1);
+    struct sysctl_req sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    assert(charger_state_sysctl(NULL, NULL, 0, &sreq) == 0);
+    assert(strstr(sreq.text, "hv en=1 req=9000 conf=9000 rev=0 blk=0") != NULL);
+
+    /* Gauge failure fallback immediately sends 5000 mV over 0x21018. */
+    pmic_glink_hv_fallback_if_active();
+    assert(g_hv_writes == 2 && g_hv_last_mv == 5000 && pmic_glink_state.hv.requested_mv == 5000);
+    assert(pmic_glink_state.hv.confirmed_mv == 0 && !pmic_glink_state.hv.revert_pending);
+
+    /* DSP error on 9000 mV request latches session_blocked so it never spams. */
+    g_hv_tx_result = 0x100u;
+    fake_now += NSEC_PER_SEC;
+    assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(g_hv_writes == 3 && pmic_glink_state.hv.session_blocked && pmic_glink_state.hv_req_err == 1);
+    assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(g_hv_writes == 3);
+
+    chg_hv_enabled = false;
+    g_hv_tx_result = 0;
+}
+
 int main(void) {
     test_jeita_and_ovp();
     test_hvdcp_5v_and_9v();
@@ -727,7 +901,8 @@ int main(void) {
     test_otg_boost_and_usbc_observer();
     test_cp_safety_guards();
     test_power_hud_getter();
-    printf("annibale charger policy & MCA safety suite: all 9 groups passed\n");
+    test_stage3a_hv_fixed_9v();
+    printf("annibale charger policy & MCA safety suite: all 10 groups passed\n");
     return 0;
 }
 """

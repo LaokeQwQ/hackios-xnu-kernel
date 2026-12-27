@@ -719,22 +719,66 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
  *
  * Textures over one surface share its memory in Metal, and copies made per texture would each hold
  * bytes of their own: a draw into one would not reach a draw that samples another (backboardd made
- * three textures over one 240x240 surface in render89). So one texture of a pixel format and size
- * serves every request for that surface, kept in a table that holds it until nobody else does; a
- * request for a usage it was not made with replaces it with one made for both.
+ * three textures over one 240x240 surface in render89). Keep one canonical identity-swizzle linear
+ * backing texture per (device, surface ID or local pointer, plane, canonical format, WxH) and
+ * serve differing swizzles or sRGB views as rwa_texture_view children of that canonical texture so
+ * every view over the same surface shares one underlying Gallium resource inside a command buffer.
  */
 static id
 rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surface,
 			NSUInteger plane, const struct ann_surface *selected, void *allocation_base)
 {
-	static NSMutableDictionary *shared;   /* "surface plane format WxH" -> the retained texture */
+	static NSMutableDictionary *shared;
 	static pthread_mutex_t shared_lock = PTHREAD_MUTEX_INITIALIZER;
 	static unsigned said;
-	AnnibaleMetalTexture *texture, *before;
+	AnnibaleMetalTexture *canonical = nil, *before = nil;
 	NSUInteger usage = [d usage];
+	NSUInteger reqFmt = [d pixelFormat];
+	NSUInteger baseFmt = reqFmt;
+	MTLTextureSwizzleChannels sw = [d swizzle];
+	BOOL isIdentity = sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen &&
+			  sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
+	BOOL canView = mesa.texture_view != NULL;
+	BOOL shaderWriteOk = NO;
+	uint32_t sid = ann_surface_id(surface);
 	NSString *key;
-	id buffer;
+	id buffer = nil;
 	size_t row;
+
+	if (canView) {
+		switch (reqFmt) {
+		case MTLPixelFormatR8Unorm_sRGB:    baseFmt = MTLPixelFormatR8Unorm; break;
+		case MTLPixelFormatRG8Unorm_sRGB:   baseFmt = MTLPixelFormatRG8Unorm; break;
+		case MTLPixelFormatRGBA8Unorm_sRGB: baseFmt = MTLPixelFormatRGBA8Unorm; break;
+		case MTLPixelFormatBGRA8Unorm_sRGB: baseFmt = MTLPixelFormatBGRA8Unorm; break;
+		default: break;
+		}
+	}
+	switch (baseFmt) {
+	case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm:
+	case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
+	case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm:
+	case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float:
+	case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Snorm:
+	case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+	case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
+	case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm:
+	case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float:
+	case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Snorm:
+	case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint:
+	case MTLPixelFormatBGRA8Unorm:
+	case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint:
+	case MTLPixelFormatRG11B10Float: case MTLPixelFormatBGR10A2Unorm:
+	case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+	case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm:
+	case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
+	case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
+		shaderWriteOk = YES;
+		break;
+	default:
+		break;
+	}
+	BOOL needView = canView && (!isIdentity || reqFmt != baseFmt);
 
 	pthread_mutex_lock(&shared_lock);
 	if (selected == NULL && (shared == nil || [shared count] == 0)) {
@@ -746,10 +790,27 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	for (NSString *gone in [shared allKeys])
 		if ([[shared objectForKey:gone] retainCount] == 1)
 			[shared removeObjectForKey:gone];
-	MTLTextureSwizzleChannels sw = [d swizzle];
-	key = [NSString stringWithFormat:@"%p %lu %lu %lux%lu %u,%u,%u,%u", surface, (unsigned long)plane,
-	       (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
-	       sw.red, sw.green, sw.blue, sw.alpha];
+	if (canView) {
+		if (sid != 0)
+			key = [NSString stringWithFormat:@"%p id:%u %lu %lu %lux%lu", device, sid,
+			       (unsigned long)plane, (unsigned long)baseFmt,
+			       (unsigned long)[d width], (unsigned long)[d height]];
+		else
+			key = [NSString stringWithFormat:@"%p ptr:%p %lu %lu %lux%lu", device, surface,
+			       (unsigned long)plane, (unsigned long)baseFmt,
+			       (unsigned long)[d width], (unsigned long)[d height]];
+	} else {
+		if (sid != 0)
+			key = [NSString stringWithFormat:@"%p id:%u %lu %lu %lux%lu %u,%u,%u,%u", device, sid,
+			       (unsigned long)plane, (unsigned long)reqFmt,
+			       (unsigned long)[d width], (unsigned long)[d height],
+			       sw.red, sw.green, sw.blue, sw.alpha];
+		else
+			key = [NSString stringWithFormat:@"%p ptr:%p %lu %lu %lux%lu %u,%u,%u,%u", device, surface,
+			       (unsigned long)plane, (unsigned long)reqFmt,
+			       (unsigned long)[d width], (unsigned long)[d height],
+			       sw.red, sw.green, sw.blue, sw.alpha];
+	}
 	before = [shared objectForKey:key];
 	if (before != nil &&
 	    ([before usage] == 0 ||
@@ -758,44 +819,74 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 				  MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)) ==
 	       (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
 		MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView))))) {
-		[before retain];
+		canonical = [before retain];
 		pthread_mutex_unlock(&shared_lock);
-		return before;
+		if (needView) {
+			id view = [canonical annibaleViewWithPixelFormat:reqFmt
+								  levels:NSMakeRange(0, 1)
+								  slices:NSMakeRange(0, 1)
+								    type:MTLTextureType2D
+								 swizzle:sw];
+			[canonical release];
+			return view;
+		}
+		return canonical;
 	}
 	if (selected == NULL) {
 		pthread_mutex_unlock(&shared_lock);
 		return nil;
 	}
 	row = selected->rowBytes;
-	d = [[d copy] autorelease];
-	[d setUsage:usage == 0 ? 0 :
-	    (usage | (before != nil ? [before usage] :
-	     (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)))];
-	/* the buffer reads and writes the surface's memory for as long as it lives */
-	CFRetain(surface);
-	buffer = [device newBufferWithBytesNoCopy:allocation_base length:selected->size
-					  options:0 deallocator:^(void *bytes, NSUInteger length) {
-		(void)bytes; (void)length;
-		CFRelease(surface);
-	}];
-	if (buffer == nil) {
-		CFRelease(surface);
-		pthread_mutex_unlock(&shared_lock);
-		return nil;
+	MTLTextureDescriptor *desc = [[d copy] autorelease];
+	if (canView) {
+		[desc setPixelFormat:baseFmt];
+		[desc setSwizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+							       MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha)];
 	}
-	texture = [buffer newTextureWithDescriptor:d offset:selected->offset bytesPerRow:row];
+	NSUInteger baseUsage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+			       MTLTextureUsagePixelFormatView |
+			       (shaderWriteOk ? MTLTextureUsageShaderWrite : 0);
+	[desc setUsage:usage == 0 ? 0 : (usage | (before != nil ? [before usage] : baseUsage))];
+	if (before != nil && [before buffer] != nil &&
+	    [before bufferOffset] == selected->offset && [before bufferBytesPerRow] == row) {
+		buffer = [[before buffer] retain];
+	} else {
+		/* the buffer reads and writes the surface's memory for as long as it lives */
+		CFRetain(surface);
+		buffer = [device newBufferWithBytesNoCopy:allocation_base length:selected->size
+						  options:0 deallocator:^(void *bytes, NSUInteger length) {
+			(void)bytes; (void)length;
+			CFRelease(surface);
+		}];
+		if (buffer == nil) {
+			CFRelease(surface);
+			pthread_mutex_unlock(&shared_lock);
+			return nil;
+		}
+	}
+	canonical = [buffer newTextureWithDescriptor:desc offset:selected->offset bytesPerRow:row];
 	[buffer release];   /* the texture holds it (annibaleSetBuffer) */
-	if (texture != nil) {
-		[texture annibaleSetSurface:surface plane:plane];
-		[shared setObject:texture forKey:key];
+	if (canonical != nil) {
+		[canonical annibaleSetSurface:surface plane:plane];
+		[shared setObject:canonical forKey:key];
 	}
 	pthread_mutex_unlock(&shared_lock);
-	if (texture != nil && said < 64)
-		rw_print("surface %p of %lux%lu format %lu usage %#lx at %zu bytes a row is sampled "
-			 "through a copy%s (%u)\n", surface, (unsigned long)[d width],
-			 (unsigned long)[d height], (unsigned long)[d pixelFormat], (unsigned long)usage,
-			 row, before != nil ? ", replacing one of a narrower usage" : "", said++);
-	return texture;
+	if (canonical != nil && said < 64)
+		rw_print("surface %p (id %u) of %lux%lu format %lu (base %lu) usage %#lx at %zu bytes a row "
+			 "is sampled through a copy%s (%u)\n", surface, sid, (unsigned long)[d width],
+			 (unsigned long)[d height], (unsigned long)reqFmt, (unsigned long)baseFmt,
+			 (unsigned long)usage, row, before != nil ? ", replacing one of a narrower usage" : "",
+			 said++);
+	if (canonical != nil && needView) {
+		id view = [canonical annibaleViewWithPixelFormat:reqFmt
+							  levels:NSMakeRange(0, 1)
+							  slices:NSMakeRange(0, 1)
+							    type:MTLTextureType2D
+							 swizzle:sw];
+		[canonical release];
+		return view;
+	}
+	return canonical;
 }
 
 #include "annibalemetal_yuv.inc"

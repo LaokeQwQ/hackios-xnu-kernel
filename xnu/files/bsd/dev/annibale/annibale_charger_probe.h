@@ -413,6 +413,211 @@ charger_fixed_9v_evaluate(uint32_t xm_type, const struct charger_fixed_9v_pdo *p
 	}
 }
 
+/* ---- Stage 3A Opt-In Fixed 9 V Buck State Machine (chg_hv=0 default) ---- */
+
+#define CHARGER_HV_TARGET_NONE        0u
+#define CHARGER_HV_TARGET_5V_MV       5000u
+#define CHARGER_HV_TARGET_9V_MV       CHARGER_FIXED_9V_MV
+#define CHARGER_HV_VBUS_5V_MAX_MV     6000u
+#define CHARGER_HV_CONFIRM_TIMEOUT_MS 5000ULL
+
+enum charger_hv_action {
+	CHARGER_HV_ACT_NONE      = 0,
+	CHARGER_HV_ACT_CLAMP_ICL = 1, /* Wait for Buck ICL <= target_icl_ma ACK before 9 V */
+	CHARGER_HV_ACT_REQ_9V    = 2, /* Send MCA_PROP_FIXED_PD_VOLT = 9000 */
+	CHARGER_HV_ACT_REVERT_5V = 3, /* Send MCA_PROP_FIXED_PD_VOLT = 5000 */
+};
+
+enum charger_hv_reason {
+	CHARGER_HV_REASON_DISABLED   = 0, /* chg_hv == 0 (strictly zero HV writes) */
+	CHARGER_HV_REASON_OK         = 1,
+	CHARGER_HV_REASON_DETACHED   = 2,
+	CHARGER_HV_REASON_NO_ADC5    = 3, /* pmic_adc5 != 2 or quarantined */
+	CHARGER_HV_REASON_ANTIBURN   = 4, /* dual-NTC antiburn active or !hv_allowed */
+	CHARGER_HV_REASON_INELIGIBLE = 5, /* type/PDO/JEITA/fault/battery_only gate */
+	CHARGER_HV_REASON_HOLD       = 6, /* CHLS hold, OVP, hot_stop, OTG, or !enable */
+	CHARGER_HV_REASON_WAIT_ICL   = 7, /* Buck ICL not yet confirmed <= target_icl_ma */
+	CHARGER_HV_REASON_VBUS_OVP   = 8, /* VBUS > 9800 mV -> revert + session block */
+	CHARGER_HV_REASON_TIMEOUT    = 9, /* 9 V VBUS not confirmed within 5 s */
+	CHARGER_HV_REASON_BLOCKED    = 10, /* Session blocked after DSP error/timeout/OVP */
+};
+
+struct charger_hv_state {
+	uint32_t requested_mv;   /* 0, 5000, or 9000 */
+	uint32_t confirmed_mv;   /* 0 or 9000 */
+	uint64_t req_ms;         /* monotonic ms when 9000 mV write ACKed */
+	bool     revert_pending; /* true until 5000 mV write ACKs or cable detaches */
+	bool     session_blocked;/* blocks re-requesting 9 V for this supply_gen */
+	uint8_t  last_reason;    /* enum charger_hv_reason */
+	uint8_t  pdo_slot;       /* 0..6 for active 9 V fixed PDO */
+	uint32_t target_icl_ma;  /* <= 1600 mA */
+};
+
+struct charger_hv_input {
+	bool                        opt_in_enabled; /* chg_hv == 1 */
+	bool                        external;
+	bool                        otg_sourcing;
+	bool                        adc5_active;
+	bool                        antiburn_active;
+	bool                        antiburn_hv_allowed;
+	bool                        limits_enable;
+	bool                        chls_hold;
+	bool                        applied_ok;
+	uint32_t                    applied_icl_ma;
+	bool                        vbus_valid;
+	uint32_t                    vbus_mv;
+	uint64_t                    now_ms;
+	struct charger_fixed_9v_eval eval9v;
+};
+
+struct charger_hv_decision {
+	enum charger_hv_action action;
+	enum charger_hv_reason reason;
+	bool                   keep_9v_icl_cap;
+	bool                   want_fast_poll;
+	uint32_t               icl_cap_ma;
+};
+
+static inline void
+charger_hv_state_reset(struct charger_hv_state *st)
+{
+	if (st != NULL) {
+		memset(st, 0, sizeof(*st));
+	}
+}
+
+/*
+ * Fail-closed Stage 3A state evaluator. Enforces:
+ *   1. Zero HV writes when opt_in_enabled == false (chg_hv=0 default).
+ *   2. Never requests 9000 mV until Buck ICL <= target_icl_ma is confirmed applied.
+ *   3. Immediately requests 5000 mV fallback on any exit, fault, antiburn, ADC5
+ *      loss, CHLS/OVP/hot_stop, VBUS > 9800 mV, or 5 s confirmation timeout.
+ */
+static inline void
+charger_hv_stage3a_decide(struct charger_hv_state *st, const struct charger_hv_input *in,
+    struct charger_hv_decision *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (st == NULL || in == NULL || out == NULL) {
+		return;
+	}
+	if (!in->opt_in_enabled) {
+		charger_hv_state_reset(st);
+		st->last_reason = (uint8_t)CHARGER_HV_REASON_DISABLED;
+		out->reason = CHARGER_HV_REASON_DISABLED;
+		return;
+	}
+	if (!in->external) {
+		charger_hv_state_reset(st);
+		st->last_reason = (uint8_t)CHARGER_HV_REASON_DETACHED;
+		out->reason = CHARGER_HV_REASON_DETACHED;
+		return;
+	}
+
+	bool hv_active = (st->requested_mv == CHARGER_HV_TARGET_9V_MV) ||
+	    (st->confirmed_mv == CHARGER_HV_TARGET_9V_MV);
+	uint32_t safe_icl = (in->eval9v.eligible && in->eval9v.target_icl_ma > 0u) ?
+	    in->eval9v.target_icl_ma : CHARGER_FIXED_9V_BUCK_ICL_MA;
+
+	if (st->revert_pending) {
+		out->action = CHARGER_HV_ACT_REVERT_5V;
+		out->reason = (enum charger_hv_reason)st->last_reason;
+		out->keep_9v_icl_cap = true;
+		out->icl_cap_ma = CHARGER_FIXED_9V_BUCK_ICL_MA;
+		out->want_fast_poll = true;
+		return;
+	}
+	if (hv_active && in->vbus_valid && in->vbus_mv > CHARGER_FIXED_9V_VBUS_MAX_MV) {
+		st->session_blocked = true;
+		st->revert_pending = true;
+		st->confirmed_mv = 0u;
+		st->last_reason = (uint8_t)CHARGER_HV_REASON_VBUS_OVP;
+		out->action = CHARGER_HV_ACT_REVERT_5V;
+		out->reason = CHARGER_HV_REASON_VBUS_OVP;
+		out->keep_9v_icl_cap = true;
+		out->icl_cap_ma = CHARGER_FIXED_9V_BUCK_ICL_MA;
+		out->want_fast_poll = true;
+		return;
+	}
+
+	enum charger_hv_reason block_reason = CHARGER_HV_REASON_OK;
+	if (in->otg_sourcing || !in->limits_enable || in->chls_hold) {
+		block_reason = CHARGER_HV_REASON_HOLD;
+	} else if (!in->adc5_active) {
+		block_reason = CHARGER_HV_REASON_NO_ADC5;
+	} else if (in->antiburn_active || !in->antiburn_hv_allowed) {
+		block_reason = CHARGER_HV_REASON_ANTIBURN;
+	} else if (!in->eval9v.eligible) {
+		block_reason = CHARGER_HV_REASON_INELIGIBLE;
+	} else if (st->session_blocked) {
+		block_reason = CHARGER_HV_REASON_BLOCKED;
+	}
+
+	if (block_reason != CHARGER_HV_REASON_OK) {
+		st->last_reason = (uint8_t)block_reason;
+		out->reason = block_reason;
+		if (hv_active) {
+			st->revert_pending = true;
+			st->confirmed_mv = 0u;
+			out->action = CHARGER_HV_ACT_REVERT_5V;
+			out->keep_9v_icl_cap = true;
+			out->icl_cap_ma = CHARGER_FIXED_9V_BUCK_ICL_MA;
+			out->want_fast_poll = true;
+		} else if (in->vbus_valid && in->vbus_mv > CHARGER_HV_VBUS_5V_MAX_MV) {
+			out->keep_9v_icl_cap = true;
+			out->icl_cap_ma = CHARGER_FIXED_9V_BUCK_ICL_MA;
+		}
+		return;
+	}
+
+	st->pdo_slot = in->eval9v.pdo_slot;
+	st->target_icl_ma = safe_icl;
+	out->keep_9v_icl_cap = true;
+	out->icl_cap_ma = safe_icl;
+
+	if (st->requested_mv == CHARGER_HV_TARGET_9V_MV) {
+		if (in->eval9v.vbus_confirmed) {
+			st->confirmed_mv = CHARGER_HV_TARGET_9V_MV;
+			st->last_reason = (uint8_t)CHARGER_HV_REASON_OK;
+			out->action = CHARGER_HV_ACT_NONE;
+			out->reason = CHARGER_HV_REASON_OK;
+			return;
+		}
+		st->confirmed_mv = 0u;
+		if (st->req_ms != 0ULL && in->now_ms > st->req_ms &&
+		    (in->now_ms - st->req_ms) >= CHARGER_HV_CONFIRM_TIMEOUT_MS) {
+			st->session_blocked = true;
+			st->revert_pending = true;
+			st->last_reason = (uint8_t)CHARGER_HV_REASON_TIMEOUT;
+			out->action = CHARGER_HV_ACT_REVERT_5V;
+			out->reason = CHARGER_HV_REASON_TIMEOUT;
+			out->want_fast_poll = true;
+			return;
+		}
+		st->last_reason = (uint8_t)CHARGER_HV_REASON_OK;
+		out->action = CHARGER_HV_ACT_NONE;
+		out->reason = CHARGER_HV_REASON_OK;
+		out->want_fast_poll = true;
+		return;
+	}
+
+	/* Never request 9000 mV while Buck ICL could still be above the 9 V cap (e.g. 2500 mA). */
+	if (!in->applied_ok || in->applied_icl_ma > safe_icl) {
+		st->last_reason = (uint8_t)CHARGER_HV_REASON_WAIT_ICL;
+		out->action = CHARGER_HV_ACT_CLAMP_ICL;
+		out->reason = CHARGER_HV_REASON_WAIT_ICL;
+		out->want_fast_poll = true;
+		return;
+	}
+
+	st->last_reason = (uint8_t)CHARGER_HV_REASON_OK;
+	out->action = CHARGER_HV_ACT_REQ_9V;
+	out->reason = CHARGER_HV_REASON_OK;
+	out->want_fast_poll = true;
+}
+
 /* ---- SC8585 / SC8581 / SC8561 / SY6541 Read-Only ADC & Status Decoders ---- */
 
 #define CP_REG_INT_STAT             0x10u /* bit 0 = USB_PRESENT; bits [5:0] for int_stat 0..5 */
