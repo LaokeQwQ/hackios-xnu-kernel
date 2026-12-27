@@ -448,8 +448,8 @@ public:
 	static void presenterMain(void * self, wait_result_t result);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void reportFrameTimes(void);
-	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
-	void drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
+	bool drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
+	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing);

@@ -725,12 +725,12 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
  * panel may be of another size, and the layer itself may be scaled: both are done in one
  * step, bilinear (or nearest neighbour: fb_filter=0).
  */
-void
+bool
 IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing)
 {
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
-	int32_t px0, py0, px1, py1, cx0, cx1;
+	int32_t px0, py0, px1, py1, cx0, cx1, cy0, cy1;
 	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
 	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
 	RowJob job = {};
@@ -745,8 +745,17 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		dw = (int32_t) fWidth;
 		dh = (int32_t) fHeight;
 	}
-	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
-		return;
+	if (sx < 0 || sy < 0 || (uint32_t) sx >= s->info.width || (uint32_t) sy >= s->info.height) {
+		return false;
+	}
+	if ((uint64_t) (uint32_t) sx + (uint64_t) (uint32_t) sw > s->info.width) {
+		sw = (int32_t) (s->info.width - (uint32_t) sx);
+	}
+	if ((uint64_t) (uint32_t) sy + (uint64_t) (uint32_t) sh > s->info.height) {
+		sh = (int32_t) (s->info.height - (uint32_t) sy);
+	}
+	if (sw <= 0 || sh <= 0) {
+		return false;
 	}
 	/* the rectangle on the panel */
 	px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
@@ -754,10 +763,17 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
 	py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
 	if (px1 <= px0 || py1 <= py0) {
-		return;
+		return false;
+	}
+	cx0 = px0 < 0 ? 0 : (px0 > (int32_t) fPanelWidth ? (int32_t) fPanelWidth : px0);
+	cx1 = px1 < 0 ? 0 : (px1 > (int32_t) fPanelWidth ? (int32_t) fPanelWidth : px1);
+	cy0 = py0 < 0 ? 0 : (py0 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py0);
+	cy1 = py1 < 0 ? 0 : (py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1);
+	if (cx1 <= cx0 || cy1 <= cy0) {
+		return false;
 	}
 	if (fSingleLayer && overlayMirror() == NULL && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
-		return;
+		return true;
 	}
 	if ((!fSingleLayer || overlayMirror() != NULL) && flip_dpu_scale_fallback()) {
 		fRowHashRows = 0;
@@ -793,8 +809,6 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
 		}
 	}
-	cx0 = px0 < 0 ? 0 : px0;
-	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
 	job.pixelFormat = s->info.pixelFormat;
@@ -813,13 +827,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	}
 	if (!has_dirty_band) {
 		fStatUnchanged++;
-		return;
+		return true;
 	}
-	fIslandFresh = fIslandFresh || (!fSingleLayer && islandCovers(cx0, py0, cx1, py1));
-	if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
-		int32_t cy0 = py0 < 0 ? 0 : py0;
-		int32_t cy1 = (uint32_t) py1 > fPanelHeight ? (int32_t) fPanelHeight : py1;
-
+	fIslandFresh = fIslandFresh || (!fSingleLayer && islandCovers(cx0, cy0, cx1, cy1));
+	if (fSingleLayer && (cx0 > 0 || cy0 > 0 || cx1 < (int32_t) fPanelWidth || cy1 < (int32_t) fPanelHeight)) {
 		for (int32_t y = 0; y < cy0; y++) {
 			bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 		}
@@ -851,7 +862,12 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 					fColumn[x] = (uint32_t) (at >> 8);
 					fColumnWeight[x] = (uint16_t) (fColumn[x] + 1 < (uint32_t) sw ? at & 255 : 0);
 				} else {
-					fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
+					uint32_t col = (uint32_t) ((int64_t) (x - px0) * sw / (px1 - px0));
+
+					if (col >= (uint32_t) sw) {
+						col = (uint32_t) sw - 1u;
+					}
+					fColumn[x] = (uint32_t) sx + col;
 				}
 			}
 			memcpy(fColumnGeometry, colGeom, sizeof(colGeom));
@@ -887,7 +903,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	if (job.allDirty) {
-		if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+		if (fSingleLayer && (cx0 > 0 || cy0 > 0 || cx1 < (int32_t) fPanelWidth || cy1 < (int32_t) fPanelHeight)) {
 			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
 		} else {
 			overlayMarkMirrorValid(cx0, job.by0, cx1, job.by1);
@@ -895,4 +911,5 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	}
 	fBufferSeq[targetBuf] = fRowSeq;
 	fLastBufSeqAfter = fRowSeq;
+	return true;
 }

@@ -90,21 +90,26 @@ struct IOMobileFramebuffer {
     void overlayMarkMirrorValid(int32_t, int32_t, int32_t, int32_t) {}
     bool islandCovers(int32_t, int32_t, int32_t, int32_t) { return false; }
     void islandPanel() {}
-    void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *) {
+    bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *) {
         /* Unscaled BGRA base rows follow drawRows(). All blending runs in the driver. */
         assert(!fSingleLayer && s->info.pixelFormat == 0x42475241);
-        assert(src[2] == dst[2] && src[3] == dst[3] && src[2] > 0 && src[3] > 0);
-        assert(src[0] >= 0 && src[1] >= 0 && dst[0] >= 0 && dst[1] >= 0);
-        assert(src[0] + src[2] <= (int)s->info.width && src[1] + src[3] <= (int)s->info.height);
-        assert(dst[0] + dst[2] <= (int)fPanelWidth && dst[1] + dst[3] <= (int)fPanelHeight);
-        for (int y = 0; y < dst[3]; ++y) {
-            auto *row = (uint32_t *)(s->pixels() + (src[1] + y) * s->info.bytesPerRow) + src[0];
-            memcpy(fBase + (dst[1] + y) * fRowBytes + dst[0] * 4, row, dst[2] * 4);
-            fb_pixel_mirror_row(mirror, dst[1] + y, row, dst[0], dst[2]);
+        int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+        int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+        if (sw <= 0 || sh <= 0) { sx = sy = 0; sw = (int32_t)s->info.width; sh = (int32_t)s->info.height; }
+        if (dw <= 0 || dh <= 0) { dx = dy = 0; dw = (int32_t)fWidth; dh = (int32_t)fHeight; }
+        assert(sw == dw && sh == dh && sw > 0 && sh > 0);
+        assert(sx >= 0 && sy >= 0 && dx >= 0 && dy >= 0);
+        assert(sx + sw <= (int)s->info.width && sy + sh <= (int)s->info.height);
+        assert(dx + dw <= (int)fPanelWidth && dy + dh <= (int)fPanelHeight);
+        for (int y = 0; y < dh; ++y) {
+            auto *row = (uint32_t *)(s->pixels() + (sy + y) * s->info.bytesPerRow) + sx;
+            memcpy(fBase + (dy + y) * fRowBytes + dx * 4, row, dw * 4);
+            fb_pixel_mirror_row(mirror, dy + y, row, dx, dw);
         }
         flip_whole();
+        return true;
     }
-    void drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
+    bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
     void recordScanout(uint8_t *, uint32_t, uint32_t);
@@ -634,6 +639,62 @@ static void test_three_slot_sequence() {
     capture.finish("three.bin");
 }
 
+static void test_offpanel_and_failed_underlay(void) {
+    constexpr uint32_t W = 64, H = 64;
+    std::vector<uint32_t> panel(W * H, 0xcdcdcdcdu);
+    std::vector<uint8_t> yuv_storage(W * H * 3 / 2);
+    MiniIOSurface yuv = gray_surface(W, H, yuv_storage.data(), 240);
+    struct fb_yuv420_plane_view view = {
+        .yBase = yuv_storage.data(), .uvBase = yuv_storage.data() + W * H,
+        .yW = W, .yH = H, .yBPR = W, .uvW = W / 2, .uvH = H / 2, .uvBPR = W,
+        .fullRange = true, .matrix = 1u, .p010 = false,
+    };
+    /* Off-left (px1 <= 0) and off-top (py1 <= 0) rects must clip empty, never wrap unsigned. */
+    assert(!fbDrawYuv420Rect((uint8_t *)panel.data(), W, H, W * 4, &view, 0, 0, W, H, -40, 0, -4, H));
+    assert(!fbDrawYuv420Rect((uint8_t *)panel.data(), W, H, W * 4, &view, 0, 0, W, H, 0, -40, W, -4));
+    for (uint32_t px : panel) assert(px == 0xcdcdcdcdu);
+
+    std::vector<uint32_t> ui_pixels(W * H, 0u);
+    for (uint32_t y = 40; y < 56; y++) {
+        for (uint32_t x = 8; x < 56; x++) ui_pixels[y * W + x] = px_bgra(200, 120, 40, 255);
+    }
+    assert(!fbCompositeOverRect((uint8_t *)panel.data(), W, H, W * 4, (const uint8_t *)ui_pixels.data(),
+        W, H, W * 4, FOURCC('B','G','R','A'), 0, 0, W, H, -32, 0, -2, H));
+    assert(!fbCompositeOverRect((uint8_t *)panel.data(), W, H, W * 4, (const uint8_t *)ui_pixels.data(),
+        W, H, W * 4, FOURCC('B','G','R','A'), 0, 0, W, H, 0, -32, W, -2));
+    for (uint32_t px : panel) assert(px == 0xcdcdcdcdu);
+
+    /* Off-panel or invalid YUV underlay must not set hasUnderlay, so slot 1 overwrites stale fBase. */
+    MiniIOSurface ui = bgra_surface(W, H, ui_pixels.data());
+    IOMobileFramebuffer fb = {};
+    fb.fBase = (uint8_t *)panel.data();
+    fb.fWidth = fb.fPanelWidth = W;
+    fb.fHeight = fb.fPanelHeight = H;
+    fb.fRowBytes = W * 4;
+    fb.fGraphics = true;
+    fb.fSingleLayer = false;
+    MiniIOSurface *surfaces[SWAP_LAYERS] = {nullptr, &ui, &yuv, nullptr};
+    for (int mode = 0; mode < 2; mode++) {
+        std::fill(panel.begin(), panel.end(), 0xcdcdcdcdu);
+        uint8_t wire[SWAP_SIZE] = {};
+        uint32_t sid1 = 10, sid2 = 20;
+        memcpy(wire + SWAP_SURFACE(1), &sid1, 4);
+        memcpy(wire + SWAP_SURFACE(2), &sid2, 4);
+        int32_t bad_src[4] = {mode == 1 ? -4 : 0, 0, (int32_t)W, (int32_t)H};
+        int32_t bad_dst[4] = {0, mode == 0 ? -40 : 0, (int32_t)W, mode == 0 ? 32 : (int32_t)H};
+        memcpy(wire + SWAP_SOURCE(2), bad_src, sizeof(bad_src));
+        memcpy(wire + SWAP_DEST(2), bad_dst, sizeof(bad_dst));
+        uint32_t layers = 0;
+        bool cleared = false;
+        MiniIOSurface *recorded = nullptr;
+        fb.showLayers(wire, surfaces, 0x6u, false, &layers, &recorded, &cleared, nullptr);
+        assert(layers == 0x6u && !cleared);
+        /* Transparent UI cutout is clean black (0), never 0xcd stale ghosting or smeared YUV. */
+        assert(panel[10 * W + 10] == 0u);
+        assert(panel[48 * W + 20] == px_bgra(200, 120, 40, 255));
+    }
+}
+
 int main(void) {
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','v'), 2));
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','f'), 2));
@@ -648,6 +709,7 @@ int main(void) {
     test_two_slot_sequence(Scene::Split, "normal.log", "normal.bin");
     test_two_slot_sequence(Scene::SplitWhite, "white.log", "white.bin");
     test_three_slot_sequence();
+    test_offpanel_and_failed_underlay();
     puts("MiniFramebufferYuv host test: 420v (BT.601/BT.709), 420f, bounds/scaling, and Safari multi-layer srcOver passed");
     return 0;
 }
