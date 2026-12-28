@@ -83,6 +83,7 @@ enum {
 	kACMMaxDataBytes                = 0x0E00, /* LibCall_ACMContextSetData limit */
 	kACMMaxEnvVars                  = 32,
 	kACMMaxEnvVarBytes              = 2048,   /* var 36 allocates 2048B in ACMLib */
+	kACMEnvContextPools             = 0x45,
 	kACMDataTypeEncodingSeed        = 13u,
 	kACMDataTypePassphrase          = 7u,     /* profiled/MC ACMContextSetData new/old passcode */
 	kACMRatchetResponseSize         = 0x014B, /* 331 bytes: 56B config + [0x100..0x14B) 75B status */
@@ -843,6 +844,23 @@ mini_acm_dispatch(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
 			return kACMStatusInvalidParam;
 		}
 		uint32_t var_id = mini_acm_rd32(payload);
+		if (var_id == kACMEnvContextPools) {
+			/* 23G90 LACACMPoolsInfo reads 13 little-endian u16s. MiniACM has
+			 * one disposable pool. External references share the original slot. */
+			uint16_t info[13] = {};
+			if (out_buf == NULL || out_cap < sizeof(info)) {
+				return kACMStatusBufferTooSmall;
+			}
+			info[0] = kACMMaxContexts;
+			for (size_t i = 0; i < kACMMaxContexts; i++) {
+				if (st->contexts[i].in_use) {
+					info[3]++;
+				}
+			}
+			memcpy(out_buf, info, sizeof(info));
+			*io_out_len = sizeof(info);
+			return kACMStatusSuccess;
+		}
 		for (size_t i = 0; i < kACMMaxEnvVars; i++) {
 			if (st->env_vars[i].in_use && st->env_vars[i].var_id == var_id) {
 				if (out_buf == NULL || out_cap < st->env_vars[i].data_len) {
@@ -865,6 +883,9 @@ mini_acm_dispatch(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
 			return kACMStatusInvalidParam;
 		}
 		uint32_t var_id = mini_acm_rd32(payload + 0);
+		if (var_id == kACMEnvContextPools) {
+			return kACMStatusAccessDenied;
+		}
 		uint32_t data_len = mini_acm_rd32(payload + 8);
 		if (data_len > plen - 44 || data_len > kACMMaxEnvVarBytes) {
 			return kACMStatusInvalidParam;

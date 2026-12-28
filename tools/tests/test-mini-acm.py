@@ -222,6 +222,22 @@ int main(void) {
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
 	assert(rc == 0 && olen == 4 && mini_acm_rd32(resp) == 0x01020304u);
 
+	/* One of these two live contexts also has an external reference. */
+	auto check_pool = [&](uint16_t used) {
+		uint8_t key[4], input[12];
+		mini_acm_wr32(key, 0x45);
+		size_t n = build_cmd(input, kACMCmdGetEnvVar, key, sizeof(key));
+		uint16_t info[13] = {};
+		size_t size = sizeof(info);
+		assert(mini_acm_dispatch(&st, &kCB, &env, input, n, (uint8_t *)info, &size) == 0);
+		assert(size == 26 && info[0] == kACMMaxContexts && info[3] == used);
+		assert(info[1] == 0 && info[4] == 0);
+	};
+	check_pool(2);
+	mini_acm_wr32(ev_set, 0x45);
+	rlen = build_cmd(req, kACMCmdSetEnvVar, ev_set, sizeof(ev_set));
+	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen) == kACMStatusAccessDenied);
+
 	/* 6. SEPControl ratchetStatusWithConfig {1, 2, 0} -> 4 + 0x14B bytes */
 	uint8_t sep_in[16 + 4 + 4 + 12];
 	memset(sep_in, 0, sizeof(sep_in));
@@ -414,6 +430,7 @@ int main(void) {
 		assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
 	}
 	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusNoMem);
+	check_pool(kACMMaxContexts);
 	memcpy(seedRequest, h1, sizeof(h1));
 	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
 	olen = sizeof(resp);
@@ -426,10 +443,12 @@ int main(void) {
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
 	assert(rc == 0);
 	assert(mini_acm_find_ctx(&st, h1) != NULL);
+	check_pool(kACMMaxContexts);
 
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
 	assert(rc == 0);
 	assert(mini_acm_find_ctx(&st, h1) == NULL);
+	check_pool(kACMMaxContexts - 1);
 
 	memcpy(seedRequest, h1, sizeof(h1));
 	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));

@@ -1120,6 +1120,7 @@ annibale_fp_init(void)
 		printf("annibale-fp: devfs_make_node failed\n");
 		return;
 	}
+	annibale_qtee_reserve_fp_firmware();
 	fp_initialized = true;
 	printf("annibale-fp: registered %s (mode 0600, rails passive until session)\n", ANNIBALE_FP_DEVICE);
 }
