@@ -44,6 +44,8 @@ extern void annibale_usbc_set_s8_status_fn(void (*fn)(char *buf, size_t cap));
 extern void __cxa_pure_virtual(void);
 }
 
+extern bool MiniAppleKeyStoreHasPasscode(void);
+
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>

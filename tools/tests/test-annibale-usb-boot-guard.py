@@ -22,7 +22,8 @@ static thread_t const THREAD_NULL = nullptr;
 static constexpr int THREAD_UNINT=1, THREAD_WAITING=2, THREAD_TIMED_OUT=3, THREAD_CONTINUE_NULL=0;
 static constexpr int kSecondScale=1000000000, KERN_SUCCESS=0, RB_AUTOBOOT=0;
 static int lock, failure;
-static bool locked, power, shutting_down, woke, fresh, fail_thread;
+static bool locked, power, shutting_down, woke, fresh, fail_thread, has_passcode;
+static bool MiniAppleKeyStoreHasPasscode() { return has_passcode; }
 static unsigned mmio_reads, starts, writes, flushes, readbacks, reboots;
 static uint32_t address, endpoints;
 static uint64_t now, deadline;
@@ -107,12 +108,12 @@ static int reboot_kernel(int how, char *msg) {
 }
 #include "AnnibaleUsbBootGuard.inc"
 
-static void boot(bool host = true, bool persistent = true, bool thread_fail = false) {
+static void boot(bool host = true, bool persistent = true, bool thread_fail = false, bool dev_build = true) {
     gUsbBootState = USB_BOOT_OFF;
     gUsbRt = {&lock, false, true, true, &lock, 1};
     mmio_reads = starts = writes = flushes = readbacks = reboots = 0;
     power = fresh = true;
-    woke = shutting_down = false;
+    woke = shutting_down = has_passcode = false;
     charger = XM_SDP;
     vbus = 5000000;
     fail_thread = thread_fail;
@@ -122,9 +123,10 @@ static void boot(bool host = true, bool persistent = true, bool thread_fail = fa
     annibale_usb_handoff_dt dt{};
     dt.flags = persistent ? ANNIBALE_USB_HANDOFF_PERSIST_FLAGS : ANNIBALE_USB_HANDOFF_REQ_FLAGS;
     if (host) dt.flags |= ANNIBALE_USB_HANDOFF_FLAG_FW_CONNECTED;
+    if (dev_build) dt.flags |= ANNIBALE_USB_HANDOFF_FLAG_DEV_BUILD;
     usb_boot_guard_start(&dt);
     usb_boot_guard_start(&dt);
-    assert(starts == (host && persistent ? 1u : 0u));
+    assert(starts == (host && persistent && dev_build ? 1u : 0u));
 }
 static void finish(unsigned want) {
     if (worker) worker(nullptr, 0);
@@ -137,6 +139,11 @@ int main() {
     boot(false); finish(0);
     boot(true, false); finish(0);
     boot(true, true, true); finish(0);
+    boot(true, true, false, false); finish(0); // Formal release never arms boot guard.
+    boot(); has_passcode = true; usb_boot_guard_observe();
+    assert(usb_boot_guard_state() == USB_BOOT_CANCELLED); finish(0); assert(!mmio_reads);
+    boot(); has_passcode = true; finish(0); // Passcode discovered at deadline cancels without reboot.
+    assert(usb_boot_guard_state() == USB_BOOT_CANCELLED);
     boot(); address = 0x600860; endpoints = 0xf; usb_boot_guard_observe();
     assert(usb_boot_guard_state() == USB_BOOT_CONFIGURED);
     address = 0; endpoints = 3; usb_boot_guard_observe(); finish(0); assert(mmio_reads == 2);
