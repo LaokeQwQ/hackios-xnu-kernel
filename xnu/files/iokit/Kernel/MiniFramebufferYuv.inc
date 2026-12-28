@@ -133,14 +133,28 @@ fbLoadOverlayPixel(const uint8_t *row, uint32_t column)
 	return pixel;
 }
 
+/* For x < dst <= 2^16, rounding the 32.32 step up adds less than
+ * dst / 2^32 <= 1 / dst to the product. Its integer part stays exact. */
+static inline uint64_t
+fbYuvStep(uint32_t src, uint32_t dst)
+{
+	return (((uint64_t) src << 32) + dst - 1u) / dst;
+}
+
+static inline uint32_t
+fbYuvColumn(uint32_t x, uint32_t src, uint32_t dst, uint64_t step, bool fixed)
+{
+	return (uint32_t) (fixed ? ((uint64_t) x * step >> 32) : (uint64_t) x * src / dst);
+}
+
 /* A full-panel UI over the first video layer covers a transparent black background
  * outside the video. Blend before storing so the write-combined panel is never read. */
-static bool
-fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
+static inline __attribute__((always_inline)) bool
+fbDrawYuv420Rows(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
     const struct fb_yuv420_plane_view * v,
     int32_t sx, int32_t sy, int32_t sw, int32_t sh,
     int32_t px0, int32_t py0, int32_t px1, int32_t py1, struct fb_pixel_mirror * mirror,
-    const struct fb_bgra_overlay * ui)
+    const struct fb_bgra_overlay * ui, bool fixed)
 {
 	if (dstBase == NULL || v == NULL || v->yBase == NULL || v->uvBase == NULL ||
 	    dstW == 0 || dstH == 0 || dstRowBytes < dstW * 4u ||
@@ -174,8 +188,10 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 		return false;
 	}
 
-	int64_t dw = (int64_t) px1 - px0;
+	uint32_t dw = (uint32_t) ((int64_t) px1 - px0);
 	int64_t dh = (int64_t) py1 - py0;
+	uint64_t videoStep = fixed ? fbYuvStep((uint32_t) sw, dw) : 0;
+	uint64_t uiStep = fixed && ui ? fbYuvStep(ui->width, dstW) : 0;
 
 	int32_t x0 = ui ? 0 : cx0, x1 = ui ? (int32_t) dstW : cx1;
 	int32_t y0 = ui ? 0 : cy0, y1 = ui ? (int32_t) dstH : cy1;
@@ -202,15 +218,25 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 			mx1 = mirror->x0 + (int32_t) mirror->width;
 			mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
 		}
+		if (front && !videoRow && !mrow) {
+			/* Match srcOver on transparent black even if a transparent pixel carries RGB. */
+			for (int32_t x = x0; x < x1; x++) {
+				uint32_t column = fbYuvColumn((uint32_t) x, ui->width, dstW, uiStep, fixed);
+				uint32_t sp = fbLoadOverlayPixel(front, column);
+				to[x] = (sp >> 24) ? sp : 0;
+			}
+			continue;
+		}
 		for (int32_t x = x0; x < x1; x++) {
 			uint32_t sp = 0;
 			if (front) {
-				uint32_t column = ui->width == dstW ? (uint32_t) x : (uint32_t) ((uint64_t) x * ui->width / dstW);
+				uint32_t column = fbYuvColumn((uint32_t) x, ui->width, dstW, uiStep, fixed);
 				sp = fbLoadOverlayPixel(front, column);
 			}
 			uint32_t px = 0;
 			if (!front || ((sp >> 24) != 255u && videoRow && x >= cx0 && x < cx1)) {
-				uint32_t sxCol = (uint32_t) (sx + ((int64_t) x - px0) * sw / dw);
+				uint32_t dx = (uint32_t) ((int64_t) x - px0);
+				uint32_t sxCol = (uint32_t) sx + fbYuvColumn(dx, (uint32_t) sw, dw, videoStep, fixed);
 				if (sxCol >= v->yW) {
 					sxCol = v->yW - 1u;
 				}
@@ -232,6 +258,22 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 		}
 	}
 	return true;
+}
+
+static bool
+fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
+    const struct fb_yuv420_plane_view * v,
+    int32_t sx, int32_t sy, int32_t sw, int32_t sh,
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1, struct fb_pixel_mirror * mirror,
+    const struct fb_bgra_overlay * ui)
+{
+	/* Keep the wide-coordinate fallback out of the per-pixel loop. */
+	if (dstW <= 65536 && (int64_t) px1 - px0 <= 65536) {
+		return fbDrawYuv420Rows(dstBase, dstW, dstH, dstRowBytes, v, sx, sy, sw, sh,
+		    px0, py0, px1, py1, mirror, ui, true);
+	}
+	return fbDrawYuv420Rows(dstBase, dstW, dstH, dstRowBytes, v, sx, sy, sw, sh,
+	    px0, py0, px1, py1, mirror, ui, false);
 }
 
 static bool

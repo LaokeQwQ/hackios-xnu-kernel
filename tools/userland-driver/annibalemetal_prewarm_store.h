@@ -99,8 +99,6 @@ struct rw_prewarm_digest_list {
 	size_t cap;
 };
 
-static unsigned rw_prewarm_tmp_seq;
-
 static inline uint32_t
 rw_prewarm_u32(const uint8_t *at)
 {
@@ -258,12 +256,12 @@ static inline bool
 rw_prewarm_atomic_write(const char *path, const void *data, size_t len, bool do_fsync)
 {
 	char tmp[PATH_MAX];
-	unsigned seq = __atomic_add_fetch(&rw_prewarm_tmp_seq, 1u, __ATOMIC_RELAXED);
-	int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path, (long)getpid(), seq);
+	/* After a reboot the same PID can encounter an interrupted write. */
+	int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
 	if (n <= 0 || (size_t)n >= sizeof(tmp)) {
 		return false;
 	}
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+	int fd = mkostemp(tmp, O_CLOEXEC);
 	if (fd < 0) {
 		return false;
 	}

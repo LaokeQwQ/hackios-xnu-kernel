@@ -608,156 +608,149 @@ rw_prewarm_prune(const char *root, const struct rw_prewarm_limits *lim_in,
 	}
 	(void)fchmod(lfd, 0666);
 	if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+		bool other = errno == EWOULDBLOCK;
 		close(lfd);
-		return true; /* another process is pruning now */
+		return other;
 	}
 
-	/* 1. Scan blobs directory. */
+	/* Gather sizes and ages first. A recent store below the high-water mark
+	 * needs no entry reads, metadata decoding, or blob reference counts. */
 	struct rw_prune_blob *blobs = NULL;
-	size_t nblobs = 0, bcap = 0;
-	uint64_t total_bytes = 0;
-	char blobs_dir[PATH_MAX];
-	if (snprintf(blobs_dir, sizeof(blobs_dir), "%s/blobs", root) < (int)sizeof(blobs_dir)) {
-		DIR *bd = opendir(blobs_dir);
-		if (bd != NULL) {
-			struct dirent *de;
-			while ((de = readdir(bd)) != NULL) {
-				uint8_t sha[RW_PREWARM_SHA_BYTES];
-				if (!rw_prewarm_hex_decode(de->d_name, sha)) {
-					continue;
-				}
-				char bp[PATH_MAX];
-				struct stat sb;
-				if (snprintf(bp, sizeof(bp), "%s/%s", blobs_dir, de->d_name) >=
-				    (int)sizeof(bp) || lstat(bp, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-					continue;
-				}
-				if (nblobs == bcap) {
-					size_t nc = bcap != 0 ? bcap * 2u : 64u;
-					struct rw_prune_blob *g = (struct rw_prune_blob *)realloc(
-					    blobs, nc * sizeof(*g));
-					if (g == NULL) {
-						break;
-					}
-					blobs = g;
-					bcap = nc;
-				}
-				struct rw_prune_blob *b = &blobs[nblobs++];
-				memset(b, 0, sizeof(*b));
-				memcpy(b->sha, sha, RW_PREWARM_SHA_BYTES);
-				memcpy(b->name, de->d_name, RW_PREWARM_HEX_LEN);
-				b->size = sb.st_size > 0 ? (uint64_t)sb.st_size : 0u;
-				b->mtime = sb.st_mtime;
-				total_bytes += b->size;
-			}
-			closedir(bd);
-		}
-	}
-	if (nblobs > 1u) {
-		qsort(blobs, nblobs, sizeof(*blobs), rw_prune_cmp_blob_sha);
-	}
-
-	/* 2. Scan per-process entries directories and refcount referenced blobs. */
 	struct rw_prune_entry *entries = NULL;
-	size_t nentries = 0, ecap = 0;
-	char entries_dir[PATH_MAX];
-	if (snprintf(entries_dir, sizeof(entries_dir), "%s/entries", root) <
-	    (int)sizeof(entries_dir)) {
-		DIR *ed = opendir(entries_dir);
-		if (ed != NULL) {
-			struct dirent *pde;
-			while ((pde = readdir(ed)) != NULL) {
-				if (pde->d_name[0] == '.') {
-					continue;
-				}
-				char pdir[PATH_MAX];
-				if (snprintf(pdir, sizeof(pdir), "%s/%s", entries_dir,
-				    pde->d_name) >= (int)sizeof(pdir)) {
-					continue;
-				}
-				DIR *pd = opendir(pdir);
-				if (pd == NULL) {
-					continue;
-				}
-				struct dirent *ede;
-				while ((ede = readdir(pd)) != NULL) {
-					uint8_t dummy[RW_PREWARM_SHA_BYTES];
-					if (!rw_prewarm_hex_decode(ede->d_name, dummy)) {
-						continue;
-					}
-					char ep[PATH_MAX];
-					struct stat se;
-					if (snprintf(ep, sizeof(ep), "%s/%s", pdir, ede->d_name) >=
-					    (int)sizeof(ep) || lstat(ep, &se) != 0 ||
-					    !S_ISREG(se.st_mode)) {
-						continue;
-					}
-					if (nentries == ecap) {
-						size_t nc = ecap != 0 ? ecap * 2u : 64u;
-						struct rw_prune_entry *g =
-						    (struct rw_prune_entry *)realloc(
-							entries, nc * sizeof(*g));
-						if (g == NULL) {
-							break;
-						}
-						entries = g;
-						ecap = nc;
-					}
-					struct rw_prune_entry *pe = &entries[nentries];
-					memset(pe, 0, sizeof(*pe));
-					pe->path = strdup(ep);
-					if (pe->path == NULL) {
-						break;
-					}
-					pe->size = se.st_size > 0 ? (uint64_t)se.st_size : 0u;
-					pe->mtime = se.st_mtime;
-					total_bytes += pe->size;
-					nentries++;
-
-					uint8_t *ebuf = NULL;
-					size_t elen = 0;
-					if (nblobs != 0 && rw_prewarm_read_file(ep,
-					    RW_PREWARM_MAX_ENTRY, &ebuf, &elen)) {
-						struct rw_prewarm_entry parsed;
-						if (rw_prewarm_entry_parse_meta(ebuf, elen, 0u,
-						    &parsed)) {
-							struct rw_prewarm_digest_list refs = { 0 };
-							if (rw_prewarm_entry_collect_blobs(&parsed,
-							    &refs) && refs.count != 0) {
-								pe->blob_idxs = (uint32_t *)malloc(
-								    refs.count * sizeof(uint32_t));
-								for (size_t r = 0;
-								     pe->blob_idxs != NULL &&
-								     r < refs.count; r++) {
-									struct rw_prune_blob key;
-									memcpy(key.sha,
-									    refs.items[r],
-									    RW_PREWARM_SHA_BYTES);
-									struct rw_prune_blob *hit =
-									    (struct rw_prune_blob *)
-									    bsearch(&key, blobs,
-										nblobs,
-										sizeof(*blobs),
-										rw_prune_cmp_blob_sha);
-									if (hit != NULL) {
-										hit->refcount++;
-										pe->blob_idxs[pe->nblobs++] =
-										    (uint32_t)(hit - blobs);
-									}
-								}
-							}
-							rw_prewarm_dlist_free(&refs);
-							rw_prewarm_entry_free(&parsed);
-						}
-						free(ebuf);
-					}
-				}
-				closedir(pd);
-			}
-			closedir(ed);
+	size_t nblobs = 0, bcap = 0, nentries = 0, ecap = 0;
+	uint64_t total_bytes = 0;
+	bool complete = false, aged = false;
+	char blobs_dir[PATH_MAX], entries_dir[PATH_MAX];
+	DIR *bd = NULL, *ed = NULL, *pd = NULL;
+	struct dirent *de, *pde;
+	if (snprintf(blobs_dir, sizeof(blobs_dir), "%s/blobs", root) >= (int)sizeof(blobs_dir) ||
+	    !(bd = opendir(blobs_dir)))
+		goto finish;
+	while ((errno = 0, de = readdir(bd)) != NULL) {
+		uint8_t sha[RW_PREWARM_SHA_BYTES];
+		if (!rw_prewarm_hex_decode(de->d_name, sha))
+			continue;
+		char bp[PATH_MAX];
+		struct stat sb;
+		if (snprintf(bp, sizeof(bp), "%s/%s", blobs_dir, de->d_name) >= (int)sizeof(bp) ||
+		    lstat(bp, &sb) != 0)
+			goto finish;
+		if (!S_ISREG(sb.st_mode))
+			continue;
+		if (nblobs == bcap) {
+			size_t nc = bcap ? bcap * 2u : 64u;
+			struct rw_prune_blob *g = realloc(blobs, nc * sizeof(*g));
+			if (!g)
+				goto finish;
+			blobs = g;
+			bcap = nc;
 		}
+		struct rw_prune_blob *b = &blobs[nblobs++];
+		*b = (struct rw_prune_blob){ .size = (uint64_t)sb.st_size, .mtime = sb.st_mtime };
+		memcpy(b->sha, sha, sizeof(b->sha));
+		memcpy(b->name, de->d_name, sizeof(b->name));
+		total_bytes += b->size;
+		uint64_t age = now > (uint64_t)b->mtime ? now - (uint64_t)b->mtime : 0u;
+		aged |= age >= lim.orphan_old_sec;
 	}
+	if (errno)
+		goto finish;
+	closedir(bd);
+	bd = NULL;
+
+	if (snprintf(entries_dir, sizeof(entries_dir), "%s/entries", root) >= (int)sizeof(entries_dir) ||
+	    !(ed = opendir(entries_dir)))
+		goto finish;
+	while ((errno = 0, pde = readdir(ed)) != NULL) {
+		if (!strcmp(pde->d_name, ".") || !strcmp(pde->d_name, "..") ||
+		    (pde->d_type != DT_DIR && pde->d_type != DT_UNKNOWN))
+			continue;
+		char pdir[PATH_MAX];
+		if (snprintf(pdir, sizeof(pdir), "%s/%s", entries_dir, pde->d_name) >= (int)sizeof(pdir) ||
+		    !(pd = opendir(pdir)))
+			goto finish;
+		while ((errno = 0, de = readdir(pd)) != NULL) {
+			uint8_t dummy[RW_PREWARM_SHA_BYTES];
+			if (!rw_prewarm_hex_decode(de->d_name, dummy))
+				continue;
+			char ep[PATH_MAX];
+			struct stat se;
+			if (snprintf(ep, sizeof(ep), "%s/%s", pdir, de->d_name) >= (int)sizeof(ep) ||
+			    lstat(ep, &se) != 0)
+				goto finish;
+			if (!S_ISREG(se.st_mode))
+				continue;
+			if (nentries == ecap) {
+				size_t nc = ecap ? ecap * 2u : 64u;
+				struct rw_prune_entry *g = realloc(entries, nc * sizeof(*g));
+				if (!g)
+					goto finish;
+				entries = g;
+				ecap = nc;
+			}
+			struct rw_prune_entry *pe = &entries[nentries++];
+			*pe = (struct rw_prune_entry){ .path = strdup(ep),
+			    .size = (uint64_t)se.st_size, .mtime = se.st_mtime };
+			if (!pe->path)
+				goto finish;
+			total_bytes += pe->size;
+		}
+		if (errno)
+			goto finish;
+		closedir(pd);
+		pd = NULL;
+	}
+	if (errno)
+		goto finish;
+	closedir(ed);
+	ed = NULL;
 	st.bytes_before = total_bytes;
+	if (!aged && total_bytes <= lim.high_water_bytes) {
+		complete = true;
+		goto finish;
+	}
+
+	/* Never classify a blob as orphaned from an incomplete inventory. */
+	if (nblobs > 1u)
+		qsort(blobs, nblobs, sizeof(*blobs), rw_prune_cmp_blob_sha);
+	for (size_t i = 0; nblobs && i < nentries; i++) {
+		struct rw_prune_entry *pe = &entries[i];
+		uint8_t *ebuf = NULL;
+		size_t elen = 0;
+		if (!rw_prewarm_read_file(pe->path, RW_PREWARM_MAX_ENTRY, &ebuf, &elen))
+			goto finish;
+		struct rw_prewarm_entry parsed;
+		errno = 0;
+		if (!rw_prewarm_entry_parse_meta(ebuf, elen, 0u, &parsed)) {
+			bool oom = errno == ENOMEM;
+			free(ebuf);
+			if (oom)
+				goto finish;
+			continue; /* A malformed record cannot be replayed. */
+		}
+		free(ebuf);
+		struct rw_prewarm_digest_list refs = { 0 };
+		bool ok = rw_prewarm_entry_collect_blobs(&parsed, &refs);
+		rw_prewarm_entry_free(&parsed);
+		if (ok && refs.count)
+			pe->blob_idxs = malloc(refs.count * sizeof(*pe->blob_idxs));
+		if (!ok || (refs.count && !pe->blob_idxs)) {
+			rw_prewarm_dlist_free(&refs);
+			goto finish;
+		}
+		for (size_t r = 0; r < refs.count; r++) {
+			struct rw_prune_blob key;
+			memcpy(key.sha, refs.items[r], sizeof(key.sha));
+			struct rw_prune_blob *hit = bsearch(&key, blobs, nblobs,
+			    sizeof(*blobs), rw_prune_cmp_blob_sha);
+			if (hit) {
+				hit->refcount++;
+				pe->blob_idxs[pe->nblobs++] = (uint32_t)(hit - blobs);
+			}
+		}
+		rw_prewarm_dlist_free(&refs);
+	}
+	complete = true;
 
 	/* Stage 1: remove unreferenced blobs older than orphan_old_sec unconditionally. */
 	for (size_t i = 0; i < nblobs; i++) {
@@ -857,6 +850,10 @@ rw_prewarm_prune(const char *root, const struct rw_prewarm_limits *lim_in,
 		}
 	}
 
+finish:
+	if (pd) closedir(pd);
+	if (ed) closedir(ed);
+	if (bd) closedir(bd);
 	st.bytes_after = total_bytes;
 	if (stats_out != NULL) {
 		*stats_out = st;
@@ -869,7 +866,7 @@ rw_prewarm_prune(const char *root, const struct rw_prewarm_limits *lim_in,
 	free(blobs);
 	(void)flock(lfd, LOCK_UN);
 	close(lfd);
-	return true;
+	return complete;
 }
 
 #endif /* ANNIBALEMETAL_PREWARM_POLICY_H */

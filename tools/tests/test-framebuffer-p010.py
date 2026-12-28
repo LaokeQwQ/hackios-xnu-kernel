@@ -197,7 +197,41 @@ static void compare_video(bool p010, bool full, unsigned matrix, unsigned mode) 
     cap.finish("pair.bin");
 }
 
+static void test_columns() {
+    // The whole horizontal span, including clipped pixels, sets the scale.
+    for (unsigned width : {1u, 3u, 1156u, 65535u, 65536u}) {
+        for (unsigned source : {1u, 1080u, 1206u, 16384u}) {
+            const uint64_t step = fbYuvStep(source, width);
+            for (unsigned x=0; x<width; ++x)
+                assert(fbYuvColumn(x, source, width, step, true) == (uint64_t)x * source / width);
+        }
+    }
+    constexpr unsigned vw = 1080, uvw = vw/2, uw = 1206;
+    uint8_t y[vw], uv[uvw*2];
+    for (unsigned x=0; x<vw; ++x) { y[x] = x % 251; uv[x] = 128; }
+    fb_yuv420_plane_view v = {y,uv,vw,1,vw,uvw,1,uvw*2,true,1,false};
+    std::vector<uint32_t> pixels(uw*2);
+    for (unsigned x=0; x<uw; ++x) pixels[uw+x] = x&1 ? 0xff000000u+x : 0x00030201u;
+    fb_bgra_overlay ui = {(const uint8_t*)pixels.data(),uw,2,uw*4};
+    for (unsigned w : {1156u, 65536u, 65537u}) {
+        std::vector<uint32_t> panel(w*2);
+        for (int x0 : {-37219, -37220, INT32_MIN}) {
+            const int x1 = 28317;
+            uint64_t span = (int64_t)x1 - x0;
+            assert(fbDrawYuv420RectMirror((uint8_t*)panel.data(),w,2,w*4,&v,0,0,vw,1,
+                                          x0,0,x1,1,nullptr,&ui));
+            for (unsigned x=0; x<w; ++x) {
+                uint64_t dx = (int64_t)x - x0;
+                uint32_t video = x < (unsigned)x1 ? fbYuvToBgra(y[dx*vw/span],128,128,true,1) : 0;
+                uint32_t top = pixels[uw + (uint64_t)x*uw/w];
+                assert(panel[x] == video && panel[w+x] == fb_pixel_src_over(0,top));
+            }
+        }
+    }
+}
+
 int main() {
+    test_columns();
     for (bool full : {false, true})
         for (unsigned matrix : {1u, 6u, 9u}) test_p010(full, matrix);
     for (bool p010 : {false, true})
