@@ -13,6 +13,8 @@
 #include <sys/socketvar.h>
 #include "annibale_usbmux_guard.h"
 
+extern void annibale_usb_mux_configured(void);
+
 static int
 annibale_usbmux_peer_verify_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -72,6 +74,9 @@ annibale_usbmux_peer_verify_sysctl SYSCTL_HANDLER_ARGS
 
 	int32_t trusted = annibale_usbmux_peer_is_trusted(native_active, pcb_found, pcb_alive,
 	    so_flags1, SOF1_IN_KERNEL_SOCKET, last_pid, last_upid) ? 1 : 0;
+	if (trusted) {
+		annibale_usb_mux_configured();
+	}
 	if (req->oldptr != USER_ADDR_NULL) {
 		return SYSCTL_OUT(req, &trusted, sizeof(trusted));
 	}

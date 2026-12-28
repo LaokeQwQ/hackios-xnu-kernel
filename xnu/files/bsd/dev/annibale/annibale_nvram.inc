@@ -203,6 +203,36 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, panic_log, CTLTYPE_OPAQUE | CTLFLAG_RW | C
 #define NVRAM_FASTBOOT_BLOCK    4096u
 #define NVRAM_FASTBOOT_MAGIC    0x31545341464e4e41ULL /* "ANNFAST1" LE */
 
+int annibale_fastboot_next_set(bool enable);
+
+/* A reboot is safe to request only after the loader's one-shot block is durable. */
+int
+annibale_fastboot_next_set(bool enable)
+{
+	if (annibale_nvram_bytes() < NVRAM_FASTBOOT_AT + NVRAM_FASTBOOT_BLOCK) {
+		return ENXIO;
+	}
+	uint8_t *blk = kalloc_data(NVRAM_FASTBOOT_BLOCK, Z_WAITOK | Z_ZERO);
+	if (blk == NULL) {
+		return ENOMEM;
+	}
+	uint64_t want = enable ? NVRAM_FASTBOOT_MAGIC : 0ULL;
+	memcpy(blk, &want, sizeof(want));
+	int error = annibale_nvram_io(true, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
+	if (error == 0) {
+		error = annibale_nvram_flush();
+	}
+	if (error == 0) {
+		memset(blk, 0xff, NVRAM_FASTBOOT_BLOCK);
+		error = annibale_nvram_io(false, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
+		if (error == 0 && memcmp(blk, &want, sizeof(want)) != 0) {
+			error = EIO;
+		}
+	}
+	kfree_data(blk, NVRAM_FASTBOOT_BLOCK);
+	return error;
+}
+
 static int
 sysctl_var_fastboot_next SYSCTL_HANDLER_ARGS
 {
@@ -223,6 +253,7 @@ sysctl_var_fastboot_next SYSCTL_HANDLER_ARGS
 	if (error == 0) {
 		memcpy(&magic, blk, sizeof(magic));
 	}
+	kfree_data(blk, NVRAM_FASTBOOT_BLOCK);
 	int cur = (error == 0 && magic == NVRAM_FASTBOOT_MAGIC) ? 1 : 0;
 	int val = cur;
 	int changed = 0;
@@ -230,30 +261,8 @@ sysctl_var_fastboot_next SYSCTL_HANDLER_ARGS
 		error = sysctl_io_number(req, cur, sizeof(cur), &val, &changed);
 	}
 	if (error == 0 && changed) {
-		if (val != 0 && val != 1) {
-			error = EINVAL;
-		} else {
-			memset(blk, 0, NVRAM_FASTBOOT_BLOCK);
-			uint64_t want = (val == 1) ? NVRAM_FASTBOOT_MAGIC : 0ULL;
-			memcpy(blk, &want, sizeof(want));
-			error = annibale_nvram_io(true, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
-			if (error == 0) {
-				error = annibale_nvram_flush();
-			}
-			if (error == 0) {
-				memset(blk, 0, NVRAM_FASTBOOT_BLOCK);
-				error = annibale_nvram_io(false, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
-				if (error == 0) {
-					uint64_t rb = 0;
-					memcpy(&rb, blk, sizeof(rb));
-					if (rb != want) {
-						error = EIO;
-					}
-				}
-			}
-		}
+		return (val == 0 || val == 1) ? annibale_fastboot_next_set(val != 0) : EINVAL;
 	}
-	kfree_data(blk, NVRAM_FASTBOOT_BLOCK);
 	return error;
 }
 

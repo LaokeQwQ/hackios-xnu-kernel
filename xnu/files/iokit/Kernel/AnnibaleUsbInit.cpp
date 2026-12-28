@@ -268,6 +268,9 @@ annibale_usb_init_worker(thread_call_param_t param0, thread_call_param_t param1)
 		return;
 	}
 
+	if (stage == USB_STAGE_D1_DEVICE_HS) {
+		usb_boot_guard_start(&dt);
+	}
 	const struct annibale_usb_stamp *st = NULL;
 	if (!annibale_usb_register_injected_classes(&st)) {
 		return;

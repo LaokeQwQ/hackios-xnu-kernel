@@ -258,6 +258,9 @@ usb_handoff_maybe_begin_persistent(const struct payload_info *pi, const char *cm
 	}
 	usb_handoff_mode = USB_HANDOFF_DEVICE_HS;
 	usb_handoff_flags = USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK | USB_HANDOFF_FLAG_PERSISTENT;
+	if (usb_connected) {
+		usb_handoff_flags |= USB_HANDOFF_FLAG_FW_CONNECTED;
+	}
 	usb_handoff_instance = (now ^ (uint64_t)(uintptr_t)&__ImageBase) | 1ULL;
 	usb_handoff_deadline = 0;
 	usb_handoff_persistent = 1;

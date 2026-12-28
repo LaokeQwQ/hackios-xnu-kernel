@@ -30,6 +30,7 @@ extern "C" {
 #define ANNIBALE_USB_HANDOFF_FLAG_WDT_ARMED    (1U << 1)
 #define ANNIBALE_USB_HANDOFF_FLAG_UFS_BLOCK    (1U << 2)
 #define ANNIBALE_USB_HANDOFF_FLAG_PERSISTENT   (1U << 3)
+#define ANNIBALE_USB_HANDOFF_FLAG_FW_CONNECTED (1U << 4)
 #define ANNIBALE_USB_HANDOFF_REQ_FLAGS         (ANNIBALE_USB_HANDOFF_FLAG_FASTBOOT | \
                                                 ANNIBALE_USB_HANDOFF_FLAG_WDT_ARMED | \
                                                 ANNIBALE_USB_HANDOFF_FLAG_UFS_BLOCK)

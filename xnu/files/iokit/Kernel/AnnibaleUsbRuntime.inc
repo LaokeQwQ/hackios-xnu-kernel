@@ -20,8 +20,12 @@ extern "C" {
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <pexpert/arm64/boot.h>
+#include <sys/reboot.h>
 
 extern bool annibale_platform_is_annibale(void);
+extern int annibale_fastboot_next_set(bool enable);
+extern int annibale_battery_external(void);
+extern bool annibale_charger_data_port(void);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void annibale_apps_smmu_lock(void);
@@ -200,6 +204,8 @@ static struct {
 	char     r1_stop_json[768];
 } gUsbRt;
 
+#include "AnnibaleUsbBootGuard.inc"
+
 /* ---- Status formatter hooked into kern.annibale.usbc_state ---- */
 
 static void
@@ -213,14 +219,14 @@ annibale_usb_format_s8_status(char *buf, size_t cap)
 	uint32_t poff = gUsbRt.xdci_ps != NULL ? gUsbRt.xdci_ps->power_off_count : 0U;
 	int n = snprintf(buf, cap,
 	    "s8 stage=%u ho=%u own=%u cls=%u gsnpsid=%#x tcsr=%#x smmu=%u/%u/%u "
-	    "ucsi=%u/%u cable=%u irq=%u gen=%u chg=%u pwr=%u/%u pers=%u q=%u",
+	    "ucsi=%u/%u cable=%u irq=%u gen=%u chg=%u pwr=%u/%u pers=%u q=%u guard=%u",
 	    gUsbRt.stage, gUsbRt.handoff_err, own, gUsbRt.classes_ready ? 1U : 0U,
 	    gUsbRt.gsnpsid, gUsbRt.tcsr_dyn, gUsbRt.smmu_audit_err, gUsbRt.smmu_slot,
 	    gUsbRt.smmu_cb, gUsbRt.ucsi_err, gUsbRt.ucsi_allow_dev ? 1U : 0U,
 	    gUsbRt.cable_published ? 1U : 0U, gUsbRt.irq_count, gUsbRt.conn_gen,
 	    gUsbRt.cable_changes, pon, poff,
 	    annibale_usb_handoff_is_persistent(&gUsbRt.handoff) ? 1U : 0U,
-	    gUsbRt.quiesced ? 1U : 0U);
+	    gUsbRt.quiesced ? 1U : 0U, usb_boot_guard_state());
 	if (n > 0 && (size_t)n < cap &&
 	    gUsbRt.stage == USB_STAGE_R1_STOP_TEST && gUsbRt.r1_stop_json[0] != '\0') {
 		(void)snprintf(buf + (size_t)n, cap - (size_t)n,
@@ -662,7 +668,8 @@ usb_ucsi_sync_partner_to_xdci(void)
 	}
 	if (!gUsbRt.quiesced) {
 		bool allow = annibale_ucsi_device_mode_ready(&gUsbRt.ucsi_ctx);
-		gUsbRt.ucsi_allow_dev = allow;
+		usb_boot_guard_partner(gUsbRt.ucsi_ctx.conn_valid, gUsbRt.ucsi_ctx.conn.connected);
+		__atomic_store_n(&gUsbRt.ucsi_allow_dev, allow, __ATOMIC_RELEASE);
 		if (gUsbRt.xdci_ps != NULL) {
 			struct annibale_ucsi_conn_status eff;
 			if (gUsbRt.ucsi_ctx.conn_valid) {
@@ -727,6 +734,7 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 				usb_ucsi_sync_partner_to_xdci();
 			}
 		}
+		usb_boot_guard_observe();
 		(void)usb_ucsi_wait_step_op(NULL, usb_now_ms() + 250ULL);
 	}
 	annibale_usbc_set_ucsi_rx(NULL);
@@ -738,6 +746,7 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 static void
 annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 {
+	usb_boot_guard_finish(USB_BOOT_CANCELLED);
 	IOService *xdci = NULL;
 	AnnibaleUsbNub *nub = NULL;
 
@@ -799,7 +808,7 @@ static void
 usb_schedule_pre_deadline_quiesce(const struct annibale_usb_handoff_dt *dt)
 {
 	if (annibale_usb_handoff_is_persistent(dt)) {
-		IOLog("annibale_usb: persistent opt-in mode (no auto-reset timer; quiesces on shutdown/reboot/stop)\n");
+		IOLog("annibale_usb: persistent opt-in mode (no diagnostic reset deadline)\n");
 		return;
 	}
 	uint64_t wait_ns = annibale_usb_quiesce_delay_ns(dt, usb_read_cntvct());
@@ -1058,7 +1067,7 @@ annibale_usb_run_d1_device_hs(const struct annibale_usb_stamp *st,
 	/* 4. Start UCSI RX bridge and run bounded initial PPM init before starting XDCI. */
 	gUsbRt.ucsi_lck_grp = lck_grp_alloc_init("annibale-usb-ucsi", LCK_GRP_ATTR_NULL);
 	gUsbRt.ucsi_rx_lock = lck_mtx_alloc_init(gUsbRt.ucsi_lck_grp, LCK_ATTR_NULL);
-	gUsbRt.state_lock = lck_mtx_alloc_init(gUsbRt.ucsi_lck_grp, LCK_ATTR_NULL);
+	__atomic_store_n(&gUsbRt.state_lock, lck_mtx_alloc_init(gUsbRt.ucsi_lck_grp, LCK_ATTR_NULL), __ATOMIC_RELEASE);
 	annibale_ucsi_init(&gUsbRt.ucsi_ctx);
 	annibale_usbc_set_ucsi_rx(usb_ucsi_rx_cb);
 
@@ -1073,7 +1082,8 @@ annibale_usb_run_d1_device_hs(const struct annibale_usb_stamp *st,
 		struct annibale_ucsi_ops uops = { usb_ucsi_tx_op, usb_ucsi_wait_step_op, usb_ucsi_now_ms_op, NULL };
 		enum annibale_ucsi_sm_status urc = annibale_ucsi_ppm_init(&gUsbRt.ucsi_ctx, &uops, usb_now_ms() + 8000ULL);
 		gUsbRt.ucsi_err = (uint32_t)urc;
-		gUsbRt.ucsi_allow_dev = annibale_ucsi_device_mode_ready(&gUsbRt.ucsi_ctx);
+		__atomic_store_n(&gUsbRt.ucsi_allow_dev, annibale_ucsi_device_mode_ready(&gUsbRt.ucsi_ctx), __ATOMIC_RELEASE);
+		usb_boot_guard_partner(gUsbRt.ucsi_ctx.conn_valid, gUsbRt.ucsi_ctx.conn.connected);
 		IOLog("annibale_usb: D1 initial UCSI rc=%u ver=%#x nconn=%u conn=%u ptype=%u flg=%#x allow_dev=%u\n",
 		    (unsigned)urc, (unsigned)gUsbRt.ucsi_ctx.ucsi_version,
 		    (unsigned)gUsbRt.ucsi_ctx.num_connectors,

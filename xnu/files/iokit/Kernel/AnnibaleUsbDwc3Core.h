@@ -99,8 +99,6 @@ _Static_assert(sizeof(struct dwc3_trb) == 16U, "dwc3_trb must be 16 bytes");
 #define DWC3_DEPCFG_XFER_NOT_READY_EN   (1U << 10)
 #define DWC3_DEPCFG_EP_NUMBER_SHIFT     25U
 
-#define DWC3_DCFG_DEVADDR_SHIFT         3U
-#define DWC3_DCFG_DEVADDR_MASK          (0x7fU << 3)
 
 #define DWC3_DEVTEN_DISCONNEVTEN        (1U << 0)
 #define DWC3_DEVTEN_USBRSTEN            (1U << 1)

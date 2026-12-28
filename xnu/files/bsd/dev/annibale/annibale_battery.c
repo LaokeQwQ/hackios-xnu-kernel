@@ -266,6 +266,16 @@ static uint64_t adc5_abs_to_ms(uint64_t abs_time);
 #include "annibale_battery_trace.inc"
 #include "annibale_battery_power.inc"
 
+/* UCSI may itself have failed during takeover. Only use fresh USB data-port readings. */
+bool annibale_charger_data_port(void);
+bool
+annibale_charger_data_port(void)
+{
+	int32_t type, vbus;
+	return mca_recent(MCA_USB_REAL_TYPE, &type) && (type == XM_SDP || type == XM_CDP) &&
+	       mca_recent(MCA_VBUS, &vbus) && vbus > VBUS_PRESENT_UV;
+}
+
 /* Maps the SPMI arbiter's windows for the observer reads and finds the QBG and CHGR (the last channel of each). */
 static void
 spmi_probe(void)

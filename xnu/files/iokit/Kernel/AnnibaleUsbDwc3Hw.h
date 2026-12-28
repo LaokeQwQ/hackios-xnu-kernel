@@ -84,6 +84,8 @@ extern "C" {
 #define DWC3_REG_DEVTEN                  0xc708U
 #define DWC3_REG_DSTS                    0xc70cU
 #define DWC3_REG_DALEPENA                0xc720U
+#define DWC3_DCFG_DEVADDR_SHIFT          3U
+#define DWC3_DCFG_DEVADDR_MASK           (0x7fU << DWC3_DCFG_DEVADDR_SHIFT)
 #define DWC3_REG_DEPCMD(n)               (0xc80cU + 0x10U * (n))
 
 #define DWC3_GSNPSID_DWC3_PREFIX         0x5533U

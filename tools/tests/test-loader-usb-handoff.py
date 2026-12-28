@@ -53,8 +53,7 @@ def test_c_harness():
     wdt_set_ms_code = extract_func(fault_src, "wdt_set_ms")
     poff_handle_code = extract_func(poff_src, "loader_handle_poweroff")
     usb_start_code = entry_src[entry_src.index("#define USB_EP_OUT"):entry_src.index('#include "loader_06a_screen_ui.inc"')]
-    # usb_handed_off is defined in prelude; drop duplicate tentative definition in usb_start_code
-    usb_start_code = usb_start_code.replace("static int usb_connected, usb_handed_off;", "static int usb_connected;")
+    usb_start_code = usb_start_code.replace("static int usb_connected, usb_handed_off;", "")
 
     harness = r"""
 #include <assert.h>
@@ -99,7 +98,7 @@ static const struct kernel_live *running_live = NULL;
 
 static int wdt_armed, block_enabled, uefis_list, nvram_ok;
 static int kernel_resources_held, firmware_fault, boot_fallback_stay, usb_resting;
-static int usb_handed_off;
+static int usb_handed_off, usb_connected;
 static int usb_handoff_persistent;
 static uint64_t usb_handoff_deadline;
 static uint64_t host_last_cmd, payload_bytes;
@@ -194,6 +193,7 @@ static void reset_state(void) {
     usb_resting = 0;
     usb_handed_off = 0;
     usb_handoff_persistent = 0;
+    usb_connected = 0;
     usb_handoff_deadline = 0;
     usb_handoff_mode = 0;
     usb_handoff_flags = 0;
@@ -415,6 +415,13 @@ int main(void) {
     usb_handoff_fill_dt(&dt);
     assert(dt.mode == USB_HANDOFF_DEVICE_HS && dt.deadline_ticks == 0);
     assert(dt.flags == (USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK | USB_HANDOFF_FLAG_PERSISTENT));
+    reset_state();
+    usb_run_requested = 0;
+    usb_connected = 1;
+    assert(usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1", k_lo, k_hi, 0, 7, 0));
+    usb_handoff_fill_dt(&dt);
+    assert(dt.flags & USB_HANDOFF_FLAG_FW_CONNECTED);
+    assert(dt.deadline_ticks == 0 && nvram_calls == 0);
     /* Persistent mode never expires by wall clock, feeds WDT only while running_live != NULL. */
     fake_now = t0 + 86400ULL * FREQ;
     assert(!usb_handoff_expired());

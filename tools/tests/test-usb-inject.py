@@ -324,12 +324,13 @@ int main(int argc, char **argv) {{
             output = work / "out"
             args = SimpleNamespace(
                 ipsw=work, modem=dummy, bluetooth=dummy, zap=dummy, iris=None,
-                camera=None, output=output, wifi_mac_file=None,
+                camera=None, output=output, wifi_mac_file=None, header_version=1,
             )
             empty = work / "empty"
             empty.mkdir()
             manifest = {
                 "requires_factory_wifi_mac": False,
+                "files": {"payload/loader-shell.img": assemble.localfiles.sha256(b"shell")},
                 "usb_bind": "hackios-xnu-kernel/tools/usb-bind-23G90.json",
                 "root": {"entries": []},
                 "volume": "test",
@@ -351,7 +352,8 @@ int main(int argc, char **argv) {{
                 elif any(str(c).endswith("usb_inject.py") for c in cmd):
                     Path(cmd[cmd.index("-o") + 1]).write_bytes(b"injected-kernel")
 
-            def fake_seal(root, payload, image, address=None, kernel_path=None):
+            def fake_seal(root, payload, image, address=None, kernel_path=None, header_version=None):
+                self.assertEqual(header_version, 1)
                 seen_kernels.append(kernel_path)
                 image.write_bytes(b"boot-usb")
 
