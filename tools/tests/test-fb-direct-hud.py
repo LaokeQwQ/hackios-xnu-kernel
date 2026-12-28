@@ -187,7 +187,7 @@ static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size) { (void)pa; (void)s
 #define FLIP_SSPP_OP_MODE       0x38
 #define FLIP_SPLASH_PHYS        0xfc800000UL
 #define FLIP_SPLASH_SIZE        0x2b00000UL
-#define FLIP_PIPES              6u
+#define FLIP_PIPES              7u
 
 static const struct {
     const char *name;
@@ -197,6 +197,7 @@ static const struct {
     { "vig0", 0x4000, 1u << 0 }, { "vig1", 0x6000, 1u << 1 },
     { "vig2", 0x8000, 1u << 2 }, { "vig3", 0xa000, 1u << 18 },
     { "dma0", 0x24000, 1u << 11 }, { "dma1", 0x26000, 1u << 12 },
+    { "dma2", 0x28000, 1u << 24 },
 };
 
 #define MOCK_MDSS_WORDS (0x60000u / 4u)
@@ -260,7 +261,7 @@ static struct {
 } flip;
 
 static uint32_t gDpuScale = 1;
-static uint32_t gFbDirect = 1;
+static uint32_t gFbDirect = 1, gFbPlanes = 0, gDim = 0;
 static int gExternal = 1;
 static int annibale_battery_external(void) { return gExternal; }
 static void loader_set_scanout_mode(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t fmt)
@@ -283,6 +284,7 @@ static bool flip_taken(uint32_t limit_us, bool may_sleep)
 }
 
 #define DIM_LMS                 8u
+#define DIM_LM_BG_SRC_SEL       0x14
 #define DIM_LM_STAGES           11u
 #define DIM_LM_STAGE(s)         (0x40u + 0x30u * (s))
 #define DIM_STAGE_OP            0x00
@@ -822,13 +824,13 @@ int main(void)
 MUTATIONS = [
     (
         "wrong-dma-selector",
-        "MiniFramebufferDirectHud.inc",
+        "MiniFramebufferDirect.inc",
         "#define FBD_SEL_DMA(n)          (0x00u | (n))",
         "#define FBD_SEL_DMA(n)          (0x40u | (n))",
     ),
     (
         "wrong-dma-fetch-bit",
-        "MiniFramebufferDirectHud.inc",
+        "MiniFramebufferDirect.inc",
         "#define FBD_CTL_DMA_FETCH_BIT(n) (1u << (n))",
         "#define FBD_CTL_DMA_FETCH_BIT(n) (1u << (20u + (n)))",
     ),

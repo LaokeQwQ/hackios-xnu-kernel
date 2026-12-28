@@ -295,17 +295,14 @@ public:
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
-	/*
-	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
-	 * and copies it there (fb_direct: points the panel at it), and whoever made the frame is back
-	 * at the next one meanwhile. A swap keeps its place in the queue until then, and the swap
-	 * after it is held in SwapEnd while the queue is full (fb_queue). Which of its three surfaces
-	 * iOS 26's CoreAnimation may draw into again it asks SwapWait: swapWait().
-	 */
-	IOLock *        fSwapLock;              /* around the next seven */
+	/* The presenter waits for the GPU and keeps each swap queued until it has
+	 * submitted a copy or a direct scanout. CoreAnimation asks swapWait()
+	 * which surfaces it can draw into again after the display has latched. */
+	IOLock *        fSwapLock;              /* protects swap queue and on-screen ownership */
 	uint32_t        fInFlight[SWAPS_IN_FLIGHT];     /* the swaps handed over and not on the panel yet, oldest first */
 	unsigned        fInFlightCount;
 	uint32_t        fOnGlass;               /* the swap the panel shows */
+	uint32_t        fOnGlassUI;             /* full-screen UI swap retained across video updates */
 	void swapEnded(uint32_t swap, bool shown);
 	IOReturn swapWait(uint32_t swap, uint32_t flags);
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
@@ -449,7 +446,7 @@ public:
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void reportFrameTimes(void);
 	bool drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
-	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
+	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg, MiniIOSurface * ui);
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing);
@@ -789,6 +786,7 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 		fLastFrameRefresh = has_latch ? latch_frame : 0;
 	}
 	if (has_latch) {
+		fbd_planes_retire();
 		swapEnded(latch_swap, true);
 		frameInfoDone(latch_swap, 0, latched);
 	}
@@ -917,15 +915,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
-	bool direct = showDirect(swap, surfaces, began, ready, copy_began);
+	bool direct = (fSingleLayer || !unfinished) && showDirect(swap, surfaces, began, ready, copy_began);
 	if (direct) {
-		layers = 1;
-		recorded = surfaces[0];
+		layers = fSingleLayer ? 1 : 3;
+		recorded = fbd.current;
 		drew_panel = true;
 	} else {
 		showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
 		overlayAfterLayers(swap_id, began, ready, copy_began);
 		drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
+		fbd_copy_result(drew_panel);
 		frameInfoHold(swap_id);
 		flip_present(swap_id);
 	}

@@ -98,12 +98,18 @@ IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces,
 {
 	int32_t src[4], dst[4];
 
-	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || fDiff) {
+	if (gFbDirect == 0 || surfaces[0] == NULL || fDiff) {
 		return false;
 	}
-	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
-	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-	if (!fbd_eligible(surfaces[0], src, dst, fWidth, fHeight, NULL, NULL)) {
+	unsigned main = fSingleLayer ? 0 : 1;
+	if (!fSingleLayer && (gFbPlanes != 1 || gFbDirect != 1 || !surfaces[1] ||
+	    swapWord(swap, SWAP_SURFACE(2)) || swapWord(swap, SWAP_SURFACE(3)) ||
+	    !swapWord(swap, SWAP_ENABLED(0)) || !swapWord(swap, SWAP_ENABLED(1)))) {
+		return false;
+	}
+	memcpy(src, swap + SWAP_SOURCE(main), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(main), sizeof(dst));
+	if (!fbd_eligible(surfaces[main], src, dst, fWidth, fHeight, NULL, NULL)) {
 		return false;
 	}
 	if (fOverlay.enabled) {
@@ -118,7 +124,14 @@ IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces,
 	uint32_t swap_id = swapWord(swap, SWAP_ID);
 
 	frameInfoHold(swap_id);
-	if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swap_id)) {
+	if (!fSingleLayer) {
+		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+		if (!fbd_ensure_ready(fWidth, fHeight, fPanelWidth, fPanelHeight) ||
+		    !fbd_planes_show(surfaces[0], surfaces[1], src, dst, swap_id, swapWord(swap, SWAP_LAYERS_SET))) {
+			return false;
+		}
+	} else if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swap_id)) {
 		return false;
 	}
 	if (fOverlay.enabled) {
@@ -153,6 +166,7 @@ IOMobileFramebuffer::swapEnded(uint32_t swap, bool shown)
 	}
 	if (shown) {
 		fOnGlass = swap;
+		fOnGlassUI = fbd.under.uiSwap;
 	}
 	IOLockWakeup(fSwapLock, &fInFlightCount, false);
 	IOLockUnlock(fSwapLock);
@@ -176,7 +190,10 @@ IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t flags)
 	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
 	IOLockLock(fSwapLock);
 	for (;;) {
-		bool busy = (flags & SWAP_WAIT_ALL) ? fInFlightCount != 0 : !(flags & SWAP_WAIT_SHOWN) && swap == fOnGlass;
+		/* SwapWait governs the window server's UI buffers. A video-only update
+		 * keeps the old UI busy. Reusing a detached video must not pin its old UI. */
+		bool busy = (flags & SWAP_WAIT_ALL) ? fInFlightCount != 0 : !(flags & SWAP_WAIT_SHOWN) &&
+		    (swap == fOnGlass || (swap && swap == fOnGlassUI));
 
 		for (unsigned i = 0; i < fInFlightCount && !busy; i++) {
 			busy = fInFlight[i] == swap;
@@ -311,7 +328,7 @@ IOMobileFramebuffer::presenter(void)
 			lastFrame = mach_absolute_time();
 		}
 		/* (a frame that drew nothing leaves the rows of the one before, so an unsettled panel stays so) */
-		unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
+		unsettled = gFilter == 2 && !fFilterFrame && !fbd_active() && (unsettled || fDrewNearest);
 		if (unsettled) {
 			clock_interval_to_deadline(SETTLE_MS, kMillisecondScale, &deadline);
 		} else {

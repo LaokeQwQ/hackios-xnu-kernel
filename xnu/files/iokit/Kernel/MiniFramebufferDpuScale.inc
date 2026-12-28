@@ -302,6 +302,50 @@ dpu_scale_init(void)
 #endif
 }
 
+static void
+dpu_program_pair(unsigned first, const struct dpu_scale_plan_t * plan)
+{
+	for (unsigned p = 0; p < 2; p++) {
+		uint32_t b = FLIP_MDP + flipPipe[first + p].base;
+		uint32_t q = b + FLIP_QSEED3_OFFSET;
+		uint32_t src_sz = (plan->src_h << 16) | plan->src_w[p];
+		uint32_t dst_sz = (plan->dst_h << 16) | plan->dst_w[p];
+
+		flip_wr(b + FLIP_SSPP_SRC_SIZE, src_sz);
+		flip_wr(b + FLIP_SSPP_SRC_XY, plan->src_x[p]);
+		flip_wr(b + FLIP_SSPP_OUT_SIZE, dst_sz);
+		flip_wr(b + FLIP_SSPP_OUT_XY, plan->dst_x[p]);
+		flip_wr(b + FLIP_SSPP_YSTRIDE0, plan->stride);
+		flip_wr(b + FLIP_SSPP_SRC_FORMAT, plan->src_format);
+		flip_wr(b + FLIP_SSPP_SRC_UNPACK_PATTERN, plan->unpack_pattern);
+		flip_wr(b + FLIP_SSPP_OP_MODE, plan->op_mode[p]);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_LR, 0);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_TB, 0);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ, src_sz);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR, 0);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB, 0);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ, src_sz);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_LR, 0);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_TB, 0);
+		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ, src_sz);
+		if (plan->scale_enable) {
+			flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_H, plan->init_phase_x[p]);
+			flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_V, plan->init_phase_y);
+			flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_H, plan->init_phase_x[p]);
+			flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_V, plan->init_phase_y);
+			flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_H, plan->phase_step_h);
+			flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_V, plan->phase_step_v);
+			flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_H, plan->phase_step_h);
+			flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_V, plan->phase_step_v);
+			flip_wr(q + FLIP_QSEED3_PRELOAD, plan->preload);
+			flip_wr(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A, src_sz);
+			flip_wr(q + FLIP_QSEED3_SRC_SIZE_UV, src_sz);
+			flip_wr(q + FLIP_QSEED3_DST_SIZE, dst_sz);
+		}
+		flip_wr(q + FLIP_QSEED3_OP_MODE, plan->qseed_op_mode);
+	}
+}
+
 static bool
 flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 {
@@ -322,45 +366,7 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 	    dpuScale.boot[0].op_mode, dpuScale.boot[1].op_mode, &plan)) {
 		return false;
 	}
-	for (unsigned p = 0; p < 2; p++) {
-		uint32_t b = FLIP_MDP + flipPipe[p].base;
-		uint32_t q = b + FLIP_QSEED3_OFFSET;
-		uint32_t src_sz = (plan.src_h << 16) | plan.src_w[p];
-		uint32_t dst_sz = (plan.dst_h << 16) | plan.dst_w[p];
-
-		flip_wr(b + FLIP_SSPP_SRC_SIZE, src_sz);
-		flip_wr(b + FLIP_SSPP_SRC_XY, plan.src_x[p]);
-		flip_wr(b + FLIP_SSPP_OUT_SIZE, dst_sz);
-		flip_wr(b + FLIP_SSPP_OUT_XY, plan.dst_x[p]);
-		flip_wr(b + FLIP_SSPP_YSTRIDE0, plan.stride);
-		flip_wr(b + FLIP_SSPP_SRC_FORMAT, plan.src_format);
-		flip_wr(b + FLIP_SSPP_SRC_UNPACK_PATTERN, plan.unpack_pattern);
-		flip_wr(b + FLIP_SSPP_OP_MODE, plan.op_mode[p]);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_LR, 0);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_TB, 0);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ, src_sz);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR, 0);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB, 0);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ, src_sz);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_LR, 0);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_TB, 0);
-		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ, src_sz);
-		if (plan.scale_enable) {
-			flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_H, plan.init_phase_x[p]);
-			flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_V, plan.init_phase_y);
-			flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_H, plan.init_phase_x[p]);
-			flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_V, plan.init_phase_y);
-			flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_H, plan.phase_step_h);
-			flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_V, plan.phase_step_v);
-			flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_H, plan.phase_step_h);
-			flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_V, plan.phase_step_v);
-			flip_wr(q + FLIP_QSEED3_PRELOAD, plan.preload);
-			flip_wr(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A, src_sz);
-			flip_wr(q + FLIP_QSEED3_SRC_SIZE_UV, src_sz);
-			flip_wr(q + FLIP_QSEED3_DST_SIZE, dst_sz);
-		}
-		flip_wr(q + FLIP_QSEED3_OP_MODE, plan.qseed_op_mode);
-	}
+	dpu_program_pair(0, &plan);
 	dpuScale.active = true;
 	dpuScale.src_w = src_w;
 	dpuScale.src_h = src_h;

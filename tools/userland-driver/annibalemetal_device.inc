@@ -789,7 +789,12 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		made.sample_count = 1;
 		made.type = made.type == MTLTextureType2DMultisampleArray ? MTLTextureType2DArray : MTLTextureType2D;
 	}
-	struct rwa_texture *texture = mesa.texture_create(_mesa, &made, why, sizeof(why));
+	/* Keep forced single-sample resolves and older AIR libraries on the original allocator. */
+	rw_texture_create_fn create = mesa.texture_create;
+	if (mesa.texture_create_memoryless && shape.sample_count == 1 &&
+	    [descriptor storageMode] == MTLStorageModeMemoryless)
+		create = mesa.texture_create_memoryless;
+	struct rwa_texture *texture = create(_mesa, &made, why, sizeof(why));
 	if (texture == NULL) {
 		rw_print("%s\n", why);
 		return nil;

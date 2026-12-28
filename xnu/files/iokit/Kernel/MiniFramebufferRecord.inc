@@ -235,8 +235,12 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIO
 	frame = (struct rec_frame *) (fRecBase + fRecUsed);
 	frame->nanoseconds = since_start;
 	to = (uint8_t *) (frame + 1);
-	bool source = !tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
-	    s->info.width >= header->width && s->info.height >= header->height;
+	MiniIOSurface * pair = fbd_pair_ui();
+	if (pair) {
+		s = pair;
+	}
+	bool source = pair || (!tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
+	    s->info.width >= header->width && s->info.height >= header->height);
 	/* The DPU scales after fetch. Its copy buffer still has the source layout. */
 	bool scaled = !from_surface && flip.ready && dpuScale.active;
 	uint32_t fmt = source ? s->info.pixelFormat : scaled ? dpuScale.fmt : FLIP_FOURCC_BGRA;
@@ -255,6 +259,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIO
 			for (uint32_t x = 0; x < header->width; x++) {
 				uint32_t sx = (uint32_t) (((uint64_t) (x * REC_STEP + 1) * sw) / fPanelWidth);
 				uint32_t pixel = from[sx < sw ? sx : sw - 1];
+				if (pair) pixel = fbd_pair_pixel(sx < sw ? sx : sw - 1, sy < sh ? sy : sh - 1, pixel);
 				if (fmt == FLIP_FOURCC_L10R) pixel = dpu_scale_l10r_to_bgra(pixel);
 
 				*to++ = (uint8_t) (pixel >> 16);

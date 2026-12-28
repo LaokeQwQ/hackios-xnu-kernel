@@ -101,6 +101,7 @@ static struct rwa_texture *test_import(struct rwa_device *d,const struct ann_tex
  (void)d;(void)s;(void)id;(void)off;(void)row;(void)why;(void)n;imports++;return reject_import?NULL:&direct_texture;
 }
 static ann_import_call ann_import(void) { return no_import?NULL:test_import; }
+static ann_import_call ann_padded_import;
 '''
 
 CLASSES = r'''

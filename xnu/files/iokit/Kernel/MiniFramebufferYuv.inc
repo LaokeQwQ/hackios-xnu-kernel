@@ -119,15 +119,28 @@ fbP010ToBgra(const uint8_t *y, const uint8_t *uv, bool full, uint32_t matrix)
 	return b | (g << 8) | (r << 16) | 0xff000000u;
 }
 
-/*
- * Draw a scaled biplanar 4:2:0 YUV rectangle [sx,sy,sw,sh] into BGRA8888 framebuffer
- * [px0,py0)..[px1,py1) with strict bounds clamping on both planes and destination panel.
- */
+struct fb_bgra_overlay {
+	const uint8_t *base;
+	uint32_t width, height, stride;
+};
+
+/* An IOSurface can wrap caller memory with a byte offset or unaligned stride. */
+static inline uint32_t
+fbLoadOverlayPixel(const uint8_t *row, uint32_t column)
+{
+	uint32_t pixel;
+	__builtin_memcpy(&pixel, row + (size_t) column * 4u, sizeof(pixel));
+	return pixel;
+}
+
+/* A full-panel UI over the first video layer covers a transparent black background
+ * outside the video. Blend before storing so the write-combined panel is never read. */
 static bool
 fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
     const struct fb_yuv420_plane_view * v,
     int32_t sx, int32_t sy, int32_t sw, int32_t sh,
-    int32_t px0, int32_t py0, int32_t px1, int32_t py1, struct fb_pixel_mirror * mirror)
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1, struct fb_pixel_mirror * mirror,
+    const struct fb_bgra_overlay * ui)
 {
 	if (dstBase == NULL || v == NULL || v->yBase == NULL || v->uvBase == NULL ||
 	    dstW == 0 || dstH == 0 || dstRowBytes < dstW * 4u ||
@@ -164,8 +177,11 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 	int64_t dw = (int64_t) px1 - px0;
 	int64_t dh = (int64_t) py1 - py0;
 
-	for (int32_t y = cy0; y < cy1; y++) {
-		uint32_t syRow = (uint32_t) (sy + (int64_t) (y - py0) * sh / dh);
+	int32_t x0 = ui ? 0 : cx0, x1 = ui ? (int32_t) dstW : cx1;
+	int32_t y0 = ui ? 0 : cy0, y1 = ui ? (int32_t) dstH : cy1;
+	for (int32_t y = y0; y < y1; y++) {
+		bool videoRow = y >= cy0 && y < cy1;
+		uint32_t syRow = videoRow ? (uint32_t) (sy + ((int64_t) y - py0) * sh / dh) : 0;
 		if (syRow >= v->yH) {
 			syRow = v->yH - 1u;
 		}
@@ -175,6 +191,7 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 		}
 		const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
 		const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
+		const uint8_t *front = ui ? ui->base + (uint64_t) y * ui->height / dstH * ui->stride : NULL;
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
 		uint32_t * mrow = NULL;
 		int32_t mx0 = 0, mx1 = 0;
@@ -185,18 +202,29 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 			mx1 = mirror->x0 + (int32_t) mirror->width;
 			mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
 		}
-		for (int32_t x = cx0; x < cx1; x++) {
-			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
-			if (sxCol >= v->yW) {
-				sxCol = v->yW - 1u;
+		for (int32_t x = x0; x < x1; x++) {
+			uint32_t sp = 0;
+			if (front) {
+				uint32_t column = ui->width == dstW ? (uint32_t) x : (uint32_t) ((uint64_t) x * ui->width / dstW);
+				sp = fbLoadOverlayPixel(front, column);
 			}
-			uint32_t uvCol = sxCol >> 1;
-			if (uvCol >= v->uvW) {
-				uvCol = v->uvW - 1u;
+			uint32_t px = 0;
+			if (!front || ((sp >> 24) != 255u && videoRow && x >= cx0 && x < cx1)) {
+				uint32_t sxCol = (uint32_t) (sx + ((int64_t) x - px0) * sw / dw);
+				if (sxCol >= v->yW) {
+					sxCol = v->yW - 1u;
+				}
+				uint32_t uvCol = sxCol >> 1;
+				if (uvCol >= v->uvW) {
+					uvCol = v->uvW - 1u;
+				}
+				px = v->p010 ?
+				    fbP010ToBgra(yPtr + sxCol * 2u, uvPtr + uvCol * 4u, v->fullRange, v->matrix) :
+				    fbYuvToBgra(yPtr[sxCol], uvPtr[uvCol * 2u], uvPtr[uvCol * 2u + 1u], v->fullRange, v->matrix);
 			}
-			uint32_t px = v->p010 ?
-			    fbP010ToBgra(yPtr + sxCol * 2u, uvPtr + uvCol * 4u, v->fullRange, v->matrix) :
-			    fbYuvToBgra(yPtr[sxCol], uvPtr[uvCol * 2u], uvPtr[uvCol * 2u + 1u], v->fullRange, v->matrix);
+			if (sp) {
+				px = fb_pixel_src_over(px, sp);
+			}
 			to[x] = px;
 			if (mrow != NULL && x >= mx0 && x < mx1) {
 				mrow[x - mx0] = px;
@@ -213,7 +241,7 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
     int32_t px0, int32_t py0, int32_t px1, int32_t py1)
 {
 	return fbDrawYuv420RectMirror(dstBase, dstW, dstH, dstRowBytes, v, sx, sy, sw, sh,
-	    px0, py0, px1, py1, NULL);
+	    px0, py0, px1, py1, NULL, NULL);
 }
 
 /*
@@ -265,7 +293,7 @@ fbCompositeOverRectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint3
 		if (syRow >= srcH) {
 			syRow = srcH - 1u;
 		}
-		const uint32_t * from = (const uint32_t *) (srcBase + (size_t) syRow * srcRowBytes);
+		const uint8_t *from = srcBase + (size_t) syRow * srcRowBytes;
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
 		uint32_t * mrow = NULL;
 		int32_t mx0 = 0, mx1 = 0;
@@ -281,7 +309,7 @@ fbCompositeOverRectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint3
 			if (sxCol >= srcW) {
 				sxCol = srcW - 1u;
 			}
-			uint32_t sp = from[sxCol];
+			uint32_t sp = fbLoadOverlayPixel(from, sxCol);
 			if (isL10r) {
 				uint32_t b = ((sp & 0x3ffu) * 255u + 511u) / 1023u;
 				uint32_t g = (((sp >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
@@ -374,7 +402,8 @@ fbValidateYuv420Surface(const MiniIOSurface * s, struct fb_yuv420_plane_view * o
 }
 
 bool
-IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg)
+IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst,
+    bool clearBg, MiniIOSurface * ui)
 {
 	struct fb_yuv420_plane_view view;
 	if (!fbValidateYuv420Surface(s, &view)) {
@@ -397,8 +426,8 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 	}
 	int32_t px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
 	int32_t py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
-	int32_t px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
-	int32_t py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+	int32_t px1 = (int32_t) (((int64_t) dx + dw) * fPanelWidth / fWidth);
+	int32_t py1 = (int32_t) (((int64_t) dy + dh) * fPanelHeight / fHeight);
 	int32_t cx0 = px0 < 0 ? 0 : (px0 > (int32_t) fPanelWidth ? (int32_t) fPanelWidth : px0);
 	int32_t cy0 = py0 < 0 ? 0 : (py0 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py0);
 	int32_t cx1 = px1 < 0 ? 0 : (px1 > (int32_t) fPanelWidth ? (int32_t) fPanelWidth : px1);
@@ -409,23 +438,28 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 
 	flip_dpu_scale_fallback();
 	fRowHashRows = 0;
-	if (clearBg && (cx0 > 0 || cy0 > 0 || cx1 < (int32_t) fPanelWidth || cy1 < (int32_t) fPanelHeight)) {
+	bool margins = clearBg && (cx0 > 0 || cy0 > 0 || cx1 < (int32_t) fPanelWidth || cy1 < (int32_t) fPanelHeight);
+	struct fb_bgra_overlay front = {};
+	if (ui) {
+		front = {ui->pixels(), ui->info.width, ui->info.height, ui->info.bytesPerRow};
+	} else if (margins) {
 		for (uint32_t y = 0; y < fPanelHeight; y++) {
 			bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);
 		}
 		fb_pixel_mirror_clear(overlayMirror(), 0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
-		fIslandFresh = true;
 	}
 	if (fbDrawYuv420RectMirror(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh, px0, py0, px1, py1,
-	    overlayMirror())) {
-		if (clearBg && (cx0 > 0 || cy0 > 0 || cx1 < (int32_t) fPanelWidth || cy1 < (int32_t) fPanelHeight)) {
+	    overlayMirror(), ui ? &front : NULL)) {
+		if (margins) {
 			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
 		} else {
 			overlayMarkMirrorValid(cx0, cy0, cx1, cy1);
 		}
-		fIslandFresh = fIslandFresh || (clearBg && islandCovers(cx0, cy0, cx1, cy1));
+		fIslandFresh = fIslandFresh || margins || (clearBg && islandCovers(cx0, cy0, cx1, cy1));
 		flip_whole();
-		fAllChangedSeq = ++fRowSeq;
+		/* Preserve the two layer updates in the sequence reported to the recorder. */
+		fRowSeq += ui ? 2u : 1u;
+		fAllChangedSeq = fRowSeq;
 		fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
 		fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 		return true;
@@ -433,15 +467,30 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 	return false;
 }
 
+static bool
+fbValidOverlay(const MiniIOSurface *s)
+{
+	if (s == NULL || s->kpixels == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
+	    !s->info.width || !s->info.height || s->info.width > s->info.bytesPerRow / 4u) {
+		return false;
+	}
+	return (uint64_t) s->info.offset + (uint64_t) (s->info.height - 1u) * s->info.bytesPerRow +
+	       (uint64_t) s->info.width * 4u <= s->info.allocSize;
+}
+
+static bool
+fbFullRect(const uint8_t *data, uint32_t width, uint32_t height)
+{
+	int32_t rect[4];
+	memcpy(rect, data, sizeof(rect));
+	return rect[2] <= 0 || rect[3] <= 0 || (rect[0] == 0 && rect[1] == 0 &&
+	       (uint32_t) rect[2] == width && (uint32_t) rect[3] == height);
+}
+
 void
 IOMobileFramebuffer::compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
 {
-	if (s == NULL || s->kpixels == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
-		return;
-	}
-	uint64_t srcEnd = (uint64_t) s->info.offset + (uint64_t) (s->info.height > 0 ? s->info.height - 1u : 0u) *
-	    s->info.bytesPerRow + (uint64_t) s->info.width * 4u;
-	if (s->info.width == 0 || s->info.height == 0 || srcEnd > s->info.allocSize) {
+	if (!fbValidOverlay(s)) {
 		return;
 	}
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
@@ -472,6 +521,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 {
 	uint32_t layers = 0;
 	bool hasUnderlay = false;
+	bool composedUi = false;
 	static bool loggedPlanar = false;
 
 	fIslandFresh = false;
@@ -531,7 +581,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
 			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
 		}
-		if (s == NULL) {
+		if (s == NULL || (layer == 1 && composedUi)) {
 			continue;
 		}
 		if (fbIsBiplanarYuv420(s->info.pixelFormat, s->info.planeCount)) {
@@ -549,8 +599,16 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3],
 				    s->planes[0].bytesPerRow, s->planes[1].bytesPerRow, fbSurfaceYCbCrMatrix(s), layers);
 			}
-			if (drawYuvLayer(s, src, dst, !hasUnderlay)) {
+			MiniIOSurface *ui = NULL;
+			if (layers == 0x6 && layer == 2 && fbValidOverlay(surfaces[1]) &&
+			    surfaces[1]->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') &&
+			    fbFullRect(swap + SWAP_SOURCE(1), surfaces[1]->info.width, surfaces[1]->info.height) &&
+			    fbFullRect(swap + SWAP_DEST(1), fWidth, fHeight)) {
+				ui = surfaces[1];
+			}
+			if (drawYuvLayer(s, src, dst, !hasUnderlay, ui)) {
 				hasUnderlay = true;
+				composedUi = ui != NULL;
 			}
 		} else if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
 			if (!fGraphics) {

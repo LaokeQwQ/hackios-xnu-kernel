@@ -27,9 +27,6 @@
 #define FBD_HUD_SLOT_BYTES      0x60000u        /* 384 KiB per slot (covers 440x180 & 180x440 at 64 B stride) */
 #define FBD_HUD_TOTAL_BYTES     (FBD_HUD_SLOT_BYTES * 2u)
 #define FBD_HUD_PIPE_INDEX      4u              /* flipPipe[4] = dma0 (0x24000, flush BIT(11)) */
-#define FBD_SEL_DMA(n)          (0x00u | (n))   /* DPU 12.0 LM_BLENDx_FG_SRC_SEL_V12: pipe_type=0 (DMA) */
-#define FBD_CTL_DMA_FETCH_BIT(n) (1u << (n))    /* CTL_FETCH_ACTIVE / CTL_PIPE_ACTIVE: fetch_tbl[SSPP_DMA0+n] */
-#define FBD_SSPP_MULTIRECT_OP   0x170u
 #define FBD_HUD_STAGE_MAX       9u              /* picture + 2 must stay < DIM_LM_STAGES (11) */
 
 static bool

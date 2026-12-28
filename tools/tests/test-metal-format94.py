@@ -85,6 +85,13 @@ static struct rwa_texture *create_texture(struct rwa_device *d,
     if (reject_backend) { snprintf(why,n,"test allocation failure"); return NULL; }
     return &texture_token;
 }
+typedef __typeof__(&create_texture) rw_texture_create_fn;
+static unsigned scratch_calls;
+static struct rwa_texture *create_scratch(struct rwa_device *d,
+    const struct rwa_texture_shape *s, char *why, size_t n) {
+    scratch_calls++;
+    return create_texture(d, s, why, n);
+}
 static struct rwa_texture *from_buffer(struct rwa_device *d,
     const struct rwa_texture_shape *s, struct rwa_buffer *b, size_t offset,
     unsigned stride, char *why, size_t n) {
@@ -109,6 +116,7 @@ static struct {
         const char *,const void *,size_t,const char *,const struct rwa_linked_function *,
         unsigned,const struct rwa_render_shape *,struct rwa_render_info *,char *,size_t);
     int (*texture_rotate)(struct rwa_texture *, struct rwa_texture *, bool, char *, size_t);
+    rw_texture_create_fn texture_create_memoryless;
 } mesa = {create_texture, from_buffer, create_render, NULL, NULL};
 #define RW_LINKED_MAX 1
 #define rw_stitch_dump_linked(...) ((void)0)
@@ -201,6 +209,7 @@ static struct rwa_texture *import_texture(struct rwa_device *d,const struct ann_
     return &texture_token;
 }
 static ann_import_call ann_import(void) { return import_texture; }
+static ann_import_call ann_padded_import;
 static IOSurfaceRef make_surface(uint32_t fourcc) {
     IOSurfaceRef s=IOSurfaceCreate((CFDictionaryRef)@{
         (id)kIOSurfaceWidth:@4, (id)kIOSurfaceHeight:@2,
@@ -260,6 +269,16 @@ int main(void) { @autoreleasepool {
     reject_backend=false; d.pixelFormat=MTLPixelFormatBGRA8Unorm;
     id control=[device newTextureWithDescriptor:d];
     check("BGRA8 control", control && ordinary_shape.pixel_format==80 && [control pixelFormat]==80);
+#ifdef TEST_MEMORYLESS
+    d.storageMode=MTLStorageModeMemoryless;
+    check("older AIR allocator", [device newTextureWithDescriptor:d] && !scratch_calls);
+    mesa.texture_create_memoryless=create_scratch;
+    check("memoryless allocator", [device newTextureWithDescriptor:d] && scratch_calls==1);
+    reject_backend=true; calls=0;
+    check("memoryless failure propagates", ![device newTextureWithDescriptor:d] && scratch_calls==2 && calls==1);
+    reject_backend=false; d.storageMode=MTLStorageModePrivate;
+    check("private allocator", [device newTextureWithDescriptor:d] && scratch_calls==2);
+#endif
     printf("RESULT checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 } }
@@ -310,6 +329,8 @@ def build(preserve, revision):
     code += "\nint\n" + body(drawable, "ann_surface_fits_adreno(")
     code += "\nint\n" + body(drawable, "ann_surface_plane(")
     code += "\nstruct rwa_texture *\n" + body(drawable, "ann_texture_for_surface(")
+    if not revision:
+        code += "\n#define TEST_MEMORYLESS\n"
     return header, code + MAIN
 
 

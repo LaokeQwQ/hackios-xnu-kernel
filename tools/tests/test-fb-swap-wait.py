@@ -41,10 +41,11 @@ static int IOLockSleepDeadline(IOLock *l, void *, AbsoluteTime, int) {
 }
 static void clock_interval_to_deadline(uint32_t n, uint32_t scale, AbsoluteTime *at) { *at = (uint64_t) n * scale; }
 __DEFINES__
+static struct { struct { uint32_t uiSwap; } under; } fbd;
 class IOMobileFramebuffer {
 public:
     IOLock lock = {}, *fSwapLock = &lock;
-    uint32_t fInFlight[SWAPS_IN_FLIGHT] = {}; unsigned fInFlightCount = 0; uint32_t fOnGlass = 0;
+    uint32_t fInFlight[SWAPS_IN_FLIGHT] = {}; unsigned fInFlightCount = 0; uint32_t fOnGlass = 0, fOnGlassUI = 0;
     void swapEnded(uint32_t swap, bool shown);
     IOReturn swapWait(uint32_t swap, uint32_t flags);
     void hand(uint32_t swap) { fInFlight[fInFlightCount++] = swap; }
@@ -78,6 +79,21 @@ int main() {
     fb.hand(7);
     assert(fb.swapWait(7, SWAP_WAIT_SHOWN) == kIOReturnTimeout && fb.swapWait(0, SWAP_WAIT_ALL) == kIOReturnTimeout);
     assert(fb.lock.held == 0 && gWoken > 0);
+    /* Video-only swaps keep the previous UI. A new UI must release the old
+       buffer even when the detached picture remains unchanged. */
+    fbd.under.uiSwap = 8;
+    fb.hand(8); fb.swapEnded(8, true);
+    fb.hand(9); fb.swapEnded(9, true);
+    assert(GONE(8) == kIOReturnBusy && SHOWN(8) == 0 && GONE(9) == kIOReturnBusy);
+    fb.hand(10); fb.swapEnded(10, false);
+    assert(GONE(8) == kIOReturnBusy && GONE(9) == kIOReturnBusy);
+    fb.hand(11);
+    gMeanwhile = [&] { fbd.under.uiSwap = 11; fb.swapEnded(11, true); };
+    assert(fb.swapWait(8, 0) == 0 && !gMeanwhile);
+    assert(GONE(8) == 0 && GONE(9) == 0 && GONE(11) == kIOReturnBusy);
+    fbd.under.uiSwap = 0;
+    fb.hand(12); fb.swapEnded(12, true);
+    assert(GONE(11) == 0);
     printf("test-fb-swap-wait: PASS\n");
 }
 '''
