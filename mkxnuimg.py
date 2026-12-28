@@ -105,10 +105,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('-p', '--payload')
     ap.add_argument('-o', '--output', default=os.path.join(HERE, 'xnu-boot.img'))
+    ap.add_argument('--header-version', type=int, choices=(1, 3, 4), default=1)
     ap.add_argument('--mode', default='RELEASE')
     args = ap.parse_args()
 
     target = os.environ.get('UEFI_TARGET') or sys.exit('UEFI_TARGET: the Mu-Silicium device name, see common/devices/')
+    if target == 'annibale':
+        from tools.loader_image import header_args
+        header = header_args(args.header_version)
+    elif args.header_version != 1:
+        ap.error('modern loader headers require UEFI_TARGET=annibale')
+    else:
+        header = ['--header_version', '1']
     fd_base, fd_size = env_int('FD_BASE', 0x9FD00000), env_int('FD_SIZE', 0x200000)
     payload_base, payload_max = env_int('PAYLOAD_BASE', 0xF0000000), 0x04000000
     payload_cap = env_int('PAYLOAD_CAP', 0)
@@ -194,10 +202,8 @@ def main():
     kernel = args.output + '.kernel~'
     open(kernel, 'wb').write(gzip.compress(blob, 6) + dtb)
     try:
-        # Match the K90 Android header metadata in tools/reseal-loader-img.py.
-        version = ['--os_version', '15.0.0', '--os_patch_level', '2026-02'] if target == 'annibale' else []
         subprocess.check_call([sys.executable, parts['mkbootimg'], '--kernel', kernel, '--ramdisk', parts['ramdisk'],
-                               '--header_version', '1', *version, '-o', args.output])
+                               *header, '-o', args.output])
     finally:
         os.unlink(kernel)
     print(f'{args.output}: {os.path.getsize(args.output)} bytes (shim {len(shim)}, uncompressed {len(blob)})')

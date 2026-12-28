@@ -443,6 +443,8 @@ def cli_tests(tmp):
     (fx / 'Mu-Silicium/Resources/Scripts').mkdir(parents=True)
     (fx / 'bin').mkdir()
     shutil.copy2(ROOT / 'mkxnuimg.py', fx / 'mkxnuimg.py')
+    (fx / 'tools').mkdir(exist_ok=True)
+    shutil.copy2(ROOT / 'tools/loader_image.py', fx / 'tools/loader_image.py')
     stub = fx / 'bin/make'
     stub.write_text('#!/bin/sh\necho "$@" >> "$MAKES"\nprintf SHIM > BootShim.bin\n'
                     'dd if=/dev/zero bs=1 count=12 >> BootShim.bin 2>/dev/null\n')
@@ -465,11 +467,11 @@ def cli_tests(tmp):
                 FD_BASE=hex(FIX['fd']), FD_SIZE=hex(FIX['q']),
                 PAYLOAD_BASE=hex(FIX['b']), PAYLOAD_CAP=hex(FIX['c']))
 
-    def run(over, payload, fd_len=None):
+    def run(over, payload, fd_len=None, extra=()):
         fd.write_bytes(b'\xEE' * (FIX['q'] if fd_len is None else fd_len))
         pay.write_bytes(payload)
         (fx / 'makes.txt').unlink(missing_ok=True)
-        r = subprocess.run([sys.executable, str(fx / 'mkxnuimg.py'), '-p', str(pay), '-o', str(out)],
+        r = subprocess.run([sys.executable, str(fx / 'mkxnuimg.py'), '-p', str(pay), '-o', str(out), *extra],
                            env={**base, **over}, capture_output=True, text=True)
         calls = (fx / 'makes.txt').read_text().splitlines() if (fx / 'makes.txt').exists() else []
         return r, calls
@@ -536,6 +538,14 @@ def cli_tests(tmp):
     header = out.read_bytes()[:48]
     if header[:8] != b'ANDROID!' or struct.unpack_from('<II', header, 40) != (1, 0x1e0001a2):
         die('cli: K90 temporary image must carry the release header version and OS metadata')
+    for version, size in ((3, 1580), (4, 1584)):
+        r, calls = run({'UEFI_TARGET': 'annibale'}, good, extra=('--header-version', str(version)))
+        header = out.read_bytes()[:8192]
+        if (r.returncode or len(calls) != 1 or struct.unpack_from('<II', header, 16) != (0x1e0001a2, size)
+                or struct.unpack_from('<I', header, 40)[0] != version
+                or not header.startswith(b'hackios.loader=xnuloader\0', 44)
+                or not header.startswith(b'\x1f\x8b\x08', 4096)):
+            die(f'cli: invalid K90 v{version} temporary image: {r.stderr[:240]}')
     ok('cli: K90 temporary image has the same OS metadata as the boot partition image')
 
 def static_tests(tmp, objs):

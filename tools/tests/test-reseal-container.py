@@ -11,6 +11,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / 'tools/reseal-loader-img.py'
+sys.path.insert(0, str(TOOL.parent))
 spec = importlib.util.spec_from_file_location('reseal', TOOL)
 reseal = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reseal)
@@ -66,7 +67,7 @@ class ContainerTests(unittest.TestCase):
             header = bytearray(4096)
             header[:8] = b'ANDROID!'
             struct.pack_into('<I', header, 8, len(kernel))
-            struct.pack_into('<I', header, 0x24, 4096)
+            struct.pack_into('<II', header, 0x24, 4096, 1)
             reference.write_bytes(header + kernel)
             nested = root / 'nested.bin'
             nested.write_bytes(payload([(b'payload.lz4', b'lz4')]))
@@ -77,6 +78,29 @@ class ContainerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('payload.lz4 is unsupported', result.stderr)
             self.assertEqual(output.read_bytes(), b'preserve-existing-output')
+
+    def test_reseal_unmarked_v3_reference_preserves_os_and_adds_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = payload([(b'loader.efi', b'legacy')])
+            gzip = zlib.compressobj(wbits=31)
+            (root / 'kernel').write_bytes(gzip.compress(b'shim' + original) + gzip.flush() + b'DTB')
+            (root / 'rd').write_bytes(b'ramdisk')
+            reference = root / 'v3.img'
+            subprocess.run([sys.executable, reseal.MKBOOTIMG, '--kernel', root / 'kernel', '--ramdisk', root / 'rd',
+                            '--header_version', '3', '--os_version', '17.1.2', '--os_patch_level', '2026-12',
+                            '-o', reference], check=True)
+            with self.assertRaisesRegex(ValueError, 'marker'):
+                reseal.parse_header(reference.read_bytes()[:8192], reference.stat().st_size)
+            layout, *_ = reseal.split(reference)
+            (root / 'payload').write_bytes(payload([(b'loader.efi', b'new')]))
+            output = root / 'boot.img'
+            subprocess.run([sys.executable, TOOL, reference, root / 'payload', '-o', output],
+                           check=True, capture_output=True)
+            with output.open('rb') as stream:
+                modern = reseal.parse_header(stream.read(8192), output.stat().st_size)
+            self.assertEqual((modern.version, modern.os_version), (3, layout.os_version))
+            self.assertEqual(reseal.split(output)[1:], (b'shim', b'DTB', b'ramdisk'))
 
     def test_output_fills_the_partition_with_a_footer(self):
         """The image ends in its own AVB footer and is a valid REFERENCE in turn (the release's loader shell)."""
@@ -90,18 +114,24 @@ class ContainerTests(unittest.TestCase):
                             str(root / 'ramdisk'), '--header_version', '1', '-o', str(root / 'reference.img')],
                            check=True)
             (root / 'payload.bin').write_bytes(payload([(b'loader.efi', b'new efi'), (b'kernel', b'kernel')]))
-            output = root / 'boot.img'       # avbtool checks the digest of the file named after the partition
-            subprocess.run([sys.executable, str(TOOL), str(root / 'reference.img'), str(root / 'payload.bin'),
-                            '-o', str(output)], check=True, capture_output=True)
-            image = output.read_bytes()
-            self.assertEqual(len(image), reseal.BOOT_PARTITION_BYTES)
-            magic, _, _, size, vbmeta, _ = struct.unpack('>4sIIQQQ', image[-64:-28])
-            self.assertEqual(magic, b'AVBf')
-            self.assertEqual(image[vbmeta:vbmeta + 4], b'AVB0')
-            self.assertGreaterEqual(vbmeta, size)
-            self.assertEqual(reseal.split(image), (b'shim', b'DTB', b'ramdisk'))
-            subprocess.run([sys.executable, '-I', reseal.AVBTOOL, 'verify_image', '--image', str(output)],
-                           check=True, capture_output=True)
+            output = root / 'boot.img'
+            for version in (1, 3, 4):
+                with self.subTest(version=version):
+                    subprocess.run([sys.executable, str(TOOL), str(root / 'reference.img'), str(root / 'payload.bin'),
+                                    '--header-version', str(version), '-o', str(output)], check=True, capture_output=True)
+                    self.assertEqual(output.stat().st_size, reseal.BOOT_PARTITION_BYTES)
+                    with output.open('rb') as image:
+                        layout = reseal.parse_header(image.read(8192), output.stat().st_size)
+                        self.assertEqual((layout.version, layout.os_version), (version, 0x1e0001a2))
+                        image.seek(-64, 2)
+                        magic, _, _, size, vbmeta, _ = struct.unpack('>4sIIQQQ', image.read(36))
+                        self.assertEqual(magic, b'AVBf')
+                        image.seek(vbmeta)
+                        self.assertEqual(image.read(4), b'AVB0')
+                        self.assertGreaterEqual(vbmeta, size)
+                    self.assertEqual(reseal.split(output), (layout, b'shim', b'DTB', b'ramdisk'))
+                    subprocess.run([sys.executable, '-I', reseal.AVBTOOL, 'verify_image', '--image', str(output)],
+                                   check=True, capture_output=True)
 
 
 if __name__ == '__main__':

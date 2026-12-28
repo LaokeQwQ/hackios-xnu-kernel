@@ -352,7 +352,7 @@ static void make_img(uint32_t ver, uint32_t page, uint32_t ksz, uint32_t os_ver,
 }
 int main(void) {
     char other = 0;
-    slot_choose(1, 0, &loader_slot, &other);
+    slot_choose(SLOT_LOADER, SLOT_ANDROID, &loader_slot, &other);
     assert(loader_slot == 'a' && other == 'b');
     make_img(4, 4096, 1024, 0x1e0001a2u, 0x1f, 0x8b);
     assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
@@ -365,6 +365,24 @@ int main(void) {
     make_img(1, 2048, 1024, 0x1e0001a2u, 0x1f, 0x8b);
     assert(slot_flash_boot_image('b', 8192) != NULL && !flash_writes);
     assert(slot_flash_boot_image('a', 8192) == NULL && flash_writes == 1 && flash_flushes == 1 && maintain_calls == 1);
+    for (uint32_t ver = 3; ver <= 4; ver++) {
+        make_img(ver, 4096, 1024, 0, 0x1f, 0x8b);
+        *(uint32_t *)(payload_buf + 36) = 0;
+        *(uint32_t *)(payload_buf + 20) = ver == 3 ? 1580 : 1584;
+        *(uint32_t *)(payload_buf + 16) = 0x1e0001a2;
+        payload_buf[4098] = 8;
+        assert(slot_flash_boot_image('a', 8192) != NULL && flash_writes == ver - 2);
+        memcpy(payload_buf + 44, "hackios.loader=xnuloader", sizeof("hackios.loader=xnuloader"));
+        assert(slot_flash_boot_image('b', 8192) != NULL);
+        assert(slot_flash_boot_image('a', 5096) != NULL);
+        *(uint32_t *)(payload_buf + 12) = 4096;
+        assert(slot_flash_boot_image('a', 8192) != NULL);
+        *(uint32_t *)(payload_buf + 12) = 0;
+        *(uint32_t *)(payload_buf + 16) = 0;
+        assert(slot_flash_boot_image('a', 8192) != NULL && flash_writes == ver - 2);
+        *(uint32_t *)(payload_buf + 16) = 0x1e0001a2;
+        assert(slot_flash_boot_image('a', 8192) == NULL && flash_writes == ver - 1);
+    }
     return 0;
 }
 """
@@ -378,21 +396,29 @@ int main(void) {
 
     def test_slot_choice_from_boot_images(self):
         """Build slot_choice.h on the host and classify loader and Android boot images."""
-        def boot_image(version, page, kernel):
+        def boot_image(version, page, kernel, marked=False):
             head = bytearray(8192)
             head[:8] = b"ANDROID!"
             struct.pack_into("<I", head, 36, page)
             struct.pack_into("<I", head, 40, version)
-            if page:
-                head[page:page + len(kernel)] = kernel
-            else:
-                head[4096:4096 + len(kernel)] = kernel
+            struct.pack_into("<I", head, 8, 1024)
+            if version != 1:
+                struct.pack_into("<II", head, 16, 0x1e0001a2, 1580 if version == 3 else 1584)
+                page = 4096
+                if marked:
+                    struct.pack_into("<24s", head, 44, b"hackios.loader=xnuloader")
+            head[page:page + len(kernel)] = kernel
+            if kernel == b"MZ":
+                head[page + 56:page + 60] = b"ARMd"
             return bytes(head)
 
         images = {
             "loader": boot_image(1, 2048, b"\x1f\x8b\x08"),
             "android_v4": boot_image(4, 0, b"MZ"),
             "v1_raw_kernel": boot_image(1, 2048, b"MZ"),
+            "v3": boot_image(3, 0, b"\x1f\x8b\x08", True),
+            "v4": boot_image(4, 0, b"\x1f\x8b\x08", True),
+            "unmarked": boot_image(4, 0, b"\x1f\x8b\x08"),
             "blank": bytes(8192),
         }
         harness = r"""
@@ -407,7 +433,7 @@ int main(int argc, char **argv) {
         FILE *f = fopen(argv[1 + i], "rb");
         size_t n = fread(head, 1, sizeof(head), f);
         fclose(f);
-        in[i] = boot_image_is_loader(head, n);
+        in[i] = boot_image_kind(head, n, 96u << 20, 0);
     }
     char loader = 1, android = 1;
     slot_choose(in[0], in[1], &loader, &android);
@@ -431,6 +457,12 @@ int main(int argc, char **argv) {
 
             self.assertEqual(choose("loader", "android_v4"), (True, False, "a", "b"))
             self.assertEqual(choose("android_v4", "loader"), (False, True, "b", "a"))
+            for version in ("v3", "v4"):
+                self.assertEqual(choose(version, "android_v4"), (True, False, "a", "b"))
+                self.assertEqual(choose("android_v4", version), (False, True, "b", "a"))
+                self.assertEqual(choose(version, "loader"), (True, True, "-", "-"))
+                self.assertEqual(choose(version, "unmarked"), (True, False, "-", "-"))
+                self.assertEqual(choose(version, "blank"), (True, False, "-", "-"))
             # Started from RAM by LK with Android in both slots: nothing names a slot.
             self.assertEqual(choose("android_v4", "android_v4"), (False, False, "-", "-"))
             self.assertEqual(choose("loader", "loader"), (True, True, "-", "-"))

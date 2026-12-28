@@ -1,47 +1,68 @@
-/*
- * Which boot partition holds this loader, decided from what the two boot partitions contain.
- *
- * The GPT active bit cannot answer it: LK's "fastboot boot" runs the loader from RAM while the
- * active slot is still Android's, and a loader that took the active slot for its own would flash
- * and maintain Android's boot partition. So the slots are told apart by their images: the loader
- * image (reseal-loader-img.py, mkxnuimg.py) is an Android boot image of header version 1 whose
- * kernel, at page_size, is a gzip stream; the K90's Android boot images are header version 4 with
- * an uncompressed kernel (a Magisk or KernelSU patched one as well).
- *
- * Pure functions with no loader state, so test_slot_choice.c builds them on the host.
- */
+/* LK can run this loader from RAM while Android is active. Only identified images
+ * can name a writable loader slot. Never infer it from the active GPT bit. */
 #ifndef SLOT_CHOICE_H
 #define SLOT_CHOICE_H
 
-/* how much of a boot partition boot_image_is_loader needs: the header and the kernel's first bytes */
 #define SLOT_HEAD_BYTES 8192u
+#define SLOT_LOADER_MARKER "hackios.loader=xnuloader"
 
-static int
-boot_image_is_loader(const uint8_t *head, uint64_t len)
+enum slot_kind { SLOT_UNKNOWN, SLOT_LOADER, SLOT_ANDROID };
+
+static uint32_t
+slot_u32(const uint8_t *p)
 {
-	if (len < 48 || memcmp(head, "ANDROID!", 8) != 0) {
-		return 0;
-	}
-	uint32_t page = *(const uint32_t *)(head + 36);
-	uint32_t version = *(const uint32_t *)(head + 40);
-	if (version != 1 || page < 2048 || page + 2 > len) {
-		return 0;
-	}
-	return head[page] == 0x1f && head[page + 1] == 0x8b;
+	uint32_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
 }
 
-/*
- * Exactly one boot partition holding the loader names both slots: the loader's, and Android's as
- * the other one. Otherwise both stay 0 and nothing may touch the slots: with neither (started from
- * RAM) the active slot is Android's and a plain reboot reaches it; with both there is no Android.
- */
-static void
-slot_choose(int loader_in_a, int loader_in_b, char *loader, char *android)
+/* len is the available prefix. capacity is the partition or staged file size. */
+static enum slot_kind
+boot_image_kind(const uint8_t *head, uint64_t len, uint64_t capacity, int require_os)
 {
-	if (loader_in_a && !loader_in_b) {
+	if (len < 48 || memcmp(head, "ANDROID!", 8) != 0) return SLOT_UNKNOWN;
+	uint32_t version = slot_u32(head + 40);
+	uint32_t page = slot_u32(head + 36);
+	uint64_t kernel = slot_u32(head + 8);
+	uint64_t ramdisk = slot_u32(head + 16);
+	uint32_t os = slot_u32(head + 44);
+	uint64_t signature = 0;
+	if (version == 1) {
+		if (page != 2048 && page != 4096) return SLOT_UNKNOWN;
+	} else if (version == 3 || version == 4) {
+		uint32_t size = version == 3 ? 1580 : 1584;
+		if (len < size || slot_u32(head + 20) != size || slot_u32(head + 24) ||
+		    slot_u32(head + 28) || slot_u32(head + 32) || page) return SLOT_UNKNOWN;
+		page = 4096;
+		ramdisk = slot_u32(head + 12);
+		os = slot_u32(head + 16);
+		if (version == 4) signature = slot_u32(head + 1580);
+	} else {
+		return SLOT_UNKNOWN;
+	}
+	uint64_t rd = page + (kernel + page - 1) / page * page;
+	if (kernel < 3 || page + 3 > len || page + kernel > capacity ||
+	    (ramdisk && rd + ramdisk > capacity) ||
+	    (signature && rd + (ramdisk + page - 1) / page * page + signature > capacity)) return SLOT_UNKNOWN;
+	int gzip = head[page] == 0x1f && head[page + 1] == 0x8b;
+	if (version == 1) return gzip && (!require_os || os) ? SLOT_LOADER : SLOT_UNKNOWN;
+
+	/* The marker is the complete cmdline including its terminator. Unmarked
+	 * gzip may be a hand-repacked loader or an Android kernel. */
+	int marked = memcmp(head + 44, SLOT_LOADER_MARKER, sizeof(SLOT_LOADER_MARKER)) == 0;
+	if (marked) return gzip && head[page + 2] == 8 && os ? SLOT_LOADER : SLOT_UNKNOWN;
+	if (version == 4 && !gzip && kernel >= 60 && len >= page + 60 &&
+	    memcmp(head + page + 56, "ARMd", 4) == 0) return SLOT_ANDROID;
+	return SLOT_UNKNOWN;
+}
+
+static void
+slot_choose(enum slot_kind a, enum slot_kind b, char *loader, char *android)
+{
+	if (a == SLOT_LOADER && b == SLOT_ANDROID) {
 		*loader = 'a';
 		*android = 'b';
-	} else if (loader_in_b && !loader_in_a) {
+	} else if (b == SLOT_LOADER && a == SLOT_ANDROID) {
 		*loader = 'b';
 		*android = 'a';
 	} else {
