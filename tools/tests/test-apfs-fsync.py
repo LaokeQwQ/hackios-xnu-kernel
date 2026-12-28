@@ -21,7 +21,7 @@ struct vnop_fsync_args { vnode_t a_vp; int a_waitfor; };
 enum { MNT_WAIT = 1, UBC_SYNC = 2, UBC_PUSHDIRTY = 4, APFS_WHY_FSYNC = 8, F_FULLFSYNC = 10, F_BARRIERFSYNC = 11 };
 #define APFS_VP(vp) (&(vp)->node)
 
-static bool writable = true, data_dirty = false;
+static bool writable = true, broken = false, data_dirty = false;
 static int page_error, commit_error, pushes, flushes, flags;
 static int vnode_isreg(vnode_t vp) { return vp->regular; }
 static off_t ubc_getsize(vnode_t vp) { return vp->size; }
@@ -32,6 +32,7 @@ static int ubc_msync(vnode_t vp, off_t start, off_t end, void *resid, int reques
     return page_error;
 }
 static void *apfs_wtx_of(struct apfs_mount *am) { return writable ? am : NULL; }
+static bool apfs_wtx_broken(const void *w) { return w == NULL || broken; }
 static int apfs_wcommits(struct apfs_mount *am) { return am->commits; }
 static bool apfs_wdata_dirty(struct apfs_mount *am) { (void)am; return data_dirty; }
 static int apfs_wflush(struct apfs_mount *am) { (void)am; flushes++; if (commit_error == 0) data_dirty = false; return commit_error; }
@@ -92,6 +93,17 @@ int main(void) {
     args.a_waitfor = MNT_WAIT;
     assert(apfs_vnop_fsync(&args) == 0 && pushes == 1 && flushes == 1 && !data_dirty);
     assert(apfs_vnop_fsync(&args) == 0 && pushes == 2 && flushes == 1);
+
+    /* Poisoned writable mount (w != NULL, broken == true) fails fsync with EIO instead of 0. */
+    broken = true;
+    commit_error = EIO; /* as in apfs_wflush: an already failed checkpoint stays failed */
+    pushes = 0;
+    flushes = 0;
+    assert(apfs_vnop_fsync(&args) == EIO && pushes == 0 && flushes == 0);
+    assert(ioctl_sync(F_FULLFSYNC, &vnode) == EIO);
+    assert(ioctl_sync(F_BARRIERFSYNC, &vnode) == EIO);
+    assert(pushes == 0 && flushes == 0);
+    broken = false;
 }
 """
 

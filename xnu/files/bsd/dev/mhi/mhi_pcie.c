@@ -1053,6 +1053,8 @@ mhi_pcie_radio_file(const char *name, uint64_t *size)
 	return file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);
 }
 
+static bool bt_early_armed;
+
 static void
 pcie_thread(void *parameter, __unused wait_result_t result)
 {
@@ -1133,6 +1135,8 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 out:
 	if (power && readable) {
 		annibale_bt_start(false);
+	} else if (bt_early_armed) {
+		annibale_bt_ios_ended();
 	}
 	printf("pcie: the survey is over: %s%s; %s\n",
 	    link_up ? "the link is up" : "the link is down", ep_alive ? " and the card identified itself" : "",
@@ -1152,7 +1156,9 @@ mhi_pcie_init(void)
 	}
 	PE_parse_boot_argn("pcie_pause", &pause_s, sizeof(pause_s));
 	PE_parse_boot_argn("pcie_power", &power, sizeof(power));
+	bt_early_armed = false;
 	if (PE_parse_boot_argn("bt", &bt, sizeof(bt)) && bt >= 4) {
+		bt_early_armed = true;
 		annibale_bt_ios_early();
 	}
 	if (steps > 10) {
@@ -1160,5 +1166,7 @@ mhi_pcie_init(void)
 	}
 	if (kernel_thread_start(pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else if (bt_early_armed) {
+		annibale_bt_ios_ended();
 	}
 }

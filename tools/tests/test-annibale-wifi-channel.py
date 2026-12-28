@@ -24,7 +24,7 @@ code = r'''
 #ifdef _WIN32
 #define bzero(p, n) memset((p), 0, (n))
 #endif
-enum { NUM_NL80211_BANDS = 2, NL80211_BAND_5GHZ = 1,
+enum { NUM_NL80211_BANDS = 2, NL80211_BAND_5GHZ = 1, ANNIBALE_STA_OPEN = 2, ANNIBALE_STA_WPA2_PSK = 1,
        IEEE80211_CHAN_DISABLED = 1, IEEE80211_CHAN_NO_80MHZ = 2, IEEE80211_CHAN_NO_160MHZ = 4,
        IEEE80211_CHAN_NO_HT40PLUS = 8, IEEE80211_CHAN_NO_HT40MINUS = 16,
        NL80211_CHAN_WIDTH_20 = 20, NL80211_CHAN_WIDTH_40 = 40, NL80211_CHAN_WIDTH_80 = 80,
@@ -51,8 +51,8 @@ struct lx_radio {
     struct wiphy *wiphy;
     struct { struct cfg80211_chan_def def; } *channel;
     struct { struct { unsigned basic_rates; } bss_conf; } *vif;
-    bool open_network;
     unsigned width, want_length;
+    int security;
     uint8_t want[32], rsn[24];
 };
 static unsigned lx_channel_of(unsigned f) { return (f - 5000) / 5; }
@@ -67,7 +67,7 @@ static struct ieee80211_supported_band band;
 static struct wiphy phy = {.bands = {NULL, &band}};
 static void check(unsigned primary, unsigned encoding, unsigned seg0, unsigned seg1,
                   unsigned width, unsigned center) {
-    struct lx_radio r = {.wiphy = &phy};
+    struct lx_radio r = {.wiphy = &phy, .security = ANNIBALE_STA_WPA2_PSK};
     __typeof__(*r.channel) channel = {0};
     uint8_t out[300];
     r.channel = &channel;
@@ -86,13 +86,13 @@ static void check(unsigned primary, unsigned encoding, unsigned seg0, unsigned s
     assert(rsn && rsn[1] == 20 && !memcmp(rsn, r.rsn, 22));
     uint8_t saved[300];
     memcpy(saved, out, n);
-    r.open_network = true;
+    r.security = ANNIBALE_STA_OPEN;
     unsigned m = request_elements(&r, out, 0);
     assert(m + 22 == n && lx_element(out, m, 48) == NULL);
     unsigned start = (unsigned)(rsn - out);
     assert(!memcmp(out, saved, start));
     assert(!memcmp(out + start, saved + start + 22, m - start));
-    r.open_network = false;
+    r.security = ANNIBALE_STA_WPA2_PSK;
     assert(request_elements(&r, out, 4) == n && !memcmp(out, saved, n));
 }
 int main(void) {

@@ -68,6 +68,9 @@ enum {
 	kACMReqPasscodeValidated        = 1,
 	kACMReqPassphraseEntered        = 2,
 	kACMReqBiometryMatched          = 3,
+	kACMReqAnd                      = 4,
+	kACMReqOr                       = 5,
+	kACMReqKofN                     = 7,
 	kACMReqStateUnsatisfied         = 1,
 	kACMReqStateSatisfied           = 2,
 };
@@ -98,11 +101,15 @@ struct MiniACMCredential {
 
 struct MiniACMContext {
 	bool              in_use;
+	bool              biometry_matched;
 	uint8_t           handle[kACMHandleSize];
 	uint32_t          cs_id;
 	uint32_t          refcount;
 	uint8_t           encoding_seed[32];
 	MiniACMCredential creds[kACMMaxCredsPerCtx];
+	bool              has_acl_auth_method;
+	uint32_t          acl_auth_method_len;
+	uint8_t           acl_auth_method[256];
 };
 
 struct MiniACMDataSlot {
@@ -135,6 +142,8 @@ struct MiniACMCallbacks {
 	bool (*verify_passcode)(void * ctx, const uint8_t * secret, size_t len);
 	void (*fill_random)(void * ctx, uint8_t * buf, size_t len);
 	void (*log_unknown)(void * ctx, uint8_t cmd_id, uint32_t sub_code, size_t in_len);
+	bool (*can_use_biometry)(void * ctx);
+	bool (*get_bio_hash)(void * ctx, uint8_t out_hash[32]) = nullptr;
 };
 
 static inline uint32_t
@@ -479,165 +488,48 @@ mini_acm_handle_add_credential(MiniACMState * st, const uint8_t * payload, size_
 	return mini_acm_store_cred(table, cap, cred_type, purpose, scope, secret, secret_len);
 }
 
-static inline int32_t
-mini_acm_handle_verify_policy(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
-    const uint8_t * payload, size_t len, uint8_t * out_buf, size_t * io_out_len)
+#include "MiniAppleCredentialManagerBio.h"
+#include "MiniACMAcl.h"
+
+static inline void
+mini_acm_fill_bio_state(const MiniACMCallbacks * cb, void * cb_ctx, MiniACMAclBioState * out_bio)
 {
-	/* SerializeVerifyPolicy: handle[16] + policy\0 (<=129B) + u8 preflight + u32 purpose + params. */
-	if (len < kACMHandleSize + 1 + 1 + 4 + 4) {
-		return kACMStatusInvalidParam;
+	memset(out_bio, 0, sizeof(*out_bio));
+	if (cb != NULL && cb->get_bio_hash != NULL && cb->get_bio_hash(cb_ctx, out_bio->db_hash)) {
+		out_bio->has_db_hash = true;
+	}
+}
+
+static inline void
+mini_acm_save_ctx_auth_method(MiniACMState * st, const uint8_t * payload, size_t plen,
+    const MiniACMAclAuthMethodStore * store)
+{
+	if (st == NULL || payload == NULL || plen < kACMHandleSize || store == NULL || !store->valid ||
+	    store->length == 0u || store->length > sizeof(st->contexts[0].acl_auth_method)) {
+		return;
 	}
 	MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
-	if (ctx == NULL) {
-		return kACMStatusNotFound;
+	if (ctx != NULL && ctx->cs_id == store->cs_id) {
+		ctx->has_acl_auth_method = true;
+		ctx->acl_auth_method_len = store->length;
+		memcpy(ctx->acl_auth_method, store->bytes, store->length);
 	}
-
-	const char * policy = (const char *)(payload + kACMHandleSize);
-	size_t max_pol = len - kACMHandleSize;
-	if (max_pol > 129) {
-		max_pol = 129;
-	}
-	size_t pol_len = 0;
-	while (pol_len < max_pol && policy[pol_len] != '\0') {
-		pol_len++;
-	}
-	if (pol_len == max_pol) {
-		return kACMStatusInvalidParam;
-	}
-	size_t off = kACMHandleSize + pol_len + 1;
-	if (off + 1 + 4 > len) {
-		return kACMStatusInvalidParam;
-	}
-	/* uint8_t preflight = payload[off]; uint32_t purpose = mini_acm_rd32(payload + off + 1); */
-	off += 5;
-	if (!mini_acm_skip_params(payload, len, &off)) {
-		return kACMStatusInvalidParam;
-	}
-
-	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
-	bool biometry_only = (strcmp(policy, "DeviceOwnerAuthenticationWithBiometrics") == 0);
-	bool is_ratchet_policy = (strcmp(policy, "BiometricRatchetAuthentication") == 0);
-
-	uint32_t satisfied = 0;
-	uint32_t req_type = kACMReqPasscodeValidated;
-	uint32_t req_payload_len = 4;
-
-	if (biometry_only) {
-		satisfied = 0;
-		req_type = kACMReqBiometryMatched;
-		req_payload_len = 221;
-	} else {
-		bool has_cred = false;
-		bool ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
-		if (!ok) {
-			ok = mini_acm_table_verifies_passcode(st->global_creds, kACMMaxGlobalCreds, cb, cb_ctx, &has_cred);
-		}
-		if (ok) {
-			satisfied = 1;
-		} else if (!has_passcode && (is_ratchet_policy || !has_cred)) {
-			/* On a no-passcode device, BiometricRatchetAuthentication (1026) and uncredentialed
-			 * owner checks succeed when no passcode is configured, unless a wrong non-empty
-			 * passphrase was explicitly supplied. */
-			satisfied = is_ratchet_policy ? 1u : 0u;
-		}
-	}
-
-	size_t need = 4u + 16u + (size_t)req_payload_len;
-	if (out_buf == NULL || *io_out_len < need) {
-		return kACMStatusBufferTooSmall;
-	}
-	memset(out_buf, 0, need);
-	mini_acm_wr32(out_buf + 0, satisfied);
-	mini_acm_wr32(out_buf + 4, req_type);
-	mini_acm_wr32(out_buf + 8, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
-	mini_acm_wr32(out_buf + 12, 1u); /* priority */
-	mini_acm_wr32(out_buf + 16, req_payload_len);
-	*io_out_len = need;
-	return kACMStatusSuccess;
 }
 
-static inline int32_t
-mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
-    bool has_op, const uint8_t * payload, size_t len, uint8_t * out_buf, size_t * io_out_len)
+static inline MiniACMAclKeychainDecision
+mini_acm_check_keychain_acl(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
+    const uint8_t * acmh, size_t acmh_len, const uint8_t * constraint_der, size_t constraint_len)
 {
-	/* SerializeVerifyAclConstraint: handle[16] + u32 clen + constraint[clen]
-	 * (+ u32 olen + op[olen] when cmd==32) + u8 preflight + u32 purpose + params. */
-	if (len < kACMHandleSize + 4) {
-		return kACMStatusInvalidParam;
-	}
-	MiniACMContext * ctx = NULL;
-	if (!mini_acm_is_zero_handle(payload)) {
-		ctx = mini_acm_find_ctx(st, payload);
-		if (ctx == NULL) {
-			return kACMStatusNotFound;
-		}
-	}
-
-	size_t off = kACMHandleSize;
-	uint32_t clen = mini_acm_rd32(payload + off);
-	off += 4;
-	if (clen > len - off) {
-		return kACMStatusInvalidParam;
-	}
-	const uint8_t *constraint = payload + off;
-	bool key_operation = false;
-	off += clen;
-	if (has_op) {
-		if (off + 4 > len) {
-			return kACMStatusInvalidParam;
-		}
-		uint32_t olen = mini_acm_rd32(payload + off);
-		off += 4;
-		if (olen > len - off) {
-			return kACMStatusInvalidParam;
-		}
-		const uint8_t *operation = payload + off;
-		key_operation = (olen == 2 && (!memcmp(operation, "oe", 2) || !memcmp(operation, "od", 2))) ||
-		    (olen == 4 && !memcmp(operation, "odel", 4));
-		off += olen;
-	}
-	if (off + 5 > len) {
-		return kACMStatusInvalidParam;
-	}
-	off += 5; /* u8 preflight + u32 purpose */
-	if (!mini_acm_skip_params(payload, len, &off) || off != len) {
-		return kACMStatusInvalidParam;
-	}
-
-	bool unconditional = false;
-	if (clen >= 2 && constraint[0] == 1) {
-		if (clen != 3 || constraint[1] != 1) {
-			return kACMStatusInvalidParam;
-		}
-		if (!key_operation || (constraint[2] != 1 && constraint[2] != 0xff)) {
-			return kACMStatusAccessDenied;
-		}
-		unconditional = true;
-	}
-	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
-	bool has_cred = false;
-	bool ok = unconditional;
-	if (!ok && ctx != NULL) {
-		ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
-	}
-	if (!ok) {
-		ok = mini_acm_table_verifies_passcode(st->global_creds, kACMMaxGlobalCreds, cb, cb_ctx, &has_cred);
-	}
-	uint32_t satisfied = (ok || (!has_passcode && !has_cred)) ? 1u : 0u;
-	uint32_t req_payload_len = 4u;
-	size_t need = 4u + 16u + (size_t)req_payload_len;
-	if (out_buf == NULL || *io_out_len < need) {
-		return kACMStatusBufferTooSmall;
-	}
-	memset(out_buf, 0, need);
-	mini_acm_wr32(out_buf + 0, satisfied);
-	mini_acm_wr32(out_buf + 4, kACMReqPasscodeValidated);
-	mini_acm_wr32(out_buf + 8, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
-	mini_acm_wr32(out_buf + 12, 1u);
-	mini_acm_wr32(out_buf + 16, req_payload_len);
-	*io_out_len = need;
-	return kACMStatusSuccess;
+	MiniACMAclBioState bio_state = {};
+	mini_acm_fill_bio_state(cb, cb_ctx, &bio_state);
+	return mini_acm_acl_check_keychain_op(st, cb, cb_ctx, &bio_state, acmh, acmh_len,
+	    constraint_der, constraint_len);
 }
+
+#ifdef KERNEL
+extern "C" uint32_t MiniAppleCredentialManagerCheckKeychainAcl(const uint8_t * acmh, size_t acmh_len,
+    const uint8_t * constraint_der, size_t constraint_len);
+#endif
 
 static inline int32_t
 mini_acm_handle_sep_control(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
@@ -812,10 +704,49 @@ mini_acm_dispatch(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
 		return mini_acm_handle_verify_policy(st, cb, cb_ctx, payload, plen, out_buf, io_out_len);
 
 	case kACMCmdVerifyAclConstraint:
-		return mini_acm_handle_verify_acl(st, cb, cb_ctx, false, payload, plen, out_buf, io_out_len);
+	case kACMCmdVerifyAclConstraintForOp: {
+		MiniACMAclBioState bio_state = {};
+		MiniACMAclAuthMethodStore auth_store = {};
+		mini_acm_fill_bio_state(cb, cb_ctx, &bio_state);
+		int32_t rc = mini_acm_acl_handle_verify(st, cb, cb_ctx, &bio_state, &auth_store,
+		    cmd_id == kACMCmdVerifyAclConstraintForOp, payload, plen, out_buf, io_out_len);
+		if (rc == kACMStatusSuccess) {
+			mini_acm_save_ctx_auth_method(st, payload, plen, &auth_store);
+		}
+		return rc;
+	}
 
-	case kACMCmdVerifyAclConstraintForOp:
-		return mini_acm_handle_verify_acl(st, cb, cb_ctx, true, payload, plen, out_buf, io_out_len);
+	case kACMCmdProcessAcl:
+	case kACMCmdProcessAclAndCopyAuthMethod: {
+		MiniACMAclBioState bio_state = {};
+		MiniACMAclAuthMethodStore auth_store = {};
+		mini_acm_fill_bio_state(cb, cb_ctx, &bio_state);
+		int32_t rc = mini_acm_acl_handle_process_acl(st, cb, cb_ctx, &bio_state, &auth_store,
+		    cmd_id == kACMCmdProcessAclAndCopyAuthMethod, payload, plen, out_buf, io_out_len);
+		if (rc == kACMStatusSuccess) {
+			mini_acm_save_ctx_auth_method(st, payload, plen, &auth_store);
+		}
+		return rc;
+	}
+
+	case kACMCmdParseAcl:
+		return mini_acm_acl_handle_parse_acl(payload, plen, out_buf, io_out_len);
+
+	case kACMCmdGetAclAuthMethod: {
+		if (plen < kACMHandleSize) {
+			return kACMStatusInvalidParam;
+		}
+		MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
+		MiniACMAclAuthMethodStore auth_store = {};
+		if (ctx != NULL && ctx->has_acl_auth_method &&
+		    ctx->acl_auth_method_len <= sizeof(auth_store.bytes)) {
+			auth_store.valid = true;
+			auth_store.cs_id = ctx->cs_id;
+			auth_store.length = ctx->acl_auth_method_len;
+			memcpy(auth_store.bytes, ctx->acl_auth_method, ctx->acl_auth_method_len);
+		}
+		return mini_acm_acl_handle_get_auth_method(st, &auth_store, payload, plen, out_buf, io_out_len);
+	}
 
 	case kACMCmdContainsCredType: {
 		if (plen < 24 || out_buf == NULL || out_cap < 4) {

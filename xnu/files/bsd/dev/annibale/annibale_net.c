@@ -39,6 +39,7 @@
 #include <sys/annibale_input.h>
 #include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
+#include <sys/annibale_rest.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include "annibale_awdl_services.h"
@@ -277,9 +278,11 @@ annibale_awdl_services(user_addr_t data, unsigned length)
 	if (header.length) {
 		error = copyin(data + sizeof(header), tlvs, header.length);
 	}
+	bool purge_queue = false;
 	if (!error) {
 		lck_mtx_lock(&net_tx_lock);
 		*next = services;
+		bool was_active = services.length != 0;
 		error = update_services(next, tlvs, header.length, header.remove != 0);
 		if (!error && (next->length != services.length || memcmp(next->bytes, services.bytes, next->length))) {
 			/* Keep original records for exact removals. Never publish a partial update. */
@@ -288,13 +291,21 @@ annibale_awdl_services(user_addr_t data, unsigned length)
 		}
 		if (!error) {
 			services = *next;
-			if (!services.length) {
+			bool now_active = services.length != 0;
+			purge_queue = was_active != now_active;
+			if (!was_active && now_active && awdl_ifp) {
+				__atomic_store_n(&awdl_link_since, lx_os_nanoseconds(), __ATOMIC_RELEASE);
+			}
+			if (!now_active) {
 				awdl_clear_nodes();
 			}
 		}
 		lck_mtx_unlock(&net_tx_lock);
 	}
 	kfree_data(next, size);
+	if (purge_queue && awdl_ifp) {
+		ifnet_purge(awdl_ifp);
+	}
 	if (!error && !header.remove && header.length) {
 		annibale_sta_awdl_wake();
 	} else if (!error && header.remove) {
@@ -367,6 +378,13 @@ static void
 awdl_start(__unused ifnet_t ifp)
 {
 	annibale_sta_awdl_wake();
+}
+
+/* The length without the queue's lock: it is asked for again before the next dwell. */
+bool
+lx_os_awdl_pending(void)
+{
+	return awdl_ifp && !IFCQ_IS_EMPTY(awdl_ifp->if_snd);
 }
 
 unsigned
@@ -682,7 +700,7 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 
 	for (unsigned tick = 1;; tick++) {
 		if (net_link == NULL || net_link->poll == NULL) {
-			assert_wait_timeout((event_t)&net_count, THREAD_UNINT, 60000, NSEC_PER_MSEC);
+			assert_wait_deadline((event_t)&net_count, THREAD_UNINT, annibale_rest_deadline(60000, 60000));
 			thread_block(THREAD_CONTINUE_NULL);
 			total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
 			if (total != said) {
@@ -809,7 +827,7 @@ annibale_net_attach(const struct annibale_net_link *link)
 	}
 	ifnet_set_capabilities_enabled(ifp, 0, -1);
 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
+	ifnet_set_baudrate(ifp, link->wireless ? 1000ULL * 1000 * 1000 : 100ULL * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);

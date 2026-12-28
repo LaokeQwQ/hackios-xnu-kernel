@@ -213,6 +213,38 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 	__builtin_unreachable();
 }
 
+/* Every range of the firmware's memory map of 1 MB or more, and the total of each type. */
+static void
+print_memory_map(void)
+{
+	static uint8_t map_buf[65536];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size, totals[16];
+	uint32_t desc_ver;
+
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		print("GetMemoryMap failed\n");
+		return;
+	}
+	memset(totals, 0, sizeof(totals));
+	print("memory map (type 7 = free, 1/2 = loader, 3/4 = boot services, 5/6 = runtime, 0 = reserved):\n");
+	for (uint64_t off = 0; off < map_size; off += desc_size) {
+		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+
+		if (d->type < 16) {
+			totals[d->type] += d->pages << 12;
+		}
+		if (d->pages >= 256) {
+			print("  %x - %x  type %d  %d MB\n", d->phys_start, d->phys_start + (d->pages << 12), (uint64_t)d->type,
+			    d->pages >> 8);
+		}
+	}
+	for (int t = 0; t < 16; t++) {
+		if (totals[t] != 0) {
+			print("  total of type %d: %d MB\n", (uint64_t)t, totals[t] >> 20);
+		}
+	}
+}
+
 /* ------------------------------------------------------------------------ */
 /* The kernel on another core.                                               */
 /*                                                                          */

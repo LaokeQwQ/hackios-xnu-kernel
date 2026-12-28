@@ -10,6 +10,8 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 
+#include "annibale_gcc_vote_private.h"
+
 #define PCIE_SM_PHYS            0x01d07000UL
 #define PCIE_SM_SIZE            0x2000UL
 #define SM_BRANCHES             0x1000
@@ -42,7 +44,7 @@ annibale_pcie_unit_start(void)
 	vm_offset_t sm = ml_io_map(PCIE_SM_PHYS, PCIE_SM_SIZE);
 	vm_offset_t vote = ml_io_map(GCC_UNIT_VOTE_PHYS & ~0xfffUL, 0x1000) + (GCC_UNIT_VOTE_PHYS & 0xfff);
 
-	sm_write(vote, *(volatile uint32_t *)vote | GCC_UNIT_CLOCKS);
+	(void)annibale_gcc_vote1_update(vote, GCC_UNIT_CLOCKS, 0u);
 	if ((*(volatile uint32_t *)(sm + SM_START) & 1) != 0) {
 		return;                 /* (a kernel before this one) */
 	}

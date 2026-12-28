@@ -257,6 +257,9 @@
 	}
 	NSUInteger gn[3] = { groups.width, groups.height, groups.depth };
 	NSUInteger gs[3] = { size.width, size.height, size.depth };
+	if (gn[0] == 0 || gn[1] == 0 || gn[2] == 0 || gs[0] == 0 || gs[1] == 0 || gs[2] == 0) {
+		return;
+	}
 	uint64_t threads = 1;
 
 	for (unsigned i = 0; i < 3; i++) {

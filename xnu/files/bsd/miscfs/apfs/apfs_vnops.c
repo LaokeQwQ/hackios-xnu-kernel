@@ -373,7 +373,7 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 	 */
 	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
 	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
-		return am->am_w == NULL ? EROFS : EJUSTRETURN;
+		return apfs_wtx_broken(apfs_wtx_of(am)) ? EROFS : EJUSTRETURN;
 	}
 	/*
 	 * A name that is not there is remembered by the name cache, instead of asked for again --
@@ -420,7 +420,7 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, (uint32_t)vfs_statfs(am->am_mp)->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
-	VATTR_RETURN(vap, va_write_gencount, ino.write_gen);   /* E5RT's cache fingerprint asks for it; the inode's counter is read from disk already */
+	VATTR_RETURN(vap, va_write_gencount, (vnode_isreg(vp) && apfs_wtx_of(am) != NULL && ubc_is_mapped_writable(vp)) ? 0u : ino.write_gen);
 	VATTR_RETURN(vap, va_type, vnode_vtype(vp));
 	VATTR_RETURN(vap, va_dataprotect_class, ino.pclass != 0 ? ino.pclass : PROTECTION_CLASS_D);
 	VATTR_RETURN(vap, va_document_id, ino.doc_id);
@@ -871,120 +871,7 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 
 /* ------------------------------------------------------------------ directories */
 
-#define APFS_DIRSIZ(namlen) \
-	((sizeof(struct dirent) - (MAXNAMLEN + 1)) + (((namlen) + 1 + 3) & ~3))
-
-struct apfs_rd_ctx {
-	struct apfs_mount *rd_am;       /* whose identifiers the entries carry (apfs_graft_ino) */
-	struct uio *rd_uio;
-	off_t       rd_start;           /* where this call is to resume */
-	off_t       rd_pos;             /* where we are in the stream of entries */
-	int         rd_count;
-	bool        rd_full;
-	int         rd_error;
-};
-
-static int
-apfs_vnop_readdir_one(struct apfs_rd_ctx *rc, const char *name, size_t name_len,
-    uint64_t file_id, uint8_t d_type)
-{
-	struct dirent de;
-
-	if (name_len > MAXNAMLEN) {
-		return 0;               /* cannot be named through this interface; skip it */
-	}
-	bzero(&de, sizeof(de));
-	de.d_fileno = (ino_t)apfs_graft_ino(rc->rd_am, file_id);
-	de.d_type = d_type;
-	de.d_namlen = (uint8_t)name_len;
-	de.d_reclen = (uint16_t)APFS_DIRSIZ(name_len);
-
-	if (rc->rd_pos >= rc->rd_start) {
-		if (uio_resid(rc->rd_uio) < (user_ssize_t)de.d_reclen) {
-			rc->rd_full = true;
-			return EEXIST;      /* stop the walk: no room for this one */
-		}
-		memcpy(de.d_name, name, name_len);
-		rc->rd_error = uiomove((caddr_t)&de, de.d_reclen, rc->rd_uio);
-		if (rc->rd_error) {
-			return EEXIST;
-		}
-		rc->rd_count++;
-	}
-	rc->rd_pos += de.d_reclen;
-	return 0;
-}
-
-static int
-apfs_readdir_cb(void *ctx, const char *name, size_t name_len, uint64_t file_id,
-    uint8_t d_type)
-{
-	return apfs_vnop_readdir_one(ctx, name, name_len, file_id, d_type);
-}
-
-static int
-apfs_vnop_readdir(struct vnop_readdir_args *ap)
-{
-	vnode_t vp = ap->a_vp;
-	struct apfs_mount *am = APFS_VP_MOUNT(vp);
-	struct apfs_node *an = APFS_VP(vp);
-	struct apfs_rd_ctx rc;
-	int error;
-
-	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF)) {
-		return EINVAL;
-	}
-	if (!vnode_isdir(vp)) {
-		return ENOTDIR;
-	}
-	bzero(&rc, sizeof(rc));
-	rc.rd_am = am;
-	rc.rd_uio = ap->a_uio;
-	rc.rd_start = uio_offset(ap->a_uio);
-
-	/*
-	 * A directory's entries are a run of records in the tree with no index, so there is
-	 * nothing to seek to: the walk starts at the beginning every time and skips what
-	 * has already been handed over.  "." and ".." come first and are not in the tree.
-	 */
-	error = apfs_vnop_readdir_one(&rc, ".", 1, an->an_id, DT_DIR);
-	if (error == 0) {
-		error = apfs_vnop_readdir_one(&rc, "..", 2, an->an_parent, DT_DIR);
-	}
-	if (error == 0) {
-		uint32_t i;
-
-		apfs_lock_shared(am);
-		if (an->an_id < APFS_SYNTH_BASE) {
-			error = apfs_readdir(&am->am_vol, an->an_id, apfs_readdir_cb, &rc);
-		}
-		/* the synthetic directories in this one, after what is on the volume */
-		for (i = 0; error == 0 && i < am->am_nsynth; i++) {
-			if (am->am_synth[i].parent == an->an_id) {
-				error = apfs_vnop_readdir_one(&rc, am->am_synth[i].name,
-				    strlen(am->am_synth[i].name), am->am_synth[i].id, DT_DIR);
-			}
-		}
-		apfs_unlock_shared(am);
-	}
-	if (error == EEXIST) {
-		error = 0;              /* we stopped it ourselves */
-	}
-	if (rc.rd_error != 0) {
-		return rc.rd_error;
-	}
-	if (error != 0) {
-		return error;
-	}
-	uio_setoffset(ap->a_uio, rc.rd_pos);
-	if (ap->a_eofflag != NULL) {
-		*ap->a_eofflag = rc.rd_full ? 0 : 1;
-	}
-	if (ap->a_numdirent != NULL) {
-		*ap->a_numdirent = rc.rd_count;
-	}
-	return 0;
-}
+#include "apfs_vnops_readdir.inc"
 
 static int
 apfs_vnop_readlink(struct vnop_readlink_args *ap)

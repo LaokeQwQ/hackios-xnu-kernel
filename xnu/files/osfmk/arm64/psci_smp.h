@@ -20,12 +20,20 @@ extern kern_return_t    psci_smp_start_cpu(int cpu);
 extern void             psci_smp_cpu_reached(uint32_t stage);
 extern void             psci_smp_cpu_running(void);
 extern void             psci_smp_cpu_off(void) __dead2;
+extern void             psci_smp_cpu_sleep_off(void) __dead2;
+extern void             psci_smp_master_sleep(void) __dead2;
+extern void             psci_smp_note_start_result(int cpu, kern_return_t kr);
+extern bool             psci_smp_syssleep_init(bool present, uint32_t mode);
+extern bool             psci_smp_syssleep_allowed(void);
+extern kern_return_t    psci_smp_syssleep_arm(bool arm);
+extern int              psci_smp_syssleep_report(char *buf, size_t size);
 
 extern void             psci_smp_stop_others(void);
 extern bool             psci_smp_others_stopped(void);
 extern void             psci_smp_stop_here(void);
 extern void             psci_smp_cpu_idle(void);
 extern int              psci_smp_report(char *buf, size_t size);
+extern void             annibale_stuck_cpu_dump(const char *who, uint32_t mask, bool poke);
 /* How far an idle processor goes: it waits, it sleeps on its own, with its cluster, with all of them. */
 enum { PSCI_DEPTH_WFI, PSCI_DEPTH_CORE, PSCI_DEPTH_CLUSTER, PSCI_DEPTH_SYSTEM };
 extern int              psci_smp_idle_depth(void);
@@ -59,6 +67,8 @@ extern void             gic_v3_irq_signal(uint32_t phys_id);
 extern void             gic_v3_irq_signal_stop(uint32_t phys_id);
 extern void             gic_v3_irq_quiesce(void);
 extern void             gic_v3_irq_cpu_shutdown(void);
+extern void             gic_v3_irq_cpu_sleep(void);
+extern uint32_t         gic_v3_irq_non_master_spis(uint32_t master_phys_id);
 
 __END_DECLS
 

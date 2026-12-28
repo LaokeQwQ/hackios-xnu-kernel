@@ -14,6 +14,8 @@ ISLAND_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferIsland.h"
 MIRROR_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferMirror.h"
 DPU_SCALE_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc"
 ROWS_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferRows.inc"
+SWAP_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferSwap.h"
+YUV_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferYuv.inc"
 FB_CPP = ROOT / "xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 PIPECACHE_INC = ROOT / "tools/userland-driver/annibalemetal_pipecache.inc"
 COPY_H = ROOT / "tools/userland-driver/air_metal_copy.h"
@@ -37,6 +39,9 @@ FB_HARNESS = r"""
 #include <string.h>
 #include <thread>
 #include <vector>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferIsland.h"
 static bool fbd_island_masked(void) { return false; }
@@ -91,10 +96,15 @@ static bool fFilterFrame = true;
 
 struct MiniSurfaceInfo {
     uint32_t width, height, bytesPerRow, pixelFormat;
+    uint32_t bytesPerElement, planeCount, allocSize, offset;
 };
+struct minisurf_plane { uint32_t width, height, bytesPerRow, bytesPerElement, offset; };
 struct MiniIOSurface {
     MiniSurfaceInfo info;
-    uint8_t *buf;
+    uint8_t *buf, *kpixels, *kbase;
+    uint32_t sharedABI;
+    minisurf_plane planes[2];
+    const uint8_t *shared() const { return kbase; }
     uint8_t *pixels(void) { return buf; }
 };
 
@@ -169,7 +179,10 @@ public:
     bool fIslandFresh = false;
     struct fb_pixel_mirror *fTestMirror = NULL;
     bool fTestMirrorValid = false;
+    bool fGraphics = true;
+    uint32_t fStatSurfaces[8] = {}, fLayersShown = 0;
 
+    void overlayPrepareMirror() { fTestMirrorValid = false; }
     struct fb_pixel_mirror *overlayMirror(void) { return fTestMirror; }
     void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
         if (fTestMirror != NULL && x0 <= fTestMirror->x0 && y0 <= fTestMirror->y0 &&
@@ -182,7 +195,10 @@ public:
     void islandMask(struct fb_island_mask *m, uint32_t gw, uint32_t gh);
     bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
     void islandPanel(void);
-    void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);
+    bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
+    void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
+    void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
+    bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);
     bool drawDpuScaled(MiniIOSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
                        int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming *timing);
     void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
@@ -231,6 +247,152 @@ static bool flip_dpu_scale_fallback(void) {
 }
 
 __ROWS_INC__
+
+__SWAP_H__
+#define MINISURF_ABI26 26
+#define IOLog(...) ((void)0)
+#define PE_initialize_console(...) ((void)0)
+static uint32_t swapWord(const uint8_t *input, unsigned offset) {
+    uint32_t value;
+    memcpy(&value, input + offset, sizeof(value));
+    return value;
+}
+__YUV_INC__
+
+/* Hide a control outside a detached BGRA surface. Both scanout buffers still contain the old UI. */
+static void check_detached_base(unsigned slot) {
+    constexpr uint32_t W = 144, H = 312, w = 72, h = 128;
+    constexpr uint32_t videoColor = 0xff606060u, uiColor = 0xff1188aau;
+    std::vector<uint32_t> panel[2] = {std::vector<uint32_t>(W * H), std::vector<uint32_t>(W * H)};
+    std::vector<uint32_t> image(w * h, videoColor), ui(W * H, uiColor), mirror(W * H);
+    fb_pixel_mirror copy = {mirror.data(), 0, 0, W, H};
+    IOMobileFramebuffer fb;
+    fb.fWidth = FB_ISLAND_DISPLAY_WIDTH;
+    fb.fHeight = FB_ISLAND_DISPLAY_HEIGHT;
+    fb.fPanelWidth = W;
+    fb.fPanelHeight = H;
+    fb.fRowBytes = W * 4;
+    fb.fColumn = IONew(uint32_t, W);
+    fb.fColumnWeight = IONew(uint16_t, W);
+    fb.fSingleLayer = false;
+    fb.fTestMirror = &copy;
+    flip = {};
+    flip.ready = true;
+    flip.rows = H;
+    for (int i = 0; i < 2; i++) flip.va[i] = (uint8_t *)panel[i].data();
+
+    constexpr uint32_t bgra = FOURCC('B', 'G', 'R', 'A');
+    MiniIOSurface base = {{w, h, w * 4, bgra, 4, 0, w * h * 4, 0}};
+    MiniIOSurface top = {{W, H, W * 4, bgra, 4, 0, W * H * 4, 0}};
+    base.buf = base.kpixels = (uint8_t *)image.data();
+    top.buf = top.kpixels = (uint8_t *)ui.data();
+    MiniIOSurface *surfaces[SWAP_LAYERS] = {};
+    surfaces[slot] = &base;
+    surfaces[1] = &top;
+    uint32_t wire[SWAP_SIZE / 4] = {};
+    wire[SWAP_SURFACE(slot) / 4] = 1;
+    wire[SWAP_SURFACE(1) / 4] = 2;
+    /* Display coordinates map to x=36..107, y=24..151 on this panel, below the island. */
+    int32_t rect[] = {302, 202, 603, 1076};
+    memcpy(&wire[SWAP_DEST(slot) / 4], rect, sizeof(rect));
+    for (int y = 24; y < 140; y++) memset(&ui[y * W + 36], 0, w * 4);
+    for (int frame = 0; frame < 4; frame++) {
+        if (frame == 2) {
+            for (int y = 2; y < 19; y++) memset(&ui[y * W + 2], 0, 19 * 4);
+        }
+        fb.fBase = flip_target(NULL);
+        uint32_t layers = 0;
+        bool cleared = false;
+        MiniIOSurface *recorded = NULL;
+        fb.showLayers((uint8_t *)wire, surfaces, frame ? 2u : (2u | (1u << slot)), false,
+                      &layers, &recorded, &cleared, NULL);
+        assert(flip.drew && !cleared && fb.fStatUnchanged == 0);
+        flip_present();
+        const auto &out = panel[flip.shown];
+        for (int y = 2; y < 19; y++) for (int x = 2; x < 21; x++) {
+            assert(out[y * W + x] == (frame < 2 ? uiColor : 0));
+            assert(mirror[y * W + x] == out[y * W + x]);
+        }
+        assert(out[40 * W + 72] == videoColor && mirror[40 * W + 72] == videoColor);
+        assert(out[145 * W + 72] == uiColor && mirror[145 * W + 72] == uiColor);
+        if (frame >= 2) {
+            assert(out[10 * W + 72] == 0xff000000u && mirror[10 * W + 72] == uiColor);
+            assert(fb.fTestMirrorValid);
+        }
+    }
+    free(fb.fIsland.cover);
+    free(fb.fBlendRow);
+    free(fb.fColumnWeight);
+    free(fb.fColumn);
+}
+
+/* Verify off-panel clip safety (no unsigned wraparound or OOB), src overshoot clamping, and
+ * failed fullscreen underlay fallback so transparent UI never exposes stale scanout pixels. */
+static void check_offpanel_and_src_clamp() {
+    constexpr uint32_t W = 72, H = 96;
+    constexpr uint32_t bgra = FOURCC('B', 'G', 'R', 'A');
+    constexpr uint32_t videoColor = 0xff22aa55u, uiColor = 0xffcc4411u;
+    std::vector<uint32_t> panel[2] = {std::vector<uint32_t>(W * H, 0xcdcdcdcdu), std::vector<uint32_t>(W * H, 0xcdcdcdcdu)};
+    std::vector<uint32_t> video(W * H, videoColor), ui(W * H, 0u);
+    for (uint32_t y = 60; y < 80; y++) {
+        for (uint32_t x = 10; x < 62; x++) ui[y * W + x] = uiColor;
+    }
+    IOMobileFramebuffer fb;
+    fb.fWidth = fb.fPanelWidth = W;
+    fb.fHeight = fb.fPanelHeight = H;
+    fb.fRowBytes = W * 4;
+    fb.fColumn = IONew(uint32_t, W);
+    fb.fColumnWeight = IONew(uint16_t, W);
+    flip = {};
+    flip.ready = true;
+    flip.rows = H;
+    for (int i = 0; i < 2; i++) flip.va[i] = (uint8_t *)panel[i].data();
+
+    MiniIOSurface sVideo = {{W, H, W * 4, bgra, 4, 0, W * H * 4, 0}};
+    MiniIOSurface sUi = {{W, H, W * 4, bgra, 4, 0, W * H * 4, 0}};
+    sVideo.buf = sVideo.kpixels = (uint8_t *)video.data();
+    sUi.buf = sUi.kpixels = (uint8_t *)ui.data();
+
+    int32_t fullSrc[4] = {0, 0, (int32_t)W, (int32_t)H};
+    int32_t offLeft[4] = {-60, 0, 40, (int32_t)H};
+    int32_t offTop[4] = {0, -60, (int32_t)W, 40};
+    int32_t offRight[4] = {(int32_t)W + 10, 0, 40, (int32_t)H};
+    fb.fBase = flip_target(NULL);
+    fb.fSingleLayer = true;
+    assert(!fb.drawLayer(&sVideo, fullSrc, offLeft));
+    assert(!fb.drawLayer(&sVideo, fullSrc, offTop));
+    assert(!fb.drawLayer(&sVideo, fullSrc, offRight));
+    for (uint32_t px : panel[flip.shown ^ 1]) assert(px == 0xcdcdcdcdu);
+
+    /* 1-px src overshoot clamps instead of dropping the detached BGRA layer. */
+    int32_t overshootSrc[4] = {0, 0, (int32_t)W + 1, (int32_t)H + 1};
+    int32_t fullDst[4] = {0, 0, (int32_t)W, (int32_t)H};
+    assert(fb.drawLayer(&sVideo, overshootSrc, fullDst));
+    assert(panel[flip.shown ^ 1][10 * W + 10] == videoColor);
+
+    /* Fullscreen slot 0 with invalid src (sx < 0) must not mark hasUnderlay: slot 1 draws directly. */
+    std::fill(panel[flip.shown ^ 1].begin(), panel[flip.shown ^ 1].end(), 0xcdcdcdcdu);
+    fb.fSingleLayer = false;
+    MiniIOSurface *surfaces[SWAP_LAYERS] = {&sVideo, &sUi, NULL, NULL};
+    uint32_t wire[SWAP_SIZE / 4] = {};
+    wire[SWAP_SURFACE(0) / 4] = 1;
+    wire[SWAP_SURFACE(1) / 4] = 2;
+    int32_t badSrc[4] = {-1, 0, (int32_t)W, (int32_t)H};
+    memcpy(&wire[SWAP_SOURCE(0) / 4], badSrc, sizeof(badSrc));
+    memcpy(&wire[SWAP_DEST(0) / 4], fullDst, sizeof(fullDst));
+    uint32_t layers = 0;
+    bool cleared = false;
+    MiniIOSurface *recorded = NULL;
+    fb.showLayers((uint8_t *)wire, surfaces, 0x3u, false, &layers, &recorded, &cleared, NULL);
+    assert(layers == 0x3u && !cleared);
+    assert(panel[flip.shown ^ 1][10 * W + 10] == 0u);
+    assert(panel[flip.shown ^ 1][70 * W + 20] == uiColor);
+
+    free(fb.fIsland.cover);
+    free(fb.fBlendRow);
+    free(fb.fColumnWeight);
+    free(fb.fColumn);
+}
 
 static void compute_expected(IOMobileFramebuffer *ref, MiniIOSurface *surf, const int32_t *src,
                              const int32_t *dst, uint8_t *expected) {
@@ -575,6 +737,9 @@ int main(void) {
     free(bufA);
     free(bufB);
     free(expected);
+    check_detached_base(0);
+    check_detached_base(2);
+    check_offpanel_and_src_clamp();
     printf("PASS: MiniIOMobileFramebuffer double-buffered row tracking\n");
     return 0;
 }
@@ -657,6 +822,8 @@ def render_fb_harness(harness: str, rows_text: str, dpu_copy_text: str) -> str:
     end = cpp_text.index("\n};", start) + len("\n};")
     return (harness.replace("__ROW_TIMING__", cpp_text[start:end])
             .replace("__DPU_COPY_ROWS__", dpu_copy_text)
+            .replace("__SWAP_H__", SWAP_H.read_text())
+            .replace("__YUV_INC__", YUV_INC.read_text())
             .replace("__ROWS_INC__", rows_text))
 
 
@@ -749,6 +916,9 @@ __BO_CONSTS__
 
 static void bo_note_reserve(uint64_t address, uint64_t size) { (void)address; (void)size; }
 static void bo_note_release(uint64_t address, uint64_t size) { (void)address; (void)size; }
+static bool adreno8_space_publish_range(struct adreno8_gpu_space *space, uint64_t address, uint64_t size) {
+    (void)space; (void)address; (void)size; return true;
+}
 
 __BO_FUNCS__
 

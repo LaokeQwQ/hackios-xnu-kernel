@@ -81,9 +81,11 @@ unsigned lx_os_awdl_services(unsigned char *buffer, unsigned capacity);
 void     lx_os_awdl_hostname(char *label, unsigned capacity);
 void     lx_os_awdl_sync(unsigned role);
 bool     lx_os_awdl_yield(void);
+bool     lx_os_scan_cancelled(void);
 void     lx_os_awdl_seen(const unsigned char *mac, int rssi, unsigned long long until_ns);
 void	 lx_os_awdl_action(const unsigned char *frame, unsigned length, unsigned frequency, int signal,
     unsigned long long timestamp);
+bool     lx_os_awdl_pending(void);			/* frames wait for lx_os_awdl_dequeue() */
 unsigned lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity);
 void	 lx_os_awdl_input(const unsigned char *frame, unsigned long length);
 

@@ -5,7 +5,7 @@ iris_encoder_sizes(const struct iris_session *s, uint32_t sizes[6])
 	uint32_t w = iris_align(s->width, 16u), h = iris_align(s->height, 16u);
 	uint32_t mb = w * h / 256u;
 	/* VPU35 uses the VPU33 four-pipe layout. Stage 1 has a single BIN set.
-	 * Reserve the NON_COMV and LINE upper bounds for both orientations at 1080p. */
+	 * Reserve the NON_COMV and LINE upper bounds for both orientations up to 1920x1440. */
 	uint32_t sao = 64u * ((w + 32u) * (h + 32u) / 1024u) + 384u;
 	sizes[0] = 4u * iris_align(iris_align(w * h * 3u / 2u, 256u) + sao, 256u) + 512u;
 	sizes[1] = 4u * iris_align(48u * (mb + 32u), 256u) +
@@ -38,7 +38,6 @@ iris_start_encoder(struct iris_session *s)
 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, raw, crop, sizeof(crop)) ||
 	    !pkt_add(&b, HFI_PROP_LINEAR_STRIDE_SCANLINE, 0, HFI_PAYLOAD_64_PACKED, raw, layout, sizeof(layout)) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, 0, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
-	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, raw, s->bitrate) ||
 	    /* With B frames disabled, firmware counts only the P frames between IDRs. */
 	    !pkt_add_u32(&b, HFI_PROP_MAX_GOP_FRAMES, 0, HFI_PAYLOAD_U32, raw, s->key_interval - 1u) ||
 	    !iris_cmdq_write(&b)) return EIO;
@@ -51,6 +50,10 @@ iris_start_encoder(struct iris_session *s)
 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, bs, crop, sizeof(crop)) ||
 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, 0, HFI_PAYLOAD_Q16, bs, s->fps << 16) ||
 	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 1u) ||
+	    /* SM8750 sets the initial rate on BITSTREAM after the mode. RAW is for live rate changes. */
+	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
+	    /* In CBR mode the peak follows the target unless the client requests a separate peak. */
+	    !pkt_add_u32(&b, HFI_PROP_TOTAL_PEAK_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
 	    !pkt_add_u32(&b, HFI_PROP_MAX_B_FRAMES, 0, HFI_PAYLOAD_U32, bs, 0u) ||
 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, 0, HFI_PAYLOAD_U32, bs, 4u) ||
@@ -68,8 +71,11 @@ iris_start_encoder(struct iris_session *s)
 static int
 iris_copy_plane(vm_offset_t dst, uint32_t stride, uint64_t src, uint32_t pitch, uint32_t width, uint32_t rows)
 {
-	if (pitch == stride && pitch == width)
-		return copyin((user_addr_t)src, (void *)dst, width * rows);
+	if (rows == 0) return 0;
+	if (pitch == stride) {
+		size_t bytes = (size_t)(rows - 1u) * stride + width;
+		return copyin((user_addr_t)src, (void *)dst, bytes);
+	}
 	for (uint32_t i = 0; i < rows; i++) {
 		int err = copyin((user_addr_t)(src + (uint64_t)i * pitch), (void *)(dst + i * stride), width);
 		if (err != 0) return err;
@@ -104,8 +110,10 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 	    out->iova, out->size, 0, 0)) return EIO;
 	s->bitstream_queued = true;
 	s->next_input_idx++;
+	/* HFI rate control uses the RAW input's nanosecond timeline, as in vb2_buffer.timestamp. */
+	uint64_t timestamp_ns = (uint64_t)index * 1000000000u / s->fps;
 	if (!iris_queue_buffer_ts(sid, HFI_PORT_RAW, HFI_BUFFER_RAW, index, in->iova,
-	    in->size, ybytes + s->uv_stride * s->uv_scanlines, (uint64_t)index * 1000000u / s->fps, 0)) return EIO;
+	    in->size, ybytes + s->uv_stride * s->uv_scanlines, timestamp_ns, 0)) return EIO;
 	s->input_queued = true;
 	/* Neither DMA region can be reused until both matching returns arrive. */
 	for (unsigned i = 0; i < 2000u; i++) {
@@ -118,7 +126,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			iris_cache_clean_inval(src, s->encoded_bytes);
 			err = copyout(src, (user_addr_t)req->output, s->encoded_bytes);
 			if (err == 0) req->bytes = s->encoded_bytes;
-			if (index < 3u) iris_say("AVC sid=%u index=%u bytes=%u\n", sid, index, req->bytes);
+			if (index < 3u) iris_say("AVC sid=%u index=%u bytes=%u target_bps=%u fps=%u timestamp_ns=%llu\n",
+			    sid, index, req->bytes, s->bitrate, s->fps, (unsigned long long)timestamp_ns);
 			return err;
 		}
 		if (!rc) iris_sleep_us(250u);

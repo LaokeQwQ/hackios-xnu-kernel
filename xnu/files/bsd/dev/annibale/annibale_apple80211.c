@@ -57,40 +57,7 @@ struct apple80211req {
 	user_addr_t req_data __attribute__((aligned(8)));
 };
 
-/* (as far as they have come by: the names help reading the log) */
-static const char *
-type_name(int32_t type)
-{
-	static const struct {
-		int32_t type;
-		const char *name;
-	} names[] = {
-		{ 1, "SSID" }, { 2, "AUTH_TYPE" }, { 3, "CIPHER_KEY" }, { 4, "CHANNEL" }, { 5, "POWERSAVE" }, { 6, "PROTMODE" },
-		{ 7, "TXPOWER" }, { 8, "RATE" }, { 9, "BSSID" }, { 10, "SCAN_REQ" }, { 11, "SCAN_RESULT" }, { 12, "CARD_CAPABILITIES" },
-		{ 13, "STATE" }, { 14, "PHY_MODE" }, { 15, "OP_MODE" }, { 16, "RSSI" }, { 17, "NOISE" }, { 18, "INT_MIT" }, { 19, "POWER" },
-		{ 20, "ASSOCIATE" }, { 21, "ASSOCIATE_RESULT" }, { 22, "DISASSOCIATE" }, { 23, "STATUS_DEV_NAME" }, { 24, "IBSS_MODE" },
-		{ 25, "HOST_AP_MODE" }, { 26, "AP_MODE" }, { 27, "SUPPORTED_CHANNELS" }, { 28, "LOCALE" }, { 29, "DEAUTH" },
-		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
-		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
-		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
-		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
-		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" },
-		{ 117, "AWDL_SYNC_ENABLED" }, { 120, "AWDL_PEER_SERVICE_REQUEST" },
-		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 389, "USERSPACE_P2P_OPTIONS" }, { 415, "POST_PRESENCE_DONE" }, { 423, "COUNTRY_BAND_SUPPORT" },
-		{ 450, "GATEWAY_ADDRESS" }, { 482, "INTERFACE_SETTING" },
-		{ 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
-	};
-
-	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		if (names[i].type == type) {
-			return names[i].name;
-		}
-	}
-	return "?";
-}
+#include "annibale_apple80211_names.inc"
 
 /* ---- the layouts ------------------------------------------------------------------------------------------ */
 
@@ -281,6 +248,12 @@ static bool event_filter_set;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
+static bool
+channel_supported_freq(unsigned frequency)
+{
+	return frequency >= 2412 && frequency < 5925;
+}
+
 static unsigned
 channel_number(unsigned frequency)
 {
@@ -412,12 +385,12 @@ get(struct apple80211req *request)
 		/*
 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 21 bytes are the
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
+		 * header's version word). TKIP (for WPA/WPA2-Mixed group cipher; _buildRSNIE still prefers
+		 * CCMP pairwise), AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
+		 * short guard interval at 20 MHz.
 		 */
 		uint8_t bits[21] = { 0 };         /* 23G90 accepts indices 0..167, including AWDL at 32 */
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
@@ -479,7 +452,7 @@ get(struct apple80211req *request)
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
 		struct annibale_sta_channel channels[96];
-		unsigned count = annibale_sta_channels(channels, 96);
+		unsigned count = annibale_sta_channels(channels, 96), out = 0;
 
 		if (count == ANNIBALE_STA_CHANNELS_UPDATING) {
 			return EBUSY;
@@ -489,18 +462,20 @@ get(struct apple80211req *request)
 			return count == 0 ? ENXIO : ENOMEM;
 		}
 		answer->version = 1;
-		answer->count = count;
 		for (unsigned i = 0; i < count; i++) {
-			channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
+			if (channel_supported_freq(channels[i].frequency)) {
+				channel_fill(&answer->channels[out++], channels[i].frequency, channels[i].flags);
+			}
 		}
-		error = give(request, answer, sizeof(*answer));
+		answer->count = out;
+		error = out == 0 ? ENXIO : give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
 	case 207: {                             /* ... and more of each */
 		struct apple80211_channels_info *answer;
 		struct annibale_sta_channel channels[96];
-		unsigned count = annibale_sta_channels(channels, 96);
+		unsigned count = annibale_sta_channels(channels, 96), out = 0;
 
 		if (count == ANNIBALE_STA_CHANNELS_UPDATING) {
 			return EBUSY;
@@ -509,17 +484,20 @@ get(struct apple80211req *request)
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
-		answer->count = (uint16_t)count;
 		for (unsigned i = 0; i < count; i++) {
 			struct apple80211_channel channel;
 
+			if (!channel_supported_freq(channels[i].frequency)) {
+				continue;
+			}
 			channel_fill(&channel, channels[i].frequency, channels[i].flags);
-			answer->number[i] = (uint8_t)channel.channel;
-			answer->dfs[i] = (channels[i].flags & ANNIBALE_STA_CHANNEL_RADAR) != 0;
-			answer->passive[i] = (channels[i].flags & ANNIBALE_STA_CHANNEL_PASSIVE) != 0;
-			answer->flags[i] = channel.flags;
+			answer->number[out] = (uint8_t)channel.channel;
+			answer->dfs[out] = (channels[i].flags & ANNIBALE_STA_CHANNEL_RADAR) != 0;
+			answer->passive[out] = (channels[i].flags & ANNIBALE_STA_CHANNEL_PASSIVE) != 0;
+			answer->flags[out++] = channel.flags;
 		}
-		error = give(request, answer, sizeof(*answer));
+		answer->count = (uint16_t)out;
+		error = out == 0 ? ENXIO : give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
@@ -556,8 +534,10 @@ get(struct apple80211req *request)
 		error = there ? give_network(request, bss) : EIO;
 		if (!there) {
 			lck_mtx_lock(&apple80211_lock);
-			result_readers[r].data = 0;
-			result_readers[r].next = 0;
+			if (result_readers[r].data == request->req_data) {
+				result_readers[r].data = 0;
+				result_readers[r].next = 0;
+			}
 			lck_mtx_unlock(&apple80211_lock);
 		}
 		kfree_data(bss, sizeof(*bss));
@@ -655,10 +635,10 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi);
 		}
 		break;
-	case 2: {                               /* AUTH_TYPE reports the current association, not just the lower method */
+	case 2: {                               /* how it was joined: open system, with or without WPA2 passphrase */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = state->open_network ? 0 : 8 };
+		} answer = { .version = 1, .lower = 1, .upper = state->security == ANNIBALE_STA_OPEN ? 0 : 8 };
 
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -697,6 +677,15 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		what->ssid_length = (uint8_t)asked->ssid_length;
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	}
+	if (asked->ssid_length == 0 && asked->name_count == 1) {
+		uint32_t name_len;
+
+		memcpy(&name_len, asked->names[0] + 4, sizeof(name_len));
+		if (name_len > 0 && name_len <= sizeof(what->ssid)) {
+			what->ssid_length = (uint8_t)name_len;
+			memcpy(what->ssid, asked->names[0] + 8, name_len);
+		}
+	}
 	what->passive = asked->scan_type == 2;
 	what->dwell_ms = asked->dwell_ms;
 	/* (more channels than there is room to name: every channel) */
@@ -715,12 +704,8 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
+		/* Keep active SCAN_RESULT cursors intact until ANNIBALE_STA_SCAN_DONE replaces heard[]. */
 		error = annibale_sta_ask_scan(what);
-		if (error == 0) {
-			bzero(result_readers, sizeof(result_readers));
-		}
-		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
 	if (asked != NULL) {
@@ -866,6 +851,12 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 90:                                /* SCANCACHE_CLEAR */
+		annibale_sta_clear_heard();
+		lck_mtx_lock(&apple80211_lock);
+		bzero(result_readers, sizeof(result_readers));
+		lck_mtx_unlock(&apple80211_lock);
+		return 0;
 	case 564: {                             /* Apple80211FilterMonitoringEvent (32-byte event mask) */
 		struct annibale_sta_state *state;
 		uint8_t mask[32];

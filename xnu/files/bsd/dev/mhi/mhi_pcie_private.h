@@ -36,10 +36,12 @@ void mhi_pcie_may_sleep(bool yes);                              /* the driver is
 void mhi_pcie_sleep_end(void);                                  /* the run ends */
 bool mhi_pcie_link_may_sleep(void);                             /* the whole chip's sleep: annibale_rest.c */
 void mhi_pcie_link_woken(void);
+bool mhi_pcie_clkref_set(bool on);                              /* TCSR_PCIE_0_CLKREF_EN gate/restore (interrupts off) */
 void annibale_bt_uart_park(vm_offset_t tlmm_base);
 void annibale_bt_start(bool before_wlan_firmware);
 bool mhi_pcie_reset_bt(void);
 void annibale_bt_ios_early(void);
+void annibale_bt_ios_ended(void);
 
 /* step 10: the card for the Wi-Fi driver (annibale_lx.c), set up by mhi_pcie.c when pcie=10 starts it */
 bool mhi_pcie_radio(void);                                      /* the driver runs on the card */

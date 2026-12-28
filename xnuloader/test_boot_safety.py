@@ -44,8 +44,8 @@ class TestBootSafetyGPT(unittest.TestCase):
         struct.pack_into("<I", header, 20, 0)           # Reserved
         struct.pack_into("<Q", header, 24, 1)           # MyLBA = 1
         struct.pack_into("<Q", header, 32, 1000)        # AlternateLBA = 1000
-        struct.pack_into("<Q", header, 40, 2)           # FirstUsableLBA = 2
-        struct.pack_into("<Q", header, 48, 999)         # LastUsableLBA = 999
+        struct.pack_into("<Q", header, 40, 6)           # Four blocks of primary entries after LBA 1
+        struct.pack_into("<Q", header, 48, 995)         # Four blocks of backup entries before LBA 1000
         # Disk GUID at offset 56 (16 bytes)
         struct.pack_into("<Q", header, 72, 2)           # PartitionEntryLBA = 2
         struct.pack_into("<I", header, 80, num_parts)   # NumberOfPartitionEntries
@@ -65,6 +65,7 @@ class TestBootSafetyGPT(unittest.TestCase):
         backup_header = bytearray(header)
         struct.pack_into("<Q", backup_header, 24, 1000)  # MyLBA = alt_lba
         struct.pack_into("<Q", backup_header, 32, 1)     # AlternateLBA = pri_lba
+        struct.pack_into("<Q", backup_header, 72, 996)   # Backup partition entry array
         struct.pack_into("<I", backup_header, 16, 0)     # Zero header CRC
         backup_crc = zlib.crc32(backup_header[:92]) & 0xFFFFFFFF
         struct.pack_into("<I", backup_header, 16, backup_crc)
@@ -73,23 +74,351 @@ class TestBootSafetyGPT(unittest.TestCase):
         struct.pack_into("<I", backup_header, 16, 0)
         self.assertEqual(zlib.crc32(backup_header[:92]) & 0xFFFFFFFF, backup_crc)
 
+    def test_gpt_slot_snapshot(self):
+        """Exercise the real LUN lookup, table reader, writer and getvar decoder on memory disks."""
+        ui = (HERE / "loader_06a_screen_ui.inc").read_text()
+        helpers = ui[ui.index("static efi_block_io *\nlun_get_bio("):ui.index("/* The system image can be replaced")]
+        harness = r"""
+#include "efi.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+
+#define BLOCK_PART_UNIT 1
+static struct {
+    uint32_t parts;
+    struct { uint16_t flags, lun, unit; char name[36]; } part[4];
+} block_shared;
+static efi_block_io *block_bios[4];
+static uint8_t ufs_buffer[65536];
+static char loader_slot;
+static int kernel_resources_held, firmware_fault, held_irq_masked;
+static void *running_live;
+static int str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+static void print(const char *fmt, ...) { (void)fmt; }
+static uint32_t ufs_crc32(const uint8_t *p, uint64_t n) { return crc32(0, p, n); }
+""" + helpers + r"""
+#include "loader_slots.inc"
+
+static efi_block_media media[2];
+static efi_block_io bios[2];
+static uint8_t disk[2][64 * 4096];
+static unsigned reads, writes, flushes;
+static int fail_read, fail_flush;
+
+static efi_status read_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t size, void *data) {
+    assert(!running_live && !kernel_resources_held && !firmware_fault && !held_irq_masked);
+    unsigned bs = bio->media->block_size;
+    assert(id < 2 && size % bs == 0 && lba < 64 && size / bs <= 64 - lba);
+    reads++;
+    if (fail_read == (int)lba) return EFI_ERROR_BIT;
+    memcpy(data, disk[id] + lba * bs, size);
+    return 0;
+}
+static efi_status write_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t size, void *data) {
+    unsigned bs = bio->media->block_size;
+    assert(id < 2 && size % bs == 0 && lba < 64 && size / bs <= 64 - lba);
+    writes++;
+    memcpy(disk[id] + lba * bs, data, size);
+    return 0;
+}
+static efi_status flush(efi_block_io *bio) {
+    (void)bio;
+    return ++flushes == (unsigned)fail_flush ? EFI_ERROR_BIT : 0;
+}
+static void seal(uint8_t *header) {
+    *(uint32_t *)(header + 16) = 0;
+    *(uint32_t *)(header + 16) = ufs_crc32(header, 92);
+}
+static uint8_t *fixture(unsigned bs, uint8_t a, uint8_t b) {
+    memset(disk, 0, sizeof(disk));
+    reads = writes = flushes = fail_read = fail_flush = 0;
+    block_shared.parts = 2;
+    for (unsigned i = 0; i < 2; i++) {
+        media[i] = (efi_block_media){.media_id=i, .block_size=bs, .last_block=63};
+        bios[i] = (efi_block_io){.media=&media[i], .read_blocks=read_disk, .write_blocks=write_disk, .flush_blocks=flush};
+        block_bios[i]=&bios[i];
+        block_shared.part[i].flags=BLOCK_PART_UNIT;
+        block_shared.part[i].unit=i;
+        block_shared.part[i].lun=i ? 4 : 0;
+        uint8_t *head = disk[i]+bs, *parts = head+bs;
+        memcpy(head,"EFI PART",8);
+        *(uint32_t *)(head+8) = 0x10000;
+        *(uint32_t *)(head+12) = 92;
+        *(uint64_t *)(head+24) = 1;
+        *(uint64_t *)(head+32) = 63;
+        *(uint64_t *)(head+40) = 4;
+        *(uint64_t *)(head+48) = 60;
+        *(uint64_t *)(head+72) = 2;
+        *(uint32_t *)(head+80) = 5;
+        *(uint32_t *)(head+84) = 128;
+        /* The final entry starts in the second 512-byte sector. Padding is outside the CRC. */
+        if (i) {
+            uint8_t *ea = parts+4*128, *eb = parts;
+            ea[0] = 1; eb[0] = 2;
+            ea[32] = 8; ea[40] = 15; eb[32] = 16; eb[40] = 23;
+            ea[54] = a; eb[54] = b;
+            memcpy(ea+56, u"boot_a", 14);
+            memcpy(eb+56, u"boot_b", 14);
+        }
+        parts[640] = 0x9d;
+        *(uint32_t *)(head+88) = ufs_crc32(parts, 640);
+        seal(head);
+    }
+    return disk[1]+bs;
+}
+static const char *query(const char *key) {
+    const char *value = NULL;
+    assert(slot_getvar(key, &value));
+    return value;
+}
+static void unavailable(void) {
+    slot_snapshot_start();
+    assert(!query("current-slot") && !query("slot-retry-count:b") && !query("slot-successful:a"));
+    assert(!writes && !flushes);
+}
+int main(void) {
+    const char *value = NULL;
+    assert(!slot_getvar("has-slot:boot", &value));
+    assert(!query("current-slot"));
+    loader_slot = 'a';
+    fixture(4096, 0xb2, 0x6f);
+    slot_snapshot_start();
+    assert(reads == 2 && !writes && !flushes);
+    running_live = disk;
+    kernel_resources_held = 1;
+    assert(str_eq(query("current-slot"), "b"));
+    assert(str_eq(query("slot-retry-count:a"), "6") && str_eq(query("slot-retry-count:b"), "5"));
+    assert(str_eq(query("slot-unbootable:a"), "yes") && str_eq(query("slot-unbootable:b"), "no"));
+    assert(str_eq(query("slot-successful:a"), "no") && str_eq(query("slot-successful:b"), "yes"));
+    slot_maintain_current();
+    assert(reads == 2 && !writes && !flushes);
+    unavailable();
+    running_live = NULL;
+    unavailable();
+    kernel_resources_held = 0;
+    assert(reads == 2);
+
+    fixture(512, 0x3f, 0x42);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "a"));
+    assert(str_eq(query("slot-retry-count:a"), "7") && str_eq(query("slot-retry-count:b"), "0"));
+    /* Maintaining the already-active loader slot marks it successful and is idempotent. */
+    slot_maintain_current();
+    assert(str_eq(query("current-slot"), "a") && str_eq(query("slot-successful:a"), "yes"));
+    assert(writes == 4);
+    unsigned before = writes;
+    slot_maintain_current();
+    assert(writes == before && str_eq(query("current-slot"), "a"));
+    /* Switching to Android slot B updates GPT + snapshot; slot_maintain_current() must NOT hijack slot B back to A. */
+    assert(slot_apply_active('b'));
+    assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
+    assert(disk[1][1024+54] == 0x6f && disk[1][1024+512+54] == 0x6a);
+    assert(!memcmp(disk[1]+1024,disk[1]+61*512,1024));
+    assert(writes == 8);
+    slot_maintain_current();
+    assert(writes == 8 && str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
+    /* W6E-2 fallback state (A unbootable 0xea, B active 0x7f): slot_maintain_current() leaves GPT and snapshot untouched. */
+    fixture(4096, 0xea, 0x7f);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-unbootable:a"), "yes"));
+    assert(str_eq(query("slot-retry-count:a"), "5") && str_eq(query("slot-retry-count:b"), "7"));
+    slot_maintain_current();
+    assert(writes == 0 && flushes == 0 && str_eq(query("current-slot"), "b") && str_eq(query("slot-unbootable:a"), "yes"));
+    /* Torn primary GPT header CRC: snapshot fails closed, slot_maintain_current() does not write, explicit slot_apply_active() repairs and republishes. */
+    {
+        uint8_t *torn = fixture(512, 0x6f, 0x6a);
+        torn[16] ^= 1;
+        unavailable();
+        slot_maintain_current();
+        assert(writes == 0 && !query("current-slot"));
+        assert(slot_apply_active('b'));
+        assert(writes == 4 && str_eq(query("current-slot"), "b") && str_eq(query("slot-retry-count:b"), "5"));
+    }
+
+    for (int fail = 1; fail <= 3; fail++) {
+        fixture(512, 0x3f, 0x42);
+        slot_snapshot_start();
+        fail_flush = fail;
+        assert(!slot_apply_active('b'));
+        assert(!query("current-slot") && !query("slot-successful:b"));
+    }
+    uint8_t *head = fixture(512, 0x6f, 0x6a);
+    head[16] ^= 1;
+    unavailable();
+    assert(reads == 1);
+    head = fixture(512, 0x6f, 0x6a);
+    head[512+54] ^= 1;
+    unavailable();
+    assert(reads == 2);
+    head = fixture(512, 0x6f, 0x6a);
+    head[40] = 3;
+    seal(head);
+    unavailable();
+    assert(reads == 1);
+    head = fixture(512, 0x6f, 0x6a);
+    *(uint32_t *)(head+80) = UINT32_MAX;
+    seal(head);
+    unavailable();
+    assert(reads == 1);
+    head = fixture(512, 0x6f, 0x6a);
+    memcpy(head+512+128,head+512,128);
+    *(uint32_t *)(head+88) = ufs_crc32(head+512,640);
+    seal(head);
+    unavailable();
+    fixture(4096, 0x6f, 0x6a);
+    fail_read = 2;
+    unavailable();
+    assert(reads == 2);
+    fixture(512, 0x6f, 0x6a);
+    block_shared.part[1].lun = 0xff;
+    unavailable();
+    assert(reads == 0);
+    block_shared.parts = 4;
+    block_shared.part[2].unit = block_shared.part[3].unit = 1;
+    strcpy(block_shared.part[2].name, "boot_a");
+    strcpy(block_shared.part[3].name, "boot_b");
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "a"));
+    fixture(4096, 0x6e, 0x6f);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "b"));
+    fixture(4096, 0x6f, 0x6f);
+    slot_snapshot_start();
+    assert(!query("current-slot"));
+    /* Unbootable active slot (0xaf) must be ignored in favor of bootable active B (0x6e), or fail closed if no bootable active slot exists. */
+    fixture(4096, 0xaf, 0x6e);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "b") && str_eq(query("slot-unbootable:a"), "yes") && str_eq(query("slot-unbootable:b"), "no"));
+    fixture(4096, 0xaf, 0x6a);
+    slot_snapshot_start();
+    assert(!query("current-slot") && str_eq(query("slot-unbootable:a"), "yes"));
+    fixture(4096, 0xef, 0xea);
+    slot_snapshot_start();
+    assert(!query("current-slot") && str_eq(query("slot-unbootable:a"), "yes") && str_eq(query("slot-unbootable:b"), "yes"));
+    /* Active bootable slot with priority 0 (0x6c) vs inactive B (0x6a) resolves cleanly to A. */
+    fixture(4096, 0x6c, 0x6a);
+    slot_snapshot_start();
+    assert(str_eq(query("current-slot"), "a"));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "slots.c"
+            source.write_text(harness)
+            binary = source.with_suffix("")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", str(HERE), str(source), "-lz", "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_slot_flash_boot_image_validation(self):
+        """Exercise real slot_flash_boot_image() header, gzip, bounds, and K90 os_version checks."""
+        ui = (HERE / "loader_06a_screen_ui.inc").read_text()
+        flash_fn = ui[ui.index("static const char *\nslot_flash_boot_image("):ui.index("\nstatic void\nui_draw_fault_banner(")]
+        harness = r"""
+#include "efi.h"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "slot_choice.h"
+
+static uint8_t payload_buf[16384];
+#define PAYLOAD_BASE ((uintptr_t)payload_buf)
+#define PAYLOAD_CONTAINER_MAX sizeof(payload_buf)
+static char loader_slot = 'a';
+static int skip_ufs_arbitration = 1;
+static unsigned flash_writes, flash_flushes, maintain_calls;
+static efi_block_media boot_media = { .media_id = 0, .block_size = 4096, .last_block = 3 };
+static efi_status mock_write(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t sz, void *buf) {
+    (void)bio; (void)id; (void)lba; (void)sz; (void)buf; flash_writes++; return 0;
+}
+static efi_status mock_flush(efi_block_io *bio) { (void)bio; flash_flushes++; return 0; }
+static efi_block_io boot_bio = { .media = &boot_media, .write_blocks = mock_write, .flush_blocks = mock_flush };
+static efi_block_io *find_partition_named(const char16 *name, uint64_t len) {
+    (void)name; (void)len; return &boot_bio;
+}
+static void wdt_pet(void) {}
+static void slot_maintain_current(void) { maintain_calls++; }
+""" + flash_fn + r"""
+static void make_img(uint32_t ver, uint32_t page, uint32_t ksz, uint32_t os_ver, uint8_t m0, uint8_t m1) {
+    memset(payload_buf, 0, sizeof(payload_buf));
+    memcpy(payload_buf, "ANDROID!", 8);
+    *(uint32_t *)(payload_buf + 8) = ksz;
+    *(uint32_t *)(payload_buf + 36) = page;
+    *(uint32_t *)(payload_buf + 40) = ver;
+    *(uint32_t *)(payload_buf + 44) = os_ver;
+    if (page + 2 <= sizeof(payload_buf)) { payload_buf[page] = m0; payload_buf[page + 1] = m1; }
+}
+int main(void) {
+    char other = 0;
+    slot_choose(SLOT_LOADER, SLOT_ANDROID, &loader_slot, &other);
+    assert(loader_slot == 'a' && other == 'b');
+    make_img(4, 4096, 1024, 0x1e0001a2u, 0x1f, 0x8b);
+    assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
+    make_img(1, 2048, 1024, 0x1e0001a2u, 'M', 'Z');
+    assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
+    make_img(1, 2048, 9000, 0x1e0001a2u, 0x1f, 0x8b);
+    assert(slot_flash_boot_image('a', 8192) != NULL && !flash_writes);
+    make_img(1, 2048, 1024, 0u, 0x1f, 0x8b);
+    assert(strstr(slot_flash_boot_image('a', 8192), "os_version") != NULL && !flash_writes);
+    make_img(1, 2048, 1024, 0x1e0001a2u, 0x1f, 0x8b);
+    assert(slot_flash_boot_image('b', 8192) != NULL && !flash_writes);
+    assert(slot_flash_boot_image('a', 8192) == NULL && flash_writes == 1 && flash_flushes == 1 && maintain_calls == 1);
+    for (uint32_t ver = 3; ver <= 4; ver++) {
+        make_img(ver, 4096, 1024, 0, 0x1f, 0x8b);
+        *(uint32_t *)(payload_buf + 36) = 0;
+        *(uint32_t *)(payload_buf + 20) = ver == 3 ? 1580 : 1584;
+        *(uint32_t *)(payload_buf + 16) = 0x1e0001a2;
+        payload_buf[4098] = 8;
+        assert(slot_flash_boot_image('a', 8192) != NULL && flash_writes == ver - 2);
+        memcpy(payload_buf + 44, "hackios.loader=xnuloader", sizeof("hackios.loader=xnuloader"));
+        assert(slot_flash_boot_image('b', 8192) != NULL);
+        assert(slot_flash_boot_image('a', 5096) != NULL);
+        *(uint32_t *)(payload_buf + 12) = 4096;
+        assert(slot_flash_boot_image('a', 8192) != NULL);
+        *(uint32_t *)(payload_buf + 12) = 0;
+        *(uint32_t *)(payload_buf + 16) = 0;
+        assert(slot_flash_boot_image('a', 8192) != NULL && flash_writes == ver - 2);
+        *(uint32_t *)(payload_buf + 16) = 0x1e0001a2;
+        assert(slot_flash_boot_image('a', 8192) == NULL && flash_writes == ver - 1);
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "flash.c"
+            source.write_text(harness)
+            binary = source.with_suffix("")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", str(HERE), str(source), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_slot_choice_from_boot_images(self):
         """Build slot_choice.h on the host and classify loader and Android boot images."""
-        def boot_image(version, page, kernel):
+        def boot_image(version, page, kernel, marked=False):
             head = bytearray(8192)
             head[:8] = b"ANDROID!"
             struct.pack_into("<I", head, 36, page)
             struct.pack_into("<I", head, 40, version)
-            if page:
-                head[page:page + len(kernel)] = kernel
-            else:
-                head[4096:4096 + len(kernel)] = kernel
+            struct.pack_into("<I", head, 8, 1024)
+            if version != 1:
+                struct.pack_into("<II", head, 16, 0x1e0001a2, 1580 if version == 3 else 1584)
+                page = 4096
+                if marked:
+                    struct.pack_into("<24s", head, 44, b"hackios.loader=xnuloader")
+            head[page:page + len(kernel)] = kernel
+            if kernel == b"MZ":
+                head[page + 56:page + 60] = b"ARMd"
             return bytes(head)
 
         images = {
             "loader": boot_image(1, 2048, b"\x1f\x8b\x08"),
             "android_v4": boot_image(4, 0, b"MZ"),
             "v1_raw_kernel": boot_image(1, 2048, b"MZ"),
+            "v3": boot_image(3, 0, b"\x1f\x8b\x08", True),
+            "v4": boot_image(4, 0, b"\x1f\x8b\x08", True),
+            "unmarked": boot_image(4, 0, b"\x1f\x8b\x08"),
             "blank": bytes(8192),
         }
         harness = r"""
@@ -104,7 +433,7 @@ int main(int argc, char **argv) {
         FILE *f = fopen(argv[1 + i], "rb");
         size_t n = fread(head, 1, sizeof(head), f);
         fclose(f);
-        in[i] = boot_image_is_loader(head, n);
+        in[i] = boot_image_kind(head, n, 96u << 20, 0);
     }
     char loader = 1, android = 1;
     slot_choose(in[0], in[1], &loader, &android);
@@ -128,6 +457,12 @@ int main(int argc, char **argv) {
 
             self.assertEqual(choose("loader", "android_v4"), (True, False, "a", "b"))
             self.assertEqual(choose("android_v4", "loader"), (False, True, "b", "a"))
+            for version in ("v3", "v4"):
+                self.assertEqual(choose(version, "android_v4"), (True, False, "a", "b"))
+                self.assertEqual(choose("android_v4", version), (False, True, "b", "a"))
+                self.assertEqual(choose(version, "loader"), (True, True, "-", "-"))
+                self.assertEqual(choose(version, "unmarked"), (True, False, "-", "-"))
+                self.assertEqual(choose(version, "blank"), (True, False, "-", "-"))
             # Started from RAM by LK with Android in both slots: nothing names a slot.
             self.assertEqual(choose("android_v4", "android_v4"), (False, False, "-", "-"))
             self.assertEqual(choose("loader", "loader"), (True, True, "-", "-"))

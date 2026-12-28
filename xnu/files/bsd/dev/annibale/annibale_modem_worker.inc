@@ -22,7 +22,8 @@ modem_worker_rest(bool is_open, uint32_t rung)
 	static uint64_t rest_ns;                /* less than a tick, from the waits before */
 	uint64_t began = mach_absolute_time(), slept;
 
-	if (annibale_bb_pending()) {
+	/* A stopped MPSS cannot reopen GLINK to drain the bridge's pending closes. */
+	if (!mpss_offline && annibale_bb_pending()) {
 		modem_sleep_ms(2);
 		return 1;
 	}
@@ -63,7 +64,9 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 
 		modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
 		    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
-		modem_ssr_tick(&smp2p_last_val);
+		if (modem_ssr_tick(&smp2p_last_val)) {
+			newly_open = retry_hello = is_open = false;
+		}
 
 		if (newly_open) {
 			lck_mtx_lock(&modem_lock);
@@ -124,5 +127,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 	mpss_glink.ipcrtr_open = false;
 	mpss_glink.ready = false;
 	lck_mtx_unlock(&mpss_glink_lock);
+	annibale_ipa_modem_stop();
 	mpss_qrtr_stop();
+	annibale_bb_modem_sync();
 }

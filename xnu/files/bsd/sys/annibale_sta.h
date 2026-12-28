@@ -78,9 +78,9 @@ enum annibale_sta_phase { ANNIBALE_STA_OFF, ANNIBALE_STA_IDLE, ANNIBALE_STA_SCAN
 struct annibale_sta_state {
 	uint32_t tx_mbps;                       /* firmware peer transmit rate in Mbit/s, 0 if unknown */
 	enum annibale_sta_phase phase;
+	int security;                           /* ANNIBALE_STA_OPEN or ANNIBALE_STA_WPA2_PSK */
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
-	bool open_network;                      /* internal station state, set only for an explicit open association */
 };
 
 #define ANNIBALE_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */
@@ -95,8 +95,8 @@ struct annibale_sta_channel {
 };
 
 /*
- * The station worker runs one long operation at a time. state(), channels() and powersave()
- * can also run on the caller's thread. scan() returns when the scan is over, join() when frames
+ * What the station side supplies. All but state(), channels() and powersave() are called on one thread, one at a time, and
+ * may take as long as the thing takes: scan() returns when the scan is over, join() when frames
  * can pass or it is known why not. Each gives 0 or an errno.
  */
 struct annibale_sta_ops {
@@ -142,6 +142,7 @@ bool     annibale_sta_powered(void);
 void     annibale_sta_awdl_wake(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     annibale_sta_heard(unsigned index, struct annibale_sta_bss *bss);
+void     annibale_sta_clear_heard(void);
 void     annibale_sta_state(struct annibale_sta_state *state);
 unsigned annibale_sta_channels(struct annibale_sta_channel *channels, unsigned most);
 bool     annibale_sta_address(uint8_t *address);

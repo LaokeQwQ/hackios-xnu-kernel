@@ -118,7 +118,7 @@ rw_stitch_dump(const char *label, id object, unsigned depth)
 static BOOL
 rw_stitch_dump_begin(const char *what)
 {
-	if (rw_stitch_dumps >= RW_STITCH_DUMPS) {
+	if (!rw_log_verbose || rw_stitch_dumps >= RW_STITCH_DUMPS) {
 		return NO;
 	}
 	rw_stitch_dumps++;

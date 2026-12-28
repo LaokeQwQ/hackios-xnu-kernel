@@ -22,9 +22,11 @@
 #include <arm/machine_routines.h>
 #include <arm64/psci_smp.h>
 #include <arm64/proc_reg.h>
+#include <arm64/annibale_panic_trace.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
 #include <vm/vm_page.h>
+#include <mach/vm_param.h>
 /* (xnu-12377 declares it in no header; osfmk/kern/debug.c does the same) */
 extern int vsnprintf(char *, size_t, const char *, va_list);
 #if __has_include(<vm/vm_compressor_internal.h>)
@@ -51,14 +53,21 @@ extern bool gic_v3_its_return_quiesce(void);
 #endif
 
 void loader_log_putc(char c);
+bool loader_return_quiescing(void);
 void loader_return(void);
 void hv_wdt_pet_NOW(void);
 extern void adreno8_quiesce(void);
 extern void adreno8_return_quiesce(void);
+extern void AnnibaleGPUStop(void);
 extern void annibale_wifi_stop(void);
 extern void annibale_wifi_quiesce(void);
 extern void annibale_haptic_quiesce(void);
 extern void annibale_torch_quiesce(void);
+extern void annibale_ir_quiesce(void);
+extern void annibale_nfc_stop(void);
+extern void annibale_nfc_quiesce(void);
+extern void annibale_fp_stop(void);
+extern void annibale_fp_quiesce(void);
 extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
@@ -67,6 +76,8 @@ extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebuf
 extern void MiniIOMobileFramebufferPowerOff(void);
 boolean_t annibale_halting_poweroff = FALSE;
 extern bool annibale_ufs_quiesce(void);
+extern void annibale_usb_graceful_quiesce(void);
+extern bool annibale_usb_return_quiesce(bool cpus_stopped);
 extern void annibale_var_save_on_return(void);   /* bsd/dev/annibale_ufs.c: the data volume into the flash */
 extern int annibale_klog_write(const void *buf, uint64_t len);   /* bsd/dev/annibale/annibale_nvram.inc */
 extern uint32_t crc32(uint32_t crc, const void *buf, size_t len);
@@ -149,25 +160,54 @@ static uint32_t loader_log_lock;
 
 static void loader_log_put_locked(char c);
 
+/*
+ * Append a buffer under one IRQ-off lock acquisition. console_write() calls this once per
+ * message instead of acquiring loader_log_lock byte-by-byte under multi-CPU log bursts (#62).
+ */
+void loader_log_write(const char *str, size_t size);
+
+static bool
+loader_log_acquire(void)
+{
+	for (uint32_t tries = 0; tries < 10000000; tries++) {
+		if (os_atomic_load(&loader_log_lock, relaxed) == 0 &&
+		    os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire)) {
+			return true;
+		}
+		__builtin_arm_yield();
+	}
+	return false;
+}
+
 void
-loader_log_putc(char c)
+loader_log_write(const char *str, size_t size)
 {
 	uint64_t daif;
-	bool locked = false;
+	bool locked;
 
-	if (c == '\r') {
+	if (str == NULL || size == 0) {
 		return;
 	}
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
+	locked = loader_log_acquire();
+	for (size_t i = 0; i < size; i++) {
+		if (str[i] != '\r') {
+			loader_log_put_locked(str[i]);
+		}
 	}
-	loader_log_put_locked(c);
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
 	__builtin_arm_wsr64("DAIF", daif);
+}
+
+void
+loader_log_putc(char c)
+{
+	if (c != '\r') {
+		loader_log_write(&c, 1);
+	}
 }
 
 /*
@@ -179,23 +219,15 @@ void loader_log_line(const char *line);
 void
 loader_log_line(const char *line)
 {
-	uint64_t daif;
-	bool locked = false;
+	size_t len = 0;
 
-	daif = __builtin_arm_rsr64("DAIF");
-	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
+	if (line == NULL) {
+		return;
 	}
-	for (; *line != 0; line++) {
-		if (*line != '\r') {
-			loader_log_put_locked(*line);
-		}
+	while (line[len] != '\0') {
+		len++;
 	}
-	if (locked) {
-		os_atomic_store(&loader_log_lock, 0, release);
-	}
-	__builtin_arm_wsr64("DAIF", daif);
+	loader_log_write(line, len);
 }
 
 static void
@@ -232,13 +264,14 @@ void
 loader_log_line_sync(const char *line)
 {
 	uint64_t daif;
-	bool locked = false;
+	bool locked;
 
+	if (line == NULL) {
+		return;
+	}
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
-	}
+	locked = loader_log_acquire();
 	for (; *line != 0; line++) {
 		if (*line != '\r') {
 			loader_log_put_locked(*line);
@@ -251,13 +284,14 @@ loader_log_line_sync(const char *line)
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
+	/* Restore IRQs before cleaning up to 2 MiB of log memory so the calling CPU is not blacked out (#62). */
+	__builtin_arm_wsr64("DAIF", daif);
 	loader_cache_clean_range((uintptr_t)loader_log, (uintptr_t)loader_log + len);
 	loader_cache_clean_range((uintptr_t)&loader_log_len, (uintptr_t)&loader_log_len + sizeof(loader_log_len));
 	loader_cache_clean_range((uintptr_t)&loader_log_ring_at, (uintptr_t)&loader_log_ring_at + sizeof(loader_log_ring_at));
 	loader_cache_clean_range((uintptr_t)&loader_log_wrapped, (uintptr_t)&loader_log_wrapped + sizeof(loader_log_wrapped));
 	loader_cache_clean_range((uintptr_t)&loader_log_linear, (uintptr_t)&loader_log_linear + sizeof(loader_log_linear));
 	__asm__ volatile ("dsb sy" : : : "memory");
-	__builtin_arm_wsr64("DAIF", daif);
 }
 
 /* Record the initial trap without acquiring the video console lock. */
@@ -338,18 +372,136 @@ loader_panic_extract_text(char *dst, size_t cap)
 	return out;
 }
 
+/* The log's last WANT characters in the order they were written, wherever the ring stands; how many there were. */
+static uint32_t
+loader_log_copy_tail(char *to, uint32_t want)
+{
+	const char *ring = loader_log + LOADER_LOG_HEAD;
+	bool turned = loader_log_wrapped && !loader_log_linear;
+	uint32_t at = loader_log_ring_at, have = turned ? LOADER_LOG_RING : loader_log_len;
+
+	want = MIN(want, have);
+	if (!turned) {
+		memcpy(to, loader_log + have - want, want);
+	} else if (want <= at) {
+		memcpy(to, ring + at - want, want);
+	} else {
+		memcpy(to, ring + LOADER_LOG_RING - (want - at), want - at);
+		memcpy(to + want - at, ring, at);
+	}
+	return want;
+}
+
+uint32_t loader_live_log_copy(char *to, uint32_t want);
+
+uint32_t
+loader_live_log_copy(char *to, uint32_t want)
+{
+	if (to == NULL || want == 0u) {
+		return 0u;
+	}
+	uint64_t daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	bool locked = loader_log_acquire();
+	bool turned = loader_log_wrapped && !loader_log_linear;
+	uint32_t at = loader_log_ring_at;
+	uint32_t have = turned ? LOADER_LOG_RING : loader_log_len;
+	if (locked) {
+		os_atomic_store(&loader_log_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+
+	if (at > LOADER_LOG_RING) {
+		at = LOADER_LOG_RING;
+	}
+	if (have > (turned ? LOADER_LOG_RING : LOADER_LOG_SIZE)) {
+		have = turned ? LOADER_LOG_RING : LOADER_LOG_SIZE;
+	}
+	want = MIN(want, have);
+	if (want == 0u) {
+		return 0u;
+	}
+	const char *ring = loader_log + LOADER_LOG_HEAD;
+	if (!turned) {
+		memcpy(to, loader_log + have - want, want);
+	} else if (want <= at) {
+		memcpy(to, ring + at - want, want);
+	} else {
+		uint32_t first = want - at;
+		memcpy(to, ring + LOADER_LOG_RING - first, first);
+		memcpy(to + first, ring, at);
+	}
+	return want;
+}
+
+/* A log for darwin_nvram in BUF (LOADER_PANIC_BUF_SIZE): the report of a panic if there is one, and the log's tail. */
+static uint64_t
+loader_log_compose(char *buf, const char *reason, uint32_t flags, uint32_t seq)
+{
+	clock_sec_t secs = 0;
+	clock_usec_t usecs = 0;
+	char *p = buf + sizeof(struct klog_head);
+	size_t cap = LOADER_PANIC_BUF_SIZE - sizeof(struct klog_head), at = 0;
+	struct klog_head *kh = (struct klog_head *)(void *)buf;
+	uint64_t write_len;
+	int n;
+
+	clock_get_system_microtime(&secs, &usecs);
+	n = snprintf(p + at, cap - at,
+	    "=== HACKIOS KERNEL CRASH LOG ===\n"
+	    "Reason: %s, Flags: 0x%x, Time: %llu sec, Beat: %llu, SyncSeq: %u\n",
+	    reason ? reason : "unknown", flags, (unsigned long long)secs,
+	    (unsigned long long)loader_live.heartbeat, seq);
+	if (n > 0 && (size_t)n < cap - at) {
+		at += (size_t)n;
+	}
+
+	if ((debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) ||
+	    (panic_info != NULL && panic_info->eph_magic == EMBEDDED_PANIC_MAGIC && panic_info->eph_panic_log_len > 0)) {
+		static const char hdr[] = "\n--- panic report ---\n";
+		size_t hdr_len = sizeof(hdr) - 1;
+
+		if (cap - at > hdr_len + 1) {
+			memcpy(p + at, hdr, hdr_len);
+			at += hdr_len;
+			at += loader_panic_extract_text(p + at, cap - at - 1);
+			p[at] = '\0';
+		}
+	}
+
+	if (loader_log_len > 0 && cap - at > 128) {
+		n = snprintf(p + at, cap - at, "\n--- console log tail ---\n");
+		at += (size_t)n;
+		at += loader_log_copy_tail(p + at, (uint32_t)(cap - at - 1));
+		p[at] = '\0';
+	}
+
+	write_len = (sizeof(struct klog_head) + at + 4095ULL) & ~4095ULL;
+	if (write_len > LOADER_PANIC_BUF_SIZE) {
+		write_len = LOADER_PANIC_BUF_SIZE;
+	}
+	if (write_len > sizeof(struct klog_head) + at) {
+		bzero(p + at, (size_t)(write_len - (sizeof(struct klog_head) + at)));
+	}
+
+	bzero(kh, sizeof(*kh));
+	kh->magic = KLOG_MAGIC;
+	kh->version = KLOG_VERSION;
+	kh->payload_bytes = at;
+	kh->timestamp = (uint64_t)secs;
+	kh->boot_counter = (uint32_t)loader_live.heartbeat;
+	kh->flags = flags;
+	kh->payload_crc = crc32(0, p, at);
+	kh->head_crc = crc32(0, kh, __builtin_offsetof(struct klog_head, head_crc));
+
+	return write_len;
+}
+
 void
 loader_panic_sync_ufs(const char *reason, uint32_t flags)
 {
 	uint64_t daif;
 	bool locked = false;
-	clock_sec_t secs = 0;
-	clock_usec_t usecs = 0;
-	char *p;
-	size_t cap, at = 0;
-	struct klog_head *kh;
-	uint64_t write_len;
-	int n;
 
 	/*
 	 * All of A, I and F masked: with only I and F, code that masks interrupts itself
@@ -375,69 +527,7 @@ loader_panic_sync_ufs(const char *reason, uint32_t flags)
 		}
 	}
 
-	clock_get_system_microtime(&secs, &usecs);
-	p = loader_panic_buf + sizeof(struct klog_head);
-	cap = LOADER_PANIC_BUF_SIZE - sizeof(struct klog_head);
-
-	n = snprintf(p + at, cap - at,
-	    "=== HACKIOS KERNEL CRASH LOG ===\n"
-	    "Reason: %s, Flags: 0x%x, Time: %llu sec, Beat: %llu, SyncSeq: %u\n",
-	    reason ? reason : "unknown", flags, (unsigned long long)secs,
-	    (unsigned long long)loader_live.heartbeat, ++loader_panic_sync_seq);
-	if (n > 0 && (size_t)n < cap - at) {
-		at += (size_t)n;
-	}
-
-	if ((debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) ||
-	    (panic_info != NULL && panic_info->eph_magic == EMBEDDED_PANIC_MAGIC && panic_info->eph_panic_log_len > 0)) {
-		static const char hdr[] = "\n--- panic report ---\n";
-		size_t hdr_len = sizeof(hdr) - 1;
-
-		if (cap - at > hdr_len + 1) {
-			memcpy(p + at, hdr, hdr_len);
-			at += hdr_len;
-			at += loader_panic_extract_text(p + at, cap - at - 1);
-			p[at] = '\0';
-		}
-	}
-
-	if (loader_log_len > 0) {
-		uint32_t log_take = loader_log_len;
-		if (log_take > (uint32_t)(cap - at - 64)) {
-			log_take = (uint32_t)(cap - at - 64);
-		}
-		if (log_take > 0) {
-			int hn = snprintf(p + at, cap - at, "\n--- console log tail (%u bytes) ---\n", log_take);
-			if (hn > 0 && (size_t)hn < cap - at) {
-				at += (size_t)hn;
-			}
-			uint32_t log_start = loader_log_len - log_take;
-			memcpy(p + at, loader_log + log_start, log_take);
-			at += log_take;
-			p[at] = '\0';
-		}
-	}
-
-	write_len = (sizeof(struct klog_head) + at + 4095ULL) & ~4095ULL;
-	if (write_len > LOADER_PANIC_BUF_SIZE) {
-		write_len = LOADER_PANIC_BUF_SIZE;
-	}
-	if (write_len > sizeof(struct klog_head) + at) {
-		bzero(p + at, (size_t)(write_len - (sizeof(struct klog_head) + at)));
-	}
-
-	kh = (struct klog_head *)loader_panic_buf;
-	bzero(kh, sizeof(*kh));
-	kh->magic = KLOG_MAGIC;
-	kh->version = KLOG_VERSION;
-	kh->payload_bytes = at;
-	kh->timestamp = (uint64_t)secs;
-	kh->boot_counter = (uint32_t)loader_live.heartbeat;
-	kh->flags = flags;
-	kh->payload_crc = crc32(0, p, at);
-	kh->head_crc = crc32(0, kh, __builtin_offsetof(struct klog_head, head_crc));
-
-	(void)annibale_klog_write(loader_panic_buf, write_len);
+	(void)annibale_klog_write(loader_panic_buf, loader_log_compose(loader_panic_buf, reason, flags, ++loader_panic_sync_seq));
 
 	os_atomic_store(&loader_panic_sync_lock, 0, release);
 	__builtin_arm_wsr64("DAIF", daif);
@@ -459,6 +549,29 @@ loader_panic_log(const char *format, va_list *args, unsigned long caller)
 	va_end(copy);
 	loader_log_line(text);
 	loader_log_putc('\n');
+
+	/*
+	 * Capture the frame-pointer return chain before the early UFS sync:
+	 * on a lock panic (shared caller) or an interrupt-stack panic where
+	 * DebuggerXCallEnter/SavePanicInfo may hang, this preserves the callers.
+	 */
+	uintptr_t pcs[ANNIBALE_PANIC_TRACE_MAX_PCS];
+	unsigned calls = 0;
+	uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+	while (calls < ANNIBALE_PANIC_TRACE_MAX_PCS && fp != NULL && ((uintptr_t)fp & 7u) == 0 &&
+	    VM_KERNEL_ADDRESS(fp) && ml_validate_nofault((vm_offset_t)fp, 2u * sizeof(*fp))) {
+		pcs[calls++] = (uintptr_t)VM_KERNEL_STRIP_PTR(fp[1]);
+		uintptr_t *next = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0]);
+		if (next <= fp) {
+			break;
+		}
+		fp = next;
+	}
+	char trace[128];
+	if (annibale_panic_trace_format(trace, sizeof(trace), pcs, calls, caller, vm_kernel_slide) > 0) {
+		snprintf(text, sizeof(text), "PANIC_BT (slide 0x%lx):%s\n", (unsigned long)vm_kernel_slide, trace);
+		loader_log_line(text);
+	}
 
 	loader_panicked = true;
 	/*
@@ -541,8 +654,8 @@ extern uint64_t loader_stub_slot[4];
  * library can be replaced without a new image. In the kernel image so its memory is contiguous and
  * the loader reaches it the way it reaches the log. 16 MB holds the AIR library (about 15 MB); the
  * kernel's static span and the root image after it have to end below the resident system image at
- * 128 MB (xnuloader RESIDENT_RD_OFFSET), and 32 MB here left the root image 24 MB, too little for
- * a /private/var seed with the icon cache (tools/k90auto/make-payload.py checks the room). */
+ * 192 MB (xnuloader RESIDENT_RD_OFFSET, raised from 128 MB for native USB reserved sections;
+ * tools/k90auto/make-payload.py reads RESIDENT_RD_OFFSET directly to check the room). */
 #define LOADER_INBOX_SIZE (16ULL << 20)
 static char loader_inbox[LOADER_INBOX_SIZE] __attribute__((aligned(16384)));
 
@@ -773,12 +886,16 @@ struct msgbuf {
 };
 extern struct msgbuf *msgbufp;
 
+bool
+loader_return_quiescing(void)
+{
+	return loader_log_linear || loader_panicked;
+}
+
 static void
 loader_log_puts(const char *s)
 {
-	for (; *s; s++) {
-		loader_log_putc(*s);
-	}
+	loader_log_line(s);
 }
 
 /*
@@ -798,9 +915,17 @@ loader_log_append_msgbuf(void)
 	for (int pass = 0; pass < 2; pass++) {
 		int from = pass == 0 ? mb->msg_bufx : 0;
 		int to = pass == 0 ? mb->msg_size : mb->msg_bufx;
-		for (int i = from; i < to; i++) {
-			if (mb->msg_bufc[i] != 0) {
-				loader_log_putc(mb->msg_bufc[i]);
+		int i = from;
+		while (i < to) {
+			while (i < to && mb->msg_bufc[i] == 0) {
+				i++;
+			}
+			int start = i;
+			while (i < to && mb->msg_bufc[i] != 0) {
+				i++;
+			}
+			if (i > start) {
+				loader_log_write(mb->msg_bufc + start, (size_t)(i - start));
 			}
 		}
 	}
@@ -857,6 +982,8 @@ loader_return(void)
 #endif
 	loader_log_puts(" ufs");
 	bool ufs_quiesced = cpus_stopped && annibale_ufs_quiesce();
+	loader_log_puts(" usb");
+	bool usb_quiesced = annibale_usb_return_quiesce(cpus_stopped);
 	loader_log_puts(" iris");
 	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
 	loader_log_puts(" camera");
@@ -874,6 +1001,9 @@ loader_return(void)
 	loader_log_puts(" haptic");
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
+	annibale_ir_quiesce();          /* the infrared LED, if a frame was on its way */
+	annibale_nfc_quiesce();         /* the NFC I2C pins, if borrowed by an interrupted transaction */
+	annibale_fp_quiesce();          /* the fingerprint 1.8 V GPIO, if powered during a panic */
 	loader_log_puts(" display");
 	bool display_quiesced = cpus_stopped;
 	if (cpus_stopped) {
@@ -888,7 +1018,7 @@ loader_return(void)
 	hv_wdt_pet_NOW();
 	/* reason 3 keeps loader memory held even if every kernel CPU is off. */
 	uint64_t held_device = !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !its_quiesced ? 11 :
-	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : 0;
+	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : !usb_quiesced ? 14 : 0;
 	loader_jump(held_device == 0 ? 0 : 3, held_device);
 }
 
@@ -898,6 +1028,7 @@ void loader_return_for(bool poweroff);
 void
 loader_return_for(bool poweroff)
 {
+	annibale_usb_graceful_quiesce();
 	loader_return_intent = LOADER_INTENT_MAGIC | (poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART);
 	loader_return();
 }
@@ -946,9 +1077,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
 	uint32_t cpu = 0, as_panic = 0;
 
-	for (const char *c = banner; *c; c++) {
-		loader_log_putc(*c);
-	}
+	loader_log_line(banner);
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	if (as_panic) {
 		loader_panicked = true;
@@ -956,8 +1085,11 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	if (!as_panic) {
 		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		AnnibaleGPUStop();
 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		annibale_modem_stop();
+		annibale_nfc_stop();
+		annibale_fp_stop();
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
@@ -997,12 +1129,13 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
-		for (const char *c = banner; *c; c++) {
-			loader_log_putc(*c);
-		}
+		loader_log_line(banner);
 		annibale_var_save_on_return();
+		AnnibaleGPUStop();
 		annibale_wifi_stop();
 		annibale_modem_stop();
+		annibale_nfc_stop();
+		annibale_fp_stop();
 		loader_return();
 	}
 	clock_interval_to_deadline(annibale_usb_in_use() ? 100 : 1000, NSEC_PER_MSEC, &deadline);
@@ -1018,111 +1151,4 @@ loader_stop_poll_init(void)
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 
-/*
- * boot-arg hv_wdt_pet=1: the loader has armed the Qualcomm hypervisor's
- * virtual watchdog (it resets the phone when a kernel hangs, so that test
- * runs need nobody at the device). Its timeout is at most 65 seconds; feed
- * it from a timer so that a healthy kernel can run for as long as it likes.
- */
-#define VIRT_WDT_PET            0x86000007u
-#define HV_WDT_PET_SECONDS      10
-
-static thread_call_t hv_wdt_call;
-static uint32_t hv_wdt_enabled;
-
-#define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
-
-#if MEMSTAT_THRESHOLD_NAMES
-extern uint32_t memorystatus_available_pages, memstat_idle_threshold, memstat_critical_threshold;
-#define memorystatus_available_pages_critical           memstat_idle_threshold
-#define memorystatus_available_pages_critical_base      memstat_critical_threshold
-#else
-extern unsigned int memorystatus_available_pages, memorystatus_available_pages_critical,
-    memorystatus_available_pages_critical_base;
-#endif
-extern uint32_t c_segment_pages_compressed;
-extern _Atomic uint64_t ramfs_pages_in_use;
-extern void MiniIOSurfaceUsage(uint32_t *count, uint64_t *bytes);
-
-/*
- * Where the memory is, in megabytes: for reading a session's log afterwards. "available" is what
- * the kernel's own count says (free and file-backed): below the first threshold it kills idle
- * daemons, and once none is left and it is below the second, whatever is next in line -- the
- * window server included.
- */
-void annibale_memory_line(char *buf, size_t len);
-
-/* The line itself (also kern.annibale_memory, for a job list to keep: bsd/miscfs/apfs/apfs_vfsops.c) */
-void
-annibale_memory_line(char *buf, size_t len)
-{
-#define MB(pages)       ((unsigned int)(((uint64_t)(pages) * PAGE_SIZE) >> 20))
-	uint32_t surfaces = 0;
-	uint64_t surface_bytes = 0;
-
-	MiniIOSurfaceUsage(&surfaces, &surface_bytes);
-	snprintf(buf, len, "memory: free %u, files %u, programs %u, wired %u (%u surfaces %u, ramfs %u), compressor %u "
-	    "(holding %u) MB; available %u, kills below %u (the idle) and %u (anybody)\n",
-	    MB(vm_page_free_count), MB(vm_page_pageable_external_count), MB(vm_page_pageable_internal_count),
-	    MB(vm_page_wire_count), surfaces, (unsigned int)(surface_bytes >> 20),
-	    MB(os_atomic_load(&ramfs_pages_in_use, relaxed)),
-	    MB(VM_PAGE_COMPRESSOR_COUNT), MB(c_segment_pages_compressed),
-	    MB(memorystatus_available_pages),
-	    MB(memorystatus_available_pages_critical), MB(memorystatus_available_pages_critical_base));
-#undef MB
-}
-
-static void
-memory_report(void)
-{
-	char line[256];
-
-	annibale_memory_line(line, sizeof(line));
-	printf("%s", line);
-}
-
-void
-hv_wdt_pet_NOW(void)
-{
-	register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
-	register uint64_t x1 __asm__("x1") = 0;
-	register uint64_t x2 __asm__("x2") = 0;
-	register uint64_t x3 __asm__("x3") = 0;
-
-	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
-	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
-}
-
-/* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
-static void
-hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
-{
-	static bool logged;
-	uint64_t deadline;
-
-	/* a panic that has not reached loader_return while this still runs: its log, once */
-	if (loader_panicked && !logged) {
-		logged = true;
-		loader_panic_sync_ufs("watchdog_panic", 2);
-	}
-
-	if (hv_wdt_enabled) {
-		hv_wdt_pet_NOW();
-	}
-	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
-		memory_report();
-	}
-
-	clock_interval_to_deadline(HV_WDT_PET_SECONDS, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(hv_wdt_call, deadline);
-}
-
-__startup_func
-static void
-hv_wdt_pet_init(void)
-{
-	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
-	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
-	hv_wdt_pet(NULL, NULL);
-}
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
+#include "loader_wdt.inc"

@@ -41,6 +41,7 @@ __pycache__/
 
 /xnuloader/*
 !/xnuloader/build.sh
+!/xnuloader/device_identity.h
 !/xnuloader/efi.h
 !/xnuloader/identity.h
 !/xnuloader/identity_v57.h
@@ -48,6 +49,7 @@ __pycache__/
 !/xnuloader/loader_*.inc
 !/xnuloader/platform_private.h
 !/xnuloader/slot_choice.h
+!/xnuloader/loader_poweroff_private.h
 !/xnuloader/loader_spmi_reboot_private.h
 !/xnuloader/ui_font_private.h
 !/xnuloader/menu_system_version.py

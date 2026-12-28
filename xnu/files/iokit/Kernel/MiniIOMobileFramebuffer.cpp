@@ -9,6 +9,7 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitServer.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -34,6 +35,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+#include "../../bsd/sys/annibale_graphics_boot.h"
 #include "MiniIOSurface.h"
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferSwap.h"
@@ -72,6 +74,8 @@ enum {
 	kFBMethodGetDotPitch            = 28,
 	kFBMethodGetDisplayArea         = 29,
 	kFBMethodSwapCancel             = 52,
+	kFBMethodGetMatrix              = 54,
+	kFBMethodSetMatrix              = 55,
 	kFBMethodGetColorRemapMode      = 57,
 	kFBMethodNotifications          = 72,
 	kFBMethodChangeFrameInfo        = 73,
@@ -86,6 +90,7 @@ enum {
 
 #define kFBNotifyFrameInfo      3
 #define kFBNotifyVSync          5
+#define kFBNotifyRelbufInfo     7
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* unless boot-arg fb_hz says otherwise */
 
@@ -259,6 +264,8 @@ surfacePixelsZero(MiniIOSurface * s)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include "MiniFramebufferLayers.inc"
+
 class IOMobileFramebufferUserClient;
 struct FrameInfo {
 	uint32_t swap;                          /* 0: none */
@@ -357,7 +364,6 @@ public:
 	uint64_t        fStatBandRows;          /* panel rows drawn */
 	uint64_t        fStatChangedRows;       /* source rows that actually changed (not the first..last span) */
 	int32_t         fStatRowsFrom, fStatRowsTo;     /* the source rows that changed, first and last */
-	/* the screen recording, if one was asked for */
 	uint32_t *      fColumn;                /* drawLayer(): source column for every panel column */
 	uint16_t *      fColumnWeight;          /* ... with fb_filter: how much of the column after it, of 256 */
 	int32_t         fColumnGeometry[5];
@@ -392,18 +398,21 @@ public:
 	uint64_t        fZeroSwapSilentUntil;   /* show(): a zero-swap line was written, nothing more of it until then */
 	struct fb_island_mask fIsland, fIslandCopy;     /* the resting island on the panel; on the copy fb_dpu_scale scales */
 	bool            fIslandFresh;           /* the island's rows drawn this frame by other than drawRows(), not black yet */
-	struct fb_overlay_state fOverlay;       /* fb_overlay=1: the performance monitor */
+	struct fb_overlay_state fOverlay;       /* performance, compact or usage card */
 	/* when each swap reached the panel, for the window server (MiniFramebufferFrameInfo.inc) */
 	bool            fFrameInfoOffered;
+	bool            fRelbufOffered;
 	IOLock *        fFrameInfoLock;         /* around the next two and the sending; taken after fLock, before a client's */
 	struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS];
 	IOMobileFramebufferUserClient * fFrameInfoClients[FRAME_INFO_CLIENTS];
+	IOMobileFramebufferUserClient * fRelbufClients[FRAME_INFO_CLIENTS];
 	void frameInfoStart(void);
 	IOReturn frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
+	IOReturn relbufInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
 	void frameInfoRequested(uint32_t swap, uint64_t requested);
 	void frameInfoHold(uint32_t swap);
-	void frameInfoFlushed(uint32_t swap, uint64_t ready);
-	void frameInfoDone(uint32_t swap, uint64_t ready);
+	void frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t since = 0);
+	void frameInfoDone(uint32_t swap, uint64_t ready, uint64_t latched = 0);
 	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
 	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void islandPanel(void);
@@ -413,8 +422,10 @@ public:
 	void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void overlayNoteSwapBegin(uint32_t swap_id, uint64_t began);
 	void overlaySample(uint64_t now);
+	bool overlaySyncDirect(bool flush_now);
+	void overlayRecordDirect(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
 	void overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
-	int overlaySetMode(int mode);
+	void overlaySetEnabled(bool enabled);
 	void overlaySetInterfaceOrientation(uint32_t orientation);
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
@@ -426,9 +437,10 @@ public:
 	}
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
-	void present(const uint8_t * swap);
+	void present(const uint8_t * swap, MiniFramebufferLayers & layers);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
-	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces), waitDrawn(MiniIOSurface * surface);
+	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t began, uint64_t ready,
+	    uint64_t copy_began), waitDrawn(MiniIOSurface * surface);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
@@ -437,8 +449,8 @@ public:
 	static void presenterMain(void * self, wait_result_t result);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void reportFrameTimes(void);
-	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
-	void drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
+	bool drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
+	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing);
@@ -461,7 +473,8 @@ public:
 	void resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, bool scanout);
 	uint64_t recBytes(void) const;
 	void flushRecCache(void);
-	void recordFrame(const uint8_t * swap, MiniIOSurface * s, bool clearedBlack, bool drewPanel, uint64_t now);
+	void recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIOSurface ** surfaces,
+	    bool clearedBlack, bool drewPanel, uint64_t now);
 	void recordScanout(uint8_t * to, uint32_t width, uint32_t height);
 	static void recTailMain(thread_call_param_t self, thread_call_param_t unused);
 };
@@ -690,7 +703,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
-IOMobileFramebuffer::present(const uint8_t * swap)
+IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayers & layers)
 {
 	AbsoluteTime deadline;
 
@@ -723,12 +736,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
-	memcpy(fSwap[slot], swap, SWAP_SIZE);
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
-	}
+	layers.snapshot(swap, fSwap[slot], fSwapSurfaces[slot]);
 	fSwapsWaiting++;
 	if (fInFlightCount < SWAPS_IN_FLIGHT) {
 		fInFlight[fInFlightCount++] = swapWord(swap, SWAP_ID);
@@ -783,7 +791,7 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 	}
 	if (has_latch) {
 		swapEnded(latch_swap, true);
-		frameInfoDone(latch_swap, 0);
+		frameInfoDone(latch_swap, 0, latched);
 	}
 	if (gTouchLat && has_latch) {
 		annibale_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
@@ -807,9 +815,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint32_t swap_id = swapWord(swap, SWAP_ID);
 
 	bool unfinished = false, gpu_up = true;
+	uint64_t frame_since = 0;
 
 	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if ((set & (1u << layer)) && surfaces[layer] != NULL) {
+			if (surfaces[layer]->drawn != 0 && surfaces[layer]->drawnSince != 0 &&
+			    (frame_since == 0 || surfaces[layer]->drawnSince < frame_since)) {
+				frame_since = surfaces[layer]->drawnSince;
+			}
+		}
 		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
 			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
 			unfinished = true;
@@ -903,7 +918,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
-	if (showDirect(swap, surfaces)) {
+	bool direct = showDirect(swap, surfaces, began, ready, copy_began);
+	if (direct) {
 		layers = 1;
 		recorded = surfaces[0];
 		drew_panel = true;
@@ -917,7 +933,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	source_end = source_tl ? mach_absolute_time() : 0;
 	drawn = mach_absolute_time();
 	if (drew_panel) {
-		frameInfoFlushed(swap_id, ready);
+		frameInfoFlushed(swap_id, ready, frame_since);
 	} else {
 		swapEnded(swap_id, true);       /* (nothing in it changed: it is what the panel shows already) */
 		frameInfoDone(swap_id, ready);
@@ -947,7 +963,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	if (fGraphics) {
-		recordFrame(swap, recorded, cleared_black, drew_panel, drawn);
+		recordFrame(swap, recorded, surfaces, cleared_black, drew_panel, drawn);
 	}
 	/* its pixels copied (and recorded): the swap after it may be handed over */
 	IOLockLock(fSwapLock);
@@ -969,9 +985,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    micros(drawn));
 	}
 	if (layers != fLayersShown) {
-		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
-		    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
-		    swapWord(swap, SWAP_SURFACE(3)));
+		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u"
+		    " swap_id=%u set=0x%x clr=0x%x direct=%d drew=%d black=%d\n", fSwapsShown, layers, fLayersShown,
+		    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+		    swapWord(swap, SWAP_SURFACE(3)), swap_id, set, swapWord(swap, SWAP_LAYERS_CLEARED),
+		    direct, drew_panel, cleared_black);
 		fLayersShown = layers;
 	}
 
@@ -1079,6 +1097,7 @@ IOMobileFramebuffer::flipWatchdog(void)
 	if (flip_taken(0, false)) {
 		flip.pending = false;
 		noteLatch(now);
+		(void)fb_pcc_apply_now_locked(fPowerOffRequested);
 		flip.watch_began = 0;
 		IOLockUnlock(fLock);
 		return;
@@ -1146,6 +1165,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 
 	task_t                  fTask;
 	IOMobileFramebuffer *   fOwner;
+	MiniFramebufferLayers   fLayers{};
 	IOLock *                fLock;
 	mach_port_t             fPorts[kFBNotifyTypes];
 	mach_vm_address_t       fCallbacks[kFBNotifyTypes];
@@ -1164,6 +1184,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 
 public:
 	void frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags]);
+	void relbufInfo(uint32_t swap, uint64_t t1, uint64_t t2);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;

@@ -167,9 +167,9 @@ AnnibaleBTStart(const char * bsdname, const uint8_t * address)
 	bt_set_address(bt, initial);
 	bt->setProperty("IOBuiltin", true);
 	bt->setProperty("Built-In", true);
-	bt->setProperty("bluetooth-active", true);
+	bt->setProperty("bluetooth-active", false);
 	{
-		OSNumber * pwr = OSNumber::withNumber(1u, 32);
+		OSNumber * pwr = OSNumber::withNumber(0ULL, 32);
 		if (pwr != NULL) {
 			bt->setProperty("DevicePowerState", pwr);
 			bt->setProperty("PowerState", pwr);

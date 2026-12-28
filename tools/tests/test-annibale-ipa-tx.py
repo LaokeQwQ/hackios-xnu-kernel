@@ -62,7 +62,7 @@ static struct ipa_tx_ring tx;
 
 static unsigned fed; static size_t fed_len;
 static int feed(const uint8_t *d, size_t n) { (void)d; fed++; fed_len = n; return 0; }
-static void tx_complete_cb(void *ctx, uint64_t ptr) { (void)ctx; ipa_tx_complete(&tx, ptr); }
+static void tx_complete_cb(void *ctx, uint64_t ptr, uint8_t code) { (void)ctx; (void)code; ipa_tx_complete(&tx, ptr); }
 static const struct ipa_evt_dispatch disp = { IPA_GSI_WAN_TX_CH, tx_complete_cb, NULL };
 
 static void reset_rings(void)

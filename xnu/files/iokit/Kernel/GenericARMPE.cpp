@@ -32,6 +32,8 @@ void psci_smp_init(void);
 kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
+void psci_smp_cpu_sleep_off(void) __dead2;
+void psci_smp_note_start_result(int cpu, kern_return_t kr);
 void gic_v3_irq_signal(uint32_t phys_id);
 }
 
@@ -146,20 +148,35 @@ GenericARMCPU::initCPU(bool boot)
 	}
 }
 
-/* On the processor itself, at the end of processor_exit(): it is to stop for good. */
+/*
+ * On the processor itself, at the end of processor_offline_intstack(): during system sleep
+ * (ml_is_quiescing()), secondaries power off with their sleep token while preserving shared SPIs
+ * and the boot processor enters ml_arm_sleep(); outside quiescing, secondaries power off permanently.
+ */
 void
 GenericARMCPU::quiesceCPU(void)
 {
-	if (getCPUNumber() != (UInt32)master_cpu) {
-		setCPUState(kIOCPUStateStopped);
-		psci_smp_cpu_off();
+	setCPUState(kIOCPUStateStopped);
+	if (getCPUNumber() == (UInt32)master_cpu) {
+		if (ml_is_quiescing()) {
+			ml_arm_sleep();
+		}
+		return;
 	}
+	if (ml_is_quiescing()) {
+		psci_smp_cpu_sleep_off();
+	}
+	psci_smp_cpu_off();
 }
 
 kern_return_t
 GenericARMCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 {
-	return psci_smp_start_cpu((int)getCPUNumber());
+	int cpu = (int)getCPUNumber();
+	kern_return_t kr = psci_smp_start_cpu(cpu);
+
+	psci_smp_note_start_result(cpu, kr);
+	return kr;
 }
 
 void
@@ -259,6 +276,63 @@ publishHapticsNode(IORegistryEntry * dtRoot)
 	OSSafeReleaseNULL(existing);
 }
 
+/*
+ * MobileGestalt's DeviceSupportsTapToWake: a "multi-touch" node anywhere below /arm-io with the property
+ * ttw-supported (the iPhone's is /arm-io/mtp/iop-mtp-nub/multi-touch). Without it SpringBoard's
+ * SBTapToWakeController turns its gesture recognizer off, and a tap on the dark screen does nothing.
+ */
+static void
+publishTouchNode(void)
+{
+	uint32_t touchscreen = 0;
+
+	if (!PE_parse_boot_argn("touchscreen", &touchscreen, sizeof(touchscreen)) || touchscreen == 0) {
+		return;         /* only the phone's touch screen (annibale_goodix.c) reports taps while dark */
+	}
+	IORegistryEntry * io = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+	IORegistryEntry * touch = io != NULL ? new IORegistryEntry : NULL;
+
+	if (touch != NULL && touch->init()) {
+		touch->setName("multi-touch", gIODTPlane);
+		touch->setName("multi-touch");
+		touch->setProperty("ttw-supported", kOSBooleanTrue);
+		touch->attachToParent(io, gIODTPlane);
+	}
+	OSSafeReleaseNULL(touch);
+	OSSafeReleaseNULL(io);
+}
+
+/*
+ * MobileGestalt's touch-id / DeviceSupportsMesa: a "mesa" node under /arm-io.
+ * Deliberately omits "mesaType" so DeviceMesaType stays 0 (SBAccessibilityMesaUnlockTrigger:
+ * one-touch lockscreen unlock without requiring a physical Home button press).
+ */
+static void
+publishMesaNode(void)
+{
+	uint32_t mesa = 0;
+
+	if (!PE_parse_boot_argn("mesa", &mesa, sizeof(mesa)) || mesa == 0) {
+		return;
+	}
+	IORegistryEntry * existing = IORegistryEntry::fromPath("/arm-io/mesa", gIODTPlane);
+	if (existing == NULL) {
+		IORegistryEntry * io = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+		IORegistryEntry * node = io != NULL ? new IORegistryEntry : NULL;
+
+		if (node != NULL && node->init()) {
+			static const char kMesaName[] = "mesa";
+			node->setName("mesa", gIODTPlane);
+			node->setName("mesa");
+			node->setProperty("name", (void *)kMesaName, sizeof(kMesaName));
+			node->attachToParent(io, gIODTPlane);
+		}
+		OSSafeReleaseNULL(node);
+		OSSafeReleaseNULL(io);
+	}
+	OSSafeReleaseNULL(existing);
+}
+
 static void
 publishDefaultsNode(IORegistryEntry * dtRoot)
 {
@@ -283,6 +357,94 @@ publishDefaultsNode(IORegistryEntry * dtRoot)
 		}
 	}
 	OSSafeReleaseNULL(defaults);
+}
+
+/*
+ * libimage4 (_darwin_el0_init / img4_chip_select_personalized_ap / img4_chip_instantiate) requires
+ * IODeviceTree:/chosen/manifest-properties and OSData properties on /chosen. New loader builds
+ * provide these in the device tree; populate any missing entries here so kernels booted under an
+ * existing resident loader keep mobileassetd and cryptexd running.
+ */
+static void
+publishImage4Properties(void)
+{
+	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (chosen == NULL) {
+		return;
+	}
+	if (chosen->getProperty("crypto-hash-method") == NULL) {
+		static const char kHash[] = "sha2-384";
+		OSData * data = OSData::withBytes(kHash, sizeof(kHash));
+		if (data != NULL) {
+			chosen->setProperty("crypto-hash-method", data);
+			data->release();
+		}
+	}
+	static const struct {
+		const char * key;
+		uint32_t value;
+	} kProps[] = {
+		{ "chip-epoch", 1 },
+		{ "security-domain", 1 },
+		{ "mix-n-match-prevention-status", 1 },
+	};
+	for (size_t i = 0; i < sizeof(kProps) / sizeof(kProps[0]); i++) {
+		if (chosen->getProperty(kProps[i].key) == NULL) {
+			OSData * data = OSData::withBytes(&kProps[i].value, sizeof(kProps[i].value));
+			if (data != NULL) {
+				chosen->setProperty(kProps[i].key, data);
+				data->release();
+			}
+		}
+	}
+	IORegistryEntry * manifest = IORegistryEntry::fromPath("/chosen/manifest-properties", gIODTPlane);
+	if (manifest == NULL) {
+		manifest = new IORegistryEntry;
+		if (manifest != NULL && manifest->init()) {
+			static const char kName[] = "manifest-properties";
+			manifest->setName("manifest-properties", gIODTPlane);
+			manifest->setName("manifest-properties");
+			OSData * nameData = OSData::withBytes(kName, sizeof(kName));
+			if (nameData != NULL) {
+				manifest->setProperty("name", nameData);
+				nameData->release();
+			}
+			manifest->attachToParent(chosen, gIODTPlane);
+		}
+	}
+	OSSafeReleaseNULL(manifest);
+	OSSafeReleaseNULL(chosen);
+}
+
+/*
+ * AID8023's VirtualAudio DSP routing requires MobileGestalt's DeviceSupportsSiriBargeIn
+ * (IODeviceTree:/product/audio/supports-barge-in = <u32 1>) whenever /product/audio carries
+ * acoustic-id = 8023 (V57AP). Without it, VirtualAudio selects beam_mic_voice_recognition, whose
+ * AID8023 .dspg omits property 'fiid' and aborts the MultiRoute whenever Siri is enabled. New
+ * loader builds provide supports-barge-in in the device tree; populate it here so kernels booted
+ * under an existing resident loader match the V57AP audio identity.
+ */
+static void
+publishAudioProperties(void)
+{
+	IORegistryEntry * audio = IORegistryEntry::fromPath("/product/audio", gIODTPlane);
+	if (audio == NULL) {
+		return;
+	}
+	OSData * acoustic = OSDynamicCast(OSData, audio->getProperty("acoustic-id"));
+	uint32_t acoustic_id = 0;
+	if (acoustic != NULL && acoustic->getLength() == sizeof(acoustic_id)) {
+		memcpy(&acoustic_id, acoustic->getBytesNoCopy(), sizeof(acoustic_id));
+	}
+	if (acoustic_id == 8023 && audio->getProperty("supports-barge-in") == NULL) {
+		static const uint32_t kOne = 1;
+		OSData * data = OSData::withBytes(&kOne, sizeof(kOne));
+		if (data != NULL) {
+			audio->setProperty("supports-barge-in", data);
+			data->release();
+		}
+	}
+	OSSafeReleaseNULL(audio);
 }
 
 bool
@@ -368,22 +530,33 @@ GenericARMPE::start(IOService * provider)
 		if (count > 1) {
 			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
 		}
+		if (count == (unsigned int)(ml_get_topology_info()->max_cpu_id + 1)) {
+			ml_cpu_init_completed();
+			IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+		}
 	}
 
 	publishWifiAddress();
 	publishHapticsNode(provider);
+	publishTouchNode();
+	publishMesaNode();
 	publishDefaultsNode(provider);
+	publishImage4Properties();
+	publishAudioProperties();
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
 
 	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
 	MiniIOSurfaceStart(this);
 	MiniM2ScalerStart(this);
+	MiniAppleJPEGStart(this);
+	MiniIOHIDResourceStart(this);
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleARMBacklightStart(this);
 	MiniAppleKeyStoreStart();
 	MiniAppleCredentialManagerStart();
 	MiniIONetworkStackStart();
+	AnnibaleUsbScheduleInit();
 	return true;
 }
 

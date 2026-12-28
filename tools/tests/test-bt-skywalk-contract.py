@@ -25,6 +25,7 @@ HARNESS = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #define BTSK_SAY(...) ((void)0)
 #define bt_say(...) ((void)0)

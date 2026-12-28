@@ -1,0 +1,31 @@
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+index 067f5e359436..c7de8da4fbac 100644
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -33,8 +33,14 @@
+ #include <kern/locks.h>
+ #include <kern/lock_stat.h>
+ #include <machine/machine_cpu.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ #include <vm/pmap.h>
+ #include <san/kasan.h>
++#if defined(GENERIC_PSCI_SMP)
++extern void annibale_stuck_cpu_dump(const char *who, uint32_t mask, bool poke);
++#endif
+ 
+ /*
+  * "Ticket": A FIFO spinlock with constant backoff
+@@ -381,6 +387,11 @@ lck_ticket_timeout_panic(void *_lock, hw_spin_timeout_t to, hw_spin_state_t st)
+ 
+ 	lsti = lck_spinlock_timeout_hit(&lck->tu, lck->lck_ticket_owner);
+ 	tmp.tcurnext = os_atomic_load(&lck->tu.tcurnext, relaxed);
++#if defined(GENERIC_PSCI_SMP)
++	if (lsti != NULL && lsti->owner_cpu >= 0 && lsti->owner_cpu < 32) {
++		annibale_stuck_cpu_dump("lck_ticket_timeout", 1u << lsti->owner_cpu, true);
++	}
++#endif
+ 
+ 	panic("Ticket spinlock[%p] " HW_SPIN_TIMEOUT_FMT "; "
+ 	    "cticket: 0x%x, nticket: 0x%x, waiting for 0x%x, "

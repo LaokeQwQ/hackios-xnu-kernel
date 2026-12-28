@@ -17,10 +17,12 @@ extern bool AnnibaleGPUStart(void);
 
 uint32_t gpu_va;
 uint32_t gpu_log;
+static bool gpu_clean_stopped, gpu_restart_busy;
 
 bool
 adreno8_step_service(void)
 {
+	gpu_clean_stopped = false;
 	if (!annibale_platform_is_annibale() || !adreno8_gpu8_keep || adreno8_gpu8_return) {
 		adreno8_say("adreno8: AnnibaleGPU requires the annibale platform, keep=1 and return=0\n");
 		return false;
@@ -297,6 +299,15 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 	}
 }
 
+uint32_t
+annibale_gpu_speed_prepare(void)
+{
+	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
+		return 0u;
+	}
+	return adreno8_speed_prepare(adreno8_context_pending_fence());
+}
+
 void
 annibale_gpu_busy_total(uint64_t *microseconds)
 {
@@ -376,6 +387,11 @@ annibale_gpu_recover(void)
 	adreno8_gpu_reset_for_recovery();
 	adreno8_context_reset_for_recovery();
 	adreno8_gmu_reset_for_recovery();
+	if (adreno8_gpu_space.is_on && adreno8_space_faulted(&adreno8_gpu_space) &&
+	    (!adreno8_space_clear_fault(&adreno8_gpu_space) || !adreno8_space_sync(&adreno8_gpu_space))) {
+		recover_busy = false;
+		return annibale_gpu_recover_abort(&recover_terminal);
+	}
 	if (!adreno8_step_firmware() || !adreno8_step_gmu_start() || !adreno8_step_queues() ||
 	    !adreno8_step_tables() || !adreno8_hwsched_start() || !adreno8_step_gx_power() ||
 	    !adreno8_gpu_memory_verify() || !adreno8_gpu_cp_init() ||
@@ -385,6 +401,9 @@ annibale_gpu_recover(void)
 		return annibale_gpu_recover_abort(&recover_terminal);
 	}
 	adreno8_hfi_irq_resume();
+	if (adreno8_gpu8_ifpc) {
+		adreno8_gpu_oob_release();
+	}
 	recover_busy = false;
 	adreno8_say("adreno8: GPU recovery completed; submissions resumed\n");
 	return true;
@@ -393,11 +412,79 @@ annibale_gpu_recover(void)
 void
 annibale_gpu_stop(void)
 {
-	if (!annibale_platform_is_annibale()) {
+	if (!annibale_platform_is_annibale() || gpu_clean_stopped) {
 		return;
 	}
 	if (adreno8_bo_ready()) {
-		(void)adreno8_context_close();
+		bool drained = adreno8_context_wait_idle("GPU shutdown");
+		bool closed = drained && adreno8_context_close();
+		bool hfi_ok = closed && adreno8_hfi_quiesce();
+
+		if (!hfi_ok) {
+			adreno8_gpu_oob_force_release();
+		}
+		adreno8_bo_suspend();
+		adreno8_hfi_irq_quiesce();
+		adreno8_hfi_reset_for_recovery();
+		adreno8_hwsched_reset_for_recovery();
+		adreno8_gpu_reset_for_recovery();
+		adreno8_context_reset_for_recovery();
+		bool hw_off = adreno8_gmu_clean_stop();
+		if (drained && closed && hfi_ok && hw_off) {
+			gpu_clean_stopped = true;
+			adreno8_say("adreno8: GPU clean shutdown completed (GX collapsed, RSCC asleep); ready for clean restart\n");
+			return;
+		}
+		adreno8_say("adreno8: GPU clean shutdown incomplete (drained=%u closed=%u hfi=%u hw_off=%u); retaining until cold reset\n",
+		    drained ? 1u : 0u, closed ? 1u : 0u, hfi_ok ? 1u : 0u, hw_off ? 1u : 0u);
+		adreno8_bo_stop();
+		return;
+	}
+	adreno8_gpu_oob_force_release();
+	adreno8_hfi_irq_quiesce();
+	if (adreno8_gmu_runs || adreno8_fw_loaded) {
+		(void)adreno8_gmu_clean_stop();
 	}
 	adreno8_bo_stop();
+}
+
+bool
+annibale_gpu_restart(void)
+{
+	if (!annibale_platform_is_annibale() || !gpu_clean_stopped || gpu_restart_busy) {
+		return false;
+	}
+	gpu_restart_busy = true;
+	if (!adreno8_cx_ready() || adreno8_secure_lost() || !adreno8_zap_ready() ||
+	    !adreno8_gmu_space.is_on || !adreno8_gpu_space.is_on ||
+	    (adreno8_secure_space.is_on && adreno8_space_faulted(&adreno8_secure_space)) ||
+	    adreno8_space_faulted(&adreno8_gmu_space) ||
+	    adreno8_space_faulted(&adreno8_gpu_space) ||
+	    !adreno8_memory_reset_for_recovery()) {
+		gpu_clean_stopped = false;
+		gpu_restart_busy = false;
+		adreno8_memory_set_recover_armed(false);
+		adreno8_bo_stop();
+		return false;
+	}
+	adreno8_gmu_prepare_for_restart();
+	if (!adreno8_step_firmware() || !adreno8_step_gmu_start() || !adreno8_step_queues() ||
+	    !adreno8_step_tables() || !adreno8_hwsched_start() || !adreno8_step_gx_power() ||
+	    !adreno8_gpu_memory_verify() || !adreno8_gpu_cp_init() ||
+	    !adreno8_gpu_secure_exit() || !adreno8_gpu_scratch_test() ||
+	    !adreno8_context_rebind_for_recovery() || !adreno8_bo_resume()) {
+		gpu_clean_stopped = false;
+		gpu_restart_busy = false;
+		adreno8_memory_set_recover_armed(false);
+		adreno8_bo_stop();
+		return false;
+	}
+	adreno8_hfi_irq_resume();
+	if (adreno8_gpu8_ifpc) {
+		adreno8_gpu_oob_release();
+	}
+	gpu_clean_stopped = false;
+	gpu_restart_busy = false;
+	adreno8_say("adreno8: GPU clean restart completed; submissions resumed\n");
+	return true;
 }

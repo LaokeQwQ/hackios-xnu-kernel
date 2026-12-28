@@ -626,35 +626,35 @@ menu_read_ios_title(void)
 #endif
 }
 
-static int
-slot_holds_loader(char slot)
+static enum slot_kind
+slot_read_kind(char slot)
 {
 	static uint8_t head[SLOT_HEAD_BYTES] __attribute__((aligned(4096)));
 	char16 name[] = u"boot_a";
 	name[5] = (char16)slot;
 	efi_block_io *bio = find_partition_named(name, sizeof(name) / sizeof(name[0]));
 	if (bio == NULL || bio->media == NULL) {
-		return 0;
+		return SLOT_UNKNOWN;
 	}
 	uint32_t bs = bio->media->block_size;
 	if (bs < 512 || bs > sizeof(head) || sizeof(head) % bs != 0 ||
 	    EFI_ERROR(safe_read_blocks(bio, 0, sizeof(head) / bs, bs, head))) {
-		return 0;
+		return SLOT_UNKNOWN;
 	}
-	return boot_image_is_loader(head, sizeof(head));
+	return boot_image_kind(head, sizeof(head), (bio->media->last_block + 1) * bs, 0);
 }
 
 static void
 slot_detect(void)
 {
-	int in_a = slot_holds_loader('a');
-	int in_b = slot_holds_loader('b');
+	enum slot_kind in_a = slot_read_kind('a');
+	enum slot_kind in_b = slot_read_kind('b');
 	char loader_name[2] = { 0, 0 }, android_name[2] = { 0, 0 };
 
 	slot_choose(in_a, in_b, &loader_slot, &android_slot);
 	loader_name[0] = loader_slot ? loader_slot : '-';
 	android_name[0] = android_slot ? android_slot : '-';
-	print("slot: loader image in boot_a=%d boot_b=%d: loader_slot=%s android_slot=%s\n",
+	print("slot: boot_a=%d boot_b=%d (0 unknown, 1 loader, 2 Android): loader_slot=%s android_slot=%s\n",
 	    (uint64_t)in_a, (uint64_t)in_b, loader_name, android_name);
 	slot_update_menu_text();
 }
@@ -1024,8 +1024,10 @@ slot_flash_boot_image(char slot, uint64_t bytes)
 	if (bio == NULL || bio->media == NULL || bio->media->block_size == 0) {
 		return "boot partition not found";
 	}
-	if (bytes < 4096 || memcmp((const void *)PAYLOAD_BASE, "ANDROID!", 8) != 0) {
-		return "staged data is not an ANDROID! boot image";
+	const uint8_t *img = (const uint8_t *)(uintptr_t)PAYLOAD_BASE;
+	if (bytes < 4096 || bytes > PAYLOAD_CONTAINER_MAX ||
+	    boot_image_kind(img, bytes, bytes, skip_ufs_arbitration) != SLOT_LOADER) {
+		return "invalid loader image or os_version";
 	}
 	uint64_t bs = bio->media->block_size;
 	uint64_t total = (bytes + bs - 1) / bs * bs;

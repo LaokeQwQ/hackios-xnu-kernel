@@ -36,6 +36,8 @@
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
 
+#include "annibale_gcc_vote_private.h"
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -256,8 +258,7 @@ cam_hardware_power_up(void)
 	bool gcc_cam_xo_ok = false;
 	bool gcc_mclk_ahb_ok = false;
 	if (gcc_base != 0) {
-		reg_wr(gcc_base, GCC_APSS_VOTE_1,
-		    reg_rd(gcc_base, GCC_APSS_VOTE_1) | GCC_VOTE1_CAMERA_BITS);
+		(void)annibale_gcc_vote1_update(gcc_base + GCC_APSS_VOTE_1, GCC_VOTE1_CAMERA_BITS, 0u);
 		/*
 		 * gcc_sun_probe sets camera/MCLK AHB bit 0 without waiting for HALT.
 		 * CAMCC/MCLKCC access and subsequent capture check the consumers.

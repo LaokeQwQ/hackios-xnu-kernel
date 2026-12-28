@@ -16,7 +16,7 @@
 static usb_device_protocol *USB;
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
-static int usb_connected;
+static int usb_connected, usb_handed_off;
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -61,8 +61,8 @@ usb_start(void)
 	static int start_attempted;
 	void *event, *interface, *rx, *tx;
 
-	if (USB != NULL || start_attempted) {
-		return USB != NULL;
+	if (USB != NULL || start_attempted || usb_handed_off) {
+		return USB != NULL && !usb_handed_off;
 	}
 	/* Ask the platform to bring the controller up in peripheral mode (as the stock fastboot does). */
 	if (!EFI_ERROR(BS->create_event_ex(0x200 /* EVT_NOTIFY_SIGNAL */, 8 /* TPL_CALLBACK */, usb_dummy_notify, NULL,
@@ -105,6 +105,8 @@ usb_start(void)
 #include "loader_06a_screen_ui.inc"
 
 #include "loader_06b_android_slot.inc"
+
+#include "loader_poweroff_private.h"
 
 /* LC-USB-BEGIN -- extracted verbatim by tools/test-loader-lifecycle.py.
  * Each endpoint has one owned request. Only a successful, full-sized transfer event with
@@ -572,55 +574,14 @@ oem_shell(const char *text)
 	log_len = mark;
 }
 
-/*
- * "oem push" and the download after it: a file into the running kernel's inbox, where annsh "pull"
- * finds it (kern.annibale.inbox), so a library can be replaced while iOS runs. The download goes
- * straight into the kernel's buffer, which is the kernel's memory and none of the loader's or the
- * payload's; the length and then the sequence number follow it, the order the kernel reads them in.
- */
-static int download_to_inbox;
+#include "loader_06e_inbox.inc"
 
-static struct kernel_live *
-inbox_live(void)
-{
-	struct kernel_live *live = (struct kernel_live *)(uintptr_t)running_live;
-
-	return live != NULL && live->magic2 == KERNEL_LIVE_MAGIC2 && live->magic3 == KERNEL_LIVE_MAGIC3 &&
-	    live->magic4 == KERNEL_LIVE_MAGIC4 ? live : NULL;
-}
-
-static void
-inbox_download(const char *size)
-{
-	struct kernel_live *live = inbox_live();
-	uint64_t total = parse_number(size, 16), got = 0;
-	uint8_t *dest;
-
-	download_to_inbox = 0;
-	if (live == NULL || total == 0 || total > live->inbox_size) {
-		fb_reply("FAIL", live == NULL ? "this kernel has no inbox" : "bad size");
-		return;
-	}
-	dest = (uint8_t *)(uintptr_t)(live->inbox + running_slide);
-	fb_reply_data(total);
-	while (got < total) {
-		uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
-		int64_t r = usb_rx(usb_rx_buf, want, 0);
-		if (r <= 0) {
-			break;
-		}
-		memcpy(dest + got, usb_rx_buf, (size_t)r);
-		got += (uint64_t)r;
-	}
-	if (got != total) {
-		fb_reply("FAIL", "short transfer");
-		return;
-	}
-	*(volatile uint64_t *)&live->inbox_len = total;
-	__asm__ volatile ("dmb ish" ::: "memory");
-	*(volatile uint64_t *)&live->inbox_seq = live->inbox_seq + 1;
-	fb_reply("OKAY", "");
-}
+/* P25 USB hotplug wrappers (defined in loader_06d_usb_hotplug.inc). */
+static void usb_hp_on_usb_started(void);
+static void usb_hp_cmd_loop_idle(void);
+static void usb_hp_note_connected(void);
+static void usb_hp_command(const char *word);
+static void usb_hp_report(void);
 
 /* A host command while the boot menu counts down: queries, the log, upload and the screen leave
  * the countdown and the panel alone; a command a running kernel refuses (lc_blocked_cmd: download,
@@ -681,10 +642,13 @@ fb_command(char *cmd)
 			core_sleep_command(cmd + 15);
 		} else if (starts_with(cmd, "oem usb-rest ")) {
 			usb_rest_command(cmd + 13);
+		} else if (starts_with(cmd, "oem usb-hotplug ")) {
+			usb_hp_command(cmd + 16);
 		} else if (starts_with(cmd, "oem sh ")) {
 			oem_shell(cmd + 7);
 		} else if (starts_with(cmd, "getvar:")) {
 			const char *var = cmd + 7;
+			const char *slot_value;
 			if (fb_getvar_identity(var)) {   /* product, version, build-id, version-bootloader: one block */
 			} else if (str_eq(var, "max-download-size")) {
 				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x08000000");
@@ -694,16 +658,12 @@ fb_command(char *cmd)
 				fb_reply("OKAY", boot_menu_active ? "active" : "off");
 			} else if (str_eq(var, "core-sleep")) {
 				core_sleep_report();
+			} else if (str_eq(var, "usb-hotplug")) {
+				usb_hp_report();
 			} else if (str_eq(var, "watchdog")) {
 				fb_reply("OKAY", wdt_armed ? "armed" : "off");
-			} else if (str_eq(var, "slot-retry-count:a") || str_eq(var, "slot-retry-count:b")) {
-				fb_reply("OKAY", "7");
-			} else if (str_eq(var, "slot-successful:a") || str_eq(var, "slot-successful:b")) {
-				fb_reply("OKAY", "yes");
-			} else if (str_eq(var, "slot-unbootable:a") || str_eq(var, "slot-unbootable:b")) {
-				fb_reply("OKAY", "no");
-			} else if (str_eq(var, "current-slot")) {
-				fb_reply("OKAY", "a");
+			} else if (slot_getvar(var, &slot_value)) {
+				fb_reply(slot_value ? "OKAY" : "FAIL", slot_value ? slot_value : "slot metadata unavailable");
 			} else if (str_eq(var, "has-slot:boot")) {
 				fb_reply("OKAY", "yes");
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
@@ -877,14 +837,14 @@ fb_command(char *cmd)
 			int have_cp = selftest || (*arg >= '0' && *arg <= '9');
 			uint64_t cp = selftest ? CHECKPOINT_SELFTEST : parse_number(arg, 10);
 
-			fb_reply("OKAY", "");
+			usb_run_reply_ok = fb_reply_status("OKAY", "");
 			log_len = 0;
 			print("== XNULOADER run (usb) ==\n");
 			ui_stage("BOOTING KERNEL");
 			usb_run_requested = 1;
 			usb_menu_interrupted = 0;
 			int ok = run_kernel(have_cp, cp);
-			usb_run_requested = 0;
+			usb_run_requested = usb_run_reply_ok = 0;
 			if (!ok) {
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
@@ -978,8 +938,11 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL || usb_rest_round()) {
-		return;         /* this run was not started over USB, or the controller rests */
+	if (usb_handoff_poll_gate() || USB == NULL || usb_rest_round()) {
+		return;         /* handed off, not started over USB, or the controller rests */
+	}
+	if (usb_connected) {
+		usb_hp_note_connected();
 	}
 	/* LC-POLL-BEGIN -- extracted verbatim by tools/test-loader-lifecycle.py: the queue rules
 	 * around the ownership flags of the LC-USB block; a queued request ends only through the
@@ -1062,7 +1025,7 @@ usb_command_loop(void)
 	for (;;) {
 		char cmd[128];
 		int64_t n;
-
+		if (usb_handed_off) { usb_handoff_finish_reset(); }
 		if (!usb_connected || firmware_fault || usb_out_lost || usb_in_lost) {
 			ramdisk_fail();
 		}
@@ -1074,7 +1037,11 @@ usb_command_loop(void)
 			/* the link wait ends on a cable event: Connected returns so this loop submits
 			 * the first OUT; a disconnect just keeps waiting for the cable to come up */
 			ui_stage("WAITING FOR HOST");
+			usb_hp_cmd_loop_idle();
 			usb_wait(0xff, 0);
+			if (usb_connected) {
+				usb_hp_note_connected();
+			}
 			continue;
 		}
 		n = usb_rx(usb_rx_buf, 511, 1);
@@ -1149,8 +1116,10 @@ efi_main(efi_handle image, efi_system_table *st)
 	inspect_storage();
 	menu_ios_title = menu_read_ios_title();
 	slot_detect();
+	slot_snapshot_start();
 	/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */
 	(void)usb_start();
+	usb_hp_on_usb_started();
 	int menu_choice = nvram_fastboot_consume() ? MENU_CHOICE_FASTBOOT : ui_boot_menu();
 	if (menu_choice == MENU_CHOICE_ANDROID) {
 		const char *err = slot_set_active_other();
@@ -1177,11 +1146,13 @@ efi_main(efi_handle image, efi_system_table *st)
 		if (kernel_return_intent == LOADER_INTENT_RESTART) {
 			reboot();
 		} else if (kernel_return_intent == LOADER_INTENT_POWEROFF) {
-			/* Even a zero return means that the firmware did not power off. */
-			int64_t status = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
-			print("PSCI SYSTEM_OFF returned 0x%x\n", (uint64_t)status);
-			set_result("poweroff-failed", (uint64_t)status, 0);
-			stage_poweroff_failure(usb_connected);
+			/* Keep run_kernel's staged kernel log for the host's first upload (flush immediately if USB handed off). */
+			if (!usb_connected || usb_handed_off) {
+				flush_log();
+			}
+			if (!loader_handle_poweroff()) {
+				loader_poweroff_halt();
+			}
 		}
 		/* The Fastboot fallback is there for a computer to read the staged kernel log. Only a
 		 * cable that was in before the kernel started gives a working link: one plugged in while
@@ -1191,7 +1162,8 @@ efi_main(efi_handle image, efi_system_table *st)
 			print("boot fallback: no computer on USB: restarting\n");
 			reboot();
 		}
-		boot_fallback_stay = kernel_return_intent == LOADER_INTENT_GESTURE;
+		boot_fallback_stay = kernel_return_intent == LOADER_INTENT_GESTURE ||
+		    kernel_return_intent == LOADER_INTENT_POWEROFF;
 		boot_fallback_enter();
 	}
 	if (USB != NULL || usb_start()) {

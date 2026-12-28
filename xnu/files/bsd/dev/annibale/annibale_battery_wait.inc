@@ -24,12 +24,14 @@ battery_wait(uint32_t interval_ms)
 			until = until < due ? until : due;
 		}
 		lck_mtx_lock(&pmic_glink_lock);
-		if (!pmic_glink_state.notified && mach_absolute_time() < until) {
+		if (!pmic_glink_state.notified && !pmic_glink_state.chls_changed && mach_absolute_time() < until) {
 			(void)lck_mtx_sleep_deadline(&pmic_glink_lock, LCK_SLEEP_DEFAULT, (event_t)&pmic_glink_state.notified,
 			    THREAD_UNINT, until);
 		}
 		notified = pmic_glink_state.notified;
+		bool chls_changed = pmic_glink_state.chls_changed;
 		pmic_glink_state.notified = false;
+		pmic_glink_state.chls_changed = false;
 		notices = pmic_glink_state.notices;
 		op = pmic_glink_state.notice_op;
 		id = pmic_glink_state.notice_id;
@@ -38,6 +40,10 @@ battery_wait(uint32_t interval_ms)
 		if (notified) {
 			printf("battery: DSP notification %u (opcode %u, value %d, %u since boot), sampling now\n", id, op,
 			    value, notices);
+			return true;
+		}
+		if (chls_changed) {
+			printf("battery: SMC CHLS charge limit updated, sampling now\n");
 			return true;
 		}
 		if (spmi_read_reg(&chgr_mod, CHGR_STATUS_1, &status)) {

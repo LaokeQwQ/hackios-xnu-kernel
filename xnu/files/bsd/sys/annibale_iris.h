@@ -11,9 +11,13 @@
 
 #define IRIS_CODEC_H264         1u      /* 'avc1' */
 #define IRIS_CODEC_HEVC         2u      /* 'hvc1' / 'hev1' */
+#define IRIS_CODEC_VP9          3u      /* 'vp09' */
+#define IRIS_CODEC_AV1          4u      /* 'av01' */
 
 #define IRIS_CODEC_MASK_H264    (1u << IRIS_CODEC_H264)
 #define IRIS_CODEC_MASK_HEVC    (1u << IRIS_CODEC_HEVC)
+#define IRIS_CODEC_MASK_VP9     (1u << IRIS_CODEC_VP9)
+#define IRIS_CODEC_MASK_AV1     (1u << IRIS_CODEC_AV1)
 
 #define IRIS_INFO_DEV_PRESENT   0x01u
 #define IRIS_INFO_FW_PRESENT    0x02u
@@ -24,6 +28,8 @@
 #define IRIS_FRAME_NEED_MORE    0x04u
 #define IRIS_FRAME_DRAIN        0x08u
 #define IRIS_FRAME_POLL         0x10u
+#define IRIS_FRAME_NO_OUTPUT    0x20u    /* Out: invisible alt-ref / no-output frame; out_tag retired without image. */
+#define IRIS_FRAME_EXPECT_NO_OUTPUT 0x40u /* In: caller verified VP9/AV1 AU has only invisible frames (show_frame==0). */
 
 struct iris_device_info {
 	uint32_t version;
@@ -62,7 +68,7 @@ struct iris_decode_frame {
 /* Low-latency AVC: one NV12 frame in, one Annex B access unit out. */
 #define IRIS_MIN_DIM 64
 #define IRIS_MAX_BITSTREAM_BYTES (4u * 1024u * 1024u)
-#define IRIS_AVC_MAX_PIXELS (1920 * 1080)
+#define IRIS_AVC_MAX_PIXELS (1920 * 1440)
 #define IRIS_AVC_MIN_BITRATE 64000
 #define IRIS_AVC_MAX_INTERVAL 600
 

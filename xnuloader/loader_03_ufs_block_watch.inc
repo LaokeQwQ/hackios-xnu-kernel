@@ -896,6 +896,7 @@ lc_watch_round(const struct kernel_live *live, uint64_t slide, uint64_t started,
 
 static int ui_boot_watch_due(uint64_t now, uint64_t freq, uint32_t *prev_len);
 static void ui_boot_watch_step(const char *klog, uint32_t len);
+static void usb_hp_watch_idle(uint64_t started, uint64_t budget, uint64_t last_pet);
 
 static void
 ui_watch_kernel_boot(const struct kernel_live *live, uint64_t slide)
@@ -1004,6 +1005,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		    &last_beat_at, &status) != 0) {
 			break;  /* returned, or a timeout decided at once: the hold stands, no service after it */
 		}
+		usb_hp_watch_idle(started, budget, last_pet);
 		ui_watch_kernel_boot(live, slide);
 	}
 	core_sleep_run_over();

@@ -1,5 +1,5 @@
 /*
- * The vnode operations that add, remove and move names on a writable mount: create, mkdir,
+ * Path limits and vnode operations on names in a writable mount: create, mkdir,
  * mknod, symlink, link, remove, rmdir, rename, renamex and clonefile (included by
  * apfs_vnops_write.inc).
  *
@@ -8,6 +8,39 @@
  * with its name, and its vnode is recycled.
  */
 #pragma once
+
+static int
+apfs_vnop_pathconf(struct vnop_pathconf_args *ap)
+{
+	switch (ap->a_name) {
+	case _PC_LINK_MAX:
+		*ap->a_retval = 32767;
+		return 0;
+	case _PC_NAME_MAX:
+		*ap->a_retval = 255;
+		return 0;
+	case _PC_PATH_MAX:
+		*ap->a_retval = PATH_MAX;
+		return 0;
+	case _PC_CHOWN_RESTRICTED:
+	case _PC_NO_TRUNC:
+	case _PC_CASE_PRESERVING:
+		*ap->a_retval = 1;
+		return 0;
+	case _PC_CASE_SENSITIVE:
+		*ap->a_retval = (APFS_VP_MOUNT(ap->a_vp)->am_vol.incompat &
+		    APFS_INCOMPAT_CASE_INSENSITIVE) ? 0 : 1;
+		return 0;
+	case _PC_XATTR_SIZE_BITS:
+		*ap->a_retval = 32;
+		return 0;
+	case _PC_FILESIZEBITS:
+		*ap->a_retval = 64;
+		return 0;
+	default:
+		return EINVAL;
+	}
+}
 
 static int
 apfs_wname(struct componentname *cnp)
@@ -37,7 +70,7 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	if (vpp != NULL) {
 		*vpp = NULLVP;
 	}
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	error = apfs_wname(cnp);
@@ -111,6 +144,8 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	if (error == 0) {
 		apfs_node_refresh(am, dn);
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (error) {
@@ -174,7 +209,7 @@ apfs_vnop_link(struct vnop_link_args *ap)
 	struct componentname *cnp = ap->a_cnp;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (an->an_mount != am) {
@@ -214,7 +249,7 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
 	uint64_t id = 0;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	error = apfs_wname(cnp);
@@ -230,6 +265,8 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
 			an->an_orphan = an->an_ino.nchildren == 0;
 		}
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (error == 0) {
@@ -266,7 +303,7 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
 	uint64_t replaced = 0;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (tdn->an_mount != am) {
@@ -299,6 +336,8 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
 			tn->an_orphan = !swap && !vnode_isdir(tvp) && tn->an_ino.nchildren == 0;
 		}
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	if (error == 0) {
@@ -337,7 +376,7 @@ apfs_vnop_renamex(struct vnop_renamex_args *ap)
 	return apfs_wrename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, flags);
 }
 
-/* clonefile(2): a copy with blocks of its own, made from what is on the device (apfs_wclone.inc). */
+/* clonefile(2): share blocks after draining outstanding source writes (apfs_wclone.inc). */
 static int
 apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 {
@@ -353,7 +392,7 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	int error;
 
 	*ap->a_vpp = NULLVP;
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (fn->an_mount != am) {
@@ -369,9 +408,13 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 		if (vnode_isdir(fvp)) {
 			vnode_iterate(am->am_mp, 0, apfs_wpush_vnode, &pctx);
 		} else {
+			lck_rw_lock_shared(&fn->an_rwlock);
 			(void)apfs_wpush_vnode(fvp, &pctx);
 		}
 		if (pctx.error != 0) {
+			if (!vnode_isdir(fvp)) {
+				lck_rw_unlock_shared(&fn->an_rwlock);
+			}
 			return pctx.error;
 		}
 	}
@@ -391,8 +434,25 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 		top.set |= APFS_WA_FLAGS;
 		top.flags = vap->va_flags;
 	}
-	error = APFS_WCALL(am, dn, NULL, apfs_w_clone(w, fn->an_id, dn->an_id, cnp->cn_nameptr,
-	    (size_t)cnp->cn_namelen, &top, flags, &id));
+	/* A pageout mapped before sharing can still write the old physical block.
+	 * Drain it and publish the new counts before another writer can map it. */
+	apfs_lock_exclusive(am);
+	(void)apfs_wio_drain(am, &error);
+	if (!error) {
+		error = apfs_w_clone(w, fn->an_id, dn->an_id, cnp->cn_nameptr,
+		    (size_t)cnp->cn_namelen, &top, flags, &id);
+	}
+	if (!error) {
+		apfs_node_refresh(am, fn);
+		apfs_node_refresh(am, dn);
+		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
+	}
+	apfs_unlock_exclusive(am);
+	if (!vnode_isdir(fvp)) {
+		lck_rw_unlock_shared(&fn->an_rwlock);
+	}
 	if (error) {
 		return error;
 	}

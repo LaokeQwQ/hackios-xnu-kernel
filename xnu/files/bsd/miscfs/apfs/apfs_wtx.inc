@@ -122,6 +122,10 @@ wtx_begin(struct apfs_wtx *w)
 	w->saved_vol = *w->vol;
 	w->saved_nx_omap_root = w->nx->omap.tree.root;
 	w->saved_next_oid = w->next_oid;
+	w->saved_vol_omap_obj = w->vol_omap_obj;
+	w->saved_nx_omap_obj = w->nx_omap_obj;
+	w->saved_vsb_addr = w->vsb_addr;
+	w->saved_free_count = w->sp.free_count;
 	memcpy(w->saved_vsb, w->vsb, w->bs);
 	w->nx->view_xid = w->xid;
 	w->open = true;
@@ -183,11 +187,13 @@ wtx_writable(struct apfs_wtx *w, uint64_t addr, bool vol_owned, uint64_t *new_ad
 	/* the cache may have handed old's memory to another block during the allocation */
 	error = apfs_meta_block(w->nx, addr, &old);
 	if (error) {
+		wtx_release(w, naddr, vol_owned);
 		return error;
 	}
 	memcpy(ndata, old, w->bs);
 	error = wsp_free_later(w, addr, 1, vol_owned);
 	if (error) {
+		wtx_release(w, naddr, vol_owned);
 		return error;
 	}
 	if (vol_owned) {
@@ -208,12 +214,12 @@ wtx_release(struct apfs_wtx *w, uint64_t addr, bool vol_owned)
 	if (wtx_lookup(w, addr) != NULL) {
 		wtx_unlink(w, addr);
 		if (wsp_free_now(w, addr, 1) != 0) {
-			wtx_poison(w, EIO);
+			apfs_wtx_poison(w, EIO);
 		}
 		return;
 	}
 	if (wsp_free_later(w, addr, 1, vol_owned) != 0) {
-		wtx_poison(w, EIO);
+		apfs_wtx_poison(w, EIO);
 	}
 }
 
@@ -238,7 +244,7 @@ wsp_ip_put(struct apfs_wtx *w, uint64_t addr, const uint8_t *data, bool raw)
  * goes back to what the last checkpoint says, and nothing more is written on this mount.
  */
 void
-wtx_poison(struct apfs_wtx *w, int error)
+apfs_wtx_poison(struct apfs_wtx *w, int error)
 {
 	if (w->broken) {
 		return;
@@ -246,12 +252,35 @@ wtx_poison(struct apfs_wtx *w, int error)
 	apfs_log("write: transaction %llu failed (%d), discarded; the volume is read-only from now on\n",
 	    (unsigned long long)w->xid, error);
 	w->broken = true;
+	if (w->nx != NULL) {
+		w->nx->writable = false;
+	}
 	if (w->open) {
 		wtx_drop_all(w);
+		w->sp.nfreed = 0;
+		w->sp.nip_freed = 0;
+		for (uint64_t c = 0; c < w->sp.chunk_count; c++) {
+			w->sp.chunks[c].dirty = false;
+		}
+		for (uint32_t c = 0; c < w->sp.cib_count; c++) {
+			w->sp.cib_dirty[c] = false;
+		}
+		w->sp.free_count = w->saved_free_count;
 		*w->vol = w->saved_vol;
 		w->nx->omap.tree.root = w->saved_nx_omap_root;
 		w->next_oid = w->saved_next_oid;
+		w->vol_omap_obj = w->saved_vol_omap_obj;
+		w->nx_omap_obj = w->saved_nx_omap_obj;
+		w->vsb_addr = w->saved_vsb_addr;
 		memcpy(w->vsb, w->saved_vsb, w->bs);
+		w->fs.root = w->vol->tree.root;
+		w->fs.root_oid = w->vol->tree.root_oid;
+		w->omap.root = w->vol->omap.tree.root;
+		w->omap.root_oid = w->vol->omap.tree.root;
+		w->eref.root = w->vol->extentref_oid;
+		w->eref.root_oid = w->vol->extentref_oid;
+		w->nx_omap.root = w->nx->omap.tree.root;
+		w->nx_omap.root_oid = w->nx->omap.tree.root;
 		w->nx->view_xid = 0;
 		w->open = false;
 		apfs_nx_cache_flush(w->nx);
@@ -273,7 +302,7 @@ apfs_wtx_discard_solo(struct apfs_wtx *w, uint64_t expected_ops)
 	for (uint32_t i = 0; i < WTX_HASH; i++) {
 		for (struct wblk *b = w->hash[i]; b != NULL; b = b->next) {
 			if (wsp_free_now(w, b->addr, 1) != 0) {
-				wtx_poison(w, EIO);
+				apfs_wtx_poison(w, EIO);
 				return false;
 			}
 		}
@@ -675,7 +704,7 @@ fail:
 	if (ck.cpm != NULL) {
 		apfs_free(ck.cpm, w->bs);
 	}
-	wtx_poison(w, error);
+	apfs_wtx_poison(w, error);
 	return error;
 }
 

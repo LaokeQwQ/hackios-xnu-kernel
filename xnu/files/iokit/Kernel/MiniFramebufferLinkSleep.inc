@@ -248,12 +248,21 @@ link_wake(void)
 	}
 	linkSleep.asleep = false;
 	annibale_display_busy(true);
-	(void)unit_wake();
+	if (!unit_wake() && !unit_wake()) {
+		linkSleep.lost++;
+		IOLog("MiniIOMobileFramebuffer: link: display RSC wake timed out (%08x)\n",
+		    link_rd(linkSleep.unit, UNIT_POWER));
+		unit_nodes(true, 0);
+	}
 	link_wr(cc, DISP_PLL_OPMODE, 1);
 	if (link_wait(cc, DISP_PLL_MODE, 1u << 31, 1u << 31, PLL_LOCK_US)) {
 		link_wr(cc, DISP_PLL_USER, link_rd(cc, DISP_PLL_USER) | 1u);
 		link_wr(cc, DISP_PLL_MODE, link_rd(cc, DISP_PLL_MODE) | 1u);
 		link_mdp_clock(linkSleep.mdp);
+	} else {
+		linkSleep.lost++;
+		IOLog("MiniIOMobileFramebuffer: link: DISP PLL did not lock (%08x)\n",
+		    link_rd(cc, DISP_PLL_MODE));
 	}
 	link_wr(phy, PHY_CTRL_0, link_rd(phy, PHY_CTRL_0) | PHY_CTRL_0_PLL);
 	link_wr(phy, PHY_PLL_MUXES, linkSleep.muxes);

@@ -66,8 +66,12 @@ int psci_smp_report(char *buf, size_t size);                  /* osfmk/arm64/psc
 int psci_smp_idle_depth(void);
 int psci_smp_set_idle(int depth);
 int psci_smp_prof_report(char *buf, size_t size);             /* the same */
+int psci_smp_syssleep_report(char *buf, size_t size);         /* osfmk/arm64/psci_smp_sleep.inc */
+kern_return_t psci_smp_syssleep_arm(bool arm);                /* the same */
 void gic_v3_prof_control(bool on, int only_pid);              /* osfmk/arm64/gic_v3_irq.c */
 int gic_v3_lpi_report(char *text, size_t size);               /* the same */
+int gic_v3_spi_report(char *text, size_t size);               /* the same */
+extern uint64_t arm64_ctr_el0;                                /* osfmk/arm/cpuid.c */
 
 /*
  * fill_procregioninfo* hands the vnode over as a bare address because it cannot hold a reference
@@ -659,6 +663,36 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, cpu_idle_depth, CTLTYPE_INT | CTLFLAG_RW |
     NULL, 0, annibale_cpu_idle_depth_sysctl, "I", "idle processors: 0 WFI, 1 C4, 2 CL5, 3 SS3");
 
 static int
+annibale_sys_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[1024];
+	int n = psci_smp_syssleep_report(text, sizeof(text));
+
+	return SYSCTL_OUT(req, text, (size_t)n + 1 <= sizeof(text) ? (size_t)n + 1 : sizeof(text));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sys_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_sys_sleep_sysctl, "A", "PSCI system sleep (syssleep=1) state and diagnostics");
+
+static int
+annibale_sys_sleep_arm_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int value = 0, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	kern_return_t kr = psci_smp_syssleep_arm(value != 0);
+	return kr == KERN_SUCCESS ? 0 : (kr == KERN_NOT_SUPPORTED ? ENOTSUP : EIO);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sys_sleep_arm, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, annibale_sys_sleep_arm_sysctl, "I", "1: arm one syssleep=1 cycle, 0: disarm");
+
+static int
 annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
@@ -670,6 +704,23 @@ annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_lpi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_gic_lpi_sysctl, "A", "GIC distributor and redistributor LPI capabilities");
+
+static int
+annibale_gic_spi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[2048];
+	int n = gic_v3_spi_report(text, sizeof(text));
+
+	return n < 0 ? ENOMEM : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_spi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_gic_spi_sysctl, "A", "attached SPIs: counts, busiest window, interrupt storms");
+
+/* Decides how code pages are synchronized (osfmk/arm64/ctr_el0_policy.h). L1Ip [15:14] 3: by line. */
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, ctr_el0, CTLFLAG_RD | CTLFLAG_LOCKED, &arm64_ctr_el0,
+    "CTR_EL0 of all processors combined");
 
 /*
  * kern.annibale.prof_on: 1 clears the interrupt-sampled profile and starts it, 0 stops it; a pid
@@ -922,3 +973,35 @@ task_io_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, task_io, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, task_io_sysctl, "A", "Storage traffic of each process since its start");
+
+/* kern.annibale.live_log: root-only linearized tail read of loader_log for usbmux LOG. */
+extern uint32_t loader_live_log_copy(char *to, uint32_t want);
+#define ANNIBALE_LIVE_LOG_MAX (256u * 1024u)
+
+static int
+live_log_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, ANNIBALE_LIVE_LOG_MAX);
+	}
+	uint32_t want = req->oldlen > ANNIBALE_LIVE_LOG_MAX
+	    ? ANNIBALE_LIVE_LOG_MAX : (uint32_t)req->oldlen;
+	if (want == 0u) {
+		return 0;
+	}
+	char *buf = kalloc_data(want, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	uint32_t got = loader_live_log_copy(buf, want);
+	int error = (got > 0u) ? SYSCTL_OUT(req, buf, got) : 0;
+	kfree_data(buf, want);
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, live_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, live_log_sysctl, "", "Root-only tail read of live kernel loader_log ring");

@@ -40,6 +40,18 @@
 	}
 }
 
+- (void)setResolveTexture:(id)texture atIndex:(unsigned)index
+{
+	if (index >= 8 || index >= colorCount) {
+		return;
+	}
+	if (_ownsResources) {
+		[texture retain];
+		[resolve[index] release];
+	}
+	resolve[index] = texture;
+}
+
 - (void)dealloc
 {
 	if (_ownsResources) {

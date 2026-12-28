@@ -37,7 +37,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	bool wasSlotHealthy = wasReady && annibale_gpu_context_healthy((int32_t)stallSlot);
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	nanoseconds_to_absolutetime(5000ULL * NSEC_PER_MSEC, &step);
+	nanoseconds_to_absolutetime(2500ULL * NSEC_PER_MSEC, &step);
 	nextSample = began + step;
 	for (bool waited = false;; waited = true) {
 		uint32_t seen = annibale_gpu_irqs();
@@ -90,4 +90,49 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		}
 	}
 	return false;
+}
+
+static thread_call_t gGPUIdleCall;
+static bool gGPUIdlePending;
+
+static void
+gpuIdleSpeedRun(thread_call_param_t, thread_call_param_t)
+{
+	__atomic_store_n(&gGPUIdlePending, false, __ATOMIC_RELEASE);
+	if (gGPULock == NULL || !annibale_gpu_accepting() || !IOLockTryLock(gGPULock)) {
+		return;
+	}
+	if (!gGPUReported && annibale_gpu_accepting()) {
+		annibale_gpu_speed_idle();
+	}
+	IOLockUnlock(gGPULock);
+}
+
+/* Called by annibale_cpufreq.c's governor thread: schedule idle GPU speed drop
+ * asynchronously so CPU thermal protection never blocks on gGPULock or HFI drains. */
+extern "C" void
+AnnibaleGPUIdleSpeed(void)
+{
+	thread_call_t call = __atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE);
+
+	if (call == NULL || !annibale_gpu_accepting() ||
+	    __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED)) {
+		return;
+	}
+	if (!__atomic_exchange_n(&gGPUIdlePending, true, __ATOMIC_ACQ_REL)) {
+		thread_call_enter(call);
+	}
+}
+
+bool
+AnnibaleGPURestart(void)
+{
+	if (gGPULock == NULL) return false;
+	IOLockLock(gGPULock);
+	bool ok = annibale_gpu_restart();
+	if (ok) {
+		__atomic_store_n(&gGPUReported, false, __ATOMIC_RELEASE);
+	}
+	IOLockUnlock(gGPULock);
+	return ok;
 }

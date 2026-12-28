@@ -21,10 +21,39 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
  * offset inside the kernel's memory window, once; it then survives any
  * number of kernel runs (nothing writes to it: the root is read-only).
  */
-#define RESIDENT_RD_OFFSET  0x08000000ULL
+#define RESIDENT_RD_OFFSET  0x0C000000ULL
 #define RESIDENT_RD_RESERVE 0x30000000ULL         /* RAM that must remain for the kernel itself */
 #define MAX_RESIDENT_BOOT_SIZE 0x04000000ULL      /* only the small boot volume may occupy md0 */
 #define PAGE_SIZE_MAX       0x4000ULL
+
+/*
+ * Diagnostic USB controller handoff modes (payload entry "usb_handoff") and the versioned
+ * /chosen/annibale-usb-handoff DeviceTree authorization record shared with XNU.
+ */
+#define USB_HANDOFF_NONE        0u
+#define USB_HANDOFF_STOP_TEST   1u
+#define USB_HANDOFF_DEVICE_HS   2u
+#define USB_HANDOFF_MAX_BUDGET  900ULL
+#define USB_HANDOFF_RETURN_MARGIN 30ULL
+#define USB_HANDOFF_DT_MAGIC    0x31484253554e4e41ULL /* "ANNUSBH1" */
+#define USB_HANDOFF_DT_VERSION  1u
+#define USB_HANDOFF_FLAG_FASTBOOT_MARKER (1u << 0)
+#define USB_HANDOFF_FLAG_WDT_ARMED       (1u << 1)
+#define USB_HANDOFF_FLAG_UFS_BLOCK       (1u << 2)
+#define USB_HANDOFF_FLAG_PERSISTENT      (1u << 3)
+#define USB_HANDOFF_FLAG_FW_CONNECTED    (1u << 4)
+
+struct annibale_usb_handoff_dt {
+	uint64_t magic;
+	uint32_t version;
+	uint32_t size;
+	uint32_t mode;
+	uint32_t flags;
+	uint64_t instance;
+	uint64_t deadline_ticks;
+	uint64_t cntfrq;
+};
+_Static_assert(sizeof(struct annibale_usb_handoff_dt) == 48, "annibale_usb_handoff_dt layout");
 
 #define LOG_PARTITION       u"logdump"
 #define CHECKPOINT_SELFTEST 999

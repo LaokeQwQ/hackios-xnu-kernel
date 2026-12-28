@@ -251,6 +251,14 @@ static uint64_t bt_stat_cmd_tx, bt_stat_acl_tx, bt_stat_sco_tx;
 static uint64_t bt_stat_event_rx, bt_stat_acl_rx, bt_stat_sco_rx, bt_stat_acl_completed;
 static uint32_t bt_stat_last_opcode, bt_stat_last_status;
 @BAUD_STATE@
+#include <time.h>
+#include "annibale_bt_session_handoff.h"
+#ifndef PCATCH
+#define PCATCH 0
+#endif
+#ifndef ERESTART
+#define ERESTART (-1)
+#endif
 static kern_pbufpool_t btsk_rx_pp;
 static kern_pbufpool_t btsk_pending_pp;
 static kern_channel_t btsk_active_ch;
@@ -258,6 +266,7 @@ static kern_channel_t btsk_pending_ch;
 static void *btsk_txring, *btsk_rxring;
 static uint32_t btsk_session, btsk_busy;
 static bool btsk_closing;
+static struct bt_handoff_state bt_handoff;
 static volatile int btsk_up;
 
 static uint8_t mock_uart_rx[8192];
@@ -278,12 +287,17 @@ static void lck_mtx_unlock(lck_mtx_t *l) {
 }
 static void wakeup(void *ch) { (void)ch; }
 static void selwakeup(struct selinfo *s) { (void)s; }
-static int msleep(void *ch, lck_mtx_t *l, int pri, const char *w, void *t) {
-    (void)ch; (void)l; (void)pri; (void)w; (void)t; return 0;
-}
-static int kern_channel_notify(void *ring, unsigned flags) { (void)ring; (void)flags; return 0; }
 static uint64_t ticks;
 static void (*on_delay)(void);
+static int msleep(void *ch, lck_mtx_t *l, int pri, const char *w, void *t) {
+    (void)ch; (void)l; (void)pri; (void)w;
+    if (t != NULL) {
+        const struct timespec *ts = (const struct timespec *)t;
+        ticks += (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+    }
+    return 0;
+}
+static int kern_channel_notify(void *ring, unsigned flags) { (void)ring; (void)flags; return 0; }
 static uint64_t mach_absolute_time(void) { return ticks; }
 static void clock_interval_to_deadline(uint32_t n, uint32_t u, uint64_t *out) { *out = ticks + (uint64_t)n * u; }
 static void delay_for_interval(uint64_t n, uint64_t u) {
@@ -322,8 +336,12 @@ static void annibale_bt_uart_take(uint32_t n) {
 }
 static const uint8_t *during_write;
 static unsigned during_count;
+static uint8_t last_write[300];
+static uint32_t last_write_len;
 static bool annibale_bt_uart_write(const uint8_t *d, uint32_t n) {
     mock_uart_writes++;
+    last_write_len = n < sizeof(last_write) ? n : (uint32_t)sizeof(last_write);
+    memcpy(last_write, d, last_write_len);
     if (n == 5 && d[0] == 1 && d[1] == 0x48 && d[2] == 0xfc && during_count) {
         assert(mock_uart_rx_len + during_count <= sizeof(mock_uart_rx));
         memcpy(mock_uart_rx + mock_uart_rx_len, during_write, during_count);
@@ -393,7 +411,10 @@ static void read_completion_during_wait(void) {
 static void request_during_switch(void) {
     const uint8_t reset[] = {1, 3, 12, 0};
     unsigned writes = mock_uart_writes;
+    bt_hci_adapt.pending_setup = 1;
     assert(bt_ios_put(reset, sizeof(reset)) == EBUSY && mock_uart_writes == writes);
+    assert(bt_hci_adapt.pending_setup == 1); /* No adaptation for unaccepted commands. */
+    bt_hci_adapt.pending_setup = 0;
     queue_before_read(completion, sizeof(completion));
     assert(bt_ios_put(baud_cmd, sizeof(baud_cmd)) == EBUSY);
 }
@@ -461,6 +482,7 @@ int main(void) {
     /* 1. One Skywalk session owns the stream; an old delayed close cannot clobber its successor. */
     void *ch_ctx = NULL;
     kern_channel_t ch1 = (kern_channel_t)0x1111, ch2 = (kern_channel_t)0x2222;
+    assert(bt_handoff_kctl_claim(&bt_handoff, 1u) == 0);
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == EBUSY);
     assert(btsk_connected(NULL, NULL, ch1) == 0 && btsk_up == 1 && btsk_rx_pp != NULL && btsk_active_ch == ch1);
@@ -499,8 +521,10 @@ int main(void) {
     mock_uart_rx[0] = 0x55;
     mock_uart_rx[1] = 0xaa;
     mock_uart_rx_len = 2;
+    bt_hci_adapt.pending_setup = bt_hci_adapt.pending_accept = 1;
     btsk_pre_disconnect(NULL, NULL, ch1);
     btsk_disconnected(NULL, NULL, ch1);
+    assert(!bt_hci_adapt.pending_setup && !bt_hci_adapt.pending_accept);
     assert(bt_ring_used() == 0 && !bt_h4_discard && bt_h4_type == 0 && bt_h4_hdr_pos == 0 &&
            bt_h4_rem == 0 && bt_h4_len_lo == 0 && mock_uart_rx_len == 0);
     memcpy(mock_uart_rx, old_event, sizeof(old_event));
@@ -594,6 +618,29 @@ int main(void) {
 
     check_baud_ownership();
 
+    /* 4. Host commands reach the UART through bt_hci_adapt: bluetoothd's own LE event mask loses bit 40, and a
+     * voice link command becomes the enhanced one once the controller lists it; its status comes back renamed. */
+    const uint8_t le_mask[] = {1, 0x01, 0x20, 8, 0x7f, 0xfa, 0x86, 0x3f, 0xff, 0xf3, 0x0b, 0x00};
+    assert(bt_ios_put(le_mask, sizeof(le_mask)) == 0 && last_write_len == sizeof(le_mask));
+    assert(last_write[9] == 0xf2 && last_write[5] == 0xfa && bt_hci_adapt.le_mask_edits == 1);
+    uint8_t commands[3 + 0x44] = {4, 0x0e, 0x44, 1, 0x02, 0x10, 0};
+    commands[7 + 29] = 0x18;
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+    memcpy(mock_uart_rx, commands, sizeof(commands));
+    mock_uart_rx_len = sizeof(commands);
+    bt_ring_fill();
+    assert(bt_hci_adapt.enhanced_sco && bt_ring[25] == 0x0c);
+    const uint8_t setup[] = {1, 0x28, 0x04, 17, 0x01, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0c, 0x00, 0x60, 0x00,
+        0x02, 0x3f, 0x03};
+    assert(bt_ios_put(setup, sizeof(setup)) == 0 && last_write_len == 4 + 59 && last_write[1] == 0x3d);
+    const uint8_t status[] = {4, 0x0f, 4, 0, 1, 0x3d, 0x04};
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+    memcpy(mock_uart_rx, status, sizeof(status));
+    mock_uart_rx_len = sizeof(status);
+    bt_ring_fill();
+    assert(bt_ring_used() == 7 && bt_ring[5] == 0x28 && bt_ring[6] == 0x04 && !bt_hci_adapt.pending_setup);
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+
     /* 5. nvm_edits patches tag 2 with AnnibaleBTGetAddress() in little-endian wire order. */
     uint8_t nvm_blob[4 + 12 + 2 + 12 + 6] = {
         0x02, 32, 0, 0,
@@ -608,7 +655,8 @@ int main(void) {
         assert(edits[2 + b].value == mock_bd_addr[5 - b]);
     }
 
-    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48 & BD_ADDR (ASan+UBSan)");
+    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48, HCI adaptations "
+         "& BD_ADDR (ASan+UBSan)");
     return 0;
 }
 """
@@ -637,7 +685,7 @@ def main() -> int:
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
     ios_funcs = "\n".join(
         fn if fn.startswith("#") else cut_function(ios_text, fn) for fn in (
-            "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply",
+            "bt_ring_used", '#include "annibale_bt_hci_adapt.inc"', "bt_finish_wire_frame", "bt_insert_reply",
             '#include "annibale_bt_sleep.inc"', "bt_ring_drop_session_locked", "bt_ring_fill", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
             "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put",
             "bt_ring_peek")) + "\n" + "\n".join(
@@ -662,8 +710,12 @@ def main() -> int:
         ic = Path(td) / "bt_ios_session.c"
         iexe = Path(td) / "bt_ios_session"
         ic.write_text(ios_source)
+        if sys.platform != "darwin":
+            # annibale_wake_pin.h needs only this one Mach typedef in the host model.
+            (Path(td) / "mach").mkdir()
+            (Path(td) / "mach/mach_types.h").write_text("#include <stdint.h>\ntypedef uintptr_t vm_offset_t;\n")
         subprocess.run([*cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-function", "-Wno-unused-parameter", *sanitizer, "-I", str(IOS_C.parent), "-I", str(IOS_C.parents[2]), str(ic), "-o", str(iexe)],
+                        "-Wno-unused-function", "-Wno-unused-parameter", *sanitizer, "-I", td, "-I", str(IOS_C.parent), "-I", str(IOS_C.parents[2]), str(ic), "-o", str(iexe)],
                        check=True)
         r2 = subprocess.run([str(iexe)], capture_output=True, text=True)
         sys.stdout.write(r2.stdout)

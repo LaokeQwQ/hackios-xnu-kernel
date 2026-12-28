@@ -19,6 +19,8 @@
  *     through the K90's virtual ITS (gic_v3_its.inc), and its handler called like an SPI's
  *   - unowned SGIs, PPIs and SPIs are masked and counted; unowned LPIs
  *     are counted and completed without touching SPI registers
+ *   - an owned SPI whose handler does not quiet it is masked and logged (gic_spi_storm()), and a
+ *     processor that never gets to the end of its interrupts panics (GIC_STORM_PASS)
  *
  * Every processor has its own CPU interface, redistributor frame and timer,
  * and sets them up for itself (gic_v3_irq_cpu_init(), from PE_init_cpu()).
@@ -119,11 +121,34 @@
 #define GIC_SPI_MOST            48          /* attached at a time */
 #define GIC_PRIORITY_DEFAULT    0xa0
 
+/*
+ * What no working device does. A level-triggered line that its handler leaves high interrupts again
+ * at once, and all SPIs go to one processor (gic_spi_default_route()).
+ *
+ * GIC_STORM_SPI of one SPI in GIC_STORM_WINDOW_MS, 100,000 a second, and it is masked. The whole
+ * phone takes some 3,000 to 7,000 interrupts a second. The drivers here mask their line in the handler
+ * or follow a report or message rate, except UFS: a completion each, at most 32 requests out. The
+ * limit is far from that because masking a working line costs more than it explains: asynchronous UFS
+ * requests then complete on a watchdog's look every 500 ms, GLINK and touch fall to their slow polls,
+ * cellular data stops. It is also above the GPU driver's own (HFI_IRQ_FLOOD, 20,000 in 100 ms), which
+ * tells its waiters to poll. The window spans calls of the handler: under a hypervisor the next
+ * interrupt may arrive only after this one's return.
+ *
+ * GIC_STORM_PASS interrupts of any kind in one call: a storm that cannot be masked (a timer, a
+ * signal, an LPI, a mask without effect) or one too slow for the limit above. The processor
+ * would stay here for good.
+ */
+#define GIC_STORM_WINDOW_MS     400
+#define GIC_STORM_SPI           40000
+#define GIC_STORM_PASS          400000
+#define GIC_STORM_LOGGED        8
+
 static vm_offset_t gicd_base, gicr_base;
 static vm_offset_t gicd_phys;
 static vm_size_t   gicr_size;
 static uint64_t    gicr_stride = GICR_FRAME_SIZE;
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+static bool        gicr_cpu_slept[MAX_CPUS]; /* true between gic_v3_irq_cpu_sleep() and resume init */
 
 /*
  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
@@ -137,6 +162,8 @@ static uint64_t gic_active_iar[MAX_CPUS];
 static uint64_t gic_unhandled_lpis[MAX_CPUS];
 uint64_t        gic_unhandled_count;
 uint32_t        gic_last_unhandled;
+static uint32_t gic_storms;                 /* SPIs masked by gic_spi_storm(), all told */
+static uint32_t gic_pass_most[MAX_CPUS];    /* the most interrupts one call of the handler took */
 
 /*
  * The attached SPIs. A slot is filled before its interrupt is enabled and emptied after it has
@@ -151,6 +178,10 @@ struct gic_spi {
 	uint64_t count;
 	uint64_t requested_route;
 	int last_cpu;                       /* -1 until the CPU interface acknowledges this SPI */
+	uint64_t window;                    /* CNTVCT_EL0 when the current GIC_STORM_WINDOW_MS began */
+	uint32_t in_window;
+	uint32_t window_most;
+	uint32_t storms;
 };
 static struct gic_spi gic_spi[GIC_SPI_MOST];
 static decl_simple_lock_data(, gic_spi_lock);
@@ -165,9 +196,13 @@ uint64_t gic_v3_spi_count(uint32_t intid);
 bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
 int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsigned size);
 int gic_v3_lpi_report(char *text, size_t size);
+int gic_v3_spi_report(char *text, size_t size);
 void gic_v3_irq_cpu_shutdown(void);
+void gic_v3_irq_cpu_sleep(void);
+uint32_t gic_v3_irq_non_master_spis(uint32_t master_phys_id);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
+extern void loader_log_line(const char *line);     /* loader_return.c: any context */
 
 static inline uint32_t
 gic_read32(vm_offset_t addr)
@@ -231,6 +266,37 @@ gic_v3_irq_signal_stop(uint32_t phys_id)
 	gic_send_sgi(phys_id, GIC_SGI_STOP);
 }
 
+/*
+ * After its handler, in interrupt context: one more of this SPI. Over the limit it is masked until its
+ * driver unmasks or attaches it again. The line goes straight into the loader's log, without
+ * printf()'s locks; kern.annibale.gic_spi keeps the count.
+ */
+static void
+gic_spi_storm(struct gic_spi *spi, uint32_t intid, int cpu)
+{
+	uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+	char line[128];
+
+	if (now - spi->window >= __builtin_arm_rsr64("CNTFRQ_EL0") * GIC_STORM_WINDOW_MS / 1000) {
+		spi->window = now;
+		spi->in_window = 0;
+	}
+	if (++spi->in_window > spi->window_most) {
+		spi->window_most = spi->in_window;
+	}
+	if (spi->in_window < GIC_STORM_SPI) {
+		return;
+	}
+	gic_v3_spi_mask(intid);
+	spi->in_window = 0;
+	spi->storms++;
+	if (os_atomic_inc(&gic_storms, relaxed) <= GIC_STORM_LOGGED) {
+		snprintf(line, sizeof(line), "gic: interrupt storm: INTID %u came %u times within %u ms on cpu %d: masked\n",
+		    intid, GIC_STORM_SPI, GIC_STORM_WINDOW_MS, cpu);
+		loader_log_line(line);
+	}
+}
+
 /* An SPI that a driver has attached: its handler called. false: nobody has it. */
 static bool
 gic_spi_handle(uint32_t intid, int cpu)
@@ -244,6 +310,7 @@ gic_spi_handle(uint32_t intid, int cpu)
 				os_atomic_store(&spi->last_cpu, cpu, relaxed);
 				spi->count++;
 				spi->handler(spi->context, intid);
+				gic_spi_storm(spi, intid, cpu);
 			}
 			os_atomic_dec(&spi->busy, release);
 			return true;
@@ -289,16 +356,36 @@ gic_v3_spi_forget(uint32_t intid)
 }
 
 /*
- * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to the
- * processor this runs on, and enabled. The handler runs in interrupt context, with interrupts off,
- * before the interrupt is ended; for a level-triggered one it has to quiet the source or mask the
- * interrupt (gic_v3_spi_mask()). Thread context.
+ * Pick an online cluster-0 (medium) core for SPI routing when one is present: cluster 1
+ * (the fast cores on SM8750) is parked by cpufreq_park so it can stay in CL5, and pinning
+ * an active SPI such as ADSP IPCC to a parked fast core wakes cluster 1 out of CL5 on
+ * every interrupt. Falls back to the calling processor when no cluster-0 core is online.
+ */
+static uint64_t
+gic_spi_default_route(void)
+{
+	int last = ml_get_max_cpu_number();
+
+	for (int i = 0; i <= last && i < MAX_CPUS; i++) {
+		cpu_data_t *c = cpu_datap(i);
+
+		if (c != NULL && gicr_cpu_base[i] != 0 && ((c->cpu_phys_id >> 16) & 0xffu) == 0u) {
+			return (uint64_t)c->cpu_phys_id & 0x00ffffffull;
+		}
+	}
+	return __builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffull;
+}
+
+/*
+ * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to an
+ * online cluster-0 processor (or the calling processor if none), and enabled. The handler runs
+ * in interrupt context, with interrupts off, before the interrupt is ended; for a level-triggered
+ * one it has to quiet the source or mask the interrupt (gic_v3_spi_mask()). Thread context.
  */
 kern_return_t
 gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
 {
-	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
-	uint64_t route = mpidr & 0xff00ffffffull;
+	uint64_t route = gic_spi_default_route();
 	struct gic_spi *slot = NULL;
 	uint32_t config;
 
@@ -322,6 +409,8 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	slot->handler = handler;
 	slot->context = context;
 	slot->count = 0;
+	slot->window = 0;
+	slot->in_window = slot->window_most = slot->storms = 0;
 	os_atomic_store(&slot->requested_route, route, relaxed);
 	os_atomic_store(&slot->last_cpu, -1, relaxed);
 	os_atomic_store(&slot->intid, intid, release);
@@ -458,6 +547,36 @@ gic_v3_lpi_report(char *text, size_t size)
 	}
 	if (n < size) {
 		n += gic_its_report(text + n, size - n);
+	}
+	return n < size ? (int)n : -1;
+}
+
+/*
+ * kern.annibale.gic_spi: the attached SPIs, and how near either limit anything has come. -1: does
+ * not fit.
+ */
+int
+gic_v3_spi_report(char *text, size_t size)
+{
+	size_t n = (size_t)snprintf(text, size, "storms=%u unhandled=%llu last_unhandled=%u limit=%u/%u ms pass_most=",
+	    os_atomic_load(&gic_storms, relaxed), (unsigned long long)gic_unhandled_count, gic_last_unhandled,
+	    GIC_STORM_SPI, GIC_STORM_WINDOW_MS);
+
+	for (unsigned cpu = 0; cpu < MAX_CPUS && n < size; cpu++) {
+		if (gicr_cpu_base[cpu] != 0) {
+			n += (size_t)snprintf(text + n, size - n, " %u", gic_pass_most[cpu]);
+		}
+	}
+	for (unsigned i = 0; i < GIC_SPI_MOST && n < size; i++) {
+		struct gic_spi *spi = &gic_spi[i];
+		uint32_t intid = os_atomic_load(&spi->intid, acquire);
+		unsigned enabled = 0, pending = 0;
+
+		if (intid != 0 && gic_v3_spi_state(intid, &enabled, &pending)) {
+			n += (size_t)snprintf(text + n, size - n, "\n%u count=%llu window_most=%u storms=%u enabled=%u pending=%u cpu=%d",
+			    intid, (unsigned long long)spi->count, spi->window_most, spi->storms, enabled, pending,
+			    os_atomic_load(&spi->last_cpu, relaxed));
+		}
 	}
 	return n < size ? (int)n : -1;
 }
@@ -639,6 +758,7 @@ static void
 gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
 {
 	int cpu = cpu_number();
+	uint32_t taken = 0;
 
 	gic_prof_sample(cpu);
 
@@ -680,9 +800,17 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 		__builtin_arm_isb(ISB_SY);
 		gic_active_iar[cpu] = 0;
+		if (++taken >= GIC_STORM_PASS) {
+			panic("gic: cpu %d took %u interrupts without an end, the last INTID %u; %u SPIs masked as storms, "
+			    "%llu interrupts of nobody's", cpu, taken, intid, os_atomic_load(&gic_storms, relaxed),
+			    (unsigned long long)gic_unhandled_count);
+		}
 		if (unowned_lpi) {
 			break;
 		}
+	}
+	if (taken > gic_pass_most[cpu]) {
+		gic_pass_most[cpu] = taken;
 	}
 }
 
@@ -714,6 +842,53 @@ gic_v3_irq_quiesce(void)
 		__builtin_arm_isb(ISB_SY);
 		gic_active_iar[cpu] = 0;
 	}
+}
+
+/*
+ * Per-CPU quiesce for S2R sleep: completes any active interrupt on this CPU and masks/clears only
+ * this CPU's redistributor (PPI/SGI) and CPU interface. Shared SPIs in GICD remain untouched so
+ * the remaining online cores and the post-resume kernel keep device interrupts intact.
+ */
+void
+gic_v3_irq_cpu_sleep(void)
+{
+	int cpu;
+	vm_offset_t gicr;
+
+	if (gicd_base == 0) {
+		return;
+	}
+	cpu = cpu_number();
+	if (gic_active_iar[cpu] != 0) {
+		__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+		__builtin_arm_isb(ISB_SY);
+		gic_active_iar[cpu] = 0;
+	}
+	gicr = gicr_cpu_base[cpu];
+	if (gicr != 0) {
+		gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+		gic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
+		gic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
+	}
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+	__builtin_arm_isb(ISB_SY);
+	os_atomic_store(&gicr_cpu_slept[cpu], true, release);
+}
+
+/* Count attached SPIs whose GICD_IROUTER target differs from the boot processor's affinity. */
+uint32_t
+gic_v3_irq_non_master_spis(uint32_t master_phys_id)
+{
+	uint64_t master_route = (uint64_t)master_phys_id & 0x00ffffffull;
+	uint32_t count = 0;
+
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		if (os_atomic_load(&gic_spi[i].intid, acquire) != 0 &&
+		    os_atomic_load(&gic_spi[i].requested_route, relaxed) != master_route) {
+			count++;
+		}
+	}
+	return count;
 }
 
 /*
@@ -771,6 +946,7 @@ gic_v3_irq_cpu_init(void)
 	int cpu = cpu_number();
 	vm_offset_t gicr;
 	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	bool resuming = false;
 
 	if (gicd_base == 0) {
 		DTEntry entry;
@@ -804,14 +980,17 @@ gic_v3_irq_cpu_init(void)
 			panic("gic: cannot map the distributor/redistributor");
 		}
 	} else if (gicr_cpu_base[cpu] != 0) {
-		return;
+		if (!os_atomic_load(&gicr_cpu_slept[cpu], acquire)) {
+			return;
+		}
+		resuming = true;
 	}
 
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
 	__builtin_arm_isb(ISB_SY);
 
-	gicr = gicr_cpu_base[cpu] = gic_find_redistributor();
+	gicr = resuming ? gicr_cpu_base[cpu] : (gicr_cpu_base[cpu] = gic_find_redistributor());
 
 	uint32_t waker = gic_read32(gicr + GICR_WAKER);
 	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
@@ -863,9 +1042,18 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
 
-	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
-	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
-	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	if (resuming && os_atomic_load(&gic_its.state, acquire) == GIC_ITS_ON &&
+	    (os_atomic_load(&gic_its.lpi_cpus, relaxed) & (1u << cpu)) != 0 &&
+	    (gic_read32(gicr + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS) == 0) {
+		gic_its_cpu_lpis(NULL);
+	}
+	os_atomic_store(&gicr_cpu_slept[cpu], false, release);
+
+	if (!resuming) {
+		ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+		kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
+		    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	}
 }
 
 #endif /* GENERIC_GIC_V3_IRQ */

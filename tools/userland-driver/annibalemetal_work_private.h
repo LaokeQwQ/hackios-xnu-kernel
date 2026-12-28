@@ -12,7 +12,8 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_BLIT_TEXTURE
 	                   RW_COPY_MIPMAP, RW_COPY_BUFFER_TEXTURE, RW_COPY_ERROR,
 	                   RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, RW_COPY_FILL,
 	                   RW_COPY_SIGNAL_EVENT, RW_COPY_WAIT_EVENT,
-	                   RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE };
+	                   RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE,
+	                   RW_COPY_STENCIL_LOAD, RW_COPY_STENCIL_STORE };
 
 @protocol AnnibaleSharedEventSPI <NSObject>
 - (uint64_t)signaledValue;
@@ -28,8 +29,8 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_BLIT_TEXTURE
 	BOOL _ownsResources;
 @public
 	/* Copies use buffers[0..1] or textures[0..1], owned like shader bindings. A buffer-to-texture
-	 * copy uses buffers[0], textures[0] and the destination's [1] fields, and copyLength holds
-	 * the source's bytes per row. */
+	 * copy uses buffers[0], textures[0] and the destination's [1] fields; copyOffsets[0] holds
+	 * sourceOffset, copyOffsets[1] holds sourceBytesPerImage, and copyLength holds sourceBytesPerRow. */
 	enum RWCopyKind copyKind;
 	size_t copyOffsets[2], copyLength;
 	unsigned copyLevels[2], copySlices[2], copyOrigins[2][3], copySize[3];
@@ -117,6 +118,7 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_BLIT_TEXTURE
 }
 /* Call once the encoder has finished filling this immutable work item. */
 - (void)retainResources;
+- (void)setResolveTexture:(id)texture atIndex:(unsigned)index;
 @end
 
 /* One line a second of what this process is still doing, because a thread inside a call runs

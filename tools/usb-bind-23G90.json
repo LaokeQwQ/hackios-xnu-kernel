@@ -1,0 +1,2401 @@
+{
+  "abi": {
+    "controller_size": 1072,
+    "inherited_slot_checks": 1835,
+    "xdci_size": 9784,
+    "xdci_vtable_div_sha256": "477fbcd519728aabf465ef6ee41d0c430ba8d6dd81dddfd75951e249a4c1279f",
+    "xdci_vtable_slots": 280,
+    "xdci_vtable_va": "0xfffffe000821d6a8"
+  },
+  "expected_counts": {
+    "adrp": 4625,
+    "branch_kernel": 2755,
+    "branch_kext": 2348,
+    "hdr_vas": 77,
+    "kalloc_type": 66,
+    "kalloc_var": 13,
+    "kmod_addr": 4,
+    "mod_init": 22,
+    "personalities": 6,
+    "pointers": 3200
+  },
+  "format_version": 1,
+  "inherited_vtables": [
+    {
+      "base_vtable": "__ZTV11OSMetaClass",
+      "slots": [
+        [
+          2,
+          "__ZNK11OSMetaClass7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK11OSMetaClass14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK11OSMetaClass6retainEv"
+        ],
+        [
+          5,
+          "__ZNK11OSMetaClass7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK11OSMetaClass9serializeEP11OSSerialize"
+        ],
+        [
+          7,
+          "__ZNK11OSMetaClass12getMetaClassEv"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK11OSMetaClass12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK11OSMetaClass13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK11OSMetaClass13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN15OSMetaClassBase8DispatchE5IORPC"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV12IODMACommand",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN12IODMACommand8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN9IOCommand4initEv"
+        ],
+        [
+          15,
+          "__ZN12IODMACommand12cloneCommandEPv"
+        ],
+        [
+          19,
+          "__ZNK12IODMACommand19getMemoryDescriptorEv"
+        ],
+        [
+          22,
+          "__ZN12IODMACommand11synchronizeEj"
+        ],
+        [
+          23,
+          "__ZN12IODMACommand15genIOVMSegmentsEPyPvPj"
+        ],
+        [
+          24,
+          "__ZN12IODMACommand8transferEjyPvy"
+        ],
+        [
+          25,
+          "__ZN12IODMACommand24prepareWithSpecificationEPFbPS_NS_9Segment64EPvjEhyNS_14MappingOptionsEyjP8IOMapperyybb"
+        ],
+        [
+          26,
+          "__ZN12IODMACommand26getPreparedOffsetAndLengthEPyS0_"
+        ],
+        [
+          27,
+          "__ZN12IODMACommand14initWithRefConEPv"
+        ],
+        [
+          28,
+          "__ZN12IODMACommand21initWithSpecificationEPFbPS_NS_9Segment64EPvjEPKNS_14SegmentOptionsEjP8IOMapperS2_"
+        ],
+        [
+          29,
+          "__ZN12IODMACommand24prepareWithSpecificationEPFbPS_NS_9Segment64EPvjEPKNS_14SegmentOptionsEjP8IOMapperyybb"
+        ],
+        [
+          30,
+          "__ZN12IODMACommand16createCopyBufferEjy"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV12IOUserClient",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN12IOUserClient8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN12IOUserClient4initEv"
+        ],
+        [
+          15,
+          "__ZNK15IORegistryEntry12copyPropertyEPKcPK15IORegistryPlanej"
+        ],
+        [
+          16,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSStringPK15IORegistryPlanej"
+        ],
+        [
+          17,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbolPK15IORegistryPlanej"
+        ],
+        [
+          18,
+          "__ZNK15IORegistryEntry15copyParentEntryEPK15IORegistryPlane"
+        ],
+        [
+          19,
+          "__ZNK15IORegistryEntry14copyChildEntryEPK15IORegistryPlane"
+        ],
+        [
+          20,
+          "__ZN15IORegistryEntry17runPropertyActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_"
+        ],
+        [
+          21,
+          "__ZN12IOUserClient4initEP12OSDictionary"
+        ],
+        [
+          22,
+          "__ZN15IORegistryEntry16setPropertyTableEP12OSDictionary"
+        ],
+        [
+          23,
+          "__ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject"
+        ],
+        [
+          24,
+          "__ZN15IORegistryEntry11setPropertyEPK8OSStringP8OSObject"
+        ],
+        [
+          25,
+          "__ZN15IORegistryEntry11setPropertyEPKcP8OSObject"
+        ],
+        [
+          26,
+          "__ZN15IORegistryEntry11setPropertyEPKcS1_"
+        ],
+        [
+          27,
+          "__ZN15IORegistryEntry11setPropertyEPKcb"
+        ],
+        [
+          28,
+          "__ZN15IORegistryEntry11setPropertyEPKcyj"
+        ],
+        [
+          29,
+          "__ZN15IORegistryEntry11setPropertyEPKcPvj"
+        ],
+        [
+          30,
+          "__ZN15IORegistryEntry14removePropertyEPK8OSSymbol"
+        ],
+        [
+          31,
+          "__ZN15IORegistryEntry14removePropertyEPK8OSString"
+        ],
+        [
+          32,
+          "__ZN15IORegistryEntry14removePropertyEPKc"
+        ],
+        [
+          33,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol"
+        ],
+        [
+          34,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSString"
+        ],
+        [
+          35,
+          "__ZNK15IORegistryEntry11getPropertyEPKc"
+        ],
+        [
+          36,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbolPK15IORegistryPlanej"
+        ],
+        [
+          37,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSStringPK15IORegistryPlanej"
+        ],
+        [
+          38,
+          "__ZNK15IORegistryEntry11getPropertyEPKcPK15IORegistryPlanej"
+        ],
+        [
+          39,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol"
+        ],
+        [
+          40,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSString"
+        ],
+        [
+          41,
+          "__ZNK15IORegistryEntry12copyPropertyEPKc"
+        ],
+        [
+          42,
+          "__ZNK15IORegistryEntry24dictionaryWithPropertiesEv"
+        ],
+        [
+          43,
+          "__ZNK9IOService19serializePropertiesEP11OSSerialize"
+        ],
+        [
+          45,
+          "__ZNK15IORegistryEntry17getParentIteratorEPK15IORegistryPlane"
+        ],
+        [
+          46,
+          "__ZNK15IORegistryEntry14applyToParentsEPFvPS_PvES1_PK15IORegistryPlane"
+        ],
+        [
+          47,
+          "__ZNK15IORegistryEntry14getParentEntryEPK15IORegistryPlane"
+        ],
+        [
+          48,
+          "__ZNK15IORegistryEntry16getChildIteratorEPK15IORegistryPlane"
+        ],
+        [
+          49,
+          "__ZNK15IORegistryEntry15applyToChildrenEPFvPS_PvES1_PK15IORegistryPlane"
+        ],
+        [
+          50,
+          "__ZNK15IORegistryEntry13getChildEntryEPK15IORegistryPlane"
+        ],
+        [
+          51,
+          "__ZNK15IORegistryEntry7isChildEPS_PK15IORegistryPlaneb"
+        ],
+        [
+          52,
+          "__ZNK15IORegistryEntry8isParentEPS_PK15IORegistryPlaneb"
+        ],
+        [
+          53,
+          "__ZNK15IORegistryEntry7inPlaneEPK15IORegistryPlane"
+        ],
+        [
+          54,
+          "__ZNK15IORegistryEntry8getDepthEPK15IORegistryPlane"
+        ],
+        [
+          55,
+          "__ZN15IORegistryEntry14attachToParentEPS_PK15IORegistryPlane"
+        ],
+        [
+          56,
+          "__ZN15IORegistryEntry16detachFromParentEPS_PK15IORegistryPlane"
+        ],
+        [
+          57,
+          "__ZN15IORegistryEntry13attachToChildEPS_PK15IORegistryPlane"
+        ],
+        [
+          58,
+          "__ZN15IORegistryEntry15detachFromChildEPS_PK15IORegistryPlane"
+        ],
+        [
+          59,
+          "__ZN15IORegistryEntry11detachAboveEPK15IORegistryPlane"
+        ],
+        [
+          60,
+          "__ZN15IORegistryEntry9detachAllEPK15IORegistryPlane"
+        ],
+        [
+          61,
+          "__ZNK15IORegistryEntry7getNameEPK15IORegistryPlane"
+        ],
+        [
+          62,
+          "__ZNK15IORegistryEntry8copyNameEPK15IORegistryPlane"
+        ],
+        [
+          63,
+          "__ZNK15IORegistryEntry12compareNamesEP8OSObjectPP8OSString"
+        ],
+        [
+          64,
+          "__ZNK15IORegistryEntry11compareNameEP8OSStringPS1_"
+        ],
+        [
+          65,
+          "__ZN15IORegistryEntry7setNameEPK8OSSymbolPK15IORegistryPlane"
+        ],
+        [
+          66,
+          "__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane"
+        ],
+        [
+          67,
+          "__ZNK15IORegistryEntry11getLocationEPK15IORegistryPlane"
+        ],
+        [
+          68,
+          "__ZNK15IORegistryEntry12copyLocationEPK15IORegistryPlane"
+        ],
+        [
+          69,
+          "__ZN15IORegistryEntry11setLocationEPK8OSSymbolPK15IORegistryPlane"
+        ],
+        [
+          70,
+          "__ZN15IORegistryEntry11setLocationEPKcPK15IORegistryPlane"
+        ],
+        [
+          71,
+          "__ZNK15IORegistryEntry7getPathEPcPiPK15IORegistryPlane"
+        ],
+        [
+          72,
+          "__ZNK15IORegistryEntry16getPathComponentEPcPiPK15IORegistryPlane"
+        ],
+        [
+          73,
+          "__ZN15IORegistryEntry13childFromPathEPKcPK15IORegistryPlanePcPi"
+        ],
+        [
+          74,
+          "__ZN9IOService4initEP15IORegistryEntryPK15IORegistryPlane"
+        ],
+        [
+          75,
+          "__ZN9IOService16requestTerminateEPS_j"
+        ],
+        [
+          77,
+          "__ZN9IOService12didTerminateEPS_jPb"
+        ],
+        [
+          78,
+          "__ZN9IOService15nextIdleTimeoutEyyj"
+        ],
+        [
+          79,
+          "__ZN9IOService18systemWillShutdownEj"
+        ],
+        [
+          80,
+          "__ZN9IOService22copyClientWithCategoryEPK8OSSymbol"
+        ],
+        [
+          81,
+          "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"
+        ],
+        [
+          82,
+          "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"
+        ],
+        [
+          83,
+          "__ZNK9IOService8getStateEv"
+        ],
+        [
+          84,
+          "__ZN9IOService15registerServiceEj"
+        ],
+        [
+          85,
+          "__ZN9IOService5probeEPS_Pi"
+        ],
+        [
+          88,
+          "__ZN9IOService4openEPS_jPv"
+        ],
+        [
+          89,
+          "__ZN9IOService5closeEPS_j"
+        ],
+        [
+          90,
+          "__ZNK9IOService6isOpenEPKS_"
+        ],
+        [
+          91,
+          "__ZN9IOService10handleOpenEPS_jPv"
+        ],
+        [
+          92,
+          "__ZN9IOService11handleCloseEPS_j"
+        ],
+        [
+          93,
+          "__ZNK9IOService12handleIsOpenEPKS_"
+        ],
+        [
+          94,
+          "__ZN9IOService9terminateEj"
+        ],
+        [
+          95,
+          "__ZN9IOService8finalizeEj"
+        ],
+        [
+          96,
+          "__ZN9IOService18lockForArbitrationEb"
+        ],
+        [
+          97,
+          "__ZN9IOService20unlockForArbitrationEv"
+        ],
+        [
+          98,
+          "__ZN9IOService15terminateClientEPS_j"
+        ],
+        [
+          99,
+          "__ZN9IOService12getBusyStateEv"
+        ],
+        [
+          100,
+          "__ZN9IOService10adjustBusyEi"
+        ],
+        [
+          101,
+          "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"
+        ],
+        [
+          102,
+          "__ZN9IOService18matchPropertyTableEP12OSDictionary"
+        ],
+        [
+          103,
+          "__ZN9IOService13matchLocationEPS_"
+        ],
+        [
+          104,
+          "__ZN9IOService17addNeededResourceEPKc"
+        ],
+        [
+          105,
+          "__ZN9IOService15comparePropertyEP12OSDictionaryPKc"
+        ],
+        [
+          106,
+          "__ZN9IOService15comparePropertyEP12OSDictionaryPK8OSString"
+        ],
+        [
+          107,
+          "__ZN9IOService17comparePropertiesEP12OSDictionaryP12OSCollection"
+        ],
+        [
+          108,
+          "__ZN9IOService6attachEPS_"
+        ],
+        [
+          109,
+          "__ZN9IOService6detachEPS_"
+        ],
+        [
+          110,
+          "__ZNK9IOService11getProviderEv"
+        ],
+        [
+          111,
+          "__ZNK9IOService11getWorkLoopEv"
+        ],
+        [
+          112,
+          "__ZNK9IOService19getProviderIteratorEv"
+        ],
+        [
+          113,
+          "__ZNK9IOService23getOpenProviderIteratorEv"
+        ],
+        [
+          114,
+          "__ZNK9IOService9getClientEv"
+        ],
+        [
+          115,
+          "__ZNK9IOService17getClientIteratorEv"
+        ],
+        [
+          116,
+          "__ZNK9IOService21getOpenClientIteratorEv"
+        ],
+        [
+          117,
+          "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_"
+        ],
+        [
+          118,
+          "__ZN9IOService20callPlatformFunctionEPKcbPvS2_S2_S2_"
+        ],
+        [
+          119,
+          "__ZN9IOService12getResourcesEv"
+        ],
+        [
+          120,
+          "__ZN9IOService20getDeviceMemoryCountEv"
+        ],
+        [
+          121,
+          "__ZN9IOService24getDeviceMemoryWithIndexEj"
+        ],
+        [
+          122,
+          "__ZN9IOService24mapDeviceMemoryWithIndexEjj"
+        ],
+        [
+          123,
+          "__ZN9IOService15getDeviceMemoryEv"
+        ],
+        [
+          124,
+          "__ZN9IOService15setDeviceMemoryEP7OSArray"
+        ],
+        [
+          125,
+          "__ZN9IOService17registerInterruptEiP8OSObjectPFvS1_PvPS_iES2_"
+        ],
+        [
+          126,
+          "__ZN9IOService19unregisterInterruptEi"
+        ],
+        [
+          127,
+          "__ZN9IOService16getInterruptTypeEiPi"
+        ],
+        [
+          128,
+          "__ZN9IOService15enableInterruptEi"
+        ],
+        [
+          129,
+          "__ZN9IOService16disableInterruptEi"
+        ],
+        [
+          130,
+          "__ZN9IOService14causeInterruptEi"
+        ],
+        [
+          131,
+          "__ZN9IOService12requestProbeEj"
+        ],
+        [
+          133,
+          "__ZN9IOService13messageClientEjP8OSObjectPvm"
+        ],
+        [
+          134,
+          "__ZN9IOService14messageClientsEjPvm"
+        ],
+        [
+          135,
+          "__ZN9IOService16registerInterestEPK8OSSymbolPFiPvS3_jPS_S3_mES3_S3_"
+        ],
+        [
+          136,
+          "__ZN9IOService16applyToProvidersEPFvPS_PvES1_"
+        ],
+        [
+          137,
+          "__ZN9IOService14applyToClientsEPFvPS_PvES1_"
+        ],
+        [
+          138,
+          "__ZN9IOService17applyToInterestedEPK8OSSymbolPFvP8OSObjectPvES5_"
+        ],
+        [
+          139,
+          "__ZN9IOService23acknowledgeNotificationEPvj"
+        ],
+        [
+          140,
+          "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"
+        ],
+        [
+          141,
+          "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"
+        ],
+        [
+          142,
+          "__ZN9IOService16stringFromReturnEi"
+        ],
+        [
+          143,
+          "__ZN9IOService15errnoFromReturnEi"
+        ],
+        [
+          144,
+          "__ZN9IOService6PMinitEv"
+        ],
+        [
+          145,
+          "__ZN9IOService6PMstopEv"
+        ],
+        [
+          146,
+          "__ZN9IOService10joinPMtreeEPS_"
+        ],
+        [
+          147,
+          "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"
+        ],
+        [
+          148,
+          "__ZN9IOService23requestPowerDomainStateEmP17IOPowerConnectionm"
+        ],
+        [
+          149,
+          "__ZN9IOService14activityTickleEmm"
+        ],
+        [
+          150,
+          "__ZN9IOService17setAggressivenessEmm"
+        ],
+        [
+          151,
+          "__ZN9IOService17getAggressivenessEmPm"
+        ],
+        [
+          152,
+          "__ZN9IOService13addPowerChildEPS_"
+        ],
+        [
+          153,
+          "__ZN9IOService16removePowerChildEP17IOPowerConnection"
+        ],
+        [
+          154,
+          "__ZN9IOService18setIdleTimerPeriodEm"
+        ],
+        [
+          155,
+          "__ZN9IOService13setPowerStateEmPS_"
+        ],
+        [
+          156,
+          "__ZN9IOService27maxCapabilityForDomainStateEm"
+        ],
+        [
+          157,
+          "__ZN9IOService31initialPowerStateForDomainStateEm"
+        ],
+        [
+          158,
+          "__ZN9IOService24powerStateForDomainStateEm"
+        ],
+        [
+          159,
+          "__ZN9IOService22powerStateWillChangeToEmmPS_"
+        ],
+        [
+          160,
+          "__ZN9IOService21powerStateDidChangeToEmmPS_"
+        ],
+        [
+          161,
+          "__ZN9IOService13askChangeDownEm"
+        ],
+        [
+          162,
+          "__ZN9IOService14tellChangeDownEm"
+        ],
+        [
+          163,
+          "__ZN9IOService16tellNoChangeDownEm"
+        ],
+        [
+          164,
+          "__ZN9IOService12tellChangeUpEm"
+        ],
+        [
+          165,
+          "__ZN9IOService16allowPowerChangeEm"
+        ],
+        [
+          166,
+          "__ZN9IOService17cancelPowerChangeEm"
+        ],
+        [
+          167,
+          "__ZN9IOService15powerChangeDoneEm"
+        ],
+        [
+          169,
+          "__ZN12IOUserClient24registerNotificationPortEP8ipc_portjy"
+        ],
+        [
+          170,
+          "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary"
+        ],
+        [
+          173,
+          "__ZN12IOUserClient10clientDiedEv"
+        ],
+        [
+          174,
+          "__ZN12IOUserClient10getServiceEv"
+        ],
+        [
+          176,
+          "__ZN12IOUserClient24getNotificationSemaphoreEjPP9semaphore"
+        ],
+        [
+          177,
+          "__ZN12IOUserClient13connectClientEPS_"
+        ],
+        [
+          178,
+          "__ZN12IOUserClient19clientMemoryForTypeEjPjPP18IOMemoryDescriptor"
+        ],
+        [
+          179,
+          "__ZN12IOUserClient20exportObjectToClientEP4taskP8OSObjectPS3_"
+        ],
+        [
+          180,
+          "__ZN12IOUserClient25getExternalMethodForIndexEj"
+        ],
+        [
+          181,
+          "__ZN12IOUserClient30getExternalAsyncMethodForIndexEj"
+        ],
+        [
+          182,
+          "__ZN12IOUserClient26getTargetAndMethodForIndexEPP9IOServicej"
+        ],
+        [
+          183,
+          "__ZN12IOUserClient31getAsyncTargetAndMethodForIndexEPP9IOServicej"
+        ],
+        [
+          184,
+          "__ZN12IOUserClient23getExternalTrapForIndexEj"
+        ],
+        [
+          185,
+          "__ZN12IOUserClient24getTargetAndTrapForIndexEPP9IOServicej"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV12OSCollection",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN8OSObject8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN12OSCollection4initEv"
+        ],
+        [
+          24,
+          "__ZN12OSCollection10setOptionsEjjPv"
+        ],
+        [
+          25,
+          "__ZN12OSCollection14copyCollectionEP12OSDictionary"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV13IOCommandPool",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN8OSObject8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN8OSObject4initEv"
+        ],
+        [
+          16,
+          "__ZN13IOCommandPool4initEP9IOServiceP10IOWorkLoopj"
+        ],
+        [
+          19,
+          "__ZN13IOCommandPool15gatedGetCommandEPP9IOCommandb"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV13IOEventSource",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN8OSObject8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN8OSObject4initEv"
+        ],
+        [
+          14,
+          "__ZN13IOEventSource4freeEv"
+        ],
+        [
+          15,
+          "__ZN13IOEventSource4initEP8OSObjectPFvS1_zE"
+        ],
+        [
+          17,
+          "__ZN13IOEventSource11setWorkLoopEP10IOWorkLoop"
+        ],
+        [
+          18,
+          "__ZN13IOEventSource7setNextEPS_"
+        ],
+        [
+          19,
+          "__ZNK13IOEventSource7getNextEv"
+        ],
+        [
+          20,
+          "__ZN13IOEventSource9setActionEPFvP8OSObjectzE"
+        ],
+        [
+          21,
+          "__ZNK13IOEventSource9getActionEv"
+        ],
+        [
+          22,
+          "__ZN13IOEventSource6enableEv"
+        ],
+        [
+          23,
+          "__ZN13IOEventSource7disableEv"
+        ],
+        [
+          24,
+          "__ZNK13IOEventSource9isEnabledEv"
+        ],
+        [
+          25,
+          "__ZNK13IOEventSource11getWorkLoopEv"
+        ],
+        [
+          26,
+          "__ZNK13IOEventSource8onThreadEv"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV8OSObject",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN8OSObject8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN8OSObject4initEv"
+        ],
+        [
+          14,
+          "__ZN8OSObject4freeEv"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV9IOCommand",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN8OSObject8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN9IOCommand4initEv"
+        ]
+      ]
+    },
+    {
+      "base_vtable": "__ZTV9IOService",
+      "slots": [
+        [
+          2,
+          "__ZNK8OSObject7releaseEi"
+        ],
+        [
+          3,
+          "__ZNK8OSObject14getRetainCountEv"
+        ],
+        [
+          4,
+          "__ZNK8OSObject6retainEv"
+        ],
+        [
+          5,
+          "__ZNK8OSObject7releaseEv"
+        ],
+        [
+          6,
+          "__ZNK8OSObject9serializeEP11OSSerialize"
+        ],
+        [
+          8,
+          "__ZNK15OSMetaClassBase9isEqualToEPKS_"
+        ],
+        [
+          9,
+          "__ZNK8OSObject12taggedRetainEPKv"
+        ],
+        [
+          10,
+          "__ZNK8OSObject13taggedReleaseEPKv"
+        ],
+        [
+          11,
+          "__ZNK8OSObject13taggedReleaseEPKvi"
+        ],
+        [
+          12,
+          "__ZN9IOService8DispatchE5IORPC"
+        ],
+        [
+          13,
+          "__ZN8OSObject4initEv"
+        ],
+        [
+          14,
+          "__ZN9IOService4freeEv"
+        ],
+        [
+          15,
+          "__ZNK15IORegistryEntry12copyPropertyEPKcPK15IORegistryPlanej"
+        ],
+        [
+          16,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSStringPK15IORegistryPlanej"
+        ],
+        [
+          17,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbolPK15IORegistryPlanej"
+        ],
+        [
+          18,
+          "__ZNK15IORegistryEntry15copyParentEntryEPK15IORegistryPlane"
+        ],
+        [
+          19,
+          "__ZNK15IORegistryEntry14copyChildEntryEPK15IORegistryPlane"
+        ],
+        [
+          20,
+          "__ZN15IORegistryEntry17runPropertyActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_"
+        ],
+        [
+          21,
+          "__ZN9IOService4initEP12OSDictionary"
+        ],
+        [
+          22,
+          "__ZN15IORegistryEntry16setPropertyTableEP12OSDictionary"
+        ],
+        [
+          23,
+          "__ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject"
+        ],
+        [
+          24,
+          "__ZN15IORegistryEntry11setPropertyEPK8OSStringP8OSObject"
+        ],
+        [
+          25,
+          "__ZN15IORegistryEntry11setPropertyEPKcP8OSObject"
+        ],
+        [
+          26,
+          "__ZN15IORegistryEntry11setPropertyEPKcS1_"
+        ],
+        [
+          27,
+          "__ZN15IORegistryEntry11setPropertyEPKcb"
+        ],
+        [
+          28,
+          "__ZN15IORegistryEntry11setPropertyEPKcyj"
+        ],
+        [
+          29,
+          "__ZN15IORegistryEntry11setPropertyEPKcPvj"
+        ],
+        [
+          30,
+          "__ZN15IORegistryEntry14removePropertyEPK8OSSymbol"
+        ],
+        [
+          31,
+          "__ZN15IORegistryEntry14removePropertyEPK8OSString"
+        ],
+        [
+          32,
+          "__ZN15IORegistryEntry14removePropertyEPKc"
+        ],
+        [
+          33,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol"
+        ],
+        [
+          34,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSString"
+        ],
+        [
+          35,
+          "__ZNK15IORegistryEntry11getPropertyEPKc"
+        ],
+        [
+          36,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbolPK15IORegistryPlanej"
+        ],
+        [
+          37,
+          "__ZNK15IORegistryEntry11getPropertyEPK8OSStringPK15IORegistryPlanej"
+        ],
+        [
+          38,
+          "__ZNK15IORegistryEntry11getPropertyEPKcPK15IORegistryPlanej"
+        ],
+        [
+          39,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol"
+        ],
+        [
+          40,
+          "__ZNK15IORegistryEntry12copyPropertyEPK8OSString"
+        ],
+        [
+          41,
+          "__ZNK15IORegistryEntry12copyPropertyEPKc"
+        ],
+        [
+          42,
+          "__ZNK15IORegistryEntry24dictionaryWithPropertiesEv"
+        ],
+        [
+          43,
+          "__ZNK9IOService19serializePropertiesEP11OSSerialize"
+        ],
+        [
+          44,
+          "__ZN15IORegistryEntry13setPropertiesEP8OSObject"
+        ],
+        [
+          45,
+          "__ZNK15IORegistryEntry17getParentIteratorEPK15IORegistryPlane"
+        ],
+        [
+          46,
+          "__ZNK15IORegistryEntry14applyToParentsEPFvPS_PvES1_PK15IORegistryPlane"
+        ],
+        [
+          47,
+          "__ZNK15IORegistryEntry14getParentEntryEPK15IORegistryPlane"
+        ],
+        [
+          48,
+          "__ZNK15IORegistryEntry16getChildIteratorEPK15IORegistryPlane"
+        ],
+        [
+          49,
+          "__ZNK15IORegistryEntry15applyToChildrenEPFvPS_PvES1_PK15IORegistryPlane"
+        ],
+        [
+          50,
+          "__ZNK15IORegistryEntry13getChildEntryEPK15IORegistryPlane"
+        ],
+        [
+          51,
+          "__ZNK15IORegistryEntry7isChildEPS_PK15IORegistryPlaneb"
+        ],
+        [
+          52,
+          "__ZNK15IORegistryEntry8isParentEPS_PK15IORegistryPlaneb"
+        ],
+        [
+          53,
+          "__ZNK15IORegistryEntry7inPlaneEPK15IORegistryPlane"
+        ],
+        [
+          54,
+          "__ZNK15IORegistryEntry8getDepthEPK15IORegistryPlane"
+        ],
+        [
+          55,
+          "__ZN15IORegistryEntry14attachToParentEPS_PK15IORegistryPlane"
+        ],
+        [
+          56,
+          "__ZN15IORegistryEntry16detachFromParentEPS_PK15IORegistryPlane"
+        ],
+        [
+          57,
+          "__ZN15IORegistryEntry13attachToChildEPS_PK15IORegistryPlane"
+        ],
+        [
+          58,
+          "__ZN15IORegistryEntry15detachFromChildEPS_PK15IORegistryPlane"
+        ],
+        [
+          59,
+          "__ZN15IORegistryEntry11detachAboveEPK15IORegistryPlane"
+        ],
+        [
+          60,
+          "__ZN15IORegistryEntry9detachAllEPK15IORegistryPlane"
+        ],
+        [
+          61,
+          "__ZNK15IORegistryEntry7getNameEPK15IORegistryPlane"
+        ],
+        [
+          62,
+          "__ZNK15IORegistryEntry8copyNameEPK15IORegistryPlane"
+        ],
+        [
+          63,
+          "__ZNK15IORegistryEntry12compareNamesEP8OSObjectPP8OSString"
+        ],
+        [
+          64,
+          "__ZNK15IORegistryEntry11compareNameEP8OSStringPS1_"
+        ],
+        [
+          65,
+          "__ZN15IORegistryEntry7setNameEPK8OSSymbolPK15IORegistryPlane"
+        ],
+        [
+          66,
+          "__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane"
+        ],
+        [
+          67,
+          "__ZNK15IORegistryEntry11getLocationEPK15IORegistryPlane"
+        ],
+        [
+          68,
+          "__ZNK15IORegistryEntry12copyLocationEPK15IORegistryPlane"
+        ],
+        [
+          69,
+          "__ZN15IORegistryEntry11setLocationEPK8OSSymbolPK15IORegistryPlane"
+        ],
+        [
+          70,
+          "__ZN15IORegistryEntry11setLocationEPKcPK15IORegistryPlane"
+        ],
+        [
+          71,
+          "__ZNK15IORegistryEntry7getPathEPcPiPK15IORegistryPlane"
+        ],
+        [
+          72,
+          "__ZNK15IORegistryEntry16getPathComponentEPcPiPK15IORegistryPlane"
+        ],
+        [
+          73,
+          "__ZN15IORegistryEntry13childFromPathEPKcPK15IORegistryPlanePcPi"
+        ],
+        [
+          74,
+          "__ZN9IOService4initEP15IORegistryEntryPK15IORegistryPlane"
+        ],
+        [
+          75,
+          "__ZN9IOService16requestTerminateEPS_j"
+        ],
+        [
+          76,
+          "__ZN9IOService13willTerminateEPS_j"
+        ],
+        [
+          77,
+          "__ZN9IOService12didTerminateEPS_jPb"
+        ],
+        [
+          78,
+          "__ZN9IOService15nextIdleTimeoutEyyj"
+        ],
+        [
+          79,
+          "__ZN9IOService18systemWillShutdownEj"
+        ],
+        [
+          80,
+          "__ZN9IOService22copyClientWithCategoryEPK8OSSymbol"
+        ],
+        [
+          81,
+          "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"
+        ],
+        [
+          82,
+          "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"
+        ],
+        [
+          83,
+          "__ZNK9IOService8getStateEv"
+        ],
+        [
+          84,
+          "__ZN9IOService15registerServiceEj"
+        ],
+        [
+          85,
+          "__ZN9IOService5probeEPS_Pi"
+        ],
+        [
+          86,
+          "__ZN9IOService5startEPS_"
+        ],
+        [
+          87,
+          "__ZN9IOService4stopEPS_"
+        ],
+        [
+          88,
+          "__ZN9IOService4openEPS_jPv"
+        ],
+        [
+          89,
+          "__ZN9IOService5closeEPS_j"
+        ],
+        [
+          90,
+          "__ZNK9IOService6isOpenEPKS_"
+        ],
+        [
+          91,
+          "__ZN9IOService10handleOpenEPS_jPv"
+        ],
+        [
+          92,
+          "__ZN9IOService11handleCloseEPS_j"
+        ],
+        [
+          93,
+          "__ZNK9IOService12handleIsOpenEPKS_"
+        ],
+        [
+          94,
+          "__ZN9IOService9terminateEj"
+        ],
+        [
+          95,
+          "__ZN9IOService8finalizeEj"
+        ],
+        [
+          96,
+          "__ZN9IOService18lockForArbitrationEb"
+        ],
+        [
+          97,
+          "__ZN9IOService20unlockForArbitrationEv"
+        ],
+        [
+          98,
+          "__ZN9IOService15terminateClientEPS_j"
+        ],
+        [
+          99,
+          "__ZN9IOService12getBusyStateEv"
+        ],
+        [
+          100,
+          "__ZN9IOService10adjustBusyEi"
+        ],
+        [
+          101,
+          "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"
+        ],
+        [
+          102,
+          "__ZN9IOService18matchPropertyTableEP12OSDictionary"
+        ],
+        [
+          103,
+          "__ZN9IOService13matchLocationEPS_"
+        ],
+        [
+          104,
+          "__ZN9IOService17addNeededResourceEPKc"
+        ],
+        [
+          105,
+          "__ZN9IOService15comparePropertyEP12OSDictionaryPKc"
+        ],
+        [
+          106,
+          "__ZN9IOService15comparePropertyEP12OSDictionaryPK8OSString"
+        ],
+        [
+          107,
+          "__ZN9IOService17comparePropertiesEP12OSDictionaryP12OSCollection"
+        ],
+        [
+          108,
+          "__ZN9IOService6attachEPS_"
+        ],
+        [
+          109,
+          "__ZN9IOService6detachEPS_"
+        ],
+        [
+          110,
+          "__ZNK9IOService11getProviderEv"
+        ],
+        [
+          111,
+          "__ZNK9IOService11getWorkLoopEv"
+        ],
+        [
+          112,
+          "__ZNK9IOService19getProviderIteratorEv"
+        ],
+        [
+          113,
+          "__ZNK9IOService23getOpenProviderIteratorEv"
+        ],
+        [
+          114,
+          "__ZNK9IOService9getClientEv"
+        ],
+        [
+          115,
+          "__ZNK9IOService17getClientIteratorEv"
+        ],
+        [
+          116,
+          "__ZNK9IOService21getOpenClientIteratorEv"
+        ],
+        [
+          117,
+          "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_"
+        ],
+        [
+          118,
+          "__ZN9IOService20callPlatformFunctionEPKcbPvS2_S2_S2_"
+        ],
+        [
+          119,
+          "__ZN9IOService12getResourcesEv"
+        ],
+        [
+          120,
+          "__ZN9IOService20getDeviceMemoryCountEv"
+        ],
+        [
+          121,
+          "__ZN9IOService24getDeviceMemoryWithIndexEj"
+        ],
+        [
+          122,
+          "__ZN9IOService24mapDeviceMemoryWithIndexEjj"
+        ],
+        [
+          123,
+          "__ZN9IOService15getDeviceMemoryEv"
+        ],
+        [
+          124,
+          "__ZN9IOService15setDeviceMemoryEP7OSArray"
+        ],
+        [
+          125,
+          "__ZN9IOService17registerInterruptEiP8OSObjectPFvS1_PvPS_iES2_"
+        ],
+        [
+          126,
+          "__ZN9IOService19unregisterInterruptEi"
+        ],
+        [
+          127,
+          "__ZN9IOService16getInterruptTypeEiPi"
+        ],
+        [
+          128,
+          "__ZN9IOService15enableInterruptEi"
+        ],
+        [
+          129,
+          "__ZN9IOService16disableInterruptEi"
+        ],
+        [
+          130,
+          "__ZN9IOService14causeInterruptEi"
+        ],
+        [
+          131,
+          "__ZN9IOService12requestProbeEj"
+        ],
+        [
+          132,
+          "__ZN9IOService7messageEjPS_Pv"
+        ],
+        [
+          133,
+          "__ZN9IOService13messageClientEjP8OSObjectPvm"
+        ],
+        [
+          134,
+          "__ZN9IOService14messageClientsEjPvm"
+        ],
+        [
+          135,
+          "__ZN9IOService16registerInterestEPK8OSSymbolPFiPvS3_jPS_S3_mES3_S3_"
+        ],
+        [
+          136,
+          "__ZN9IOService16applyToProvidersEPFvPS_PvES1_"
+        ],
+        [
+          137,
+          "__ZN9IOService14applyToClientsEPFvPS_PvES1_"
+        ],
+        [
+          138,
+          "__ZN9IOService17applyToInterestedEPK8OSSymbolPFvP8OSObjectPvES5_"
+        ],
+        [
+          139,
+          "__ZN9IOService23acknowledgeNotificationEPvj"
+        ],
+        [
+          140,
+          "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"
+        ],
+        [
+          141,
+          "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"
+        ],
+        [
+          142,
+          "__ZN9IOService16stringFromReturnEi"
+        ],
+        [
+          143,
+          "__ZN9IOService15errnoFromReturnEi"
+        ],
+        [
+          144,
+          "__ZN9IOService6PMinitEv"
+        ],
+        [
+          145,
+          "__ZN9IOService6PMstopEv"
+        ],
+        [
+          146,
+          "__ZN9IOService10joinPMtreeEPS_"
+        ],
+        [
+          147,
+          "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"
+        ],
+        [
+          148,
+          "__ZN9IOService23requestPowerDomainStateEmP17IOPowerConnectionm"
+        ],
+        [
+          149,
+          "__ZN9IOService14activityTickleEmm"
+        ],
+        [
+          150,
+          "__ZN9IOService17setAggressivenessEmm"
+        ],
+        [
+          151,
+          "__ZN9IOService17getAggressivenessEmPm"
+        ],
+        [
+          152,
+          "__ZN9IOService13addPowerChildEPS_"
+        ],
+        [
+          153,
+          "__ZN9IOService16removePowerChildEP17IOPowerConnection"
+        ],
+        [
+          154,
+          "__ZN9IOService18setIdleTimerPeriodEm"
+        ],
+        [
+          155,
+          "__ZN9IOService13setPowerStateEmPS_"
+        ],
+        [
+          156,
+          "__ZN9IOService27maxCapabilityForDomainStateEm"
+        ],
+        [
+          157,
+          "__ZN9IOService31initialPowerStateForDomainStateEm"
+        ],
+        [
+          158,
+          "__ZN9IOService24powerStateForDomainStateEm"
+        ],
+        [
+          159,
+          "__ZN9IOService22powerStateWillChangeToEmmPS_"
+        ],
+        [
+          160,
+          "__ZN9IOService21powerStateDidChangeToEmmPS_"
+        ],
+        [
+          161,
+          "__ZN9IOService13askChangeDownEm"
+        ],
+        [
+          162,
+          "__ZN9IOService14tellChangeDownEm"
+        ],
+        [
+          163,
+          "__ZN9IOService16tellNoChangeDownEm"
+        ],
+        [
+          164,
+          "__ZN9IOService12tellChangeUpEm"
+        ],
+        [
+          165,
+          "__ZN9IOService16allowPowerChangeEm"
+        ],
+        [
+          166,
+          "__ZN9IOService17cancelPowerChangeEm"
+        ],
+        [
+          167,
+          "__ZN9IOService15powerChangeDoneEm"
+        ]
+      ]
+    }
+  ],
+  "ios_build": "23G90",
+  "kc_bytes": 72712192,
+  "kc_sha256": "a17cd978b8c20c5a1099d2bbd5a142e5cbc80f36fc85a6676d4b7fa9ea7d6165",
+  "kernel_targets": {
+    "0xfffffe0007c97908": "_PAGE_SHIFT_CONST",
+    "0xfffffe0007d553c8": "__ZTV12OSCollection",
+    "0xfffffe0007d5bde0": "__ZTV13IOCommandPool",
+    "0xfffffe0007d5c6f8": "__ZTV12IODMACommand",
+    "0xfffffe0007d5c898": "__ZTV9IOCommand",
+    "0xfffffe0007d5eda8": "__ZN8OSObject9metaClassE",
+    "0xfffffe0007d66370": "__ZN5OSSet9metaClassE",
+    "0xfffffe0007d66378": "__ZN11IOMemoryMap9metaClassE",
+    "0xfffffe0007d68a20": "__ZTV12IOUserClient",
+    "0xfffffe0007d92320": "__ZTV13IOEventSource",
+    "0xfffffe0007d966a8": "_kernel_task",
+    "0xfffffe0007d97750": "__ZTV9IOService",
+    "0xfffffe0007d97ca8": "__ZN12OSDictionary9metaClassE",
+    "0xfffffe0007d97cb0": "__ZN9OSBoolean9metaClassE",
+    "0xfffffe0007d97cb8": "__ZN8OSNumber9metaClassE",
+    "0xfffffe0007d97cc8": "__ZN9IOService9metaClassE",
+    "0xfffffe0007d97cd0": "__ZN8OSString9metaClassE",
+    "0xfffffe0007d97cd8": "_kOSBooleanFalse",
+    "0xfffffe0007d97ce0": "__ZN6OSData9metaClassE",
+    "0xfffffe0007d97ce8": "__ZN7OSArray9metaClassE",
+    "0xfffffe0007d98028": "__ZTV8OSObject",
+    "0xfffffe0007d98b10": "_kOSBooleanTrue",
+    "0xfffffe000a648bd0": "_memcpy",
+    "0xfffffe000a648d80": "___bzero",
+    "0xfffffe000a64f710": "_strlen",
+    "0xfffffe000a64f790": "_strncmp",
+    "0xfffffe000a68966c": "_clock_interval_to_deadline",
+    "0xfffffe000a6897ec": "_clock_get_uptime",
+    "0xfffffe000a6c1638": "_mach_msg_send_from_kernel_proper",
+    "0xfffffe000a6cf7c4": "_IOLockLock",
+    "0xfffffe000a6d03ac": "_IOLockUnlock",
+    "0xfffffe000a6daac0": "_ml_io_read32",
+    "0xfffffe000a6daacc": "_ml_io_read64",
+    "0xfffffe000a6dabec": "_ml_io_write32",
+    "0xfffffe000a6dabf8": "_ml_io_write64",
+    "0xfffffe000a6dd5bc": "_printf",
+    "0xfffffe000a707a5c": "_current_task",
+    "0xfffffe000a7230e0": "_thread_call_allocate_with_options",
+    "0xfffffe000a7232dc": "_thread_call_allocate",
+    "0xfffffe000a72335c": "_thread_call_free",
+    "0xfffffe000a7237a0": "_thread_call_enter",
+    "0xfffffe000a7237ac": "_thread_call_enter1",
+    "0xfffffe000a723a78": "_thread_call_cancel",
+    "0xfffffe000a7fcc00": "_memcmp",
+    "0xfffffe000a7fceb4": "_strchr",
+    "0xfffffe000a7fd344": "_strlcpy",
+    "0xfffffe000a83a6a8": "_IOSimpleLockLock",
+    "0xfffffe000a83a730": "_IOSimpleLockUnlock",
+    "0xfffffe000a83f910": "_ml_set_interrupts_enabled",
+    "0xfffffe000a84027c": "_ml_get_interrupts_enabled",
+    "0xfffffe000a840404": "_current_act",
+    "0xfffffe000a847c88": "_mach_absolute_time",
+    "0xfffffe000a847cb8": "_clock_get_system_microtime",
+    "0xfffffe000a8481ec": "_absolutetime_to_nanoseconds",
+    "0xfffffe000a84822c": "_nanoseconds_to_absolutetime",
+    "0xfffffe000a8bc760": "_utf8_validatestr",
+    "0xfffffe000ab70688": "_kernel_debug",
+    "0xfffffe000abb627c": "_proc_rele",
+    "0xfffffe000abb7308": "_proc_self",
+    "0xfffffe000abb816c": "_proc_selfpid",
+    "0xfffffe000abb8a00": "_proc_name",
+    "0xfffffe000abb8b28": "_proc_best_name",
+    "0xfffffe000abd9728": "_kernel_sysctlbyname",
+    "0xfffffe000abf0434": "_mbuf_data",
+    "0xfffffe000abf04c8": "_mbuf_len",
+    "0xfffffe000abf04d4": "_mbuf_datastart",
+    "0xfffffe000abf0504": "_mbuf_setdata",
+    "0xfffffe000abf056c": "_mbuf_maxlen",
+    "0xfffffe000abf06cc": "_mbuf_gethdr",
+    "0xfffffe000abf0700": "_mbuf_attachcluster",
+    "0xfffffe000abf0b70": "_mbuf_getcluster",
+    "0xfffffe000abf0d4c": "_m_freem",
+    "0xfffffe000abf0d7c": "_mbuf_leadingspace",
+    "0xfffffe000abf0dbc": "_mbuf_copym",
+    "0xfffffe000abf0f34": "_mbuf_adj",
+    "0xfffffe000abf100c": "_mbuf_copydata",
+    "0xfffffe000abf1204": "_mbuf_next",
+    "0xfffffe000abf1210": "_mbuf_setnext",
+    "0xfffffe000abf1258": "_mbuf_setlen",
+    "0xfffffe000abf1384": "_mbuf_pkthdr_len",
+    "0xfffffe000abf13a4": "_mbuf_pkthdr_setlen",
+    "0xfffffe000abf13e8": "_mbuf_pkthdr_header",
+    "0xfffffe000abf13f4": "_mbuf_pkthdr_setheader",
+    "0xfffffe000abf1ca4": "_mbuf_allocpacket",
+    "0xfffffe000abfeb0c": "_snprintf",
+    "0xfffffe000abfeba0": "_vsnprintf",
+    "0xfffffe000ac54658": "_sock_connect",
+    "0xfffffe000ac548b0": "_sock_connectwait",
+    "0xfffffe000ac54b80": "_sock_getsockname",
+    "0xfffffe000ac54d70": "_sock_getsockopt",
+    "0xfffffe000ac54dec": "_sock_ioctl",
+    "0xfffffe000ac54dfc": "_sock_setsockopt",
+    "0xfffffe000ac555c4": "_sock_receive",
+    "0xfffffe000ac55638": "_sock_send",
+    "0xfffffe000ac55964": "_sock_sendmbuf",
+    "0xfffffe000ac55bb8": "_sock_socket_internal",
+    "0xfffffe000ac55d34": "_sock_close",
+    "0xfffffe000ac56208": "_sock_setupcall",
+    "0xfffffe000ad20598": "_OSCompareAndSwapPtr",
+    "0xfffffe000ad205dc": "_OSAddAtomic64",
+    "0xfffffe000ad205e8": "_OSIncrementAtomic",
+    "0xfffffe000ad205f8": "_OSDecrementAtomic",
+    "0xfffffe000ad20608": "_OSBitAndAtomic",
+    "0xfffffe000ad20618": "_OSBitOrAtomic",
+    "0xfffffe000ad20630": "_OSTestAndSet",
+    "0xfffffe000ad20694": "_OSTestAndClear",
+    "0xfffffe000ad20ab0": "__ZNK15OSMetaClassBase9isEqualToEPKS_",
+    "0xfffffe000ad20acc": "__ZNK11OSMetaClass13taggedReleaseEPKvi",
+    "0xfffffe000ad20ad4": "__ZNK11OSMetaClass13taggedReleaseEPKv",
+    "0xfffffe000ad20adc": "__ZNK11OSMetaClass12taggedRetainEPKv",
+    "0xfffffe000ad20ae4": "__ZNK11OSMetaClass12getMetaClassEv",
+    "0xfffffe000ad20af4": "__ZNK11OSMetaClass7releaseEv",
+    "0xfffffe000ad20afc": "__ZNK11OSMetaClass6retainEv",
+    "0xfffffe000ad20b04": "__ZNK11OSMetaClass14getRetainCountEv",
+    "0xfffffe000ad20b10": "__ZNK11OSMetaClass7releaseEi",
+    "0xfffffe000ad20d9c": "__ZN11OSMetaClassC2EPKcPKS_j",
+    "0xfffffe000ad20f30": "__ZN15OSMetaClassBase9_ptmf2ptfEPKS_MS_FvvE",
+    "0xfffffe000ad20f5c": "__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass",
+    "0xfffffe000ad2193c": "__ZN11OSMetaClassD2Ev",
+    "0xfffffe000ad21b6c": "__ZNK11OSMetaClass12getClassNameEv",
+    "0xfffffe000ad222e8": "__ZNK11OSMetaClass19instanceConstructedEv",
+    "0xfffffe000ad234c0": "__ZNK11OSMetaClass13getSuperClassEv",
+    "0xfffffe000ad239b4": "__ZN8OSObject4freeEv",
+    "0xfffffe000ad23a24": "__ZN8OSObject4initEv",
+    "0xfffffe000ad23a30": "__ZNK8OSObject13taggedReleaseEPKvi",
+    "0xfffffe000ad23b88": "__ZNK8OSObject13taggedReleaseEPKv",
+    "0xfffffe000ad23bb8": "__ZNK8OSObject12taggedRetainEPKv",
+    "0xfffffe000ad23c48": "__ZNK8OSObject9serializeEP11OSSerialize",
+    "0xfffffe000ad23dd0": "__ZNK8OSObject7releaseEv",
+    "0xfffffe000ad23e00": "__ZNK8OSObject6retainEv",
+    "0xfffffe000ad23e30": "__ZNK8OSObject14getRetainCountEv",
+    "0xfffffe000ad23e3c": "__ZNK8OSObject7releaseEi",
+    "0xfffffe000ad243b8": "__ZN8OSObjectD2Ev",
+    "0xfffffe000ad244a4": "_OSObject_typed_operator_new",
+    "0xfffffe000ad24508": "_OSObject_typed_operator_delete",
+    "0xfffffe000ad245c4": "__ZN8OSObjectC2EPK11OSMetaClass",
+    "0xfffffe000ad263c0": "__ZN7OSArray12withCapacityEj",
+    "0xfffffe000ad272c0": "__ZN9OSBoolean11withBooleanEb",
+    "0xfffffe000ad272e4": "__ZN12OSCollection14copyCollectionEP12OSDictionary",
+    "0xfffffe000ad27368": "__ZN12OSCollection10setOptionsEjjPv",
+    "0xfffffe000ad2738c": "__ZN12OSCollection4initEv",
+    "0xfffffe000ad278ac": "__ZN12OSCollectionC2EPK11OSMetaClass",
+    "0xfffffe000ad278d8": "__ZN12OSCollectionD2Ev",
+    "0xfffffe000ad28cc8": "__ZN20OSCollectionIterator14withCollectionEPK12OSCollection",
+    "0xfffffe000ad2a45c": "__ZN6OSData12withCapacityEj",
+    "0xfffffe000ad2a4f8": "__ZN6OSData9withBytesEPKvj",
+    "0xfffffe000ad2a5a4": "__ZN6OSData15withBytesNoCopyEPvj",
+    "0xfffffe000ad2d490": "__ZN12OSDictionary12withCapacityEj",
+    "0xfffffe000ad2d6b4": "__ZN12OSDictionary14withDictionaryEPKS_j",
+    "0xfffffe000ad5705c": "__ZN8OSNumber10withNumberEyj",
+    "0xfffffe000ad59628": "__ZdlPv",
+    "0xfffffe000ad5b458": "__ZN12OSSerializer9forTargetEPvPFbS0_S0_P11OSSerializeES0_",
+    "0xfffffe000ad5cf04": "__ZN5OSSet12withCapacityEj",
+    "0xfffffe000ad5e4f8": "__ZN8OSString11withCStringEPKc",
+    "0xfffffe000ad5e594": "__ZN8OSString17withCStringNoCopyEPKc",
+    "0xfffffe000ad60644": "__ZN8OSSymbol11withCStringEPKc",
+    "0xfffffe000ad66914": "__ZN9os_detail19GetOSValueObjectKTVEv",
+    "0xfffffe000ad6a4ec": "_uuid_parse",
+    "0xfffffe000ad6a9a8": "_os_log_create",
+    "0xfffffe000ad6af28": "__os_log_internal",
+    "0xfffffe000ad6dbdc": "_os_release",
+    "0xfffffe000ad79478": "__Block_object_assign",
+    "0xfffffe000ad7961c": "__Block_object_dispose",
+    "0xfffffe000ad79750": "__ZN8OSObject8DispatchE5IORPC",
+    "0xfffffe000ad7a9a0": "__ZN9IOService8DispatchE5IORPC",
+    "0xfffffe000ad8133c": "__ZN12IOUserClient8DispatchE5IORPC",
+    "0xfffffe000ad8b998": "__ZN12IODMACommand8DispatchE5IORPC",
+    "0xfffffe000ad8d108": "_IOMallocTypeImpl",
+    "0xfffffe000ad8d304": "_IOFreeTypeImpl",
+    "0xfffffe000ad8d5f8": "_IOMallocData",
+    "0xfffffe000ad8d644": "_IOMallocZeroData",
+    "0xfffffe000ad8d728": "_IOFreeData",
+    "0xfffffe000ad8d7c8": "_IOMallocTypeVarImpl",
+    "0xfffffe000ad8d7e0": "_IOFreeTypeVarImpl",
+    "0xfffffe000ad8d9e0": "_IOSleep",
+    "0xfffffe000ad8d9f0": "_IOSleepWithLeeway",
+    "0xfffffe000ad8da00": "_IODelay",
+    "0xfffffe000ad8da18": "_IOLog",
+    "0xfffffe000ad8db30": "_IOLogv",
+    "0xfffffe000ad8e0a0": "_IOLockAlloc",
+    "0xfffffe000ad8e0b0": "_IOLockFree",
+    "0xfffffe000ad8e51c": "_IOSimpleLockAlloc",
+    "0xfffffe000ad8e5b4": "_IOSimpleLockFree",
+    "0xfffffe000ad952b8": "__ZN15IORegistryEntry13childFromPathEPKcPK15IORegistryPlanePcPi",
+    "0xfffffe000ad952d8": "__ZN15IORegistryEntry8fromPathEPKcPK15IORegistryPlanePcPiPS_",
+    "0xfffffe000ad95a74": "__ZNK15IORegistryEntry16getPathComponentEPcPiPK15IORegistryPlane",
+    "0xfffffe000ad95bb4": "__ZNK15IORegistryEntry7getPathEPcPiPK15IORegistryPlane",
+    "0xfffffe000ad96498": "__ZN15IORegistryEntry11setLocationEPKcPK15IORegistryPlane",
+    "0xfffffe000ad96540": "__ZN15IORegistryEntry11setLocationEPK8OSSymbolPK15IORegistryPlane",
+    "0xfffffe000ad965e0": "__ZNK15IORegistryEntry12copyLocationEPK15IORegistryPlane",
+    "0xfffffe000ad966b4": "__ZNK15IORegistryEntry11getLocationEPK15IORegistryPlane",
+    "0xfffffe000ad96740": "__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane",
+    "0xfffffe000ad967e8": "__ZN15IORegistryEntry7setNameEPK8OSSymbolPK15IORegistryPlane",
+    "0xfffffe000ad968e4": "__ZNK15IORegistryEntry11compareNameEP8OSStringPS1_",
+    "0xfffffe000ad969c4": "__ZNK15IORegistryEntry12compareNamesEP8OSObjectPP8OSString",
+    "0xfffffe000ad96bc0": "__ZNK15IORegistryEntry8copyNameEPK15IORegistryPlane",
+    "0xfffffe000ad96ce0": "__ZNK15IORegistryEntry7getNameEPK15IORegistryPlane",
+    "0xfffffe000ad96e04": "__ZN15IORegistryEntry9detachAllEPK15IORegistryPlane",
+    "0xfffffe000ad97938": "__ZN15IORegistryEntry11detachAboveEPK15IORegistryPlane",
+    "0xfffffe000ad97a44": "__ZN15IORegistryEntry15detachFromChildEPS_PK15IORegistryPlane",
+    "0xfffffe000ad97c00": "__ZN15IORegistryEntry13attachToChildEPS_PK15IORegistryPlane",
+    "0xfffffe000ad97d98": "__ZN15IORegistryEntry16detachFromParentEPS_PK15IORegistryPlane",
+    "0xfffffe000ad97f54": "__ZN15IORegistryEntry14attachToParentEPS_PK15IORegistryPlane",
+    "0xfffffe000ad98380": "__ZNK15IORegistryEntry8getDepthEPK15IORegistryPlane",
+    "0xfffffe000ad98538": "__ZNK15IORegistryEntry7inPlaneEPK15IORegistryPlane",
+    "0xfffffe000ad9871c": "__ZNK15IORegistryEntry8isParentEPS_PK15IORegistryPlaneb",
+    "0xfffffe000ad988f4": "__ZNK15IORegistryEntry7isChildEPS_PK15IORegistryPlaneb",
+    "0xfffffe000ad98acc": "__ZNK15IORegistryEntry13getChildEntryEPK15IORegistryPlane",
+    "0xfffffe000ad98b2c": "__ZNK15IORegistryEntry15applyToChildrenEPFvPS_PvES1_PK15IORegistryPlane",
+    "0xfffffe000ad98ce4": "__ZNK15IORegistryEntry16getChildIteratorEPK15IORegistryPlane",
+    "0xfffffe000ad98efc": "__ZNK15IORegistryEntry14getParentEntryEPK15IORegistryPlane",
+    "0xfffffe000ad98f5c": "__ZNK15IORegistryEntry14applyToParentsEPFvPS_PvES1_PK15IORegistryPlane",
+    "0xfffffe000ad99114": "__ZNK15IORegistryEntry17getParentIteratorEPK15IORegistryPlane",
+    "0xfffffe000ad9932c": "__ZN15IORegistryEntry13setPropertiesEP8OSObject",
+    "0xfffffe000ad99488": "__ZNK15IORegistryEntry24dictionaryWithPropertiesEv",
+    "0xfffffe000ad99608": "__ZNK15IORegistryEntry12copyPropertyEPKc",
+    "0xfffffe000ad99730": "__ZNK15IORegistryEntry12copyPropertyEPK8OSString",
+    "0xfffffe000ad99858": "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol",
+    "0xfffffe000ad99980": "__ZNK15IORegistryEntry11getPropertyEPKcPK15IORegistryPlanej",
+    "0xfffffe000ad99b60": "__ZNK15IORegistryEntry11getPropertyEPK8OSStringPK15IORegistryPlanej",
+    "0xfffffe000ad99d40": "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbolPK15IORegistryPlanej",
+    "0xfffffe000ad99f20": "__ZNK15IORegistryEntry11getPropertyEPKc",
+    "0xfffffe000ad99fa0": "__ZNK15IORegistryEntry11getPropertyEPK8OSString",
+    "0xfffffe000ad9a020": "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol",
+    "0xfffffe000ad9a120": "__ZN15IORegistryEntry14removePropertyEPKc",
+    "0xfffffe000ad9a19c": "__ZN15IORegistryEntry14removePropertyEPK8OSString",
+    "0xfffffe000ad9a218": "__ZN15IORegistryEntry14removePropertyEPK8OSSymbol",
+    "0xfffffe000ad9a318": "__ZN15IORegistryEntry11setPropertyEPKcPvj",
+    "0xfffffe000ad9a434": "__ZN15IORegistryEntry11setPropertyEPKcyj",
+    "0xfffffe000ad9a550": "__ZN15IORegistryEntry11setPropertyEPKcb",
+    "0xfffffe000ad9a610": "__ZN15IORegistryEntry11setPropertyEPKcS1_",
+    "0xfffffe000ad9a6c8": "__ZN15IORegistryEntry11setPropertyEPKcP8OSObject",
+    "0xfffffe000ad9a750": "__ZN15IORegistryEntry11setPropertyEPK8OSStringP8OSObject",
+    "0xfffffe000ad9a7d8": "__ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject",
+    "0xfffffe000ad9aa04": "__ZN15IORegistryEntry16setPropertyTableEP12OSDictionary",
+    "0xfffffe000ad9ae64": "__ZN15IORegistryEntry17runPropertyActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_",
+    "0xfffffe000ad9af80": "__ZNK15IORegistryEntry14copyChildEntryEPK15IORegistryPlane",
+    "0xfffffe000ad9b044": "__ZNK15IORegistryEntry15copyParentEntryEPK15IORegistryPlane",
+    "0xfffffe000ad9b108": "__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbolPK15IORegistryPlanej",
+    "0xfffffe000ad9b2e8": "__ZNK15IORegistryEntry12copyPropertyEPK8OSStringPK15IORegistryPlanej",
+    "0xfffffe000ad9b4c8": "__ZNK15IORegistryEntry12copyPropertyEPKcPK15IORegistryPlanej",
+    "0xfffffe000ad9e3bc": "__ZN9IOService15errnoFromReturnEi",
+    "0xfffffe000ad9e5b0": "__ZN9IOService16stringFromReturnEi",
+    "0xfffffe000ad9e634": "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient",
+    "0xfffffe000ad9e644": "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient",
+    "0xfffffe000ad9e9c8": "__ZN9IOService23acknowledgeNotificationEPvj",
+    "0xfffffe000ad9e9d8": "__ZN9IOService17applyToInterestedEPK8OSSymbolPFvP8OSObjectPvES5_",
+    "0xfffffe000ad9edc0": "__ZN9IOService14applyToClientsEPFvPS_PvES1_",
+    "0xfffffe000ad9edfc": "__ZN9IOService16applyToProvidersEPFvPS_PvES1_",
+    "0xfffffe000ad9ee38": "__ZN9IOService16registerInterestEPK8OSSymbolPFiPvS3_jPS_S3_mES3_S3_",
+    "0xfffffe000ad9f86c": "__ZN9IOService14messageClientsEjPvm",
+    "0xfffffe000ad9f948": "__ZN9IOService13messageClientEjP8OSObjectPvm",
+    "0xfffffe000ad9fd74": "__ZN9IOService7messageEjPS_Pv",
+    "0xfffffe000ad9fd84": "__ZN9IOService12requestProbeEj",
+    "0xfffffe000ad9fd94": "__ZN9IOService14causeInterruptEi",
+    "0xfffffe000ada0170": "__ZN9IOService16disableInterruptEi",
+    "0xfffffe000ada0230": "__ZN9IOService15enableInterruptEi",
+    "0xfffffe000ada02f0": "__ZN9IOService16getInterruptTypeEiPi",
+    "0xfffffe000ada03f8": "__ZN9IOService19unregisterInterruptEi",
+    "0xfffffe000ada04e8": "__ZN9IOService17registerInterruptEiP8OSObjectPFvS1_PvPS_iES2_",
+    "0xfffffe000ada060c": "__ZN9IOService15setDeviceMemoryEP7OSArray",
+    "0xfffffe000ada0644": "__ZN9IOService15getDeviceMemoryEv",
+    "0xfffffe000ada06d0": "__ZN9IOService24mapDeviceMemoryWithIndexEjj",
+    "0xfffffe000ada0750": "__ZN9IOService24getDeviceMemoryWithIndexEj",
+    "0xfffffe000ada082c": "__ZN9IOService20getDeviceMemoryCountEv",
+    "0xfffffe000ada08ec": "__ZN9IOService12getResourcesEv",
+    "0xfffffe000ada08f8": "__ZN9IOService20callPlatformFunctionEPKcbPvS2_S2_S2_",
+    "0xfffffe000ada09c8": "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_",
+    "0xfffffe000ada0e2c": "__ZNK9IOService21getOpenClientIteratorEv",
+    "0xfffffe000ada12a8": "__ZNK9IOService17getClientIteratorEv",
+    "0xfffffe000ada12e4": "__ZNK9IOService9getClientEv",
+    "0xfffffe000ada1320": "__ZNK9IOService23getOpenProviderIteratorEv",
+    "0xfffffe000ada1478": "__ZNK9IOService19getProviderIteratorEv",
+    "0xfffffe000ada14b4": "__ZNK9IOService11getWorkLoopEv",
+    "0xfffffe000ada1528": "__ZNK9IOService11getProviderEv",
+    "0xfffffe000ada15ac": "__ZN9IOService6detachEPS_",
+    "0xfffffe000ada6b94": "__ZN9IOService6attachEPS_",
+    "0xfffffe000ada700c": "__ZN9IOService17comparePropertiesEP12OSDictionaryP12OSCollection",
+    "0xfffffe000ada718c": "__ZN9IOService15comparePropertyEP12OSDictionaryPK8OSString",
+    "0xfffffe000ada7278": "__ZN9IOService15comparePropertyEP12OSDictionaryPKc",
+    "0xfffffe000ada7364": "__ZN9IOService17addNeededResourceEPKc",
+    "0xfffffe000ada75d0": "__ZN9IOService13matchLocationEPS_",
+    "0xfffffe000ada7658": "__ZN9IOService18matchPropertyTableEP12OSDictionary",
+    "0xfffffe000ada7664": "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi",
+    "0xfffffe000ada7698": "__ZN9IOService10adjustBusyEi",
+    "0xfffffe000ada771c": "__ZN9IOService12getBusyStateEv",
+    "0xfffffe000ada772c": "__ZN9IOService15terminateClientEPS_j",
+    "0xfffffe000ada77d4": "__ZN9IOService20unlockForArbitrationEv",
+    "0xfffffe000ada7a10": "__ZN9IOService18lockForArbitrationEb",
+    "0xfffffe000ada7ef4": "__ZN9IOService8finalizeEj",
+    "0xfffffe000ada842c": "__ZN9IOService9terminateEj",
+    "0xfffffe000ada9484": "__ZNK9IOService12handleIsOpenEPKS_",
+    "0xfffffe000ada94a8": "__ZN9IOService11handleCloseEPS_j",
+    "0xfffffe000ada94c4": "__ZN9IOService10handleOpenEPS_jPv",
+    "0xfffffe000ada9550": "__ZNK9IOService6isOpenEPKS_",
+    "0xfffffe000ada95f8": "__ZN9IOService5closeEPS_j",
+    "0xfffffe000ada9824": "__ZN9IOService4openEPS_jPv",
+    "0xfffffe000ada99c0": "__ZN9IOService4stopEPS_",
+    "0xfffffe000ada99e8": "__ZN9IOService5startEPS_",
+    "0xfffffe000ada99f4": "__ZN9IOService5probeEPS_Pi",
+    "0xfffffe000ada99fc": "__ZN9IOService15registerServiceEj",
+    "0xfffffe000adb060c": "__ZNK9IOService8getStateEv",
+    "0xfffffe000adb0618": "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_",
+    "0xfffffe000adb08e4": "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_",
+    "0xfffffe000adb0bac": "__ZN9IOService22copyClientWithCategoryEPK8OSSymbol",
+    "0xfffffe000adb0d34": "__ZN9IOService12didTerminateEPS_jPb",
+    "0xfffffe000adb0e90": "__ZN9IOService13willTerminateEPS_j",
+    "0xfffffe000adb0f20": "__ZN9IOService16requestTerminateEPS_j",
+    "0xfffffe000adb0fc4": "__ZN9IOService4initEP15IORegistryEntryPK15IORegistryPlane",
+    "0xfffffe000adb1074": "__ZNK9IOService19serializePropertiesEP11OSSerialize",
+    "0xfffffe000adb107c": "__ZN9IOService4initEP12OSDictionary",
+    "0xfffffe000adb112c": "__ZN9IOService4freeEv",
+    "0xfffffe000adb7584": "__ZN9IOServiceC2EPK11OSMetaClass",
+    "0xfffffe000adb75dc": "__ZN9IOServiceD2Ev",
+    "0xfffffe000adb8574": "__ZNK9IOService10isInactiveEv",
+    "0xfffffe000adba19c": "__ZN9IOService11getPlatformEv",
+    "0xfffffe000adba1ac": "__ZN9IOService15getPMRootDomainEv",
+    "0xfffffe000adc2ef4": "__ZN9IOService6PMinitEv",
+    "0xfffffe000add5a54": "__ZN9IOService10joinPMtreeEPS_",
+    "0xfffffe000add5a98": "__ZN9IOService6PMstopEv",
+    "0xfffffe000add5e2c": "__ZN9IOService13addPowerChildEPS_",
+    "0xfffffe000add6968": "__ZN9IOService16removePowerChildEP17IOPowerConnection",
+    "0xfffffe000add6ba8": "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem",
+    "0xfffffe000add6fb4": "__ZN9IOService24registerInterestedDriverEPS_",
+    "0xfffffe000add7244": "__ZN9IOService26deRegisterInterestedDriverEPS_",
+    "0xfffffe000add77f4": "__ZN9IOService23requestPowerDomainStateEmP17IOPowerConnectionm",
+    "0xfffffe000add7efc": "__ZN9IOService18changePowerStateToEm",
+    "0xfffffe000add7fb4": "__ZN9IOService22changePowerStateToPrivEm",
+    "0xfffffe000add859c": "__ZN9IOService19powerOverrideOnPrivEv",
+    "0xfffffe000add863c": "__ZN9IOService20powerOverrideOffPrivEv",
+    "0xfffffe000add86dc": "__ZN9IOService14activityTickleEmm",
+    "0xfffffe000add8748": "__ZN9IOService18setIdleTimerPeriodEm",
+    "0xfffffe000add891c": "__ZN9IOService15nextIdleTimeoutEyyj",
+    "0xfffffe000add8980": "__ZN9IOService17setAggressivenessEmm",
+    "0xfffffe000add898c": "__ZN9IOService17getAggressivenessEmPm",
+    "0xfffffe000add8a18": "__ZN9IOService13askChangeDownEm",
+    "0xfffffe000add8a28": "__ZN9IOService14tellChangeDownEm",
+    "0xfffffe000add8a38": "__ZN9IOService16tellNoChangeDownEm",
+    "0xfffffe000add913c": "__ZN9IOService12tellChangeUpEm",
+    "0xfffffe000add914c": "__ZN9IOService16allowPowerChangeEm",
+    "0xfffffe000add91e0": "__ZN9IOService17cancelPowerChangeEm",
+    "0xfffffe000add9e18": "__ZN9IOService13setPowerStateEmPS_",
+    "0xfffffe000add9e24": "__ZN9IOService27maxCapabilityForDomainStateEm",
+    "0xfffffe000add9e8c": "__ZN9IOService31initialPowerStateForDomainStateEm",
+    "0xfffffe000add9f00": "__ZN9IOService24powerStateForDomainStateEm",
+    "0xfffffe000add9f68": "__ZN9IOService22powerStateWillChangeToEmmPS_",
+    "0xfffffe000add9f74": "__ZN9IOService21powerStateDidChangeToEmmPS_",
+    "0xfffffe000add9f80": "__ZN9IOService15powerChangeDoneEm",
+    "0xfffffe000add9f88": "__ZN9IOService18systemWillShutdownEj",
+    "0xfffffe000ade75d4": "__ZN10IOWorkLoop8workLoopEv",
+    "0xfffffe000ade796c": "__ZNK13IOEventSource8onThreadEv",
+    "0xfffffe000ade79a4": "__ZNK13IOEventSource11getWorkLoopEv",
+    "0xfffffe000ade79b0": "__ZNK13IOEventSource9isEnabledEv",
+    "0xfffffe000ade79c0": "__ZN13IOEventSource7disableEv",
+    "0xfffffe000ade79cc": "__ZN13IOEventSource6enableEv",
+    "0xfffffe000ade7a0c": "__ZNK13IOEventSource9getActionEv",
+    "0xfffffe000ade7a28": "__ZN13IOEventSource9setActionEPFvP8OSObjectzE",
+    "0xfffffe000ade7a84": "__ZNK13IOEventSource7getNextEv",
+    "0xfffffe000ade7a90": "__ZN13IOEventSource7setNextEPS_",
+    "0xfffffe000ade7a9c": "__ZN13IOEventSource11setWorkLoopEP10IOWorkLoop",
+    "0xfffffe000ade7af4": "__ZN13IOEventSource4initEP8OSObjectPFvS1_zE",
+    "0xfffffe000ade7b7c": "__ZN13IOEventSource4freeEv",
+    "0xfffffe000ade81a0": "__ZN13IOEventSourceC2EPK11OSMetaClass",
+    "0xfffffe000ade81f8": "__ZN13IOEventSourceD2Ev",
+    "0xfffffe000ade8334": "__ZN13IOEventSource19signalWorkAvailableEv",
+    "0xfffffe000adead08": "__ZN13IOCommandGate11commandGateEP8OSObjectPFiS1_PvS2_S2_S2_E",
+    "0xfffffe000adeadb4": "__ZN13IOCommandGate14runActionBlockEU13block_pointerFivE",
+    "0xfffffe000adeae14": "__ZN9IOCommand4initEv",
+    "0xfffffe000adeb440": "__ZN9IOCommandC2EPK11OSMetaClass",
+    "0xfffffe000adeb498": "__ZN9IOCommandD2Ev",
+    "0xfffffe000adeb678": "__ZN13IOCommandPool15gatedGetCommandEPP9IOCommandb",
+    "0xfffffe000adeb8ec": "__ZN13IOCommandPool4initEP9IOServiceP10IOWorkLoopj",
+    "0xfffffe000adec1f4": "__ZN13IOCommandPoolC2EPK11OSMetaClass",
+    "0xfffffe000adec254": "__ZN13IOCommandPoolD2Ev",
+    "0xfffffe000adec494": "__ZN13IOCommandPool12withWorkLoopEP10IOWorkLoop",
+    "0xfffffe000adee4b0": "__ZN28IOFilterInterruptEventSource26filterInterruptEventSourceEP8OSObjectPFvS1_P22IOInterruptEventSourceiEPFbS1_PS_EP9IOServicei",
+    "0xfffffe000adefd9c": "__ZN18IOTimerEventSource16timerEventSourceEjP8OSObjectPFvS1_PS_E",
+    "0xfffffe000adf001c": "__ZN18IOTimerEventSource16timerEventSourceEP8OSObjectPFvS1_PS_E",
+    "0xfffffe000adf16c4": "__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm",
+    "0xfffffe000adf1874": "__ZN24IOBufferMemoryDescriptor22inTaskWithPhysicalMaskEP4taskjyy",
+    "0xfffffe000adf1a28": "__ZN24IOBufferMemoryDescriptor11withOptionsEjmm",
+    "0xfffffe000adf1af0": "__ZN24IOBufferMemoryDescriptor12withCapacityEmjb",
+    "0xfffffe000adf1d08": "__ZN12IODMACommand16createCopyBufferEjy",
+    "0xfffffe000adf1dd0": "__ZN12IODMACommand24prepareWithSpecificationEPFbPS_NS_9Segment64EPvjEPKNS_14SegmentOptionsEjP8IOMapperyybb",
+    "0xfffffe000adf218c": "__ZN12IODMACommand21initWithSpecificationEPFbPS_NS_9Segment64EPvjEPKNS_14SegmentOptionsEjP8IOMapperS2_",
+    "0xfffffe000adf2210": "__ZN12IODMACommand14initWithRefConEPv",
+    "0xfffffe000adf2270": "__ZN12IODMACommand26getPreparedOffsetAndLengthEPyS0_",
+    "0xfffffe000adf22ac": "__ZN12IODMACommand24prepareWithSpecificationEPFbPS_NS_9Segment64EPvjEhyNS_14MappingOptionsEyjP8IOMapperyybb",
+    "0xfffffe000adf2334": "__ZN12IODMACommand8transferEjyPvy",
+    "0xfffffe000adf2b54": "__ZN12IODMACommand15genIOVMSegmentsEPyPvPj",
+    "0xfffffe000adf2c50": "__ZN12IODMACommand11synchronizeEj",
+    "0xfffffe000adf3e48": "__ZNK12IODMACommand19getMemoryDescriptorEv",
+    "0xfffffe000adf4214": "__ZN12IODMACommand12cloneCommandEPv",
+    "0xfffffe000adf4bf0": "__ZN12IODMACommandC2EPK11OSMetaClass",
+    "0xfffffe000adf4c50": "__ZN12IODMACommandD2Ev",
+    "0xfffffe000adf5074": "__ZN12IODMACommand17withSpecificationEPFbPS_NS_9Segment64EPvjEhyNS_14MappingOptionsEyjP8IOMapperS2_",
+    "0xfffffe000adf52dc": "__ZN12IODMACommand12OutputHost64EPS_NS_9Segment64EPvj",
+    "0xfffffe000adf7120": "__ZN8IOMapper19copyMapperForDeviceEP9IOService",
+    "0xfffffe000adfbb20": "__ZN18IOMemoryDescriptor19createMappingInTaskEP4taskyjyy",
+    "0xfffffe000ae05b60": "__ZN18IOMemoryDescriptor11withAddressEPvyj",
+    "0xfffffe000ae05c38": "__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task",
+    "0xfffffe000ae05dc4": "__ZN18IOMemoryDescriptor17withAddressRangesEP14IOVirtualRangejjP4task",
+    "0xfffffe000ae11b58": "_PEGetMachineName",
+    "0xfffffe000ae12020": "_PEHaltRestart",
+    "0xfffffe000ae2c3ac": "__ZN12IOUserClient24getTargetAndTrapForIndexEPP9IOServicej",
+    "0xfffffe000ae2c400": "__ZN12IOUserClient23getExternalTrapForIndexEj",
+    "0xfffffe000ae2c40c": "__ZN12IOUserClient31getAsyncTargetAndMethodForIndexEPP9IOServicej",
+    "0xfffffe000ae2c460": "__ZN12IOUserClient26getTargetAndMethodForIndexEPP9IOServicej",
+    "0xfffffe000ae2c4b4": "__ZN12IOUserClient30getExternalAsyncMethodForIndexEj",
+    "0xfffffe000ae2c4c0": "__ZN12IOUserClient25getExternalMethodForIndexEj",
+    "0xfffffe000ae2c4cc": "__ZN12IOUserClient20exportObjectToClientEP4taskP8OSObjectPS3_",
+    "0xfffffe000ae2c530": "__ZN12IOUserClient19clientMemoryForTypeEjPjPP18IOMemoryDescriptor",
+    "0xfffffe000ae2c540": "__ZN12IOUserClient13connectClientEPS_",
+    "0xfffffe000ae2c550": "__ZN12IOUserClient24getNotificationSemaphoreEjPP9semaphore",
+    "0xfffffe000ae2c570": "__ZN12IOUserClient10getServiceEv",
+    "0xfffffe000ae2c57c": "__ZN12IOUserClient10clientDiedEv",
+    "0xfffffe000ae2c700": "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary",
+    "0xfffffe000ae2c780": "__ZN12IOUserClient24registerNotificationPortEP8ipc_portjy",
+    "0xfffffe000ae2ecec": "__ZN12IOUserClient4initEP12OSDictionary",
+    "0xfffffe000ae2eee8": "__ZN12IOUserClient4initEv",
+    "0xfffffe000ae3101c": "__ZN12IOUserClientC2EPK11OSMetaClass",
+    "0xfffffe000ae31074": "__ZN12IOUserClientD2Ev",
+    "0xfffffe000ae31a50": "__ZN12IOUserClient21copyClientEntitlementEP4taskPKc",
+    "0xfffffe000ae32bdc": "__ZN12IOUserClient23releaseAsyncReference64EPy",
+    "0xfffffe000ae32f98": "__ZN12IOUserClient17sendAsyncResult64EPyiS0_j",
+    "0xfffffe000ae49c98": "_strtoul",
+    "0xfffffe000ae4a424": "__ZN15OSMetaClassBase8DispatchE5IORPC",
+    "0xfffffe000ae93e18": "_registerPrioritySleepWakeInterest",
+    "0xfffffe000aea1b9c": "_PE_parse_boot_argn",
+    "0xfffffe000aea25dc": "_PE_enter_debugger",
+    "0xfffffe000aed90d8": "___stack_chk_fail",
+    "0xfffffe000aed9c18": "_panic",
+    "0xfffffe000aeedd34": "__ZNK11OSMetaClass9serializeEP11OSSerialize",
+    "0xfffffe000aeede48": "___cxa_pure_virtual",
+    "0xfffffe000b1e0000": "___stack_chk_guard",
+    "0xfffffe000b2543b0": "__ZN12OSCollection10gMetaClassE",
+    "0xfffffe000b255390": "__ZN13IOCommandPool10gMetaClassE",
+    "0xfffffe000b255458": "__ZN12IODMACommand10gMetaClassE",
+    "0xfffffe000b255480": "__ZN9IOCommand10gMetaClassE",
+    "0xfffffe000b255878": "_gIOPlatformPanicActionKey",
+    "0xfffffe000b2566f0": "__ZN12IOUserClient10gMetaClassE",
+    "0xfffffe000b256758": "__ZN13IOEventSource10gMetaClassE",
+    "0xfffffe000b256c88": "__ZN8OSObject10gMetaClassE",
+    "0xfffffe000b256d28": "__ZN9IOService10gMetaClassE",
+    "0xfffffe000b256db8": "_gIODTPlane",
+    "0xfffffe000b256e48": "_gIOServicePlane",
+    "0xfffffe000b257070": "_kdebug_enable",
+    "0xfffffe000b2572f0": "__NSConcreteStackBlock"
+  },
+  "kexts": [
+    {
+      "bundle_id": "com.apple.driver.usb.AppleUSBCommon",
+      "name": "Common",
+      "segments": [
+        {
+          "name": "__TEXT",
+          "size": 2703,
+          "va": "0xfffffe000777fca0"
+        },
+        {
+          "name": "__TEXT_EXEC",
+          "size": 20760,
+          "va": "0xfffffe0009697b80"
+        },
+        {
+          "name": "__DATA",
+          "size": 480,
+          "va": "0xfffffe000b436f60"
+        },
+        {
+          "name": "__DATA_CONST",
+          "size": 4064,
+          "va": "0xfffffe00080a76f0"
+        }
+      ]
+    },
+    {
+      "bundle_id": "com.apple.iokit.IOUSBDeviceFamily",
+      "name": "Family",
+      "segments": [
+        {
+          "name": "__TEXT",
+          "size": 20633,
+          "va": "0xfffffe000798aba0"
+        },
+        {
+          "name": "__TEXT_EXEC",
+          "size": 162776,
+          "va": "0xfffffe000a0e52f0"
+        },
+        {
+          "name": "__DATA",
+          "size": 776,
+          "va": "0xfffffe000b4703e8"
+        },
+        {
+          "name": "__DATA_CONST",
+          "size": 17592,
+          "va": "0xfffffe0008218b00"
+        }
+      ]
+    },
+    {
+      "bundle_id": "com.apple.driver.AppleUSBXDCI",
+      "name": "XDCI",
+      "segments": [
+        {
+          "name": "__TEXT",
+          "size": 34740,
+          "va": "0xfffffe000798fc40"
+        },
+        {
+          "name": "__TEXT_EXEC",
+          "size": 126088,
+          "va": "0xfffffe000a10ced0"
+        },
+        {
+          "name": "__DATA",
+          "size": 456,
+          "va": "0xfffffe000b4706f0"
+        },
+        {
+          "name": "__DATA_CONST",
+          "size": 6304,
+          "va": "0xfffffe000821cfb8"
+        }
+      ]
+    },
+    {
+      "bundle_id": "com.apple.driver.AppleUSBDeviceMux",
+      "name": "Mux",
+      "segments": [
+        {
+          "name": "__TEXT",
+          "size": 6614,
+          "va": "0xfffffe0007781180"
+        },
+        {
+          "name": "__TEXT_EXEC",
+          "size": 22672,
+          "va": "0xfffffe000969ffa0"
+        },
+        {
+          "name": "__DATA",
+          "size": 308,
+          "va": "0xfffffe000b437268"
+        },
+        {
+          "name": "__DATA_CONST",
+          "size": 3728,
+          "va": "0xfffffe00080a94c8"
+        }
+      ]
+    }
+  ]
+}

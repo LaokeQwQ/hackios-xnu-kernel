@@ -29,6 +29,9 @@ def function(source, name):
 
 
 HEADER = r'''
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1 /* BSD caddr_t in sys/types.h with -std=c11 */
+#endif
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -88,8 +91,8 @@ typedef void *thread_t;
 #define THREAD_CONTINUE_NULL NULL
 static unsigned idle_waits,wakeups;
 uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms) { return ms + off_ms; }
-static int assert_wait_deadline(event_t e, int interruptible, uint64_t deadline) {
-    (void)e; (void)interruptible; (void)deadline; idle_waits++; return 0;
+static int assert_wait(event_t e, int interruptible) {
+    (void)e; (void)interruptible; idle_waits++; return 0;
 }
 static int assert_wait_timeout(event_t e,int interruptible,uint32_t interval,uint32_t scale) {
     (void)e;(void)interruptible;(void)interval;(void)scale;idle_waits++;return 0;
@@ -118,8 +121,9 @@ static void lck_spin_lock(void *p) { (void)p; }
 static void lck_spin_unlock(void *p) { (void)p; }
 static uint32_t tlmm_memory[0x150000/4], lpi_memory[0x30000/4], va_memory[0x2000/4];
 static uint32_t tx_memory[0x20000 / 4], swr_memory[0x8000 / 4];
-static vm_offset_t tlmm_base;
-static bool hw_up=true;static unsigned released;
+static vm_offset_t tlmm_base, lpi_tlmm_base, va_swrm_base, va_macro_base, tx_macro_base;
+static bool hw_up=true;static unsigned released, held_sp;
+static uint32_t held_stack[8];
 static unsigned map_calls,fail_map,commands,fail_command;
 static bool annibale_adsp_is_hw_up(void) { return hw_up; }
 static vm_offset_t ml_io_map(uintptr_t at,uintptr_t size) {
@@ -150,6 +154,7 @@ static vm_offset_t ml_io_map(uintptr_t at,uintptr_t size) {
 static int16_t storage[65536], *mic_ring=storage;
 static uint32_t mic_ring_head,mic_ring_tail,mic_open_clients,mic_token;
 static uint32_t mic_graphs_opened;static bool mic_graphs_started,mic_hw_prepared;
+static uint32_t mic_prm_held;
 static int mic_capture_error;
 static uint64_t last_blocking_read_ns;
 static volatile uint64_t mic_last_read_ns;
@@ -170,11 +175,13 @@ static uint8_t dma_buffer[65536];
 static volatile uint8_t *reach_buffer=dma_buffer;
 static uint32_t map_handle=0x4321;
 static uint64_t dsp_address=0x1cf66f000ULL;
+static bool reach_init_pending;
 static unsigned fault,read_requests;
 static uint32_t reply_bytes=1920;
 static bool annibale_audio_reach_dma_info(volatile uint8_t **va,uint64_t *pa,uint64_t *dsp,uint32_t *handle) {
     *va=dma_buffer;*pa=0xcf66f000;*dsp=dsp_address;*handle=map_handle;return dma_available;
 }
+static bool annibale_audio_reach_init_pending(void) { return reach_init_pending; }
 bool annibale_mic_gpr_event(uint32_t src_port,uint32_t dst_port,uint32_t opcode,
     const void *payload,uint32_t len);
 static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
@@ -194,13 +201,21 @@ static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
     }
     (void)count;
     if(p[5]==0x0100100f) {
+        assert(held_sp < 8);
+        held_stack[held_sp++] = p[11] == 0x0800102c ? (0x2000u | p[15]) : (0x1000u | p[14]);
         if(op) *op=0x02001002;
         if(words && count>=2) { words[0]=p[5];words[1]=0; }
         return true;
     }
     if(p[5]==0x01001010) {
-        /* Clocks before cores, each by its id alone. */
-        assert(released<3 ? p[11]==0x0800102c && p[12]==8 && p[14]==1 : p[11]==0x08001032 && p[12]==4);
+        /* Exact LIFO reverse order of acquired PRM resources: clocks before cores, each by id alone. */
+        assert(held_sp > 0);
+        uint32_t want = held_stack[--held_sp];
+        if ((want & 0xf000u) == 0x2000u) {
+            assert(p[11]==0x0800102c && p[12]==8 && p[14]==1 && p[15]==(want & 0xfffu));
+        } else {
+            assert(p[11]==0x08001032 && p[12]==4 && p[14]==(want & 0xfffu));
+        }
         released++;if(op) *op=0x02001003;return true;
     }
     if(op) *op=0x02001005;
@@ -210,10 +225,13 @@ static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
 '''
 MAIN = r'''
 static void reset(void) {
-    assert(locked==0);thread_test=false;tlmm_base=0;hw_up=true;map_handle=0x4321;released=0;
+    assert(locked==0);thread_test=false;
+    tlmm_base=lpi_tlmm_base=va_swrm_base=va_macro_base=tx_macro_base=0;
+    hw_up=true;map_handle=0x4321;reach_init_pending=false;released=held_sp=0;
     map_calls=fail_map=commands=fail_command=read_requests=0;
-    mic_hw_prepared=mic_graphs_started=mic_busy=false;mic_graphs_opened=0;mic_capture_error=0;mic_open_clients=0;
+    mic_hw_prepared=mic_graphs_started=mic_busy=false;mic_prm_held=0;mic_graphs_opened=0;mic_capture_error=0;mic_open_clients=0;
     memset(tlmm_memory,0,sizeof(tlmm_memory));memset(lpi_memory,0,sizeof(lpi_memory));memset(va_memory,0,sizeof(va_memory));
+    memset(tx_memory,0,sizeof(tx_memory));memset(swr_memory,0,sizeof(swr_memory));
     mic_inflight_mask=0;mic_slot_map_handle=0;mic_slot_dsp_base=0;mic_slot_dma_va=NULL;
     mic_async_failed=false;mic_sent_count=mic_done_count=mic_last_bytes=mic_peak=0;last_blocking_read_ns=0;
     mic_last_read_ns = 0;
@@ -251,32 +269,33 @@ static bool submit_async_case(uint32_t slot, uint32_t *bytes_out) {
 int main(void) {
     for(unsigned failure=1;failure<=2;failure++) {
         reset();fail_map=failure;
-        assert(!mic_hw_prepare() && !mic_hw_prepared);
+        assert(!mic_hw_prepare() && !mic_hw_prepared && held_sp==0 && mic_prm_held==0 && released==5);
     }
     reset();hw_up=false;assert(!mic_hw_prepare() && !mic_hw_prepared && commands==0);
     reset();map_handle=0;assert(!mic_hw_prepare() && !mic_hw_prepared && commands==0);
-    for(unsigned failure=1;failure<=2;failure++) {
+    for(unsigned failure=1;failure<=5;failure++) {
         reset();fail_command=failure;
-        assert(!mic_hw_prepare() && !mic_hw_prepared);
+        assert(!mic_hw_prepare() && !mic_hw_prepared && held_sp==0 && mic_prm_held==0 && released==failure-1);
     }
-    reset();assert(mic_hw_prepare() && mic_hw_prepared);
+    reset();assert(mic_hw_prepare() && mic_hw_prepared && held_sp==5);
     unsigned saved=commands;assert(mic_hw_prepare() && commands==saved);
-    stop_capture_graphs();assert(!mic_hw_prepared && released==5 && commands==saved+5);
+    stop_capture_graphs();assert(!mic_hw_prepared && released==5 && held_sp==0 && commands==saved+5);
     stop_capture_graphs();assert(released==5);
-    assert(mic_hw_prepare() && mic_hw_prepared);
+    assert(mic_hw_prepare() && mic_hw_prepared && held_sp==5);
     /* Five PRM votes, five graph open/config commands, then four prepare/start commands. */
     for (unsigned failure = 1; failure <= 14; failure++) {
         reset();
         fail_command = failure;
         unsigned closes = (failure == 7 || failure == 8) ? 1u : (failure == 9 || failure == 10 ? 2u : 0u);
         unsigned retries = failure >= 11 ? 2u : 0u;
+        unsigned prm_releases = failure <= 5 ? (failure - 1u) : 5u;
         assert(!start_capture_graphs() && !mic_graphs_started && !mic_busy);
-        /* what was asked of the DSP before is given back: both graphs' stop, and the five votes */
-        assert(commands == failure + retries + closes + (failure > 10 ? 2u : 0u) + (failure > 5 ? 5u : 0u));
-        assert(!mic_hw_prepared);
+        /* Every PRM vote and graph started before the failure is released in reverse order. */
+        assert(commands == failure + retries + closes + (failure > 10 ? 2u : 0u) + prm_releases);
+        assert(!mic_hw_prepared && held_sp == 0 && mic_prm_held == 0 && released == prm_releases);
         assert(mic_graphs_opened == (failure <= 10 ? 0u : 3u));
-        fail_command = commands = 0;
-        assert(start_capture_graphs() && mic_graphs_started && mic_busy);
+        fail_command = commands = released = 0;
+        assert(start_capture_graphs() && mic_graphs_started && mic_busy && held_sp == 5);
         assert(commands == (failure <= 10 ? 14u : 9u));
     }
     reset();
@@ -308,9 +327,10 @@ int main(void) {
     reset();fail_command=1;
     assert(mic_cdev_open(0,0,0,NULL)==EIO && mic_open_clients==0);
     reset();assert(mic_cdev_open(0,0,0,NULL)==0 && mic_open_clients==1);
-    u=(struct uio){.remaining=8};assert(annibale_mic_read(&u,IO_NDELAY)==EAGAIN && moves==0);
+    u=(struct uio){.remaining=8};assert(mic_cdev_read(0,&u,IO_NDELAY)==EAGAIN && moves==0);
     storage[0]=111;storage[1]=-222;mic_ring_head=2;
-    assert(annibale_mic_read(&u,IO_NDELAY)==0 && u.offset==4 && u.remaining==4);
+    assert(mic_cdev_read(0,&u,IO_NDELAY)==0 && u.offset==4 && u.remaining==4);
+    assert(!mic_last_read_ns);
     assert(u.data[0]==111 && u.data[1]==-222);
     recording=false;
     assert(!mic_cdev_close(0,0,0,NULL));
@@ -342,13 +362,14 @@ def main():
     source += ''.join(function(MIC, name) for name in (
         'mic_prm_vote_hw_core', 'mic_prm_set_clk', 'mic_configure_dmic_pins',
         'mic_swr_master_on', 'mic_program_dec', 'mic_setup_tx_macro', 'mic_configure_va_macro',
-        'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
-        'mic_apply_combo', 'mic_dump_regs', 'start_graphs', 'mic_hw_release', 'start_capture_graphs', 'stop_capture_graphs',
+        'mic_hw_release', 'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
+        'mic_apply_combo', 'mic_dump_regs', 'start_graphs', 'start_capture_graphs', 'stop_capture_graphs',
         'queue_capture_slot_async', 'harvest_capture_period', 'annibale_mic_gpr_event',
-        'mic_capture_active', 'mic_capture_thread', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
+        'mic_capture_active', 'mic_reach_waiting', 'mic_capture_thread', 'mic_read_samples', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close', 'mic_cdev_read'))
     source += MAIN
     mutations = (
-        ('keep expired input lease', '__atomic_store_n(&mic_last_read_ns, 0, __ATOMIC_RELEASE);', '(void)0;'),
+        ('give dedicated input a shared lease', 'mic_read_samples(uio, ioflag, false)',
+         'mic_read_samples(uio, ioflag, true)'),
         ('validate frame count in place of word 13', 'words[13] != 0', 'words[9] != 0'),
         ('truncate reply copy', 'memcpy(words, payload, sizeof(words));', 'memset(words, 0, sizeof(words)); memcpy(words, payload, 32);'),
         ('accept odd byte count', '(words[4] % sizeof(int16_t)) != 0', 'false'),

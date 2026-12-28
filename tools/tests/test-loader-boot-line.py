@@ -21,6 +21,7 @@ def block(path, begin, end=None):
 
 base = loader / 'loader_01_base_log_dt.inc'
 run = loader / 'loader_05_layout_run_kernel.inc'
+nvram_ba = loader / 'loader_04b_nvram_bootargs.inc'
 code = r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -28,12 +29,21 @@ code = r'''
 #include <assert.h>
 #include <stddef.h>
 #define PAGE_SIZE_MAX 0x4000
-#define print(...) abort()
+#define NVRAM_BANK_SIZE 0x2000u
+static int allow_print;
+#define print(...) do { if (!allow_print) abort(); } while (0)
 #include <stdlib.h>
 #define boot_args loader_args
 ''' + block(base, 'struct boot_video {', '#define MH_MAGIC_64') + r'''
 #undef boot_args
+''' + nvram_ba.read_text() + r'''
 static struct { int uart; } platform = {1}, *PLAT = &platform;
+static uint8_t mock_nvram_bank[NVRAM_BANK_SIZE];
+static uint32_t nvram_load(uint8_t *image, uint32_t *banks) {
+    memcpy(image, mock_nvram_bank, NVRAM_BANK_SIZE);
+    *banks = 2;
+    return 0;
+}
 static int starts_with(const char *p, const char *s) { return strncmp(p,s,strlen(s)) == 0; }
 static char *compose(struct loader_args *ba, const char *cmdline, int extended) {
     struct { const char *cmdline; int extended_cmdline; } pi = {cmdline, extended};
@@ -42,6 +52,8 @@ static char *compose(struct loader_args *ba, const char *cmdline, int extended) 
     uint64_t low_dma = 1;
     #define LOW_DMA_SIZE (128ull << 20)
 ''' + block(run, 'ba->revision =', 'ba->version =') + block(run, 'int own_serial =', '/* --- device tree') + r'''
+    (void)nvram_banks;
+    (void)nvram_bank;
     return line;
 }
 #undef BOOT_LINE_LENGTH
@@ -110,6 +122,57 @@ int main(void) {
         assert(strlen(ba.commandLine) == 1023);
         assert(ba.commandLine[1022] == 'b');
         assert(strstr(ba.commandLine, "autounlock") == NULL);
+    }
+    /* Populated CHRP NVRAM annibale-boot-args appends allowlisted tokens and drops forbidden ones. */
+    {
+        memset(mock_nvram_bank, 0, sizeof(mock_nvram_bank));
+        mock_nvram_bank[0] = 0x5au;
+        mock_nvram_bank[2] = 2u;
+        memcpy(mock_nvram_bank + 4, "nvram", 5);
+        mock_nvram_bank[1] = nba_chrp_sum(mock_nvram_bank);
+        uint32_t cblocks = (NVRAM_BANK_SIZE - 0x20u) / 16u;
+        mock_nvram_bank[0x20] = 0x70u;
+        mock_nvram_bank[0x22] = (uint8_t)(cblocks & 0xffu);
+        mock_nvram_bank[0x23] = (uint8_t)(cblocks >> 8);
+        memcpy(mock_nvram_bank + 0x24, "common", 6);
+        mock_nvram_bank[0x21] = nba_chrp_sum(mock_nvram_bank + 0x20);
+        const char *kv = "annibale-boot-args=rd=md0 nfc=1 syssleep=1";
+        memcpy(mock_nvram_bank + 0x30, kv, strlen(kv) + 1u);
+        mock_nvram_bank[20] = 3u;
+        uint32_t ad = nba_adler32(mock_nvram_bank, sizeof(mock_nvram_bank));
+        mock_nvram_bank[16] = (uint8_t)(ad & 0xffu);
+        mock_nvram_bank[17] = (uint8_t)((ad >> 8) & 0xffu);
+        mock_nvram_bank[18] = (uint8_t)((ad >> 16) & 0xffu);
+        mock_nvram_bank[19] = (uint8_t)((ad >> 24) & 0xffu);
+
+        allow_print = 1;
+        struct loader_args ba = {0};
+        char *line = compose(&ba, "root_apfs=ufs_darwin", 1);
+        assert(strstr(line, " nfc=1 syssleep=1") != NULL);
+        assert(strstr(line, "rd=md0") == NULL);
+        assert(strcmp(ba.commandLine, line) == 0);
+
+        /* Bypass when annibale_nvram_args=0 is present */
+        memset(&ba, 0, sizeof(ba));
+        line = compose(&ba, "root_apfs=ufs_darwin annibale_nvram_args=0", 1);
+        assert(strstr(line, "nfc=1") == NULL && strstr(line, "syssleep=1") == NULL);
+
+        /* One-shot annibale-safemode=2 skips annibale-boot-args and appends safe flags */
+        const char *sm_kv = "annibale-safemode=2";
+        memcpy(mock_nvram_bank + 0x30 + strlen(kv) + 1u, sm_kv, strlen(sm_kv) + 1u);
+        ad = nba_adler32(mock_nvram_bank, sizeof(mock_nvram_bank));
+        mock_nvram_bank[16] = (uint8_t)(ad & 0xffu);
+        mock_nvram_bank[17] = (uint8_t)((ad >> 8) & 0xffu);
+        mock_nvram_bank[18] = (uint8_t)((ad >> 16) & 0xffu);
+        mock_nvram_bank[19] = (uint8_t)((ad >> 24) & 0xffu);
+        memset(&ba, 0, sizeof(ba));
+        line = compose(&ba, "root_apfs=ufs_darwin", 1);
+        assert(strstr(line, " annibale_safemode=1 annibale_safe_gfx=1") != NULL);
+        assert(strstr(line, "nfc=1") == NULL && strstr(line, "syssleep=1") == NULL);
+        assert(strcmp(ba.commandLine, line) == 0);
+
+        allow_print = 0;
+        memset(mock_nvram_bank, 0, sizeof(mock_nvram_bank));
     }
 }
 '''

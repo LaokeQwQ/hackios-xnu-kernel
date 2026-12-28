@@ -67,6 +67,17 @@ class ReportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report(invalid)
 
+    def test_dwc31_and_dwc32_signatures(self):
+        for sig in ("0x3331180a", "0x3332200a"):
+            before = dict(regs(10, dctl=0x80000000, dsts=0), gsnpsid=sig)
+            a0 = dict(regs(20), gsnpsid=sig)
+            a1 = dict(regs(30), gsnpsid=sig)
+            result = report({"board": "annibale", "stop_status": "0x0", "before": before, "after": [a0, a1]})
+            self.assertEqual(result["observations"], ["firmware-return-success", "halted-observed"])
+        bad_before = dict(regs(10, dctl=0x80000000, dsts=0), gsnpsid="0x12340000")
+        with self.assertRaises(ValueError):
+            report({"board": "annibale", "stop_status": "0x0", "before": bad_before, "after": []})
+
     def test_cli_saved_capture_and_size_limit(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "capture.json"

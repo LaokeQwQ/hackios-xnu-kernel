@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parents[2]
 APFS_DIR = ROOT / "xnu/files/bsd/miscfs/apfs"
 
 STUBS = r"""
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -19,6 +22,9 @@ STUBS = r"""
 #include <sys/types.h>
 #include <time.h>
 
+#if defined(__linux__) && !defined(ENOATTR)
+#define ENOATTR ENODATA
+#endif
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -75,9 +81,9 @@ typedef struct { uint32_t capabilities[4]; uint32_t valid[4]; } vol_capabilities
 typedef struct vnode *vnode_t;
 typedef struct mount *mount_t;
 typedef void *vfs_context_t;
-typedef struct { uint32_t val[2]; } fsid_t;
+typedef struct { uint32_t val[2]; } mock_fsid_t;
 struct vfsstatfs {
-    fsid_t f_fsid;
+    mock_fsid_t f_fsid;
     uint32_t f_bsize, f_iosize;
     uint64_t f_blocks, f_bfree, f_bavail, f_bused, f_files, f_ffree;
 };
@@ -144,11 +150,26 @@ struct apfs_mount {
 struct apfs_node {
     struct apfs_mount *an_mount;
     uint64_t an_id, an_parent, an_size, an_wseq;
+    uint16_t an_mode;
     bool an_orphan;
     struct apfs_inode an_ino;
 };
-struct vnode { int type; struct apfs_node node; };
+struct vnode { int type; bool mapped_writable; struct apfs_node node; };
 struct vnop_getattr_args { vnode_t a_vp; struct vnode_attr *a_vap; };
+typedef void *upl_t;
+typedef uint32_t upl_offset_t;
+typedef uint32_t upl_size_t;
+#define UPL_NOCOMMIT 0x01
+#define UPL_ABORT_FREE_ON_EMPTY 0x02
+struct vnop_pageout_args {
+    vnode_t a_vp;
+    upl_t a_pl;
+    upl_offset_t a_pl_offset;
+    off_t a_f_offset;
+    size_t a_size;
+    int a_flags;
+};
+struct vnop_mnomap_args { vnode_t a_vp; };
 
 static struct vfsstatfs mock_statfs = { .f_fsid = { .val = { 7, 0 } } };
 static struct vfsstatfs *vfs_statfs(mount_t mp) { (void)mp; return &mock_statfs; }
@@ -156,7 +177,22 @@ static struct vfsstatfs *vfs_statfs(mount_t mp) { (void)mp; return &mock_statfs;
 #define APFS_VP(vp) (&(vp)->node)
 #define APFS_VP_MOUNT(vp) ((vp)->node.an_mount)
 #define vnode_isdir(vp) ((vp)->type == VDIR)
+#define vnode_isreg(vp) ((vp)->type == VREG)
 #define vnode_vtype(vp) ((vp)->type)
+static bool ubc_is_mapped_writable(const struct vnode *vp) { return vp != NULL && vp->mapped_writable; }
+static int mock_pageout_err = 0;
+static int mock_upl_aborts = 0;
+static int mock_wdirty_calls = 0;
+static void ubc_upl_abort_range(upl_t pl, upl_offset_t off, upl_size_t sz, int flags) {
+    (void)pl; (void)off; (void)sz; (void)flags; mock_upl_aborts++;
+}
+static int cluster_pageout(vnode_t vp, upl_t pl, upl_offset_t pl_off, off_t f_off, int size, off_t filesize, int flags) {
+    (void)vp; (void)pl; (void)pl_off; (void)f_off; (void)size; (void)filesize; (void)flags;
+    return mock_pageout_err;
+}
+static uint64_t apfs_wcommits(struct apfs_mount *am) { (void)am; return 10; }
+static void apfs_wdirty(struct apfs_mount *am, bool here) { (void)am; (void)here; mock_wdirty_calls++; }
+static int apfs_inode_get(struct apfs_vol *vol, uint64_t id, struct apfs_inode *out);
 #define apfs_graft_ino(am, id) ((void)(am), (id))
 #define apfs_graft_vget(am, ino, id) ((void)(ino), (void)(id), (am))
 static int apfs_node_vnode(struct apfs_mount *am, uint64_t id, vnode_t dvp, void *cnp, vnode_t *vpp) {
@@ -172,10 +208,14 @@ static void apfs_lock_exclusive(struct apfs_mount *am) { (void)am; }
 static void apfs_unlock_exclusive(struct apfs_mount *am) { (void)am; }
 static uint64_t apfs_wtx_free_blocks(void *w) { (void)w; return 1000; }
 static void *apfs_wtx_of(struct apfs_mount *am) { return am->am_w; }
+static bool mock_wtx_broken = false;
+static bool apfs_wtx_broken(const void *w) { return w == NULL || mock_wtx_broken; }
 static int apfs_wcommit(struct apfs_mount *am, bool push, uint64_t seq, int why) { (void)am; (void)push; (void)seq; (void)why; return 0; }
 static int apfs_wpush_vnode(vnode_t vp, void *ctx) { (void)vp; (void)ctx; return 0; }
 static void vnode_iterate(mount_t mp, int f, int (*cb)(vnode_t, void *), void *ctx) { (void)mp; (void)f; (void)cb; (void)ctx; }
 #define MNT_WAIT 1
+#define MNT_RDONLY 0x1
+static void vfs_setflags(mount_t mp, int flags) { (void)mp; (void)flags; }
 #define APFS_WHY_SYNC 1
 #define APFS_ROOT_DIR_INO_NUM 2
 #define APFS_PRIV_DIR_INO_NUM 3
@@ -256,6 +296,7 @@ struct apfs_wtx {
     struct apfs_vol *vol;
     struct mock_nx *nx;
     uint32_t bs;
+    bool open;
     bool broken;
     bool in_op;
     uint64_t ops;
@@ -349,12 +390,24 @@ def extract():
     vfsops = (APFS_DIR / "apfs_vfsops.c").read_text()
     sync_inc = (APFS_DIR / "apfs_vfsops_sync.inc").read_text()
     vnops = (APFS_DIR / "apfs_vnops.c").read_text()
+    vnops_w = (APFS_DIR / "apfs_vnops_write.inc").read_text()
 
     wattr_blk = write_h[write_h.index("struct apfs_wnew {"):write_h.index("#ifndef KERNEL")]
     wfs_blk = wfs[wfs.index("#define WXF_MAX"):wfs.index("static void\nwvsb_add(")]
     wfs_tail = wfs[wfs.index("static void\nwvsb_add("):wfs.index("/* ------------------------------------------------------------------ directory entries */")]
     wd_blk = wfs[wfs.index("/* ------------------------------------------------------------------ directory entries */"):]
 
+    wd_blk = wd_blk.replace('#include "apfs_wref.inc"', r"""
+static int wpe_change(struct apfs_wtx *w, uint64_t p, uint64_t n, bool retain) {
+    (void)w; (void)p; (void)n; (void)retain; return 0;
+}
+static bool wpe_extendable(struct apfs_wtx *w, const struct wext *e, uint64_t stream) {
+    (void)w; (void)e; (void)stream; return false;
+}
+static int wpe_put(struct apfs_wtx *w, uint64_t p, uint64_t n, uint64_t owner, uint32_t refs) {
+    (void)w; (void)p; (void)n; (void)owner; (void)refs; return 0;
+}
+""")
     wcount_blk = wops[wops.index("static uint16_t\nwmode_dtype("):wops.index("/* ------------------------------------------------------------------ hard links */")]
     # Skip apfs_w_map which relies on block writes; include apfs_w_setattr, wi_stream, wi_resize, apfs_w_truncate
     setattr_start = wops.index("int\napfs_w_setattr(")
@@ -362,26 +415,30 @@ def extract():
     setattr_trunc = wops[setattr_start:truncate_end]
 
     wx_blk = wxattr[wxattr.index("static uint64_t\nwx_flag("):]
-    wcl_blk = wclone[wclone.index("#define WCL_MAX_ITEMS"):wclone.index("static int\nwcl_xattr_count(")]
+    wcl_blk = wclone[wclone.index("#define WCL_MAX_ITEMS"):wclone.index("static int\nwcl_count_stream(")]
     wcl_make = wclone[wclone.index("/* One object of the tree,"):wclone.index("int\napfs_w_clone(")]
     write_fn = wops[wops.index("/* The host tool's file data"):wops.index("#endif /* !KERNEL */")]
 
     nchildren_fn = vfsops[vfsops.index("uint64_t\napfs_dir_nchildren("):vfsops.index("/* ------------------------------------------------------------------ mount & vfsops */")]
     vfs_getattr = sync_inc[sync_inc.index("static void\napfs_container_space("):sync_inc.index("/* sync(2)")]
     vnop_getattr = vnops[vnops.index("static int\napfs_vnop_getattr("):vnops.index("/* ------------------------------------------------------------------ reading */")]
+    refresh_wcall = vnops_w[vnops_w.index("/* The inode record again after a change"):vnops_w.index("/* ------------------------------------------------------------------ contents */")]
+    vnop_pageout = vnops_w[vnops_w.index("static int\napfs_vnop_pageout("):vnops_w.index("/*\n * Where bytes [a_foffset")]
+    vnop_mnomap = vnops_w[vnops_w.index("static int\napfs_vnop_mnomap("):vnops_w.index("/* The last use of a vnode")]
 
     return "\n".join([
         wattr_blk, wfs_blk, wfs_tail, wd_blk, wcount_blk,
         setattr_trunc,
         "int apfs_w_map(struct apfs_wtx *w, uint64_t id, uint64_t off, uint64_t len, bool alloc, uint64_t *phys, uint64_t *run) { (void)w; (void)id; (void)off; (void)len; (void)alloc; *phys = 1; *run = 4096; return 0; }",
         write_fn, wx_blk, wcl_blk,
-        "static int wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst, uint8_t *buf) { (void)w; (void)si; (void)dst; (void)buf; return 0; }",
+        "static int wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst) { (void)w; (void)si; (void)dst; return 0; }",
         "static int wcl_xattrs(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint8_t *buf) { (void)w; (void)src; (void)dst; (void)buf; return 0; }",
-        wcl_make, nchildren_fn, vfs_getattr, vnop_getattr,
+        wcl_make, nchildren_fn, vfs_getattr, vnop_getattr, refresh_wcall, vnop_pageout, vnop_mnomap,
     ])
 
 
 TESTS = r"""
+static struct apfs_wtx *active_wtx = NULL;
 static int mock_dev_read(void *ctx, uint64_t off, void *buf, size_t n) { (void)ctx; (void)off; memset(buf, 0, n); return 0; }
 static int mock_dev_write(void *ctx, uint64_t off, const void *buf, size_t n) { (void)ctx; (void)off; (void)buf; (void)n; return 0; }
 static void load_inode(struct apfs_wtx *w, uint64_t id, struct winode *out, struct apfs_inode *ino) {
@@ -390,11 +447,28 @@ static void load_inode(struct apfs_wtx *w, uint64_t id, struct winode *out, stru
     ino->obj_id = id;
     ino->parent_id = w_le64(out->f + WINO_PARENT);
     ino->nchildren = (int32_t)w_le32(out->f + WINO_NLINK);
+    ino->mod_time = w_le64(out->f + WINO_MTIME);
+    ino->change_time = w_le64(out->f + WINO_CTIME);
     ino->write_gen = w_le32(out->f + WINO_WGEN);
     ino->bsd_flags = w_le32(out->f + WINO_BSDFLAGS);
     ino->mode = w_le16(out->f + WINO_MODE);
     struct wxf *dx = wi_xf(out, APFS_INO_EXT_TYPE_DOCUMENT_ID);
     if (dx && dx->len == 4) ino->doc_id = w_le32(dx->data);
+}
+static int apfs_inode_get(struct apfs_vol *vol, uint64_t id, struct apfs_inode *out) {
+    (void)vol;
+    struct winode wi = {0};
+    if (active_wtx == NULL || wi_load(active_wtx, id, &wi) != 0) {
+        return ENOENT;
+    }
+    load_inode(active_wtx, id, &wi, out);
+    return 0;
+}
+static uint32_t query_wgen(struct vnode *vp) {
+    struct vnode_attr va = { .va_active = (1ULL << va_write_gencount) };
+    struct vnop_getattr_args ap = { .a_vp = vp, .a_vap = &va };
+    assert(apfs_vnop_getattr(&ap) == 0);
+    return va.va_write_gencount;
 }
 
 int main(void) {
@@ -403,6 +477,7 @@ int main(void) {
     struct apfs_vol vol = { .next_obj_id = 20 };
     struct mock_nx nx_dev = { .dev = { .read = mock_dev_read, .write = mock_dev_write } };
     struct apfs_wtx w = { .vol = &vol, .nx = &nx_dev, .bs = 4096, .vsb = vsb };
+    active_wtx = &w;
 
     /* Seed root directory inode 2. */
     struct winode root = { .id = APFS_ROOT_DIR_INO_NUM };
@@ -559,6 +634,77 @@ int main(void) {
     assert(apfs_w_setattr(&w, fid, &fail_attr) == EIO);
     fail_wbt_put = 0;
     assert(!w.in_op && w.broken);
+
+    /* 10. S18 shared-mmap write_gen lifecycle (getattr, pageout, mnomap) matching Darwin APFS. */
+    w.broken = false;
+    am.am_w = &w;
+    uint64_t mid = 0;
+    assert(apfs_w_create(&w, APFS_ROOT_DIR_INO_NUM, "s18.bin", 7, &nw, &mid) == 0);
+    assert(apfs_w_truncate(&w, mid, 16384) == 0);
+    load_inode(&w, mid, &wi, &ino);
+    assert(ino.write_gen == 2);
+
+    struct vnode mvp = {
+        .type = VREG,
+        .mapped_writable = false,
+        .node = { .an_mount = &am, .an_id = mid, .an_size = 16384, .an_ino = ino },
+    };
+    int dummy_upl = 1;
+    uint64_t mtime0 = mvp.node.an_ino.mod_time;
+
+    /* 10a. Unmapped (or O_RDONLY / MAP_PRIVATE): getattr returns valid gen; pageout (fsync) & mnomap do not bump. */
+    assert(query_wgen(&mvp) == 2);
+    struct vnop_pageout_args po = { .a_vp = &mvp, .a_pl = &dummy_upl, .a_f_offset = 0, .a_size = 16384 };
+    assert(apfs_vnop_pageout(&po) == 0);
+    assert(query_wgen(&mvp) == 2 && mvp.node.an_ino.mod_time == mtime0);
+    struct vnop_mnomap_args mn = { .a_vp = &mvp };
+    assert(apfs_vnop_mnomap(&mn) == 0);
+    assert(query_wgen(&mvp) == 2 && mvp.node.an_ino.mod_time == mtime0);
+
+    /* 10b. Clean writable MAP_SHARED: getattr returns 0 while mapped; mnomap bumps +1 (ctime only, mtime unchanged). */
+    mvp.mapped_writable = true;
+    assert(query_wgen(&mvp) == 0);
+    uint64_t ctime0 = mvp.node.an_ino.change_time;
+    assert(apfs_vnop_mnomap(&mn) == 0);
+    mvp.mapped_writable = false;
+    assert(query_wgen(&mvp) == 3);
+    assert(mvp.node.an_ino.mod_time == mtime0);
+    assert(mvp.node.an_ino.change_time > ctime0);
+
+    /* 10c. Dirty writable MAP_SHARED + msync (pageout) + munmap: getattr=0 while mapped; pageout bumps +1 & mtime; mnomap bumps +1. */
+    mvp.mapped_writable = true;
+    assert(query_wgen(&mvp) == 0);
+    assert(apfs_vnop_pageout(&po) == 0);
+    assert(query_wgen(&mvp) == 0); /* still 0 while mapped */
+    assert(mvp.node.an_ino.write_gen == 4);
+    assert(mvp.node.an_ino.mod_time > mtime0);
+    uint64_t mtime1 = mvp.node.an_ino.mod_time;
+    /* Out-of-EOF or failed pageout must not bump write_gen. */
+    struct vnop_pageout_args po_eof = { .a_vp = &mvp, .a_pl = &dummy_upl, .a_f_offset = 16384, .a_size = 4096 };
+    assert(apfs_vnop_pageout(&po_eof) == 0 && mvp.node.an_ino.write_gen == 4);
+    mock_pageout_err = EIO;
+    assert(apfs_vnop_pageout(&po) == EIO && mvp.node.an_ino.write_gen == 4);
+    mock_pageout_err = 0;
+    assert(apfs_vnop_mnomap(&mn) == 0);
+    mvp.mapped_writable = false;
+    assert(query_wgen(&mvp) == 5);
+    assert(mvp.node.an_ino.mod_time == mtime1);
+
+    /* 10d. Dirty writable MAP_SHARED without msync: mnomap bumps immediately; later unmapped fsync pageout does not double-bump. */
+    mvp.mapped_writable = true;
+    assert(apfs_vnop_mnomap(&mn) == 0);
+    mvp.mapped_writable = false;
+    assert(query_wgen(&mvp) == 6);
+    assert(apfs_vnop_pageout(&po) == 0);
+    assert(query_wgen(&mvp) == 6);
+
+    /* 10e. Read-only mount: getattr keeps disk write_gen even if mapped; pageout aborts UPL with EROFS; mnomap is no-op. */
+    am.am_w = NULL;
+    mvp.mapped_writable = true;
+    assert(query_wgen(&mvp) == 6);
+    mock_upl_aborts = 0;
+    assert(apfs_vnop_pageout(&po) == EROFS && mock_upl_aborts == 1);
+    assert(apfs_vnop_mnomap(&mn) == 0 && mvp.node.an_ino.write_gen == 6);
 
     puts("PASS: APFS write_gen, UF_TRACKED doc_id, and va_nchildren contract tests passed");
     return 0;

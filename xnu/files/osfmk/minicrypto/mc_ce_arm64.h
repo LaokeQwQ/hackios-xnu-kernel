@@ -99,7 +99,7 @@ kernel_fpu_begin(struct mc_fpu_state *state)
 			"stp q6, q7, [%2, #96]\n\t"
 			"stp q16, q17, [%2, #128]\n\t"
 			"stp q18, q19, [%2, #160]\n\t"
-			: "=r"(fpcr), "=r"(fpsr)
+			: "=&r"(fpcr), "=&r"(fpsr)
 			: "r"(state->q)
 			: "memory"
 		);

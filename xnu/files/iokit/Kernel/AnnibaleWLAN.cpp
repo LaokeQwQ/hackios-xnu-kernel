@@ -359,8 +359,19 @@ lx_os_awdl_action(const unsigned char *frame, unsigned length, unsigned frequenc
 	memcpy(action.source, frame + 10, 6);
 	memcpy(action.bssid, frame + 16, 6);
 	action.version = 1;
-	action.channel = frequency == 2437 ? 6 : (frequency - 5000) / 5;
-	action.channelFlags = frequency == 2437 ? 0xa : 0x12;
+	if (frequency == 2484) {
+		action.channel = 14;
+		action.channelFlags = 0xa;
+	} else if (frequency >= 2412 && frequency < 2484) {
+		action.channel = (frequency - 2407) / 5;
+		action.channelFlags = 0xa;
+	} else if (frequency >= 5000 && frequency < 5925) {
+		action.channel = (frequency - 5000) / 5;
+		action.channelFlags = 0x12;
+	} else {
+		action.channel = 0;
+		action.channelFlags = 0;
+	}
 	action.rssi = signal;
 	action.macTime = (uint32_t)timestamp;
 	action.tsf = timestamp;

@@ -554,7 +554,11 @@ int apfs_path_lookup(struct apfs_vol *vol, const char *path, uint64_t *file_id,
 
 typedef int (*apfs_dir_cb)(void *ctx, const char *name, size_t name_len,
     uint64_t file_id, uint8_t d_type);
+typedef int (*apfs_dir_hashed_cb)(void *ctx, const char *name, size_t name_len,
+    uint32_t name_hash, uint64_t file_id, uint8_t d_type);
 int apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx);
+int apfs_readdir_from(struct apfs_vol *vol, uint64_t dir_id, uint32_t start_hash,
+    apfs_dir_hashed_cb cb, void *ctx);
 
 /*
  * Find an attribute and report where its value is kept.  Only the fields that are values

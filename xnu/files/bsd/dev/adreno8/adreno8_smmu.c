@@ -253,8 +253,6 @@ struct adreno8_gpu_space adreno8_gmu_space = { "gmu", GMU_CONTEXT };
 struct adreno8_gpu_space adreno8_gpu_space = { "gpu", 0 };
 struct adreno8_gpu_space adreno8_secure_space = { "secure", SECURE_CONTEXT };
 
-bool adreno8_space_sync(struct adreno8_gpu_space *space);
-
 /*
  * adreno8_space_add_table enters every level-2 table in leaf_slot as it makes it, so a slot that
  * does not name a matching table means there is none: a leaf without one costs no walk of tables[].
@@ -916,6 +914,8 @@ adreno8_space_registers(struct adreno8_gpu_space *space)
 	ok &= adreno8_get(&adreno8_smmu, "cb mair1", cb + SMMU_CB_MAIR1) == 0;
 	if (adreno8_direct_ring && space == &adreno8_gpu_space && space->context == 0)
 		ok &= adreno8_get(&adreno8_smmu, "cb actlr", cb + SMMU_CB_ACTLR) == SMMU_GPU_ACTLR;
+	if (!adreno8_direct_ring && adreno8_cb0_actlr && space == &adreno8_gpu_space && space->context == 0)
+		ok &= adreno8_get(&adreno8_smmu, "cb actlr", cb + SMMU_CB_ACTLR) == SMMU_GPU_DT_ACTLR;
 	if (!ok) {
 		printf("adreno8: %u: context %u register verification failed\n", adreno8_step, space->context);
 	}
@@ -1008,6 +1008,8 @@ adreno8_space_on(struct adreno8_gpu_space *space, uint32_t stream, uint32_t matc
 		if (adreno8_get(&adreno8_smmu, "cb actlr readback", cb + SMMU_CB_ACTLR) != SMMU_GPU_ACTLR)
 			goto fail;
 	}
+	if (!adreno8_direct_ring && adreno8_cb0_actlr && space == &adreno8_gpu_space && space->context == 0 && !adreno8_smmu_set_dt_actlr(cb))
+		goto fail;
 	adreno8_put(&adreno8_smmu, "cb a2r", adreno8_smmu_page + SMMU_CBA2R(space->context), 1);
 	adreno8_put(&adreno8_smmu, "cb bar", adreno8_smmu_page + SMMU_CBAR(space->context), STAGE_1);
 	adreno8_put(&adreno8_smmu, "cb tcr2", cb + SMMU_CB_TCR2, TCR2_39_BITS);

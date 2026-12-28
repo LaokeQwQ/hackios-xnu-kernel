@@ -12,6 +12,7 @@ import tempfile
 
 
 SOURCE = Path("xnu/files/iokit/Kernel/MiniAppleARMBacklight.cpp")
+CAP_SOURCE = Path("xnu/files/iokit/Kernel/MiniAppleARMBacklightCap.inc")
 FIXTURE = Path(__file__).with_name("backlight_fixture.cpp")
 
 
@@ -55,25 +56,66 @@ def function(source, name):
     return source[start:block_end(source, body)] + "\n"
 
 
-def extract(source):
+def extract(source, cap_source=""):
     definitions = "\n".join(re.findall(r"(?m)^#define kBL[^\n]+", source)) + "\n"
     table_start = source.index("static const uint32_t kBLMarketingMilliNits[]")
     definitions += source[table_start:source.index(";", table_start) + 1] + "\n"
     state_start = source.index("static struct {")
     state_end = block_end(source, source.index("{", state_start))
     state_end = source.index(";", state_end) + 1
+    combined = source
+    cap_names = ()
+    if '#include "MiniAppleARMBacklightCap.inc"' in source and cap_source:
+        combined = source + "\n" + cap_source
+        definitions += "#define BL_HAS_CAPS_AND_THERMAL 1\n"
+        tier_start = cap_source.index("static const struct {\n\tint             trip_c;")
+        definitions += cap_source[tier_start:cap_source.index("\n};", tier_start) + 3] + "\n"
+        definitions += "\n".join(re.findall(r"(?m)^#define kBLThermalTierCount[^\n]+", cap_source)) + "\n"
+        if "bl_thermal_read_temp_unlocked" in cap_source:
+            definitions += "#define BL_HAS_DISPLAY_THERM 1\n"
+            cap_names = (
+                "publish_fixed16_raw", "publish_fixed16", "publish_calibration", "bl_thermal_next_tier",
+                "bl_thermal_cap_for_tier", "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked",
+                "bl_thermal_disarm_locked", "bl_reapply_locked", "bl_thermal_read_temp_unlocked",
+                "bl_thermal_apply_temp_locked", "bl_thermal_tick", "annibale_backlight_format_cap",
+                "annibale_backlight_thermal_test_get", "annibale_backlight_thermal_test_set",
+            )
+            if "publish_fixed16_raw" not in cap_source:
+                cap_names = tuple(n for n in cap_names if n != "publish_fixed16_raw")
+        else:
+            cap_names = (
+                "publish_fixed16", "publish_calibration", "bl_thermal_next_tier", "bl_thermal_cap_for_tier",
+                "bl_apply_cap", "bl_parse_cap_object", "bl_thermal_arm_locked", "bl_thermal_disarm_locked",
+                "bl_reapply_locked", "bl_thermal_sample_locked", "bl_thermal_tick",
+                "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
+                "annibale_backlight_thermal_test_set",
+            )
     policy = ()
     if "bl_may_write(bool" in source:
-        policy = ("bl_micros", "bl_may_write", "bl_commit", "bl_def_drop", "bl_def_fire")
+        policy = ("bl_micros", "bl_may_write", *cap_names, "bl_commit", "bl_def_drop", "bl_def_fire")
         definitions += "#define BL_HAS_ARBITRATION 1\n"
+    scale = ("fixed_nits",)
+    if "kBLPanel[]" in source:
+        definitions += "#define BL_HAS_PANEL_TABLE 1\n"
+        table_start = source.index("static const struct {\n\tuint32_t        value, millinits;")
+        definitions += source[table_start:source.index("\n};", table_start) + 3] + "\n"
+        definitions += "#define kBLPanelPoints (sizeof(kBLPanel) / sizeof(kBLPanel[0]))\n"
+        if "bl_hbm_enabled(" in source:
+            definitions += "#define BL_HAS_HBM 1\n"
+            scale = (
+                "bl_hbm_enabled", "bl_active_max_v", "bl_active_max_mn", "bl_active_panel_points",
+                "panel_value", "panel_millinits", "fixed_nits", "clamped_millinits",
+            )
+        else:
+            scale = ("panel_value", "panel_millinits", "fixed_nits", "clamped_millinits")
+        policy += ("nvram_number", "annibale_backlight_load")
     names = (
         "millinits_to_slider16", "range", "AppleARMBacklight::publish", "list_keys", "bl_print",
         "bl_log", *policy, "bl_take", "AppleARMBacklight::setProperties",
         "MiniAppleARMBacklightFramebufferProperties",
     )
-    return definitions + function(source, "fixed_nits") + source[state_start:state_end] + "\n" + "\n".join(
-        function(source, name) for name in names
-    )
+    return definitions + "".join(function(combined, name) for name in scale) + source[state_start:state_end] + "\n" + \
+        "\n".join(function(combined, name) for name in names)
 
 
 def replace(source, before, after):
@@ -83,12 +125,14 @@ def replace(source, before, after):
 
 
 def mutations(source):
-    plain = "millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;"
-    fixed = "millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;"
+    plain = "millinits = n16 <= max_mn / 1000 ? n16 * 1000 : max_mn;"
+    fixed = "millinits = clamped_millinits(n16);"
+    clamp = "n16 < fixed_nits(max_mn) ? n16 * 1000 >> 16 : max_mn;"
+    save_call = "annibale_backlight_save((uint32_t) save_v, (uint32_t) save_mn);"
     linear = (
         "\tif (slider_moved) {\n"
         "\t\tmillinits = kBLMilliNitsMin + slider_pos * (kBLMilliNitsMax - kBLMilliNitsMin) / 65536;\n"
-        "\t\tv = kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);\n"
+        "\t\tv = panel_value(millinits);\n"
         "\t} else if (nits != NULL) {\n\t\tuint64_t n16 ="
     )
     return {
@@ -106,17 +150,19 @@ def mutations(source):
         "physical_priority_removed": source.replace('db_dict->getObject("NitsPhysical")', 'db_dict->getObject("TEMP")').replace(
             'db_dict->getObject("Nits")', 'db_dict->getObject("NitsPhysical")').replace(
             'db_dict->getObject("TEMP")', 'db_dict->getObject("Nits")'),
-        "plain_wrong_scale": replace(source, plain, plain[:-5] + "100;"),
-        "fixed_uses_plain": replace(source, fixed, plain),
+        "plain_wrong_scale": replace(source, plain, plain.replace("n16 * 1000", "n16 * 100")),
+        "fixed_uses_plain": replace(source, fixed, "millinits = n16 <= kBLMilliNitsMax / 1000 ? n16 * 1000 : kBLMilliNitsMax;"),
         "plain_clamp_removed": replace(source, plain, "millinits = n16 * 1000;"),
-        "fixed_clamp_removed": replace(source, fixed, "millinits = n16 * 1000 >> 16;"),
+        "fixed_clamp_removed": replace(source, clamp, "n16 * 1000 >> 16;"),
+        "panel_scale_linear": replace(source, "\t\tv = panel_value(millinits);",
+            "\t\tv = kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);"),
+        "old_saved_nits_kept": replace(source, "panel_value(millinits) != v", "false"),
         "low_fixed_discarded": replace(source, "if (s16 <= 0)", "if (s16 < 65536)"),
         "dictionary_overrides_top": replace(source,
             "if (value_key != NULL && nits == NULL && value == NULL)", "if (value_key != NULL)"),
         "off_treated_as_min": replace(source, "if (s16 <= 0)", "if (false)"),
         "persist_idle": replace(source, "if (touch_save)", "if (true)"),
-        "persist_removed": replace(source,
-            "annibale_backlight_save((uint32_t) v, (uint32_t) millinits);", "(void) v;"),
+        "persist_removed": replace(source, save_call, "(void) v;"),
         "mid_brightness_guess_restored": replace(source, fixed,
             fixed + "\n\t\t\tif (n16 == fixed_nits(kBLMilliNitsMid)) millinits = kBLMilliNitsMin;"),
         "slider_linear_override_restored": replace(source,
@@ -126,10 +172,10 @@ def mutations(source):
     }
 
 
-def run(name, source, output, compiler):
+def run(name, source, output, compiler, cap_source=""):
     directory = output / name
     directory.mkdir(parents=True, exist_ok=True)
-    included = extract(source)
+    included = extract(source, cap_source)
     (directory / "compiled-backlight.inc").write_text(included)
     executable = directory / "fixture"
     command = [
@@ -172,16 +218,22 @@ def main():
     output = args.output_dir.resolve() if args.output_dir else Path(tempfile.mkdtemp(prefix="backlight-host-"))
     output.mkdir(parents=True, exist_ok=True)
     source = (root / SOURCE).read_text()
-    results = {"source": run("source", source, output, compiler)}
+    cap_source = (root / CAP_SOURCE).read_text() if (root / CAP_SOURCE).exists() else ""
+    results = {"source": run("source", source, output, compiler, cap_source)}
     if args.baseline_ref:
         baseline = subprocess.run(
             ["git", "-C", str(root), "cat-file", "blob", f"{args.baseline_ref}:{SOURCE.as_posix()}"],
             text=True, capture_output=True, check=True, timeout=10,
         ).stdout
-        results["baseline"] = run("baseline", baseline, output, compiler)
+        base_cap_proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", f"{args.baseline_ref}:{CAP_SOURCE.as_posix()}"],
+            text=True, capture_output=True, timeout=10,
+        )
+        base_cap = base_cap_proc.stdout if base_cap_proc.returncode == 0 else ""
+        results["baseline"] = run("baseline", baseline, output, compiler, base_cap)
     if args.mutations and results["source"]["exit_code"] == 0:
         for name, variant in mutations(source).items():
-            results[name] = run(name, variant, output, compiler)
+            results[name] = run(name, variant, output, compiler, cap_source)
     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"outputs: {output}")
     if results["source"]["exit_code"] != 0:

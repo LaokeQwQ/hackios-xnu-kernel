@@ -19,6 +19,9 @@ def extract_ioctl_block():
 
 
 HARNESS = r"""
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -96,6 +99,8 @@ static void apfs_unlock_shared(struct apfs_mount *am) { (void)am; }
 static void apfs_lock_exclusive(struct apfs_mount *am) { (void)am; }
 static void apfs_unlock_exclusive(struct apfs_mount *am) { (void)am; }
 static struct apfs_wtx *apfs_wtx_of(struct apfs_mount *am) { return am->am_w; }
+static bool mock_wtx_broken = false;
+static bool apfs_wtx_broken(const struct apfs_wtx *w) { return w == NULL || mock_wtx_broken; }
 static int apfs_sync_pages(vnode_t vp, bool wait) { (void)vp; (void)wait; return 0; }
 static int apfs_wflush(struct apfs_mount *am) { (void)am; return 0; }
 static bool apfs_has_decmpfs(struct apfs_mount *am, struct apfs_node *an) { (void)am; (void)an; return false; }
@@ -207,6 +212,16 @@ int main(void) {
     /* 3. Dir stats on unenabled directory returns ENOTSUP (not ENOTTY). */
     ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_GET_DIR_STATS, .a_data = (caddr_t)&ds };
     assert(apfs_vnop_ioctl(&ap) == ENOTSUP);
+
+    /* A failed checkpoint rejects both enable calls without changing the mount or reply. */
+    mock_wtx_broken = true;
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_MAINTAIN_DIR_STATS, .a_data = (caddr_t)&arg };
+    assert(apfs_vnop_ioctl(&ap) == EROFS);
+    struct apfs_dir_stats_op set = { .version = 3, .op = APFS_DIR_STATS_OP_SET, .flags = 0x1c };
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_DIR_STATS_OP, .a_data = (caddr_t)&set };
+    assert(apfs_vnop_ioctl(&ap) == EROFS);
+    assert(am.am_ndirstats == 0 && am.am_dirstats == NULL && set.flags == 0x1c);
+    mock_wtx_broken = false;
 
     /* 4. Enable dir stats on dir 10 and query recursive stats. */
     ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_MAINTAIN_DIR_STATS, .a_data = (caddr_t)&arg };

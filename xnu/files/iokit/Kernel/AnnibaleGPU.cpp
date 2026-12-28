@@ -34,6 +34,7 @@
 
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -92,10 +93,15 @@ uint32_t annibale_gpu_depth_target(int32_t slot, uint32_t depth);
 uint32_t adreno8_context_depth(void);
 void annibale_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
+uint32_t annibale_gpu_speed_prepare(void);
 void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
+bool annibale_gpu_restart(void);
+extern bool adreno8_gpu8_preempt;      /* adreno8_preempt=1: submissions of different slots run in no set order */
+bool adreno8_context_pid_disabled(int pid);
+void adreno8_context_forget_pid(int pid);
 
 /* osfmk: the kernel's physical aperture, how it reaches a buffer it keeps no mapping of (gpuPagesToMemory()) */
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);
@@ -103,6 +109,7 @@ void bzero_phys(addr64_t phys_address, vm_size_t length);
 
 bool AnnibaleGPUStart(void);
 void AnnibaleGPUStop(void);
+bool AnnibaleGPURestart(void);
 bool annibale_gpu_focal_active(uint64_t now);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 }
@@ -239,6 +246,8 @@ struct annibale_worked {
 #define MSM_BO_GPU_READONLY     0x00000002
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
+#define MSM_SUBMIT_BO_READ      0x0001u
+#define MSM_SUBMIT_BO_WRITE     0x0002u
 #define MSM_PIPE_3D0            0x10
 #define MSM_SUBMIT_NO_IMPLICIT  0x80000000u
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
@@ -248,10 +257,10 @@ struct annibale_worked {
 #define GPU_BUFFER_MAX          (256u << 20)
 #define GPU_SUBMIT_CMDS         128
 #define GPU_A830_SUBMIT_CMDS    82
-#define GPU_ADDRESS_END         0x400000000ull  /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
+#define GPU_ADDRESS_END         0x1000000000ull /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
-#define GPU_STALL_MS            30000           /* no submission retired for this long with one waited for: the core has stopped */
+#define GPU_STALL_MS            10000           /* no submission retired or CP progress for this long: the core has stopped */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_ASK_LONGEST_US      2000            /* ... and with its completion interrupt (gpu_irq): the longest sleep between two */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
@@ -391,19 +400,6 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		}
 	}
 	return done;
-}
-
-/* The processor governor's tick (annibale_cpufreq.c): lower an idle GPU's speed vote, never waiting for the lock. */
-extern "C" void
-AnnibaleGPUIdleSpeed(void)
-{
-	if (gGPULock == NULL || !annibale_gpu_accepting() || !IOLockTryLock(gGPULock)) {
-		return;
-	}
-	if (!gGPUReported) {
-		annibale_gpu_speed_idle();
-	}
-	IOLockUnlock(gGPULock);
 }
 
 bool
@@ -742,18 +738,30 @@ AnnibaleGPUStart(void)
 		IOLog("AnnibaleGPU: the service did not register\n");
 		return false;
 	}
+	__atomic_store_n(&gGPUIdlePending, false, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE) == NULL) {
+		__atomic_store_n(&gGPUIdleCall, thread_call_allocate(gpuIdleSpeedRun, NULL), __ATOMIC_RELEASE);
+	}
 	gGPUService = gpu; /* Keep the actual registered service for repeated start checks. */
 	return true;
 }
 
-/* The run is ending (annibale_adreno.c): nobody is in the middle of anything when the GPU goes. */
+/* The run is ending (annibale_adreno.c): stop accepting under gGPULock first, then wait out
+ * any queued idle-speed work item while keeping gGPUIdleCall allocated for cpufreq-governor. */
 void
 AnnibaleGPUStop(void)
 {
+	thread_call_t idleCall;
+
 	if (gGPULock == NULL) return;
 	IOLockLock(gGPULock);
+	__atomic_store_n(&gGPUReported, true, __ATOMIC_RELEASE);
 	annibale_gpu_stop();
 	IOLockUnlock(gGPULock);
+	idleCall = __atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE);
+	if (idleCall != NULL) {
+		thread_call_cancel_wait(idleCall);
+	}
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -777,11 +785,12 @@ struct gpu_buffer {
  * this one: waiting there, for all the GPU had been given, cost it some five milliseconds a
  * frame.)
  */
+#define GPU_LEFT_FENCES         4       /* slots whose submissions a buffer given back waits for in fLeft */
 struct gpu_left {
 	IOMemoryDescriptor *            memory;
 	MiniIOSurface *                 surface;
 	uint64_t                        address, size;
-	uint32_t                        fence, flags;
+	uint32_t                        fences[GPU_LEFT_FENCES], flags;    /* fences: 0 for none; all done, it goes */
 	bool                            pooled;
 };
 #define GPU_LEFT                256     /* given back while the GPU is busy: about a frame of an animation's worth */
@@ -849,6 +858,7 @@ class AnnibaleGPUUserClient : public IOUserClient
 	uint64_t reclaimSpace(uint64_t size, uint32_t * refusal, struct gpu_garbage * garbage);
 	void enlist(bool in);
 	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
+	uint32_t busyFences(struct gpu_buffer * b, uint32_t fences[GPU_CLIENT_QUEUES + 3]);
 	bool keep(IOMemoryDescriptor * memory, uint64_t address, uint64_t size, uint32_t flags, struct gpu_garbage * garbage = NULL);
 	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
 	void reap(struct gpu_garbage * garbage = NULL, uint32_t budget = 0);
@@ -1076,7 +1086,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	 * GPU.
 	 */
 	if (selector != kAnnibaleShow &&
-	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) || !annibale_gpu_accepting())) {
+	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) || !annibale_gpu_accepting())) {
 		return kIOReturnNotReady;
 	}
 	bzero(&r, sizeof(r));

@@ -1,8 +1,25 @@
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
-index 25245beacee1..fd95447b2631 100644
+index 25245be..d8aa489 100644
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
-@@ -3088,6 +3088,26 @@ thread_get_tag(thread_t th)
+@@ -461,6 +461,8 @@ thread_terminate_continue(void)
+ void
+ thread_terminate_self(void)
+ {
++	extern void annibale_launch_boost_cancel_thread(thread_t thread);
++
+ 	thread_t    thread = current_thread();
+ 	thread_ro_t tro    = get_thread_ro(thread);
+ 	task_t      task   = tro->tro_task;
+@@ -468,6 +470,7 @@ thread_terminate_self(void)
+ 	int threadcnt;
+ 
+ 	pal_thread_terminate_self(thread);
++	annibale_launch_boost_cancel_thread(thread);
+ 
+ 	DTRACE_PROC(lwp__exit);
+ 
+@@ -3088,6 +3091,111 @@ thread_get_tag(thread_t th)
  	return thread_get_tag_internal(th);
  }
  
@@ -24,6 +41,91 @@ index 25245beacee1..fd95447b2631 100644
 +	*runnable = thread->runnable_timer.all_bits + (now - thread->runnable_timer.tstamp);
 +	*run = recount_current_thread_time_mach();
 +	ml_set_interrupts_enabled(istate);
++}
++
++/* Bounded cold-launch fast-core placement helpers for bsd/dev/annibale/annibale_cpufreq_launch.inc. */
++bool annibale_thread_launch_is_stopped(thread_t thread);
++bool annibale_thread_launch_place(thread_t thread, int target_cpu, int expected_cpu, bool bind);
++
++bool
++annibale_thread_launch_is_stopped(thread_t thread)
++{
++	if (thread == THREAD_NULL) {
++		return true;
++	}
++	task_t task = get_threadtask(thread);
++	return !thread->active || thread->suspend_count != 0 ||
++	    (task != TASK_NULL && (task->pidsuspended || task->user_stop_count != 0));
++}
++
++bool
++annibale_thread_launch_place(thread_t thread, int target_cpu, int expected_cpu, bool bind)
++{
++	if (thread == THREAD_NULL) {
++		return false;
++	}
++#if __AMP__
++	(void)expected_cpu;
++	if (!bind) {
++		(void)thread_soft_bind_pset_id(thread, THREAD_BOUND_PSET_NONE, THREAD_UNBIND);
++		return true;
++	}
++	if (target_cpu < 0 || target_cpu >= MAX_CPUS) {
++		return false;
++	}
++	processor_t proc = processor_array[target_cpu];
++	if (proc == PROCESSOR_NULL || !proc->processor_online || !proc->is_recommended) {
++		return false;
++	}
++	processor_set_t pset = processor_pset(proc);
++	if (pset == PROCESSOR_SET_NULL || !thread->active ||
++	    thread->th_bound_pset_id != THREAD_BOUND_PSET_NONE) {
++		return false;
++	}
++	return thread_soft_bind_pset_id(thread, pset->pset_id, THREAD_BIND_ELIGIBLE_ONLY) == KERN_SUCCESS;
++#else /* !__AMP__ */
++	bool ok = false;
++	spl_t s = splsched();
++	thread_lock(thread);
++	if (bind) {
++		if (target_cpu >= 0 && target_cpu < MAX_CPUS && thread != current_thread()) {
++			processor_t proc = processor_array[target_cpu];
++			if (proc != PROCESSOR_NULL && proc->processor_online && proc->is_recommended &&
++			    thread->active && thread->sched_mode != TH_MODE_REALTIME &&
++			    thread->sched_pri < BASEPRI_RTQUEUES &&
++			    thread->bound_processor == PROCESSOR_NULL &&
++			    (thread->state & (TH_TERMINATE | TH_TERMINATE2 | TH_IDLE)) == 0) {
++				boolean_t removed = thread_run_queue_remove(thread);
++				/*
++				 * Match sched_prim.c (sched_vm_group): only bind a remote thread when
++				 * removed from its runqueue under thread_lock or strictly quiescent in
++				 * TH_WAIT. Binding while !removed && TH_RUN races with a remote CPU in
++				 * thread_select()/handoff -> thread_invoke() (sched_prim.c:3053).
++				 */
++				if (removed ||
++				    (thread->state & (TH_RUN | TH_WAIT | TH_WAKING | TH_TERMINATE | TH_TERMINATE2)) == TH_WAIT) {
++					thread->bound_processor = proc;
++					if (removed) {
++						thread_run_queue_reinsert(thread, SCHED_PREEMPT | SCHED_TAILQ);
++					}
++					ok = true;
++				}
++			}
++		}
++	} else if (expected_cpu >= 0 && thread->bound_processor != PROCESSOR_NULL &&
++	    (int)thread->bound_processor->cpu_id == expected_cpu) {
++		boolean_t removed = thread_run_queue_remove(thread);
++		/* Clearing bound_processor to PROCESSOR_NULL is safe even mid-flight (sched_prim.c:1895,2088). */
++		thread->bound_processor = PROCESSOR_NULL;
++		if (removed) {
++			thread_run_queue_reinsert(thread, SCHED_TAILQ);
++		}
++		ok = true;
++	}
++	thread_unlock(thread);
++	splx(s);
++	return ok;
++#endif /* !__AMP__ */
 +}
 +
  uint64_t

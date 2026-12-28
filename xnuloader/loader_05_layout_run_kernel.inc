@@ -23,7 +23,6 @@ static uint64_t win_base, win_size; /* XNU's physical memory window, claimed onc
 static uint64_t low_dma;
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static char last_result[64] = "idle";
-static int usb_run_requested;
 static uint64_t kernel_return_intent;   /* LOADER_INTENT_*: what the last kernel asked for when it ended, 0 none */
 
 static void
@@ -43,62 +42,6 @@ set_result(const char *what, uint64_t a, uint64_t b)
 	last_result[n] = 0;
 	memcpy(log_buf + start, saved_tail, sizeof(saved_tail));
 	log_len = saved;
-}
-
-/* run_kernel already staged and, where allowed, flushed the terminal log. A second
- * flush would replace it with just log_buf (often full after echoing a long kernel log).
- * Append to the loader-owned copy only; never re-read guest memory or query storage. */
-static void
-stage_poweroff_failure(int connected)
-{
-	const char *parts[] = { "\n", last_result, kernel_resources_held ? " held=1" : " held=0",
-	    connected ? " usb=1\n" : " usb=0\n" };
-	size_t needed = 0;
-
-	for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
-		needed += str_len(parts[i]);
-	}
-	if (staged_data != out_buf || staged_len >= sizeof(out_buf) || needed >= sizeof(out_buf) - staged_len) {
-		return;
-	}
-	for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
-		size_t n = str_len(parts[i]);
-		memcpy(out_buf + staged_len, parts[i], n);
-		staged_len += n;
-	}
-	out_buf[staged_len] = 0;
-}
-
-/* Every range of the firmware's memory map of 1 MB or more, and the total of each type. */
-static void
-print_memory_map(void)
-{
-	static uint8_t map_buf[65536];
-	uint64_t map_size = sizeof(map_buf), map_key, desc_size, totals[16];
-	uint32_t desc_ver;
-
-	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
-		print("GetMemoryMap failed\n");
-		return;
-	}
-	memset(totals, 0, sizeof(totals));
-	print("memory map (type 7 = free, 1/2 = loader, 3/4 = boot services, 5/6 = runtime, 0 = reserved):\n");
-	for (uint64_t off = 0; off < map_size; off += desc_size) {
-		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
-
-		if (d->type < 16) {
-			totals[d->type] += d->pages << 12;
-		}
-		if (d->pages >= 256) {
-			print("  %x - %x  type %d  %d MB\n", d->phys_start, d->phys_start + (d->pages << 12), (uint64_t)d->type,
-			    d->pages >> 8);
-		}
-	}
-	for (int t = 0; t < 16; t++) {
-		if (totals[t] != 0) {
-			print("  total of type %d: %d MB\n", (uint64_t)t, totals[t] >> 20);
-		}
-	}
 }
 
 static int
@@ -601,6 +544,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			break;
 		}
 	}
+	if (pi.usb_handoff != 0 &&
+	    !usb_handoff_begin(&pi, checkpoint, kernel_mpidr, this_mpidr, kernel_budget)) {
+		return 0;
+	}
 
 	/* Give the kernel the address of our return stub and the checkpoint to stop at. */
 	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
@@ -754,6 +701,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 	line[n] = '\0';
+	/* NVRAM from darwin_nvram, or an empty but well-formed image: IOKit refuses to start without one. */
+	static uint8_t nvram_image[NVRAM_BANK_SIZE];
+	uint32_t nvram_banks, nvram_bank = nvram_load(nvram_image, &nvram_banks);
+	size_t line_len = (size_t)n;
+	size_t nv_added = nvram_append_annibale_bootargs(nvram_image, sizeof(nvram_image), line, &line_len, line_capacity);
+	if (nv_added > 0u) {
+		n = (uint32_t)line_len;
+		int sm = nvram_read_annibale_safemode(nvram_image, sizeof(nvram_image));
+		if (sm) { print("nvram: safe mode %d active, skipped annibale-boot-args (%d bytes)\n", (uint64_t)sm, (uint64_t)nv_added); }
+		else { print("nvram: appended annibale-boot-args (%d bytes)\n", (uint64_t)nv_added); }
+	}
 	if (pi.extended_cmdline) {
 		uint32_t legacy = n;
 
@@ -796,6 +754,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		seed[i] = (uint8_t)(READ_SYSREG(CNTVCT_EL0) >> (i & 7)) ^ (uint8_t)(i * 37);
 	}
 
+	struct xnuloader_device_identity dev_id;
+	xnuloader_resolve_device_identity(plat == &platform_annibale, BS, &dev_id);
+	print("device-id: %s\n", dev_id.derived ? "derived from hardware seed" : "fallback placeholder");
+
 	dt_begin(&w, "device-tree");
 	/*
 	 * The identity is the iPhone's (model, compatible, target-type ...): iOS user space looks
@@ -805,8 +767,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_identity(&w, &id->root);
 	dt_prop_str(&w, "platform-name", id->platform);
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
-	dt_prop_padded(&w, "serial-number", "ANN00K900001", 32);
-	dt_prop_padded(&w, "mlb-serial-number", "ANN00K900001MLB00", 32);
+	dt_prop_padded(&w, "serial-number", dev_id.serial_number, 32);
+	dt_prop_padded(&w, "mlb-serial-number", dev_id.mlb_serial_number, 32);
 	dt_prop_padded(&w, "model-number", "MQAC2", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
@@ -833,15 +795,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * (UDID) from the serial number, the chip ID and the two addresses; when one is missing it
 	 * asks its helper for the factory data, is refused and waits forever (and lsd with it).
 	 */
-	static const uint8_t wifi_address[6] = { 0x02, 0x41, 0x4e, 0x4e, 0x00, 0x01 };
-	static const uint8_t bluetooth_address[6] = { 0x02, 0x41, 0x4e, 0x4e, 0x00, 0x02 };
 	static const uint8_t manifest_hash[48] = { 0x61, 0x6e, 0x6e, 0x69, 0x62, 0x61, 0x6c, 0x65 };
 	static const uint8_t no_behavior[16];
-	dt_prop_u64(&w, "unique-chip-id", 0x0000414e4e30001ULL);
+	dt_prop_u64(&w, "unique-chip-id", dev_id.unique_chip_id);
 	dt_prop_u32(&w, "chip-id", id->chip_id);
 	dt_prop_u32(&w, "board-id", id->board_id);
-	dt_prop(&w, "mac-address-wifi0", wifi_address, sizeof(wifi_address));
-	dt_prop(&w, "mac-address-bluetooth0", bluetooth_address, sizeof(bluetooth_address));
+	dt_prop(&w, "mac-address-wifi0", dev_id.wifi_mac, sizeof(dev_id.wifi_mac));
+	dt_prop(&w, "mac-address-bluetooth0", dev_id.bt_mac, sizeof(dev_id.bt_mac));
 	dt_prop(&w, "boot-manifest-hash", manifest_hash, sizeof(manifest_hash));
 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
 	dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
@@ -849,17 +809,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "certificate-security-mode", 1);
 	dt_prop_u32(&w, "effective-production-status-ap", 1);
 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
+	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
+	dt_prop_u32(&w, "chip-epoch", 1);
+	dt_prop_u32(&w, "security-domain", 1);
+	dt_prop_u32(&w, "mix-n-match-prevention-status", 1);
 	dt_prop_u32(&w, "secure-boot", 1);
 	dt_prop_u32(&w, "production-cert", 1);
 	dt_prop_u32(&w, "development-cert", 0);
 	dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
-	/* NVRAM from darwin_nvram, or an empty but well-formed image: IOKit refuses to start without one. */
-	static uint8_t nvram_image[NVRAM_BANK_SIZE];
-	uint32_t nvram_banks, nvram_bank = nvram_load(nvram_image, &nvram_banks);
 	dt_prop_u32(&w, "nvram-bank-size", NVRAM_BANK_SIZE);
 	dt_prop_u32(&w, "nvram-bank-count", nvram_banks);
 	dt_prop_u32(&w, "nvram-current-bank", nvram_bank);
 	dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+	if (pi.usb_handoff == 0 && !usb_run_requested) { (void)usb_handoff_maybe_begin_persistent(&pi, line, kern_lo, kern_hi, checkpoint, kernel_mpidr, this_mpidr); }
+	if (usb_handed_off) {
+		struct annibale_usb_handoff_dt handoff_dt;
+		usb_handoff_fill_dt(&handoff_dt);
+		dt_prop(&w, "annibale-usb-handoff", &handoff_dt, sizeof(handoff_dt));
+	}
 	dt_begin(&w, "memory-map");
 	/*
 	 * "RAMDisk" becomes /dev/md0, the root (the kernel and launchd treat
@@ -875,6 +842,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		uint64_t second[2] = { rd_pa, rd_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
 	}
+	dt_end(&w);
+	/* libimage4 (_darwin_el0_init) aborts without this node; mobileassetd and cryptexd depend on it. */
+	dt_begin(&w, "manifest-properties");
 	dt_end(&w);
 	if (more_cores && plat->timeout_scale != 0) {
 		/* multiplies every "machine timeout" of the kernel (machine_timeout_init_with_suffix()) */
@@ -1121,6 +1091,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				    (uint64_t)SILENCE_SECONDS);
 				set_result(kernel_resources_held ? "hung-held" : "hung", loader_ctx[CTX_LOG_LEN], 0);
 				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
+				if (usb_handed_off) { usb_handoff_finish_reset(); }
 				return 1;
 			} else if (status != 0) {
 				/* the kernel was told it would be on that core (return path, device tree): no second try */
@@ -1131,6 +1102,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				}
 				set_result(kernel_resources_held ? "no-such-core-held" : "no-such-core", (uint64_t)(status < 0 ? -status : status), 0);
 				write_logs(NULL, 0);
+				if (usb_handed_off) { usb_handoff_finish_reset(); }
 				return 1;
 			}
 		} else {
@@ -1153,6 +1125,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* CPU_OFF does not stop device DMA. Read the return reason before deciding whether
 	 * this run's memory and devices can be reused. */
 	uint64_t reason = loader_ctx[CTX_REASON];
+	if (usb_handed_off) {
+		usb_handoff_keep_irqs_masked();
+	}
 	lc_after_return(ran_other_core, cpu_mpidr, cpu_count, reason);
 	lc_after_return_collect(kernel_live, slide, checkpoint);
 	/* LC-RESULT-BEGIN -- host-extracted return status and diagnostic formatting. */
@@ -1194,5 +1169,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	/* LC-RESULT-END */
 	write_logs(klog, klog_len);
+	if (usb_handed_off && !(usb_handoff_persistent && kernel_return_intent == LOADER_INTENT_POWEROFF)) { usb_handoff_finish_reset(); }
 	return 1;
 }

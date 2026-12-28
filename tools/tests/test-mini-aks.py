@@ -102,14 +102,18 @@ static bool host_ctr(const uint8_t *key, const uint8_t *iv, MiniAKSRef::Bytes in
 
 static void test_ref_key() {
 	using namespace MiniAKSRef;
-	uint8_t root[32], output[320];
+	uint8_t root[32], output[640];
 	test_rng(nullptr, root, sizeof(root));
 	Writer reply = {output, sizeof(output), 0};
+	BagAvailability bag = { true, true, false, true };
+	auto allow_acl = [](void *, const uint8_t *, size_t, const uint8_t *, size_t) -> MiniACMAclKeychainDecision {
+		return kACMAclKeychainAllow;
+	};
 	auto call = [&](Buffer wire) -> int32_t {
 		Request request = {};
 		reply.used = 0;
 		int32_t status = request.parse({wire.data(), wire.size()});
-		return status ? status : process(request, root, kCB, host_ctr, reply);
+		return status ? status : process(request, bag, root, kCB, host_ctr, allow_acl, nullptr, reply);
 	};
 	Buffer allow{1,1,1}, deny{1,1,0}, op{12,2,'o','c'};
 	Buffer external = dictionary({{"acl", dictionary({{"dacl", allow}})}});
@@ -133,6 +137,9 @@ static void test_ref_key() {
 	blob.assign(created.data, created.data + created.len);
 	cipher.assign(sealed.data, sealed.data + sealed.len);
 	assert(read() == 0 && Buffer(output, output + reply.used) == tlv(4,plain));
+	/* §5.6: ref-key decode/MAC errors return 0xE00002F0 (preserve entry), never 0xE007C013/0xE00002BC. */
+	assert(decodeError == kMiniAKSReturnNotFound);
+	assert(decodeError != (int32_t)0xE007C013 && decodeError != (int32_t)0xE00002BC);
 	root[0] ^= 1;
 	assert(read() == decodeError && !reply.used);
 	root[0] ^= 1;
@@ -146,12 +153,26 @@ static void test_ref_key() {
 	assert(call(create) == 0);
 	blob.assign(output, output + reply.used);
 	assert(read() == decodeError);
-	for (auto acl : {dictionary({{"dacl",deny}}), dictionary({{"dacl",allow},{"od",deny}}),
-	    dictionary({{"dacl",allow},{"dacl",allow}}), dictionary({{"od",allow}}), dictionary({{"prp",allow}}),
+	for (auto acl : {dictionary({{"dacl",deny}}),
+	    dictionary({{"dacl",allow},{"dacl",allow}}), dictionary({{"od",allow}}),
 	    dictionary({{"oe", dictionary({{"pk",allow}})}})}) {
 		assert(call(dictionary({{"bc",{2,1,10}}, {"ed",dictionary({{"acl",acl}})}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
 	}
-	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	/* Explicit od=false allows create (oc) under dacl=true, while decrypt (od) is denied (unsupported) */
+	Buffer deny_read_ed = dictionary({{"acl", dictionary({{"dacl", allow}, {"od", deny}})}});
+	assert(call(dictionary({{"bc",{2,1,10}}, {"ed",deny_read_ed}, {"kt",{2,1,0}}, {"o",op}})) == 0);
+	Buffer dr_blob(output, output + reply.used);
+	assert(call(dictionary({{"rk",dr_blob}, {"o",{12,2,'o','e'}}, {"d",tlv(4,plain)}})) == 0);
+	Buffer dr_cipher(output, output + reply.used);
+	assert(call(dictionary({{"rk",dr_blob}, {"o",{12,2,'o','d'}}, {"d",dr_cipher}})) == unsupported);
+	/* All iOS Keychain classes bc = 6..12 (including akpu = 12) succeed when unlocked; out-of-range bc rejected */
+	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == 0);
+	assert(call(dictionary({{"bc",{2,1,13}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	assert(call(dictionary({{"bc",{2,1,5}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	/* Locked bag refuses akpu (bc=12) with kMiniAKSReturnNoPermission (-25308) */
+	bag.locked = true;
+	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == kMiniAKSReturnNoPermission);
+	bag.locked = false;
 	create.pop_back();
 	assert(call(create) == invalid);
 }
@@ -285,6 +306,96 @@ int main(void) {
 	mini_aks_wr32le(packed + 16, 16);
 	assert(!mini_aks_unpack_verify_buf(packed, sizeof(packed), &sec, &slen, &handleBytes, &handleLen));
 
+	/* 10. BioUnlocked (sls = 7, ss |= 0x10) two-stage handshake and strict policy envelope */
+	{
+		MiniAKSState bio;
+		mini_aks_init(&bio);
+		assert(mini_aks_get_system(&bio, true, &handle) == kMiniAKSReturnNotFound);
+		assert(mini_aks_get_system(&bio, true, &handle) == 0 && handle == 0);
+		/* Cannot arm BioUnlocked when no passcode is configured */
+		assert(!mini_aks_arm_bio_unlock(&bio, 100, 30, &changed) && !changed);
+
+		/* Configure passcode "246810" and save blob */
+		assert(mini_aks_change_secret(&bio, 0, NULL, 0, (const uint8_t *)"246810", 6, 100, &kCB, NULL, &temp) == 0);
+		uint8_t bblob[512];
+		size_t bblen = sizeof(bblob);
+		assert(mini_aks_save_bag(&bio, temp, bblob, &bblen) == 0);
+		assert(mini_aks_set_system(&bio, temp, 0, (const uint8_t *)"246810", 6, &changed) == 0);
+		assert(mini_aks_unload_bag(&bio, temp) == 0);
+
+		/* Cannot arm BioUnlocked when device is already unlocked */
+		assert(!mini_aks_arm_bio_unlock(&bio, 101, 30, &changed) && !changed);
+
+		/* Simulate fresh reboot (BFU: unlocked_since_boot == false) -> MUST reject BioUnlocked */
+		MiniAKSState bfu;
+		mini_aks_init(&bfu);
+		assert(mini_aks_get_system(&bfu, true, &handle) == kMiniAKSReturnNotFound);
+		assert(mini_aks_load_bag(&bfu, bblob, bblen, &loaded) == 0);
+		assert(mini_aks_set_system(&bfu, loaded, 0, NULL, 0, &changed) == 0);
+		assert(mini_aks_unload_bag(&bfu, loaded) == 0);
+		assert(!bfu.bags[0].unlocked_since_boot && bfu.bags[0].locked);
+		assert(!mini_aks_can_use_biometry(&bfu, 10));
+		assert(!mini_aks_arm_bio_unlock(&bfu, 10, 30, &changed) && !changed);
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 10, &changed) == kMiniAKSReturnBadPassword);
+
+		/* First unlock with passcode succeeds, then lock -> BioUnlocked arms (sls = 7, ss |= 0x10) */
+		assert(mini_aks_unlock_device(&bfu, 0, (const uint8_t *)"246810", 6, 12, &changed) == 0 && changed);
+		assert(mini_aks_lock_device(&bfu, 0, true, 15, &changed) == 0 && changed);
+		assert(mini_aks_arm_bio_unlock(&bfu, 20, 30, &changed) && changed);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 25) == kMiniAKSLockBioUnlocked);
+		assert(mini_aks_compute_state_flags(&bfu.bags[0], 25) ==
+		    (kMiniAKSStateLocked | kMiniAKSStateBeenUnlocked | kMiniAKSStateMesaToken));
+		der_len = mini_aks_encode_device_state(&bfu.bags[0], 25, der, sizeof(der));
+		assert(find_der_val(der, der_len, "sls") == 7);
+		assert((find_der_val(der, der_len, "ss") & kMiniAKSStateMesaToken) != 0);
+
+		/* Stage 2: nil-passcode unlock consumes BioUnlocked one-shot -> sls = 0, ss = BeenUnlocked */
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 26, &changed) == 0 && changed);
+		assert(!bfu.bags[0].locked && !bfu.bags[0].bio_unlocked);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 26) == kMiniAKSLockUnlocked);
+		assert(mini_aks_compute_state_flags(&bfu.bags[0], 26) == kMiniAKSStateBeenUnlocked);
+
+		/* Replay test: re-lock without new fingerprint match rejects nil-passcode unlock */
+		assert(mini_aks_lock_device(&bfu, 0, true, 27, &changed) == 0 && changed);
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 28, &changed) == kMiniAKSReturnBadPassword);
+
+		/* TTL expiry test: BioUnlocked expires at now >= deadline (30 + 30 = 60) -> reverts to sls = 1 */
+		assert(mini_aks_arm_bio_unlock(&bfu, 30, 30, &changed) && changed);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 59) == kMiniAKSLockBioUnlocked);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 60) == kMiniAKSLockLocked);
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 60, &changed) == kMiniAKSReturnBadPassword);
+
+		/* Drop & lock revocation test */
+		assert(mini_aks_arm_bio_unlock(&bfu, 70, 30, &changed) && changed);
+		mini_aks_drop_bio_unlock(&bfu, &changed);
+		assert(changed && mini_aks_compute_lock_state(&bfu.bags[0], 71) == kMiniAKSLockLocked);
+		assert(mini_aks_arm_bio_unlock(&bfu, 72, 30, &changed) && changed);
+		assert(mini_aks_lock_device(&bfu, 0, true, 73, &changed) == 0 && changed);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 73) == kMiniAKSLockLocked);
+
+		/* Backoff & threshold rejection test */
+		bfu.bags[0].failed_attempts = 4;
+		assert(mini_aks_unlock_device(&bfu, 0, (const uint8_t *)"000000", 6, 80, &changed) == kMiniAKSReturnBadPassword);
+		assert(mini_aks_backoff_remaining(&bfu.bags[0], 85) > 0);
+		assert(!mini_aks_arm_bio_unlock(&bfu, 85, 30, &changed));
+		bfu.bags[0].backoff_until = 0;
+		bfu.bags[0].max_unlock_attempts = 5;
+		assert(!mini_aks_arm_bio_unlock(&bfu, 150, 30, &changed));
+	}
+
+	/* 11. §4.7 #8: corrupt systembag.kb load failure blocks silent fallback to default no-passcode bag */
+	{
+		MiniAKSState corrupt;
+		mini_aks_init(&corrupt);
+		assert(mini_aks_get_system(&corrupt, true, &handle) == kMiniAKSReturnNotFound);
+		uint8_t bad_blob[kMiniAKSBagBlobSize];
+		memset(bad_blob, 0xee, sizeof(bad_blob));
+		assert(mini_aks_load_bag(&corrupt, bad_blob, sizeof(bad_blob), &loaded) == kMiniAKSReturnBadArgument);
+		assert(corrupt.sys_load_failed);
+		assert(mini_aks_get_system(&corrupt, true, &handle) == kMiniAKSReturnNotFound);
+		assert(!corrupt.sys_loaded);
+	}
+
 	printf("test-mini-aks: all assertions passed\n");
 	return 0;
 }
@@ -301,7 +412,10 @@ def main():
         with open(src, "w", encoding="utf-8") as f:
             f.write(code)
         subprocess.check_call(
-            ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe]
+            [
+                "clang++", "-std=c++17", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe,
+            ]
         )
         subprocess.check_call([exe])
 

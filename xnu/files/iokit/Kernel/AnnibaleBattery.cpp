@@ -235,25 +235,26 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 
 	if (b->external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);
-		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
-		const bool measured_voltage = b->usb_voltage_uv > 0;
-		const bool measured_current = b->usb_current_ua > 0;
+		int64_t mv = b->usb_voltage_uv > 0 ? (int64_t)(b->usb_voltage_uv / 1000) : 0;
+		int64_t ma = b->usb_current_ua > 0 ? (int64_t)(b->usb_current_ua / 1000) : 0;
 		OSNumber * n;
 
 		if (adapter != NULL) {
-			/* Do not expose a wattage until both sides of the PMIC measurement are present. */
-			if (measured_voltage && measured_current &&
-			    (n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
-				n->release();
-			}
-			if (measured_current && (n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
-				n->release();
-			}
-			if (measured_voltage && (n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
-				n->release();
+			/* Publish voltage, current and watts only when the contract is confirmed (§4.2). */
+			if (mv > 0 && ma > 0) {
+				uint64_t watts = ((uint64_t)mv * (uint64_t)ma + 500000ULL) / 1000000ULL;
+				if ((n = OSNumber::withNumber(watts, 32)) != NULL) {
+					adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
+					n->release();
+				}
+				if ((n = OSNumber::withNumber((uint64_t)ma, 32)) != NULL) {
+					adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
+					n->release();
+				}
+				if ((n = OSNumber::withNumber((uint64_t)mv, 32)) != NULL) {
+					adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
+					n->release();
+				}
 			}
 			if ((n = OSNumber::withNumber((unsigned long long) family_code(b->usb_type), 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);

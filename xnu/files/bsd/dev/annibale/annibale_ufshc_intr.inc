@@ -29,6 +29,34 @@
 #define UFSHC_IE_UTRCE      (1u << 0)  /* UTP Transfer Request Completion Enable */
 #define UFSHC_IE_UE         (1u << 2)  /* UIC Error Enable */
 #define UFSHC_IE_UTPMS      (1u << 4)  /* UIC Power Mode Status Enable */
+#define UFSHC_IE_UHXS       (1u << 5)  /* UIC Hibernate Exit Status Enable */
+#define UFSHC_IE_UHES       (1u << 6)  /* UIC Hibernate Enter Status Enable */
+#define UFSHC_IE_BASE       (UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS)
+#define UFSHC_IS_AH8_ERR    (UFSHC_IS_UHES | UFSHC_IS_UHXS)
+
+static uint64_t hc_ah8_errors;
+
+/*
+ * Per JESD223 / Linux ufshcd_is_auto_hibern8_error(): successful hardware Auto-Hibern8
+ * transitions do not raise IS.UHES/IS.UHXS. Those bits with Auto-Hibern8 active and no
+ * manual DME_HIBERNATE_ENTER/EXIT UIC command in flight indicate an Auto-Hibern8 error.
+ */
+static inline bool
+ufshc_is_auto_h8_error(uint32_t is, bool auto_h8, bool link_held)
+{
+	return auto_h8 && !link_held && (is & UFSHC_IS_AH8_ERR) != 0;
+}
+
+static void
+ufshc_intr_set_ah8_watch(bool on)
+{
+	if (on) {
+		hc_write(UFSHC_IS, UFSHC_IS_AH8_ERR);
+		hc_write(UFSHC_IE, UFSHC_IE_BASE | UFSHC_IE_UHES | UFSHC_IE_UHXS);
+	} else {
+		hc_write(UFSHC_IE, UFSHC_IE_BASE);
+	}
+}
 
 /* UFSHC_UTRIACR bit masks */
 #define UTRIACR_IAEN        (1u << 31) /* Interrupt Aggregation Enable */
@@ -38,7 +66,6 @@
 #define UTRIACR_IATOVAL(t)  ((t) & 0xffu)          /* Timeout value (80 us, 2 ticks of 40 us) */
 
 static uint32_t hc_completion_event;
-static uint32_t hc_watchdog_event;
 static thread_t hc_completion_thread_ref = THREAD_NULL;
 #define HC_ASYNC_ERR_LOG_CAP 16u
 static uint32_t hc_async_err_logs;
@@ -198,15 +225,25 @@ ufshc_intr(__unused void *context, __unused uint32_t intid)
 		return;
 	}
 	uint32_t is = hc_read(UFSHC_IS);
-	if (hc_link_probe >= 2 && hc_link_probe <= 5) {
-		is &= ~(UFSHC_IS_UHES | UFSHC_IS_UHXS);
-	}
-	if (hc_link_probe != 0) {
-		/* UIC and Hibern8 completion bits are polled, with their interrupts disabled. */
-		is &= ~UFSHC_IS_UCCS;
+	bool link_held = hc_link_held;
+	if (link_held) {
+		/* Manual UIC and Hibern8 probe bits are polled while hc_link_held is set. */
+		is &= ~(UFSHC_IS_AH8_ERR | UFSHC_IS_UCCS);
 	}
 	if (is == 0) {
 		return;
+	}
+
+	if (ufshc_is_auto_h8_error(is, hc_auto_h8_active, link_held)) {
+		/*
+		 * Runtime Auto-Hibern8 failure: disarm AHIT and fall back to active-link
+		 * mode (do not reset HCE, since UEFI owns link bring-up) so transfers and
+		 * loader hand-back continue cleanly instead of wedging clock gating.
+		 */
+		os_atomic_inc(&hc_ah8_errors, relaxed);
+		hc_auto_h8_active = false;
+		hc_write(UFSHC_AHIT, 0);
+		hc_write(UFSHC_IE, UFSHC_IE_BASE);
 	}
 
 	/* Clear handled interrupt status bits (W1C) */
@@ -272,8 +309,8 @@ ufshc_intr_init(void)
 	 */
 	hc_write(UFSHC_UTRIACR, 0);
 
-	/* Enable interrupts: UTRCE | UE | UTPMS */
-	uint32_t ie = UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS;
+	/* Enable interrupts: UTRCE | UE | UTPMS (UHES/UHXS added once runtime AH8 starts) */
+	uint32_t ie = UFSHC_IE_BASE;
 	hc_write(UFSHC_IE, ie);
 
 	/* Attach GICv3 SPI interrupt (level-sensitive) */
@@ -293,15 +330,48 @@ ufshc_intr_quiesce(void)
 	hc_write(UFSHC_IE, 0);
 	hc_write(UFSHC_UTRIACR, UTRIACR_IAPWEN | UTRIACR_CTR);
 	gic_v3_spi_mask(UFSHC_SPI_INTID);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	thread_wakeup((event_t)&hc_completion_event);
 	thread_wakeup((event_t)&hc_sync_event);
+	thread_wakeup((event_t)&hc_watchdog_event);
 }
 
 static void
 hc_watchdog(__unused void *parm, __unused wait_result_t wr)
 {
+	bool prev_idle = false;
+
 	for (;;) {
+		if (hc_dead || hc_closed) {
+			break;
+		}
+		/* Park event-driven after one idle tick so dark standby has zero periodic UFS watchdog wakeups. */
+		if (prev_idle && os_atomic_load(&hc_active_slots, acquire) == 0) {
+			assert_wait((event_t)&hc_watchdog_event, THREAD_UNINT);
+			os_atomic_store(&hc_watchdog_parked, 1u, release);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (hc_dead || hc_closed || os_atomic_load(&hc_active_slots, acquire) != 0 ||
+			    os_atomic_load(&hc_watchdog_parked, acquire) == 0) {
+				os_atomic_store(&hc_watchdog_parked, 0u, release);
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+				os_atomic_store(&hc_watchdog_parked, 0u, release);
+			}
+			prev_idle = false;
+			if (hc_dead || hc_closed) {
+				break;
+			}
+			if (os_atomic_load(&hc_active_slots, acquire) == 0) {
+				continue;
+			}
+		}
+
 		assert_wait_deadline((event_t)&hc_watchdog_event, THREAD_UNINT, annibale_rest_deadline(500, 1000));
+		if (hc_dead || hc_closed) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			break;
+		}
 		thread_block(THREAD_CONTINUE_NULL);
 
 		if (hc_dead || hc_closed) {
@@ -309,8 +379,10 @@ hc_watchdog(__unused void *parm, __unused wait_result_t wr)
 		}
 		uint32_t active = os_atomic_load(&hc_active_slots, acquire);
 		if (active == 0) {
+			prev_idle = true;
 			continue;
 		}
+		prev_idle = false;
 
 		uint32_t cnr = hc_read(UFSHC_UTRLCNR);
 		uint32_t db = hc_read(UFSHC_UTRLDBR);

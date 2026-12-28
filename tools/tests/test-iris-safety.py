@@ -68,6 +68,8 @@ static void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, co
 }
 #include "annibale_iris_private.h"
 
+uint64_t iris_now_us(void) { return 0; }
+bool iris_hw_set_opp(uint32_t target_opp) { g_iris.opp_index = target_opp; return true; }
 bool iris_hw_probe_firmware(void) {
 	hardware_accesses++;
 	if (sim_fw_present) {
@@ -155,6 +157,16 @@ int main(void) {
 	struct iris_encoder_params enc = { .session = {IRIS_CODEC_H264, 1920, 1920, 0},
 	    .bitrate = 4000000, .fps = 30, .key_interval = 60 };
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
+	/* 4:3 Live Photo companion video (1920x1440 and portrait 1440x1920) passes cap validation. */
+	struct iris_encoder_params enc43 = { .session = {IRIS_CODEC_H264, 1920, 1440, 0},
+	    .bitrate = 12000000, .fps = 30, .key_interval = 30 };
+	assert(iris_validate_open_caps(&enc43.session, &enc43, NULL) == 0);
+	enc43.session.width = 1440;
+	enc43.session.height = 1920;
+	assert(iris_validate_open_caps(&enc43.session, &enc43, NULL) == 0);
+	enc43.session.width = 1920;
+	enc43.session.height = 1442;
+	assert(iris_validate_open_caps(&enc43.session, &enc43, NULL) == EINVAL);
 	enc.session.height = 1080;
 	enc.fps = 0;
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
@@ -181,7 +193,8 @@ int main(void) {
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_GET_INFO, (caddr_t)&info, 0, &p1) == 0);
 	assert((info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT | IRIS_INFO_HW_READY)) ==
 	    (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT));
-	assert(info.codecs_mask == (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC));
+	assert(info.codecs_mask == (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC |
+	    IRIS_CODEC_MASK_VP9 | IRIS_CODEC_MASK_AV1));
 	assert(!g_iris.hw_ready);
 
 	const unsigned half = IRIS_MAX_SESSIONS / 2u;
@@ -383,7 +396,8 @@ static const void *CFDictionaryGetValue(CFDictionaryRef d, const void *key) {
 		(void)s;
 	}
 	const struct fake_fmt *f = (const struct fake_fmt *)d;
-	if (strcmp((const char *)key, "avcC") == 0 || strcmp((const char *)key, "hvcC") == 0) {
+	if (strcmp((const char *)key, "avcC") == 0 || strcmp((const char *)key, "hvcC") == 0 ||
+	    strcmp((const char *)key, "vpcC") == 0 || strcmp((const char *)key, "av1C") == 0) {
 		return f->cfg.bytes ? &f->cfg : NULL;
 	}
 	if (strcmp((const char *)key, "NotSync") == 0) {
@@ -521,7 +535,7 @@ static int iris_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 		info->version = IRIS_ABI_VERSION;
 		info->flags = sim_info_flags;
 		info->codecs_mask = (sim_info_flags & IRIS_INFO_FW_PRESENT) ?
-		    (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC) : 0;
+		    (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC | IRIS_CODEC_MASK_VP9 | IRIS_CODEC_MASK_AV1) : 0;
 		return 0;
 	}
 	if (cmd == IRIS_IOC_OPEN_SESSION) {
@@ -702,100 +716,7 @@ static void test_corrupt_outputs(CFTypeRef obj) {
 #define IRIS_FORMAT_CHECKS 1
 #include "iris-format.fixture.h"
 
-static void test_hevc_format(VTDecoderSessionRef session) {
-	/* Parameter sets and the first access unit of generated 160 x 96 black
-	 * HEVC Main and Main 10 clips, encoded with no user-data SEI. */
-	static const uint8_t main_config[] =
-	    "\x01\x01\x60\x00\x00\x00\x90\x00\x00\x00\x00\x00\x1e\xf0\x00\xfc"
-	    "\xfd\xf8\xf8\x00\x00\x0f\x03\xa0\x00\x01\x00\x18\x40\x01\x0c\x01"
-	    "\xff\xff\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00"
-	    "\x1e\x95\x98\x09\xa1\x00\x01\x00\x29\x42\x01\x01\x01\x60\x00\x00"
-	    "\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x1e\xa0\x14\x20\x61\x65"
-	    "\x95\x9a\x49\x32\xbc\x05\xa0\x20\x00\x00\x03\x00\x20\x00\x00\x03"
-	    "\x00\x21\xa2\x00\x01\x00\x07\x44\x01\xc1\x72\xb4\x62\x40";
-	static const uint8_t ten_config[] =
-	    "\x01\x02\x20\x00\x00\x00\x90\x00\x00\x00\x00\x00\x1e\xf0\x00\xfc"
-	    "\xfd\xfa\xfa\x00\x00\x0f\x03\xa0\x00\x01\x00\x18\x40\x01\x0c\x01"
-	    "\xff\xff\x02\x20\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00"
-	    "\x1e\x95\x98\x09\xa1\x00\x01\x00\x2a\x42\x01\x01\x02\x20\x00\x00"
-	    "\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x1e\xa0\x14\x20\x61\x36"
-	    "\x59\x59\xa4\x93\x2b\xc0\x5a\x02\x00\x00\x03\x00\x02\x00\x00\x03"
-	    "\x00\x02\x10\xa2\x00\x01\x00\x07\x44\x01\xc1\x72\xb4\x62\x40";
-	static const uint8_t twelve_config[] =
-	    "\x01\x02\x20\x00\x00\x00\x90\x00\x00\x00\x00\x00\x1e\xf0\x00\xfc"
-	    "\xfd\xfc\xfc\x00\x00\x0f\x03\xa0\x00\x01\x00\x18\x40\x01\x0c\x01"
-	    "\xff\xff\x02\x20\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00"
-	    "\x1e\x95\x98\x09\xa1\x00\x01\x00\x2a\x42\x01\x01\x02\x20\x00\x00"
-	    "\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x1e\xa0\x14\x20\x61\x36"
-	    "\x59\x59\xa4\x93\x2b\xc0\x5a\x02\x00\x00\x03\x00\x02\x00\x00\x03"
-	    "\x00\x02\x10\xa2\x00\x01\x00\x07\x44\x01\xc1\x72\xb4\x62\x40";
-	static const uint8_t main_frame[] =
-	    "\x00\x00\x00\x1a\x28\x01\xaf\x13\x44\xe8\xe6\x68\xe3\xff\xfd\x17"
-	    "\xcf\xc7\xf6\x40\x2d\x58\x98\xf3\x48\xa6\x3b\x29\x40\xe0";
-	static const uint8_t in_band_frame[] =
-	    "\x00\x00\x00\x18\x40\x01\x0c\x01\xff\xff\x02\x20\x00\x00\x03\x00"
-	    "\x90\x00\x00\x03\x00\x00\x03\x00\x1e\x95\x98\x09\x00\x00\x00\x2a"
-	    "\x42\x01\x01\x02\x20\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03"
-	    "\x00\x1e\xa0\x14\x20\x61\x36\x59\x59\xa4\x93\x2b\xc0\x5a\x02\x00"
-	    "\x00\x03\x00\x02\x00\x00\x03\x00\x02\x10\x00\x00\x00\x07\x44\x01"
-	    "\xc1\x72\xb4\x62\x40\x00\x00\x00\x1a\x28\x01\xaf\x13\x44\xe8\xe6"
-	    "\x68\xe3\xff\xfd\x17\xcf\xc7\xf6\x40\x2d\x58\x98\xf3\x48\xa6\x3b"
-	    "\x29\x40\xe0";
-	for (unsigned i = 0; i < 2; i++) {
-		CMVideoCodecType codec = i ? (CMVideoCodecType)'hev1' : kCMVideoCodecType_HEVC;
-		CFTypeRef decoder = NULL;
-		assert(vt_create_cb(codec, NULL, &decoder) == noErr);
-		const struct iris_cm_vtable *vt = last_created_vtable;
-		struct fake_fmt eight = { .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96, .cfg = { main_config, sizeof(main_config) - 1 } };
-		struct fake_fmt ten = { .full = true, .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96, .cfg = { ten_config, sizeof(ten_config) - 1 } };
-		struct fake_fmt twelve = { .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96, .cfg = { twelve_config, sizeof(twelve_config) - 1 } };
-		unsigned opened = sim_opened_sessions;
-		assert(vt->derived_class->start_session(decoder, session, &twelve) == kVTVideoDecoderUnsupportedDataFormatErr);
-		assert(sim_opened_sessions == opened);
-		assert(vt->derived_class->start_session(decoder, session, &ten) == noErr);
-		assert(sim_opened_sessions == opened + 1);
-		assert(output_format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
-		assert(vt->derived_class->can_accept_format(decoder, &ten));
-		assert(!vt->derived_class->can_accept_format(decoder, &eight));
-		eight.primaries = "ITU_R_709_2";
-		eight.matrix = "ITU_R_601_4";
-		eight.transfer = "ITU_R_709_2";
-		assert(vt->derived_class->start_session(decoder, session, &eight) == noErr);
-		assert(vt->derived_class->can_accept_format(decoder, &eight));
-		test_format_change(vt, decoder, &eight, session);
-		assert(output_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-		expected_format = &eight;
-		assert(!vt->derived_class->can_accept_format(decoder, &ten));
-		assert(vt->derived_class->reset_format(decoder, session, &twelve) == kVTVideoDecoderUnsupportedDataFormatErr);
-		assert(sim_opened_sessions == opened + 2);
-		int outputs = emit_calls;
-		struct fake_sample frame = { main_frame, sizeof(main_frame) - 1, false };
-		assert(vt->derived_class->decode_frame(decoder, (VTDecodeFrameRef)(uintptr_t)1, &frame, 0, NULL) == noErr);
-		assert(emit_calls == outputs + 1 && emitted_images[outputs]);
-		struct fake_fmt in_band = { .base = {1, 1, {0}}, .sub = codec, .w = 160, .h = 96 };
-		if (codec == (CMVideoCodecType)'hev1') {
-			/* The elementary sample carries its VPS, SPS and PPS before the IDR. */
-			expected_format = &in_band;
-			assert(vt->derived_class->start_session(decoder, session, &in_band) == noErr);
-			frame = (struct fake_sample){ in_band_frame, sizeof(in_band_frame) - 1, false };
-		}
-		sim_unsupported_format = true;
-		assert(vt->derived_class->decode_frame(decoder, (VTDecodeFrameRef)(uintptr_t)2, &frame, 0, NULL) == kVTVideoDecoderUnsupportedDataFormatErr);
-		sim_unsupported_format = false;
-		assert(emit_calls == outputs + 2 && emitted_statuses[outputs + 1] == kVTVideoDecoderUnsupportedDataFormatErr);
-		attr_status = paramErr;
-		assert(vt->derived_class->reset_format(decoder, session, &ten) == paramErr);
-		assert(!format_refs && !vt->derived_class->can_accept_format(decoder, &ten));
-		attr_status = noErr;
-		assert(!emitted_images[outputs + 1] && emitted_flags[outputs + 1] == kVTDecodeInfo_FrameDropped);
-		assert(vt->base_class->invalidate(decoder) == noErr);
-		assert(format_refs == 0 && !vt->derived_class->can_accept_format(decoder, &eight));
-		vt->base_class->finalize(decoder);
-		CFRelease(decoder);
-	}
-	assert(cf_live_objects == 0);
-	puts("PASS: hvc1 and hev1 agree on 8-bit playback, Main 10 negotiation, reset and in-band format rejection");
-}
+#include "iris-hevc-format.fixture.h"
 
 static uint8_t *read_fixture(const char *path, size_t *len) {
 	FILE *file = fopen(path, "rb");
@@ -829,10 +750,10 @@ int main(int argc, char **argv) {
 	register_iris_videotoolbox_decoders();
 	assert(vt_register_calls == 0);
 
-	/* 2. Present device + firmware registers avc1, hvc1, hev1 even before HW_READY */
+	/* 2. Present device + firmware registers avc1, hvc1, hev1, vp09, av01 even before HW_READY */
 	sim_info_flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT;
 	register_iris_videotoolbox_decoders();
-	assert(vt_register_calls == 3 && vt_create_cb != NULL);
+	assert(vt_register_calls == 5 && vt_create_cb != NULL);
 	if (argc == 2 && strcmp(argv[1], "hevc-format") == 0) {
 		test_hevc_format(sess);
 		return 0;
@@ -1034,13 +955,15 @@ def run_vt(directory: Path, vt_code=None, args=(), label='vt_test') -> subproces
     if vt_code is None:
         vt_code = VT_SRC.read_text()
     vt_header = 'static int iris_sys_ioctl(int fd, unsigned long cmd, void *arg);\n'
-    shutil.copyfile(Path(__file__).with_name('iris-format.fixture.h'), directory / 'iris-format.fixture.h')
+    for fixture in ('iris-format.fixture.h', 'iris-hevc-format.fixture.h'):
+        shutil.copyfile(Path(__file__).with_name(fixture), directory / fixture)
     patched_vt = directory / f'{label}_source.h'
     patched_vt.write_text(vt_header + vt_code)
     src.write_text(VT_HARNESS.replace('__VT_SOURCE__', str(patched_vt)))
     binary = directory / label
     subprocess.run([
         'cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-four-char-constants', '-Wno-multichar', '-D_DEFAULT_SOURCE',
+        '-I' + str(VT_SRC.parent),
         str(src), '-lpthread', '-o', str(binary),
     ], check=True)
     return subprocess.run([str(binary), *args], capture_output=True, text=True)
@@ -1173,7 +1096,7 @@ with tempfile.TemporaryDirectory(prefix='iris-safety-') as tmp:
 
     vt_code = VT_SRC.read_text()
     public_code = (ROOT / 'xnu/files/bsd/sys/annibale_iris.h').read_text()
-    for name in ('DECODED', 'CORRUPT', 'NEED_MORE', 'DRAIN', 'POLL'):
+    for name in ('DECODED', 'CORRUPT', 'NEED_MORE', 'DRAIN', 'POLL', 'NO_OUTPUT'):
         definition = rf'^#define IRIS_FRAME_{name}\s+(0x[0-9a-f]+u)'
         assert re.search(definition, vt_code, re.M).group(1) == re.search(definition, public_code, re.M).group(1)
     corrupt_res = run_vt(directory, args=('corrupt',), label='vt_corrupt')

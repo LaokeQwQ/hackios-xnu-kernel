@@ -94,6 +94,11 @@ struct annibale_environment_edge_v1 {
 #define ANNIBALE_ENV_VALID_FRONT_ALS   (1u << 0)
 #define ANNIBALE_ENV_VALID_FRONT_IR    (1u << 1)
 #define ANNIBALE_ENV_VALID_BACK_RAW    (1u << 2)
+#define ANNIBALE_ENV_VALID_FRONT_CCT   (1u << 3)
+
+/* Physical CCT bounds accepted by /dev/annibale-sensors (Kelvin). */
+#define ANNIBALE_ALS_CCT_MIN_K         1000u
+#define ANNIBALE_ALS_CCT_MAX_K         30000u
 
 struct annibale_environment_snapshot_v2 {
 	struct annibale_environment_snapshot_v1 front;
@@ -106,6 +111,17 @@ struct annibale_environment_snapshot_v2 {
 	struct annibale_environment_edge_v1 edges[4];
 };
 #define ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 9, struct annibale_environment_snapshot_v2)
+
+/* Fixed 168-byte little-endian arm64 ABI extending v2 with front CCT (GLS6151 cct_front). */
+struct annibale_environment_snapshot_v3 {
+	struct annibale_environment_snapshot_v2 v2; /* offset   0, size 144 */
+	uint64_t cct_received_at;                   /* offset 144: mach_absolute_time(), 0 until valid */
+	uint32_t cct_kelvin;                        /* offset 152: calibrated front CCT in Kelvin */
+	uint32_t cct_status;                        /* offset 156: raw SSC status (0 if injected) */
+	uint32_t cct_flags;                         /* offset 160: ANNIBALE_SENSOR_SRC_* for CCT */
+	uint32_t reserved;                          /* offset 164: zero */
+};
+#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V3 _IOR('S', 15, struct annibale_environment_snapshot_v3)
 
 /* Each timestamp belongs to this sample. The SSC clock has not been aligned to Mach time. */
 struct annibale_motion_snapshot_v2 {
@@ -136,6 +152,64 @@ struct annibale_spu_event {
 /* iOS's DetectionMode of the proximity sensor. With 0 nobody wants to know, and the sensor rests. */
 #define ANNIBALE_SENSORS_PROX_MODE     _IOW('S', 13, uint32_t)
 
+/* Read-only TSENS thermal snapshot shared by annibale_cpufreq and input26 (Tarc HID).
+ * Fixed 88-byte little-endian arm64 ABI; ioctl reads never touch MMIO or mutate cache. */
+#define ANNIBALE_THERMAL_SNAPSHOT_VERSION 1u
+#define ANNIBALE_THERMAL_GROUP_CPU0       0u
+#define ANNIBALE_THERMAL_GROUP_CPU1       1u
+#define ANNIBALE_THERMAL_GROUP_GPU        2u
+#define ANNIBALE_THERMAL_GROUPS           3u
+
+struct annibale_thermal_snapshot_v1 {
+	uint32_t version;               /* offset  0: ANNIBALE_THERMAL_SNAPSHOT_VERSION (1) */
+	uint32_t size;                  /* offset  4: sizeof(struct annibale_thermal_snapshot_v1) (88) */
+	uint64_t sequence;              /* offset  8: monotonic publication counter (reads do not increment) */
+	uint64_t captured_at;           /* offset 16: mach_absolute_time() when governor scan finished */
+	uint64_t peak_at[3];            /* offset 24: mach_absolute_time() of winning sample per group (0 if invalid) */
+	int32_t  peak_deci_c[3];        /* offset 48: peak temperature in 0.1 C per group */
+	uint32_t valid_groups;          /* offset 60: bit 0=CPU0, bit 1=CPU1, bit 2=GPU; upper bits zero */
+	uint32_t raw_mask[3];           /* offset 64: hardware VALID sensors on this scan (bit = sensor channel) */
+	uint32_t cached_mask[3];        /* offset 76: <=200 ms cached sensors not raw on this scan (disjoint) */
+};
+#define ANNIBALE_SENSORS_GET_THERMAL_V1 _IOR('S', 14, struct annibale_thermal_snapshot_v1)
+
+/* Read-only UFS storage case temperature (JEDEC bCaseRoughTemp 0x18) for TN0n HID.
+ * Fixed 32-byte little-endian arm64 ABI; returns ENODATA/EAGAIN when unavailable. */
+#define ANNIBALE_STORAGE_THERMAL_VERSION 1u
+#define ANNIBALE_STORAGE_THERMAL_VALID   (1u << 0)
+#define ANNIBALE_STORAGE_THERMAL_CACHED  (1u << 1)
+
+struct annibale_storage_thermal_v1 {
+	uint32_t version;               /* offset  0: ANNIBALE_STORAGE_THERMAL_VERSION (1) */
+	uint32_t size;                  /* offset  4: sizeof(struct annibale_storage_thermal_v1) (32) */
+	uint64_t captured_at;           /* offset  8: mach_absolute_time() of UFS query */
+	int32_t  temp_deci_c;           /* offset 16: UFS bCaseRoughTemp in 0.1 C */
+	uint32_t raw_attr;              /* offset 20: raw UFS attribute 0x18 (0 = unsupported) */
+	uint32_t flags;                 /* offset 24: ANNIBALE_STORAGE_THERMAL_* */
+	uint32_t reserved;              /* offset 28: zero */
+};
+#define ANNIBALE_SENSORS_GET_STORAGE_THERMAL_V1 _IOR('S', 16, struct annibale_storage_thermal_v1)
+
+/* Read-only ADSP SSC pedometer snapshot for 0xff0c/1 locationd StepCountUpdate.
+ * Fixed 48-byte little-endian arm64 ABI; returns EAGAIN until SSC pedometer has reported. */
+#define ANNIBALE_PEDOMETER_SNAPSHOT_VERSION   1u
+#define ANNIBALE_PEDOMETER_FLAG_HAS_SSC_TICKS (1u << 0)
+#define ANNIBALE_PEDOMETER_FLAG_CONFIG_ONLY   (1u << 1)
+#define ANNIBALE_PEDOMETER_FLAG_REBASED       (1u << 2)
+
+struct annibale_pedometer_snapshot_v1 {
+	uint32_t version;               /* offset  0: ANNIBALE_PEDOMETER_SNAPSHOT_VERSION (1) */
+	uint32_t size;                  /* offset  4: sizeof(struct annibale_pedometer_snapshot_v1) (48) */
+	uint32_t sequence;              /* offset  8: accepted pedometer event count since boot */
+	uint32_t flags;                 /* offset 12: ANNIBALE_PEDOMETER_FLAG_* */
+	uint64_t received_at;           /* offset 16: mach_absolute_time() of latest accepted event */
+	uint64_t ssc_ticks;             /* offset 24: ADSP SSC timestamp ticks (valid iff HAS_SSC_TICKS) */
+	uint64_t generation;            /* offset 32: monotonic session/rebase counter */
+	uint32_t step_count;            /* offset 40: monotonic cumulative steps since boot */
+	uint32_t raw_step_count;        /* offset 44: latest raw ADSP step_count */
+};
+#define ANNIBALE_SENSORS_GET_PEDOMETER_V1 _IOR('S', 17, struct annibale_pedometer_snapshot_v1)
+
 #ifdef KERNEL
 #ifdef __cplusplus
 extern "C" {
@@ -146,6 +220,7 @@ void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_r
 int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
 int annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at);
 int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
+int annibale_cpufreq_thermal_snapshot(struct annibale_thermal_snapshot_v1 *out);
 #ifdef __cplusplus
 }
 #endif

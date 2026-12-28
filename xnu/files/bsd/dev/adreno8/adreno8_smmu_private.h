@@ -17,6 +17,8 @@ extern uint32_t adreno8_smmu_page, adreno8_smmu_pages;
 #define SMMU_CB_ACTLR            0x04
 /* Linux arm-smmu-qcom.c at efbda69d92e6: PREFETCH_DEEP | CPRE | CMTLB. */
 #define SMMU_GPU_ACTLR           0x303u
+/* annibale.dts.gz kgsl-smmu@3da0000: qcom,actlr = <0x00 0x3ff 0x32b>. */
+#define SMMU_GPU_DT_ACTLR        0x32bu
 #define SMMU_TCR2_TBI            (1u << 5 | 1u << 6)
 #define SMMU_PTE_XN              (3ULL << 53)
 #define SMMU_PTE_REQUIRED        (3ULL | 1ULL << 10 | 1ULL << 11)
@@ -63,6 +65,14 @@ static inline uint32_t
 adreno8_smmu_sctlr(uint32_t context)
 {
 	return SCTLR_ON | (adreno8_gpu_stall && (context == 0 || context == SECURE_CONTEXT) ? SCTLR_CFCFG : 0);
+}
+
+static inline bool
+adreno8_smmu_set_dt_actlr(uint32_t cb)
+{
+	adreno8_put(&adreno8_smmu, "cb actlr", cb + SMMU_CB_ACTLR, SMMU_GPU_DT_ACTLR);
+	adreno8_settle();
+	return adreno8_get(&adreno8_smmu, "cb actlr readback", cb + SMMU_CB_ACTLR) == SMMU_GPU_DT_ACTLR;
 }
 
 #endif

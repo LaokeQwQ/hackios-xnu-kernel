@@ -37,6 +37,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INC_DIR = ROOT / "xnu/files/iokit/Kernel"
 
+
+def flip_function(name):
+    source = (INC_DIR / "MiniFramebufferFlip.inc").read_text()
+    start = source.index(f"static void\n{name}(")
+    return source[start:source.index("\n}", start) + 2]
+
+
 HARNESS = r'''
 #include <assert.h>
 #include <stdarg.h>
@@ -238,7 +245,7 @@ static void fbs_wr(uint32_t off, uint32_t value)
 #define FLIP_SSPP_OP_MODE       0x38
 #define FLIP_SPLASH_PHYS        0xfc800000UL
 #define FLIP_SPLASH_SIZE        0x2b00000UL
-#define FLIP_PIPES              4u
+#define FLIP_PIPES              6u
 
 static const struct {
     const char *name;
@@ -247,6 +254,7 @@ static const struct {
 } flipPipe[FLIP_PIPES] = {
     { "vig0", 0x4000, 1u << 0 }, { "vig1", 0x6000, 1u << 1 },
     { "vig2", 0x8000, 1u << 2 }, { "vig3", 0xa000, 1u << 18 },
+    { "dma0", 0x24000, 1u << 11 }, { "dma1", 0x26000, 1u << 12 },
 };
 
 #define MOCK_MDSS_WORDS (0x60000u / 4u)
@@ -440,8 +448,9 @@ static uint32_t kernel_task;
 #define kIOMemoryKernelUserShared 4
 
 static IOBufferMemoryDescriptor *gIslandMemory;
+static uint64_t gNextOverlayPa = 0x9000000000ull;
 
-/* the island overlay's own buffer, the only one the code under test allocates */
+/* Contiguous overlay buffers (island and DMA0 HUD) allocated by the code under test. */
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t task, uint32_t options,
                                                                       uint64_t bytes, uint64_t align)
 {
@@ -449,7 +458,8 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t t
     IOBufferMemoryDescriptor *m = (IOBufferMemoryDescriptor *)calloc(1, sizeof(IOBufferMemoryDescriptor));
     m->capacity = bytes;
     m->segment = bytes;
-    m->pa = 0x9000000000ull;
+    m->pa = gNextOverlayPa;
+    gNextOverlayPa += (bytes + 0x100000ull) & ~0xfffffull;
     m->retains = 1;
     m->bytes = (uint8_t *)calloc(1, bytes);
     gIslandMemory = m;
@@ -458,6 +468,7 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t t
 
 /* MiniFramebufferFlip.inc's, with the direct path's address where it has one */
 static uint64_t fbd_scanout_base(uint64_t splash);
+static uint32_t fbd_hud_take_pending_flush(void);
 
 static void flip_program(int which)
 {
@@ -468,7 +479,8 @@ static void flip_program(int which)
             flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t)(base + flip.offset[p]));
         }
     }
-    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
+    uint32_t hud_flush = fbd_hud_take_pending_flush();
+    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | hud_flush);
     if (flip.needStart) {
         flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
     }
@@ -482,6 +494,7 @@ static void flip_program(int which)
 #define __builtin_arm_dsb(scope) __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #endif
 #include "MiniFramebufferDirect.inc"
+''' + flip_function("flip_point") + "\n" + flip_function("flip_present") + r'''
 
 /* ---- the state the kernel's flip_start() leaves, as the K90's loader does --------------- */
 
@@ -569,6 +582,7 @@ static void seed_smmu(void)
 static void reset_all(void)
 {
     memset(&fbd, 0, sizeof(fbd));
+    gNextOverlayPa = 0x9000000000ull;
     for (unsigned i = 0; i < MOCK_SURFACES; i++) gSurfaces[i] = NULL;
     seed_smmu();
     seed_mdss();
@@ -685,14 +699,49 @@ static void test_mapping(void)
     fbd_unmap_entry(&fbd.maps[1]);
     assert(walk(fbs.cb_off, iova_b + 0x5000u, NULL) == 0);
     assert(b->holders == 1);
+    /* A 2 MB-aligned continuous surface reusing a slot whose L2 entry already holds an L3 table
+     * must fall back to 4 KB pages cleanly instead of failing fbs_map_block(). */
+    MiniIOSurface *c = make_surface(2, 3, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x400000000ull, 0);
+    uint32_t iova_c = fbd_surface_iova(c, gNow);
+    assert(iova_c == FBD_IOVA_BASE + FBD_IOVA_SLOT);
+    assert(walk(fbs.cb_off, iova_c, NULL) == 0x400000000ull);
+    assert(walk(fbs.cb_off, iova_c + 0x200000u - 0x1000u, NULL) == 0x400000000ull + 0x200000u - 0x1000u);
+    fbd_unmap_entry(&fbd.maps[1]);
     assert(fbd_surface_iova(b, gNow) == FBD_IOVA_BASE + FBD_IOVA_SLOT);
-    printf("  [PASS] continuous and scattered surfaces mapped, translated and unmapped\n");
+    printf("  [PASS] continuous, scattered and L3-fallback surfaces mapped, translated and unmapped\n");
 }
 
 /* ---- 4, 5 and 6: flips, lifetime and fallbacks ------------------------------------------- */
 
 static const int32_t whole_src[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H };
 static const int32_t whole_dst[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H };
+
+static void test_split_input(void)
+{
+    /* A whole surface or a crop can be narrower than the logical display by one pixel. */
+    const int32_t width = DISPLAY_W - 1;
+    for (unsigned crop = 0; crop < 2; crop++) {
+        reset_all();
+        MiniIOSurface *s = make_surface(0, 1, width + crop, DISPLAY_H,
+            crop ? FLIP_FOURCC_L10R : FLIP_FOURCC_BGRA, 0x200000000ull, 0);
+        const int32_t src[4] = { (int32_t)crop, 0, width, DISPLAY_H };
+        bool direct = fbd_show(s, src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 12);
+        assert(direct == !crop);
+        if (crop) {
+            assert(flip_dpu_scale_draw(gSplashA, s->pixels(), DISPLAY_W, DISPLAY_H,
+                s->info.bytesPerRow, s->info.pixelFormat, 1, 0, width, DISPLAY_H,
+                0, 0, PANEL_W, PANEL_H, PANEL_W, PANEL_H));
+        }
+        const uint32_t left = FLIP_MDP + flipPipe[0].base, right = FLIP_MDP + flipPipe[1].base;
+        /* The last sample at x=601.479 uses column 602, which also starts the right pipe. */
+        assert((flip_rd(left + FLIP_SSPP_SRC_SIZE) & 0xffff) == 603);
+        assert((flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == 603);
+        assert((flip_rd(left + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == 603);
+        assert((flip_rd(right + FLIP_SSPP_SRC_XY) & 0xffff) == 602);
+        assert((flip_rd(right + FLIP_SSPP_OUT_XY) & 0xffff) == 578);
+    }
+    puts("  [PASS] direct and cropped surfaces provide both source taps at the split");
+}
 
 static void test_flips(void)
 {
@@ -791,30 +840,44 @@ static void test_fallbacks(void)
     latched();
     assert(fbd_active());
 
-    /* a part of the display: the copy path takes it, and the pipes read the splash region again */
+    /* The old address is still on the pipes when a new surface fails to map. */
+    uint32_t address = flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC0_ADDR);
+    MiniIOSurface *wrapped = make_surface(2, 3, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x380000000ull, 0);
+    wrapped->client = (void *)1;
+    gNow += FBD_MAP_IDLE_NS + 1;
+    assert(!fbd_show(wrapped, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 2));
+    assert(walk(fbs.cb_off, address, NULL) == a->memory->pa + PAGE_SIZE);
+    assert(a->holders == 2);
+    flip_present(2);  /* no pixels drawn, so the same surface stays on screen */
+    assert(fbd_active() && !flip.pending);
+
     const int32_t part_dst[4] = { 0, 0, (int32_t)DISPLAY_W, (int32_t)DISPLAY_H / 2 };
-    assert(!fbd_show(a, whole_src, part_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 2));
+    assert(!fbd_show(a, whole_src, part_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 3));
+    flip.drew = true;
+    flip_present(3);
     assert(!fbd_active() && fbd.fallbacks == 1);
-    flip_program(1);
     assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC0_ADDR) == (uint32_t)flip.pa[1]);
+    fbd_trim(gNow);
+    assert(walk(fbs.cb_off, address, NULL) == a->memory->pa + PAGE_SIZE);
+    latched();
 
     /* back to a whole frame, then a format the pipes do not fetch */
-    assert(fbd_show(a, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 3));
+    assert(fbd_show(a, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 4));
     latched();
     MiniIOSurface *yuv = make_surface(1, 2, DISPLAY_W, DISPLAY_H, FOURCC('4', '2', '0', 'v'), 0x300000000ull, 0);
     yuv->info.planeCount = 2;
     yuv->info.bytesPerElement = 1;
-    assert(!fbd_show(yuv, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 4));
+    assert(!fbd_show(yuv, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 5));
+    flip.drew = true;
+    flip_present(5);
     assert(!fbd_active());
-
-    /* a surface made around a client's own pages never goes direct */
-    MiniIOSurface *wrapped = make_surface(2, 3, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x380000000ull, 0);
-    wrapped->client = (void *)1;
-    assert(!fbd_show(wrapped, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 5));
+    latched();
 
     /* l10r is fetched, with the 10-bit format bit set */
     MiniIOSurface *wide = make_surface(3, 4, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_L10R, 0x400000000ull, 0);
+    gNow += FBD_MAP_IDLE_NS + 1;
     assert(fbd_show(wide, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 6));
+    assert(walk(fbs.cb_off, address, NULL) == 0 && a->holders == 1);
     assert((flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC_FORMAT) & (1u << 14)) != 0);
     printf("  [PASS] partial, multi-plane, wrapped and 10-bit swaps\n");
 }
@@ -878,6 +941,85 @@ static void test_island(void)
     assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30000u);
     assert(flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) == 0x30000u);
     printf("  [PASS] the island overlay's bitmap, pipes, mixer stages and taking it back\n");
+
+    /* runtime reconfigure: disable -> left-only (vig2) -> right-only (vig3) -> factory dual-pipe */
+    assert(fbd_island_stage());
+    assert(fbd.island);
+    gFBIslandCfg.enabled = false;
+    assert(fbd_island_reconfigure() && !fbd.island && !fbd_island_masked());
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30000u);
+
+    /* left-only strictly left of seam (panel x < 578) */
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("80,44,200,80,20", &gFBIslandCfg));
+    assert(fbd_island_reconfigure() && fbd.island);
+    assert(fbd.islandX0 + fbd.islandW <= (int32_t)seam);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0xc0u << 8) | 0x42u));
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0x70000u); /* vig0,1,2 only */
+    assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) != 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) == 0);
+    assert(flip_rd(left + FLIP_SSPP_OP_MODE) == 0x80000000u);
+
+    /* right-only strictly right of seam (panel x >= 578) */
+    assert(fb_island_parse_rect("800,44,200,80,20", &gFBIslandCfg));
+    assert(fbd_island_reconfigure() && fbd.island);
+    assert(fbd.islandX0 >= (int32_t)seam);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0xc0u));
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xb0000u); /* vig0,1,3 only */
+    assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) == 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) != 0);
+    assert(flip_rd(right + FLIP_SSPP_OP_MODE) == 0x80000000u); /* solo pipe on stage: SPLIT_ORDER clear */
+
+    /* restore factory default dual-pipe */
+    assert(fb_island_parse_rect("default", &gFBIslandCfg));
+    assert(fbd_island_reconfigure() && fbd.island);
+    assert(fbd.islandX0 == 397 && fbd.islandY0 == 42 && fbd.islandW == 362 && fbd.islandH == 103);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0x42u));
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xf0000u);
+    assert(flip_rd(left + FLIP_SSPP_OP_MODE) == 0x80000000u);
+    assert(flip_rd(right + FLIP_SSPP_OP_MODE) == 0x80000010u); /* dual-pipe right SSPP sets SPLIT_ORDER */
+
+    /* starting direct mode with island disabled succeeds cleanly without failing direct scanout */
+    reset_all();
+    gFBIslandCfg.enabled = false;
+    gFBIslandCfg.gen++;
+    MiniIOSurface *d = make_surface(0, 1, DISPLAY_W, DISPLAY_H, FLIP_FOURCC_BGRA, 0x200000000ull, 0);
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 1));
+    assert(fbd.ready && !fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    latched();
+
+    /* (a) asleep config change (gen bumped without immediate reconfigure) reconciles on next awake fbd_show() */
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("80,44,200,80,20", &gFBIslandCfg));
+    gFBIslandCfg.gen++;
+    assert(fbd.islandGen != gFBIslandCfg.gen && !fbd.island);
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 2));
+    assert(fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    assert(fbd.islandX0 + fbd.islandW <= (int32_t)seam);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0xc0u << 8) | 0x42u));
+    latched();
+
+    /* asleep disable also reconciles on next awake fbd_show() */
+    gFBIslandCfg.enabled = false;
+    gFBIslandCfg.gen++;
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 3));
+    assert(!fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0xc0c0u);
+    latched();
+
+    /* (b) reconfigure failure with enabled == true forces copy-path fallback instead of unmasked direct scanout */
+    gMdss[(FLIP_MDP + flipPipe[2].base + FLIP_SSPP_SRC_SIZE) / 4u] = 0x100010u; /* vig2 busy -> stage fails */
+    gFBIslandCfg.enabled = true;
+    assert(fb_island_parse_rect("default", &gFBIslandCfg));
+    gFBIslandCfg.gen++;
+    assert(!fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 4));
+    assert(!fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    /* subsequent frames continue falling back cleanly until config changes and stage succeeds */
+    assert(!fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 5));
+    gMdss[(FLIP_MDP + flipPipe[2].base + FLIP_SSPP_SRC_SIZE) / 4u] = 0;
+    gFBIslandCfg.gen++;
+    assert(fbd_show(d, whole_src, whole_dst, DISPLAY_W, DISPLAY_H, PANEL_W, PANEL_H, 6));
+    assert(fbd.island && fbd.islandGen == gFBIslandCfg.gen);
+    assert(fbd.islandX0 == 397 && fbd.islandY0 == 42 && fbd.islandW == 362 && fbd.islandH == 103);
+    printf("  [PASS] runtime island reconfigure: disable, single-pipe vig2/vig3, asleep reconcile & failure fallback\n");
 }
 
 static void test_island_refused(void)
@@ -945,12 +1087,13 @@ int main(void)
     test_domain();
     test_bank_choice();
     test_mapping();
+    test_split_input();
     test_flips();
     test_fallbacks();
     test_island();
     test_island_refused();
     test_quiesce();
-    printf("fb_direct host tests: PASS (8/8)\n");
+    printf("fb_direct host tests: PASS (9/9)\n");
     return 0;
 }
 '''

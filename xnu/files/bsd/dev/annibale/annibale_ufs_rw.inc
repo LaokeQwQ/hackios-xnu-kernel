@@ -696,7 +696,7 @@ ufs_fat16_path_read_impl(const char *path, uint64_t *size_out, volatile void *ds
 		uint32_t fat_sec_base = UINT32_MAX;
 		cur = file_clus;
 		volatile uint8_t *out = (volatile uint8_t *)dst_buf;
-		for (unsigned hop = 0; hop < 8192 && rem > 0 && cur >= 2 && cur < 0xfff8; hop++) {
+		for (unsigned hop = 0; hop < 65536 && rem > 0 && cur >= 2 && cur < 0xfff8; hop++) {
 			uint32_t run = 1;
 			uint16_t nxt = cur;
 			bool run_broke = false;

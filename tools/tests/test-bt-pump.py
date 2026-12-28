@@ -41,7 +41,11 @@ static uint32_t bt_ring_in;
 static volatile uint32_t bt_irq_event;
 static uint8_t bt_ring_storage;
 static void *bt_ring = &bt_ring_storage;
-static int bt_serving, bt_ended, bt_sel, bt_ring_lock, btsk_up = 1;
+static int bt_serving, bt_ended, bt_sel, btsk_up = 1;
+static int obj, *bt_ring_lock = &obj;
+static void *bt_kctl = &obj;
+static int btsk_nx_uuid = 1;
+static bool uuid_is_null(int uuid) { return !uuid; }
 static bool bt_endpoints_ready = true;
 static bool irq_attached;
 static int btsk_tx_retry;
@@ -66,12 +70,12 @@ static void AnnibaleBTSetAddress(const uint8_t *addr) { (void)addr; }
 static uint32_t annibale_bt_uart_get_baud(void) { return 3000000; }
 static void AnnibaleBTSetTransportSpeed(uint32_t speed) { assert(speed == 3000000); }
 void AnnibaleBTSetPowerState(bool on) {
-    if (on) assert(!bt_serving && !power);
-    else assert(power);
+    if (on) assert(!bt_serving && !power && attaches == 1);
+    else assert(!power && bt_ended);
     power = on;
 }
-static void lck_mtx_lock(int l) { (void)l; assert(!locked); locked = true; }
-static void lck_mtx_unlock(int l) { (void)l; assert(locked); locked = false; }
+static void lck_mtx_lock(int *l) { assert(l == &obj); assert(!locked); locked = true; }
+static void lck_mtx_unlock(int *l) { assert(l == &obj); assert(locked); locked = false; }
 static void bt_ring_fill(void) {
     assert(locked);
     if (bt_serving) drains++;
@@ -91,7 +95,7 @@ static void annibale_bt_uart_unmask_irq(void) {
     if (irq_attached) gic_v3_spi_unmask(BT_SE14_INTID);
 }
 static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *out) {
-    assert(!arg && !bt_serving && !bt_ended && !launches && bt_endpoints_ready && power);
+    assert(!arg && !bt_serving && !bt_ended && !launches && bt_endpoints_ready && !power);
     launches++;
     if (reject_thread) return 3;
     entry = fn;
@@ -101,7 +105,7 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thr
 static void thread_set_thread_name(thread_t t, const char *name) { assert(t == 7 && name); }
 static void thread_deallocate(thread_t t) { assert(t == 7); }
 static void annibale_bt_uart_enable_irq(void) {
-    assert(entry && !bt_serving && !bt_ended && !attaches && power);
+    assert(entry && !bt_serving && !bt_ended && !attaches && !power);
     attaches++;
     if (reject_irq) return;
     irq_attached = true;

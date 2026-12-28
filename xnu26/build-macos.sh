@@ -9,11 +9,22 @@ source "$(dirname "${BASH_SOURCE[0]}")/env-macos.sh"
 cd -P "$XNU26_SRC" || exit 1
 SRC=$PWD
 # Honor the make override when locating prerequisites and the finished kernel.
-objroot=${OBJROOT:-"$SRC/BUILD/obj"}
+# ANNIBALE_DUAL_CLUSTER=1 opts into the isolated dual-cluster (MAX_CPU_CLUSTERS=2 / CONFIG_SCHED_EDGE)
+# build in BUILD/obj-dual so it never touches the default single-cluster BUILD/obj cache.
+dual_cluster=${ANNIBALE_DUAL_CLUSTER:-0}
+default_objroot="$SRC/BUILD/obj"
+if [ "$dual_cluster" = "1" ]; then
+  default_objroot="$SRC/BUILD/obj-dual"
+fi
+objroot=${OBJROOT:-"$default_objroot"}
+objroot_in_args=0
 for arg in "$@"; do
-  case "$arg" in OBJROOT=*|OBJROOT:=*) objroot=${arg#*=} ;; esac
+  case "$arg" in OBJROOT=*|OBJROOT:=*) objroot=${arg#*=}; objroot_in_args=1 ;; esac
 done
 case "$objroot" in /*) ;; *) objroot="$SRC/$objroot" ;; esac
+if [ "$dual_cluster" = "1" ] && [ "$objroot_in_args" = "0" ]; then
+  export OBJROOT="$objroot"
+fi
 if [ "$objroot" = "$SRC/BUILD/obj" ]; then
   python3 "$XNU26_ROOT/xnu26/prepare-build-root.py" "$SRC" || exit $?
 fi
@@ -96,6 +107,36 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# The DEVELOPMENT configuration checks every signed addition, subtraction and multiplication for
+# overflow (makedefs/MakeInc.def), as no RELEASE kernel does. Off here. -fwrapv keeps the result the
+# checked code had: an overflow wraps, and the optimizer does not assume that there is none. For the
+# checks give UBSAN_MINIMAL_RUNTIME=DEVELOPMENT; kern.ubsan.minimal.fixups counts what they catch.
+cflags="-ffile-prefix-map=$SRC/= -Wno-reserved-identifier -Wno-reserved-macro-identifier -fwrapv"
+if [ "$dual_cluster" = "1" ]; then
+  cflags="$cflags -DANNIBALE_DUAL_CLUSTER=1"
+fi
+ubsan=UBSAN_MINIMAL_RUNTIME=DEBUG
+
+# No object depends on the compiler's flags or on the options in config/MASTER*, and the block below
+# hides a new Makefile from make. Objects from before and after such a change disagree about structure
+# layouts, so all of them go when one of these inputs is not what they were built with.
+inputs=$(
+  printf '%s\n' "$cflags" "$ubsan"
+  for arg in ${make_args[@]+"${make_args[@]}"}; do
+    case "$arg" in (UBSAN_*=* | *CFLAGS*=*) printf '%s\n' "$arg" ;; esac
+  done
+  cat config/MASTER config/MASTER.arm64 config/MASTER.arm64.bcm2837 makedefs/MakeInc.def
+)
+inputs=$(printf '%s' "$inputs" | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat "$objroot/annibale-inputs" 2>/dev/null)" != "$inputs" ]; then
+  if [ -d "$objroot" ]; then
+    echo "build-macos.sh: compiler flags or configuration changed: every object is built again"
+    find "$objroot" -mindepth 4 -maxdepth 4 -type f \( -name '*.o' -o -name '*.cpo' -o -name assym.s \) -delete
+  fi
+  mkdir -p "$objroot"
+  echo "$inputs" > "$objroot/annibale-inputs"
+fi
+
 # Preserve incremental builds when conf/files* changes in an already-built tree:
 # Every */conf/Makefile.template has `${OBJS}: $(firstword $(MAKEFILE_LIST))`, which makes all
 # .o/.cpo files in a subsystem depend on the generated Makefile. If doconf updates Makefile with
@@ -177,7 +218,7 @@ fi
 # global CWARNFLAGS_ADD does nothing, and a full build otherwise logs about 230,000 of them (200 MB).
 # clang applies -Wno-X wherever it stands relative to the -Weverything that CWARNFLAGS adds later.
 ${MAKE:-gmake} XCRUN="$XNU26_ROOT/xnu26/xcrun" SDKROOT="$XNU26_SDK" ANNIBALE_OBJECTS="$LX" \
-  RC_NONARCH_CFLAGS="-ffile-prefix-map=$SRC/= -Wno-reserved-identifier -Wno-reserved-macro-identifier" \
+  RC_NONARCH_CFLAGS="$cflags" $ubsan \
   ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=${MACHINE:-BCM2837} KERNEL_CONFIGS=${KERNEL_CONFIG:-DEVELOPMENT} \
   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64 BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 BUILD_DSYM=${BUILD_DSYM:-0} LOGCOLORS=n \
   KEXT_CREATE_SYMBOL_SET=/usr/bin/true "${make_args[@]}" || exit $?

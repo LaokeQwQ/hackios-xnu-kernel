@@ -72,7 +72,9 @@ static void check(const char *name, bool ok) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
 }
 static void rw_print(const char *format, ...) { (void)format; }
+static bool rw_log_verbose;
 static bool rw_one_sample(void) { return false; }
+static int64_t rw_textures_alive;
 static struct rwa_texture *create_texture(struct rwa_device *d,
     const struct rwa_texture_shape *s, char *why, size_t n) {
     (void)d; ordinary_shape=*s; calls++;
@@ -114,6 +116,9 @@ static struct {
 #define rw_pipe_inflight_enter(...) true
 #define rw_pipe_inflight_try_enter(...) true
 #define rw_pipe_inflight_leave(...) ((void)0)
+#define rw_fg_compile_enter() ((void)0)
+#define rw_fg_compile_leave() ((void)0)
+#define rw_harvest_touch(...) ((void)0)
 #define rw_harvest_record(...) ((void)0)
 #define rw_linked_fragment_functions(...) 0u
 #define rw_linked_free(...) ((void)0)
@@ -146,6 +151,8 @@ static struct {
 @interface AnnibaleMetalBuffer : NSObject {
 @public struct rwa_buffer *_mesa; AnnibaleMetalDevice *_owner;
 }
+- (void *)contents;
+- (NSUInteger)length;
 - (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
 @end
 @interface AnnibaleMetalRenderPipeline : NSObject

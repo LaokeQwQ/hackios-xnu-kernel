@@ -38,6 +38,7 @@
 #include <sys/proc.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_ir.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
@@ -376,6 +377,8 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
+extern void annibale_audio_reach_wake(void);
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
@@ -402,6 +405,7 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	}
 	volume_generation++;
 	lck_mtx_unlock(&audio_lock);
+	annibale_audio_reach_wake();
 	printf("annibale-audio: the volume: %s%u.%03u dB under the loudest\n", volume->muted ? "muted; " : "", volume->below / 8,
 	    volume->below % 8 * 125);
 	return 0;
@@ -494,6 +498,7 @@ annibale_audio_init(void)
 	annibale_buttons_init();
 	annibale_battery_init();
 	annibale_torch_init();
+	annibale_ir_init();
 	extern void annibale_adsp_init(void);
 	extern void annibale_audio_reach_init(void);
 	extern void annibale_mic_init(void);

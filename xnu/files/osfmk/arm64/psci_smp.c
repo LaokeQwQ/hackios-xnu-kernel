@@ -40,9 +40,19 @@
 #include <arm/caches_internal.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/cpu_internal.h>
+#include <arm/machine_cpu.h>
 #include <arm/machine_routines.h>
 #include <arm64/proc_reg.h>
 #include <arm64/psci_smp.h>
+#include <arm64/annibale_stuck_cpu.h>
+#include <console/serial_protos.h>
+#if CONFIG_CPU_COUNTERS
+#include <kern/monotonic.h>
+#endif
+#include <kern/processor.h>
+#include <kern/thread.h>
+#include <kern/task.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
@@ -54,7 +64,9 @@
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_FEATURES           0x8400000Au
+#define PSCI_SYSTEM_SUSPEND     0xC400000Eu
 #define PSCI_SET_SUSPEND_MODE   0x8400000Fu
 #define PSCI_SUSPEND_MODE_OSI   1u
 #define PSCI_CPU_SUSPEND        0xC4000001u
@@ -74,6 +86,8 @@
 #define PSCI_LOOK_MS            3u              /* a refusal that ends by itself: the first look after it, then twice as long */
 #define PSCI_INTERRUPTED        1               /* psci_suspend_patiently(): stopped asking */
 #define PSCI_HOLDOFF_US         10000u          /* after a refusal, doubled with each one up to 1.28 s */
+#define PSCI_CL5_SHORT_STREAK   2u              /* consecutive CL5 stays under min-residency before holding off */
+#define PSCI_CL5_SHORT_HOLD_US  50000u          /* initial CL5 holdoff after short non-timer wakes (up to 400 ms) */
 #define PSCI_AFFINITY_OFF       1
 #define PSCI_WAKERS             16
 #define PSCI_LOADER_CLUSTER     0u              /* with the core the boot loader keeps, which is none of the kernel's */
@@ -82,9 +96,10 @@
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
 extern void loader_return(void);
-extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);
 extern void loader_live_let_system_sleep(bool may);     /* loader_return.c */
 extern unsigned long gVirtBase, gPhysBase;
+extern const char *proc_name_address(void *p);
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
 uint32_t psci_smp_hvc;
@@ -112,9 +127,12 @@ static uint32_t psci_idle_depth = PSCI_DEPTH_WFI;       /* the deepest state in 
 static uint32_t psci_idle_limit = PSCI_DEPTH_SYSTEM;    /* lowered for good by an error that is no refusal */
 static int32_t  psci_stat_residency_feat = PSCI_RET_NOT_SUPPORTED;
 static int32_t  psci_stat_count_feat = PSCI_RET_NOT_SUPPORTED;
+static int32_t  psci_sys_suspend_feat = PSCI_RET_NOT_SUPPORTED;
+static int32_t  psci_sys_off_feat = PSCI_RET_NOT_SUPPORTED;
 static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
 extern int      setPop(uint64_t time);          /* osfmk/arm/rtclock.c: this processor's timer */
 static uint64_t psci_cl5_min_ticks, psci_ss3_min_ticks, psci_retry_ticks, psci_holdoff_ticks, psci_look_ticks;
+static uint64_t psci_cl5_short_hold_ticks;
 
 /* Who sleeps, for the last one of a cluster and of them all to ask for more than its own sleep. */
 static uint32_t psci_sleep_lock;
@@ -124,6 +142,8 @@ static bool     psci_cluster_down[2];           /* the firmware accepted a clust
 static int      psci_asker[3];                  /* the last one to have asked for each cluster's state, and the system's */
 static uint32_t psci_looks;                     /* since the system last slept: refusals that were to end soon */
 static uint32_t psci_refusals[3];               /* in a row, of each cluster's state and of the system's */
+static uint32_t psci_cl5_short[2];              /* consecutive CL5 stays shorter than min-residency, per cluster */
+static uint32_t psci_cl5_short_hold[2];         /* backoff exponent for short-wake CL5 holdoff, per cluster */
 static uint64_t psci_ask_again[3];
 static bool     (*psci_system_may_sleep)(bool *soon);
 static void     (*psci_system_woken)(void);
@@ -140,6 +160,32 @@ static uint64_t psci_cl5_denied_count[MAX_CPUS];
 static uint64_t psci_cl5_err_count[MAX_CPUS];
 static uint64_t psci_ss3_count[MAX_CPUS];
 static uint64_t psci_ss3_denied_count[MAX_CPUS];
+struct annibale_cpu_crumb annibale_cpu_crumbs[MAX_CPUS];
+
+static inline uint64_t
+psci_crumb_counter(void)
+{
+	return __builtin_arm_rsr64("CNTVCT_EL0");
+}
+
+static inline void
+psci_idle_crumb_enter(int cpu, uint32_t state)
+{
+	if (cpu >= 0 && cpu < MAX_CPUS) {
+		annibale_cpu_crumbs[cpu].idle_state = state;
+		annibale_cpu_crumbs[cpu].idle_ret = 0;
+		annibale_cpu_crumbs[cpu].idle_in = psci_crumb_counter();
+	}
+}
+
+static inline void
+psci_idle_crumb_exit(int cpu, int64_t ret)
+{
+	if (cpu >= 0 && cpu < MAX_CPUS) {
+		annibale_cpu_crumbs[cpu].idle_ret = (int32_t)ret;
+		annibale_cpu_crumbs[cpu].idle_out = psci_crumb_counter();
+	}
+}
 
 static int64_t
 psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -198,6 +244,8 @@ psci_smp_init(void)
 	if (major >= 1) {
 		psci_stat_residency_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_RESIDENCY, 0, 0);
 		psci_stat_count_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_COUNT, 0, 0);
+		psci_sys_suspend_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SYSTEM_SUSPEND, 0, 0);
+		psci_sys_off_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SYSTEM_OFF, 0, 0);
 		feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		if ((int32_t)feat < 0) {
 			printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0\n",
@@ -214,6 +262,8 @@ psci_smp_init(void)
 			nanoseconds_to_absolutetime((uint64_t)PSCI_RETRY_US * NSEC_PER_USEC, &psci_retry_ticks);
 			nanoseconds_to_absolutetime(PSCI_LOOK_MS * NSEC_PER_MSEC, &psci_look_ticks);
 			nanoseconds_to_absolutetime((uint64_t)PSCI_HOLDOFF_US * NSEC_PER_USEC, &psci_holdoff_ticks);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_CL5_SHORT_HOLD_US * NSEC_PER_USEC,
+			    &psci_cl5_short_hold_ticks);
 			psci_idle_possible = true;
 			if ((f & 1u) != 0u && (f & 2u) != 0u) {
 				int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
@@ -261,11 +311,13 @@ psci_smp_set_idle(int depth)
 static inline void
 psci_sleep_lock_acquire(void)
 {
-	while (os_atomic_xchg(&psci_sleep_lock, 1u, acq_rel) != 0u) {
+	while (os_atomic_load(&psci_sleep_lock, relaxed) != 0u ||
+	    os_atomic_xchg(&psci_sleep_lock, 1u, acq_rel) != 0u) {
 		/* (its holder may have panicked in a driver's answer, and then the boot processor has to get past) */
 		if (os_atomic_load(&psci_smp_stopping, relaxed) || os_atomic_load(&psci_smp_boot_wanted, relaxed)) {
 			return;
 		}
+		__builtin_arm_yield();
 	}
 }
 
@@ -381,7 +433,9 @@ psci_suspend_patiently(uint32_t state, unsigned cluster, unsigned level, int cpu
 			return PSCI_INTERRUPTED;
 		}
 		*since = mach_absolute_time();
+		psci_idle_crumb_enter(cpu, state);
 		status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
+		psci_idle_crumb_exit(cpu, status);
 		if (status != PSCI_RET_DENIED || tries == PSCI_RETRIES) {
 			return status;
 		}
@@ -422,7 +476,9 @@ psci_smp_cpu_idle(void)
 	}
 	if (depth == PSCI_DEPTH_WFI || cpu < 0 || cpu >= MAX_CPUS ||
 	    pop <= now || (pop - now) < psci_c4_min_ticks[cluster]) {
+		psci_idle_crumb_enter(cpu, 0u);
 		__builtin_arm_wfi();
+		psci_idle_crumb_exit(cpu, 0);
 		return;
 	}
 
@@ -476,12 +532,37 @@ psci_smp_cpu_idle(void)
 			os_atomic_store(&psci_cluster_down[cluster], false, relaxed);
 		}
 		start = mach_absolute_time();
+		psci_idle_crumb_enter(cpu, states[ask]);
 		status = (int32_t)psci_call(PSCI_CPU_SUSPEND, states[ask], 0, 0);
+		psci_idle_crumb_exit(cpu, status);
 	}
+
+	uint64_t woke = mach_absolute_time();
 
 	psci_sleep_lock_acquire();
 	psci_asleep &= ~(1u << cpu);
 	psci_cluster_down[cluster] = false;
+	if (status == 0 && ask == PSCI_DEPTH_CLUSTER) {
+		uint64_t stayed = woke > start ? woke - start : 0;
+
+		if (stayed >= psci_cl5_min_ticks) {
+			psci_cl5_short[cluster] = 0;
+			psci_cl5_short_hold[cluster] = 0;
+		} else if (stayed > 0 && ++psci_cl5_short[cluster] >= PSCI_CL5_SHORT_STREAK) {
+			uint64_t until = woke + (psci_cl5_short_hold_ticks << MIN(psci_cl5_short_hold[cluster], 3u));
+
+			if (until > psci_ask_again[cluster]) {
+				psci_ask_again[cluster] = until;
+			}
+			if (psci_cl5_short_hold[cluster] < 3u) {
+				psci_cl5_short_hold[cluster]++;
+			}
+			psci_cl5_short[cluster] = 0;
+		}
+	} else if (status == 0 && ask == PSCI_DEPTH_SYSTEM) {
+		psci_cl5_short[cluster] = 0;
+		psci_cl5_short_hold[cluster] = 0;
+	}
 	if (psci_system_down) {
 		psci_system_down = false;
 		loader_live_let_system_sleep(false);
@@ -499,7 +580,9 @@ psci_smp_cpu_idle(void)
 			printf("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
 			    cpu, status, psci_error(status));
 		}
+		psci_idle_crumb_enter(cpu, 0u);
 		__builtin_arm_wfi();
+		psci_idle_crumb_exit(cpu, 0);
 		return;
 	}
 	if (ask == PSCI_DEPTH_SYSTEM) {
@@ -560,6 +643,7 @@ psci_smp_start_cpu(int cpu)
 	 * Clean, not flush: the processors that are running keep using all of it.
 	 */
 	psci_smp_start_fault.valid = 0;
+	CleanPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
 	psci_smp_clean_segment("__TEXT");
 	psci_smp_clean_segment("__DATA_CONST");
 	psci_smp_clean_segment("__TEXT_EXEC");
@@ -585,7 +669,7 @@ psci_smp_start_cpu(int cpu)
 	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
 	do {
 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
-		if (stage >= PSCI_SMP_CPU_RUNNING) {
+		if (stage == PSCI_SMP_CPU_RUNNING) {
 			return KERN_SUCCESS;
 		}
 		/* memory, not this processor's copy of it */
@@ -636,15 +720,10 @@ psci_smp_cpu_off(void)
 static void
 psci_smp_note(const char *what, int cpu)
 {
-	static const char prefix[] = "\npsci: cpu ";
+	char line[128];
 
-	for (const char *c = prefix; *c; c++) {
-		loader_log_putc(*c);
-	}
-	loader_log_putc((char)('0' + cpu));
-	for (const char *c = what; *c; c++) {
-		loader_log_putc(*c);
-	}
+	snprintf(line, sizeof(line), "\npsci: cpu %d%s", cpu, what);
+	loader_log_line(line);
 }
 
 /* Tell every core but this one to switch itself off (psci_smp_stop_here() is where they hear it). */
@@ -742,6 +821,100 @@ psci_smp_stop_others(void)
 		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
 		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
 			psci_smp_note(" did not stop: it is left running\n", cpu);
+			annibale_stuck_cpu_dump("psci_stop", 1u << cpu, false);
+		}
+	}
+}
+
+/*
+ * Lockless memory-only diagnostic dump of CPUs that stopped answering interrupts
+ * (called from DebuggerXCallEnter or psci_smp_stop_others). Uses loader_log_line()
+ * so output reaches the loader/panic log without acquiring printf/console locks.
+ */
+void
+annibale_stuck_cpu_dump(const char *who, uint32_t mask, bool poke)
+{
+	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint32_t irq0[MAX_CPUS] = { 0 };
+	kern_return_t poked[MAX_CPUS] = { 0 };
+	char line[256];
+
+	if (poke) {
+		for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+			cpu_data_t *cdp = (mask & (1u << cpu)) ? cpu_datap(cpu) : NULL;
+			if (cdp != NULL) {
+				irq0[cpu] = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
+				poked[cpu] = cpu_signal(cdp, SIGPnop, NULL, NULL);
+			}
+		}
+		delay(20000);
+	}
+	const uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+	snprintf(line, sizeof(line), "annibale-stuck: %s: mask=%#x from cpu%d\n",
+	    who ? who : "?", mask, cpu_number());
+	loader_log_line(line);
+
+	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+		cpu_data_t *cdp = (mask & (1u << cpu)) ? cpu_datap(cpu) : NULL;
+		if (cdp == NULL) {
+			continue;
+		}
+		const struct annibale_cpu_crumb *cr = &annibale_cpu_crumbs[cpu];
+		const uint32_t irqs = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
+		const arm_saved_state_t *st = (const arm_saved_state_t *)cdp->cpu_int_state;
+		const struct annibale_stuck_view v = {
+			.idle_in = cr->idle_in, .idle_out = cr->idle_out,
+			.irq_in = cr->irq_in, .irq_out = cr->irq_out,
+			.in_irq = st != NULL,
+			.poked = poke && poked[cpu] == KERN_SUCCESS,
+			.poke_irqs = irqs - irq0[cpu],
+		};
+		const int32_t affinity = (int32_t)psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
+		snprintf(line, sizeof(line),
+		    "annibale-stuck: cpu%d verdict=%s poke=%d idle_state=%#x idle_in=%lldus idle_out=%lldus psci=%d "
+		    "affinity=%d sig=%#x ast=%#x\n",
+		    cpu, annibale_stuck_verdict_name(annibale_stuck_verdict(&v)),
+		    v.poked ? (int)v.poke_irqs : -1, cr->idle_state,
+		    annibale_stuck_ago_us(now, v.idle_in, frq),
+		    v.idle_out >= v.idle_in ? annibale_stuck_ago_us(now, v.idle_out, frq) : -1LL,
+		    cr->idle_ret, affinity, (unsigned)cdp->cpu_signal, (unsigned)cdp->cpu_pending_ast);
+		loader_log_line(line);
+
+		uint64_t irq_pc = 0, irq_lr = 0;
+		uint32_t irq_cpsr = 0;
+		if (st != NULL && ml_validate_nofault((vm_offset_t)st, sizeof(*st))) {
+			irq_pc = (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_pc(st));
+			irq_lr = (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_lr(st));
+			irq_cpsr = get_saved_state_cpsr(st);
+		}
+		snprintf(line, sizeof(line),
+		    "annibale-stuck: cpu%d irq=%u ipi=%llu timer=%llu irq_in=%lldus irq_out=%lldus "
+		    "in_irq=%#llx/%#llx/%#x\n",
+		    cpu, irqs, cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt,
+		    annibale_stuck_ago_us(now, v.irq_in, frq),
+		    v.irq_out >= v.irq_in ? annibale_stuck_ago_us(now, v.irq_out, frq) : -1LL,
+		    (unsigned long long)irq_pc, (unsigned long long)irq_lr, irq_cpsr);
+		loader_log_line(line);
+
+		thread_t t = cdp->cpu_active_thread;
+		if (t != THREAD_NULL && ml_validate_nofault((vm_offset_t)t, sizeof(*t))) {
+			char comm[32] = "?";
+			int pid = -1;
+			task_t task = get_threadtask(t);
+			if (task != TASK_NULL && ml_validate_nofault((vm_offset_t)task, sizeof(*task))) {
+				pid = task_pid(task);
+				void *proc = get_bsdtask_info(task);
+				if (proc != NULL && ml_nofault_copy((vm_offset_t)proc_name_address(proc),
+				    (vm_offset_t)comm, sizeof(comm) - 1u) != sizeof(comm) - 1u) {
+					strlcpy(comm, "?", sizeof(comm));
+				}
+				comm[sizeof(comm) - 1u] = '\0';
+			}
+			snprintf(line, sizeof(line),
+			    "annibale-stuck: cpu%d thread tid=%llu proc=%s pid=%d state=%#x pri=%d preempt=%u\n",
+			    cpu, (unsigned long long)thread_tid(t), comm, pid, (unsigned)t->state,
+			    t->sched_pri, (unsigned)t->machine.preemption_count);
+			loader_log_line(line);
 		}
 	}
 }
@@ -929,4 +1102,6 @@ out:
 	}
 	return (int)(n < size ? n : size);
 }
+
+#include "psci_smp_sleep.inc"
 #endif /* defined(GENERIC_PSCI_SMP) */

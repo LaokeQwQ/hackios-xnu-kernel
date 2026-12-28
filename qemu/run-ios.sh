@@ -42,7 +42,7 @@ IMG=${IMG:-userland/system.apfs}
 ROOT=${ROOT:-userland/root.apfs}
 [ -f "$IMG" ] && [ -f "$ROOT" ] || { echo "run-ios.sh: $IMG or $ROOT is missing (userland/build.sh makes them)"; exit 1; }
 SECS=${1:-60}; shift
-RAM_BASE=0x40000000 RD_ADDR=0xFC000000
+RAM_BASE=0x40000000 RD_ADDR=0x100000000
 RAM_GB=${QEMU_RAM_GB:-7}
 RAM_SIZE=$((RAM_GB << 30)) FILE_SIZE=$(((RAM_GB > 12 ? RAM_GB : 12) << 30))
 INSTANCE=${QEMU_INSTANCE:-$(cat qemu/instance 2>/dev/null || echo 0)}

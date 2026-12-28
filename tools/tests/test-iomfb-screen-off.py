@@ -20,7 +20,9 @@ def source():
     dcs = (KERNEL / "MiniFramebufferDCS.inc").read_text()
     selector = uc.split("case kFBMethodRequestPowerChange:", 1)[1].split("case kFBMethodNotifications:", 1)[0]
     constants = "\n".join(line for line in dcs.splitlines() if line.startswith(
-        ("#define DCS_SETTLE_MS ", "#define DCS_CHECKS ", "#define DCS_LOGGED_WRITES ", "#define DCS_PANEL_MIN ")))
+        ("#define DCS_SETTLE_MS ", "#define DCS_CHECKS ", "#define DCS_LOGGED_WRITES ",
+         "#define DCS_PANEL_MIN ", "#define DCS_PANEL_MAX ", "#define DCS_HBM_CHECKS ",
+         "#define DCS_HBM_TOLERANCE ")))
     return (HARNESS.replace("@CONSTANTS@", constants).replace("@POWER@", selector)
             .replace("@OFF@", body(uc, "void\nIOMobileFramebuffer::screenOff("))
             .replace("@RUN@", body(dcs, "static void\ndcs_run("))
@@ -49,7 +51,8 @@ static struct {
     Lock *lock = &dcsLock;
     Call *call = &writeCall, *check = &checkCall;
     int state = DCS_READY;
-    bool canRead = true;
+    bool canRead = true, hbm_fallback = false;
+    uint32_t hbm_checks = 0, hbm_rejected = 0;
     uint32_t checks = 0, sent = 573, want = 573, writes = 0;
     uint64_t sentAt = 0, period = 8;
 } dcs;

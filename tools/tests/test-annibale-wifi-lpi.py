@@ -21,6 +21,9 @@ GLUE = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 
 typedef int kern_return_t;
 typedef const void *event_t;
@@ -30,6 +33,7 @@ enum { THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 #define THREAD_UNINT 0
 #define THREAD_CONTINUE_NULL 0
 #define NSEC_PER_MSEC 1000000u
+#define NSEC_PER_SEC  1000000000ull
 #define os_atomic_load(p, order) (*(p))
 #define os_atomic_store(p, v, order) (*(p) = (v))
 #define os_atomic_xchg(p, v, order) ({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
@@ -41,11 +45,21 @@ static void lx_irq_arrived(void *context, uint32_t intid);
 static char trail[64];
 static void did(char what) { size_t n = strlen(trail); assert(n + 1 < sizeof(trail)); trail[n] = what; trail[n + 1] = 0; }
 static int lx_lock;
-static bool waiting, woken;
+static bool waiting, woken, mock_panel_off;
 static event_t waited_on;
 static uint64_t waited_until;
-static unsigned wakeups, delays, fire_in_unlock, fire_in_block;
+static unsigned wakeups, delays, fire_in_unlock, fire_in_block, rest_deadline_calls;
+static uint32_t last_rest_ms, last_rest_off_ms;
 static wait_result_t block_result;
+
+static bool annibale_panel_is_off(void) { return mock_panel_off; }
+static uint64_t annibale_rest_deadline(uint32_t ms, uint32_t off_ms)
+{
+    rest_deadline_calls++;
+    last_rest_ms = ms;
+    last_rest_off_ms = off_ms;
+    return 900000000ull + (uint64_t)off_ms;
+}
 
 static uint64_t mach_absolute_time(void) { return 1000; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns / 2; }
@@ -185,6 +199,16 @@ int main(void)
     assert(lx_os_irq_take() == 0x200);
     assert(sleeps(1000000000, 0, 8224 + 3, THREAD_TIMED_OUT) == 2 && wakeups == 1 && lx_os_irq_take() == 0x8);
 
+    /* Dark standby: >= 1 s watchdog coalesces onto annibale_rest_deadline; short polling sleeps stay unaligned. */
+    mock_panel_off = true;
+    rest_deadline_calls = 0;
+    assert(sleeps(5000000, 0, 0, THREAD_TIMED_OUT) == 1 && rest_deadline_calls == 0 && waited_until == 1000 + 2500000);
+    assert(sleeps(1000000000, 0, 0, THREAD_TIMED_OUT) == 1 && rest_deadline_calls == 1 &&
+           last_rest_ms == 1000 && last_rest_off_ms == 1000 && waited_until == 900001000ull);
+    assert(sleeps(1000000000, 0, 8224 + 8, THREAD_TIMED_OUT) == 2 && rest_deadline_calls == 2 &&
+           lx_os_irq_take() == 0x100);
+    mock_panel_off = false;
+
     /* Closing: the card's MSIs back to the sink at its next power-up, the vectors given back. */
     lx_os_irq_close();
     assert(target == 0 && mapped_events == 0 && unmaps == 2 && lx_irq_sleeper == NULL && lx_os_irq_take() == 0);
@@ -241,6 +265,30 @@ int main(void)
     assert(ring_sleep_ns(false, true, &loops, 5) == 1000000ull && ring_sleep_ns(false, true, &loops, 5) == 1000000ull);
     assert(loops == 0 && ring_sleep_ns(false, true, &loops, 5) == 5000000ull);
     assert(ring_sleep_ns(false, true, &loops, 10) == 10000000ull);
+
+    /* Selective CE/DP dispatch under trusted wifi_lpi=3: pure DP LPI skips CE scans and empty/unfired DP groups. */
+    assert(!ring_service_ce(true, RING_IRQ, 1u << 11));
+    assert(ring_service_ce(true, RING_IRQ, 1u << 4));
+    assert(ring_service_ce(true, RING_IRQ, (1u << 4) | (1u << 11)));
+    assert(ring_service_ce(true, RING_IRQ, 0));
+    assert(ring_service_ce(true, RING_TIMEOUT, 0));
+    assert(ring_service_ce(true, RING_SIGNAL, 0));
+    assert(ring_service_ce(true, RING_OTHER, 0));
+    assert(ring_service_ce(false, RING_IRQ, 1u << 11));
+
+    const unsigned wcn7850_active = 0x007fu; /* groups 0..6 active; 7..10 empty */
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 11, wcn7850_active) == (1u << 3));
+    assert(ring_dp_group_mask(true, RING_IRQ, (1u << 8) | (1u << 14), wcn7850_active) == ((1u << 0) | (1u << 6)));
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 15, wcn7850_active) == 0); /* group 7 empty on WCN7850 */
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 4, wcn7850_active) == 0);  /* pure CE IRQ skips DP */
+    assert(ring_dp_group_mask(true, RING_IRQ, (1u << 4) | (1u << 9), wcn7850_active) == (1u << 1));
+    assert(ring_dp_group_mask(true, RING_TIMEOUT, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(true, RING_SIGNAL, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(true, RING_OTHER, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(true, RING_IRQ, 0, wcn7850_active) == wcn7850_active);
+    assert(ring_dp_group_mask(false, RING_IRQ, 1u << 11, wcn7850_active) == wcn7850_active);
+    /* Modulo-8 vector sharing for chips with >8 active groups. */
+    assert(ring_dp_group_mask(true, RING_IRQ, 1u << 8, 0x0101u) == 0x0101u);
     return 0;
 }
 """
@@ -249,7 +297,7 @@ with tempfile.TemporaryDirectory() as directory:
     fixture = Path(directory) / "lpi.c"
     binary = fixture.with_suffix("")
     fixture.write_text(GLUE + irq + names + "\n" + rule + CASES)
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=undefined",
-                    str(fixture), "-o", str(binary)], check=True)
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                    "-fsanitize=address,undefined", str(fixture), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print("Wi-Fi LPI: open and close, vector bookkeeping, race-free sleep and the trust rule passed")
+print("Wi-Fi LPI: open and close, vector bookkeeping, race-free sleep, trust rule and selective dispatch passed")

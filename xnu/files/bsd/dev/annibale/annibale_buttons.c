@@ -77,6 +77,8 @@ extern kern_return_t thread_terminate(thread_t thread);
  */
 extern void loader_log_putc(char c);
 extern void loader_log_line(const char *line);
+extern bool loader_return_quiescing(void);
+extern unsigned int kernel_debugger_entry_count;
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 
@@ -161,18 +163,38 @@ static vm_offset_t arb_core, arb_cnfg, arb_chnls, arb_obsrvr;
  * annibale_haptic.c with its private lock should join it once the three are proven on hardware.
  */
 static LCK_GRP_DECLARE(spmi_hv_lck_grp, "annibale-spmi-hv");
-static LCK_SPIN_DECLARE(spmi_hv_lock, &spmi_hv_lck_grp);
+static LCK_MTX_DECLARE(spmi_hv_lock, &spmi_hv_lck_grp);
+static thread_t spmi_mtx_owner;
+
+/*
+ * All SPMI bus callers run in thread context; a sleeping mutex keeps 2..4 ms arbiter polls from
+ * disabling preemption or triggering spinlock timeouts (#62). During panic or loader_return()
+ * quiesce (single CPU, IRQs masked, or debugger active), bypass locking so quiesce never
+ * deadlocks on a stopped CPU's held mutex.
+ */
+static bool
+spmi_lock_bypass(void)
+{
+	return !ml_get_interrupts_enabled() || kernel_debugger_entry_count != 0 || loader_return_quiescing();
+}
 
 void
 annibale_spmi_lock(void)
 {
-	lck_spin_lock(&spmi_hv_lock);
+	if (spmi_lock_bypass()) {
+		return;
+	}
+	lck_mtx_lock(&spmi_hv_lock);
+	os_atomic_store(&spmi_mtx_owner, current_thread(), relaxed);
 }
 
 void
 annibale_spmi_unlock(void)
 {
-	lck_spin_unlock(&spmi_hv_lock);
+	if (!spmi_lock_bypass() && os_atomic_load(&spmi_mtx_owner, relaxed) == current_thread()) {
+		os_atomic_store(&spmi_mtx_owner, THREAD_NULL, relaxed);
+		lck_mtx_unlock(&spmi_hv_lock);
+	}
 }
 
 struct peripheral {
@@ -200,12 +222,13 @@ static const char *
 spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
 	vm_offset_t channel = arb_obsrvr + 0x8000UL * ARB_SYSTEM + 0x20UL * p->channel;
-	uint64_t start = mach_absolute_time(), now, interval, taken;
+	uint64_t start, now, interval, taken;
 	uint32_t status = 0, data[2] = { 0, 0 };
 	const char *problem = NULL;
 
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	annibale_spmi_lock();
+	start = mach_absolute_time();
 	wr(channel + CH_CMD, CMD_OPC(count > 4 ? OPC_EXT_READL : OPC_EXT_READ) | CMD_REG(reg) | (count - 1));
 	do {
 		status = rd(channel + CH_STATUS);
@@ -328,6 +351,7 @@ static struct button {
 	bool            last;           /* the look before this one */
 	bool            down;           /* as reported */
 	uint64_t        since;          /* when it went down */
+	uint64_t        released_at;    /* when it last went up */
 	uint32_t        presses;
 } power = { .name = "power", .record = ANNIBALE_BUTTON_LOCK },
     volume_up = { .name = "volume up", .record = ANNIBALE_BUTTON_VOLUME_UP },
@@ -375,15 +399,19 @@ button_look(struct button *b, bool pressed)
 		b->presses++;
 		printf("buttons: %s PRESSED at %s\n", b->name, when);
 	} else {
+		b->released_at = now;
 		absolutetime_to_nanoseconds(now - b->since, &held);
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
 	}
 	annibale_touch_post(pressed ? ANNIBALE_BUTTON_DOWN : ANNIBALE_BUTTON_UP, b->record, 0, 0);
 }
 
+/* Forward-declared helper used by buttons_poll() once annibale_buttons_irq.inc is included. */
+static void button_look_latched(struct button *b, bool pressed, bool latched, bool was_resting);
+
 /* One look at both peripherals. */
 static void
-buttons_poll(void)
+buttons_poll(uint8_t pon_latched, uint8_t pin_latched, bool was_resting)
 {
 	static unsigned said;
 	const char *problem;
@@ -392,8 +420,10 @@ buttons_poll(void)
 	if (power.usable || volume_down.usable) {
 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
-			button_look(&power, status & PON_KPDPWR);
-			button_look(&volume_down, status & PON_RESIN);
+			button_look_latched(&power, (status & PON_KPDPWR) != 0,
+			    (pon_latched & PON_KPDPWR) != 0, was_resting);
+			button_look_latched(&volume_down, (status & PON_RESIN) != 0,
+			    (pon_latched & PON_RESIN) != 0, was_resting);
 		} else if (said < 8) {
 			said++;
 			printf("buttons: reading %s: %s\n", pon.name, problem);
@@ -402,7 +432,8 @@ buttons_poll(void)
 	if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
-			button_look(&volume_up, !(status & GPIO_LEVEL));       /* the key is active low */
+			button_look_latched(&volume_up, !(status & GPIO_LEVEL),
+			    (pin_latched & GPIO_LEVEL) != 0, was_resting);       /* the key is active low */
 		} else if (said < 8) {
 			said++;
 			printf("buttons: reading %s: %s\n", pin.name, problem);
@@ -495,6 +526,39 @@ pin_input(void)
 
 #include "annibale_buttons_irq.inc"
 
+/*
+ * Preserve short wake presses that already passed hardware debounce in the PMIC PON/GPIO block:
+ * - if latched and still held now, accept immediately without waiting a second 16 ms sample;
+ * - if latched while resting and already released before RT_STATUS was read (outside the 100 ms
+ *   guard after a tracked release), emit a synthetic DOWN+UP tap so the wake press is not lost.
+ */
+static void
+button_look_latched(struct button *b, bool pressed, bool latched, bool was_resting)
+{
+	if (latched && b->usable && b->live && !b->down) {
+		if (pressed) {
+			b->last = true;
+		} else if (was_resting && !b->last) {
+			uint64_t now = mach_absolute_time(), guard = 0;
+
+			nanoseconds_to_absolutetime((uint64_t)KEY_SYNTH_GUARD_MS * NSEC_PER_MSEC, &guard);
+			if (b->released_at == 0 || (now >= b->released_at && now - b->released_at >= guard)) {
+				char when[64];
+
+				b->presses++;
+				b->released_at = now;
+				key_latched_taps++;
+				now_text(when, sizeof(when), now);
+				printf("buttons: %s PRESSED+released (latched during wake) at %s\n", b->name, when);
+				annibale_touch_post(ANNIBALE_BUTTON_DOWN, b->record, 0, 0);
+				annibale_touch_post(ANNIBALE_BUTTON_UP, b->record, 0, 0);
+				return;
+			}
+		}
+	}
+	button_look(b, pressed);
+}
+
 /* Nothing is down, and the last two looks at every key agree: only an edge can bring news. */
 static bool
 button_rests(const struct button *b)
@@ -505,11 +569,15 @@ button_rests(const struct button *b)
 static void
 say_summary(void)
 {
-	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; %llu reads of the bus, "
+	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; "
+	    "irq ours=%u strays=%u masks=%u rearms=%u latched_taps=%u trusted=%u masked=%u; %llu reads of the bus, "
 	    "%llu us each (the longest %llu), %llu failed\n", power.presses, volume_up.presses, volume_down.presses,
 	    power.down ? " power" : "", volume_up.down ? " volume-up" : "", volume_down.down ? " volume-down" : "",
-	    (power.down || volume_up.down || volume_down.down) ? " held" : " none held", bus.reads,
-	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
+	    (power.down || volume_up.down || volume_down.down) ? " held" : " none held",
+	    os_atomic_load(&key_irq_ours, relaxed), os_atomic_load(&key_irq_strays_total, relaxed),
+	    os_atomic_load(&key_irq_masks, relaxed), key_irq_rearms, key_latched_taps,
+	    os_atomic_load(&key_trusted, relaxed), os_atomic_load(&key_irq_masked, relaxed),
+	    bus.reads, bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
 }
 
 static void
@@ -588,9 +656,12 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	key_interrupts_on();
 	nanoseconds_to_absolutetime(60 * (uint64_t)NSEC_PER_SEC, &minute);
 	summary_at = mach_absolute_time() + minute / 6;         /* once early on as well: a short run is to say what the reads cost too */
-	for (uint32_t answered = 0;;) {
-		key_interrupts_rearm(&answered);
-		buttons_poll();
+	bool was_resting = false;
+	for (uint32_t answered = key_probe_rung;;) {
+		struct key_latched latched;
+
+		key_interrupts_rearm(&answered, &latched);
+		buttons_poll(latched.pon, latched.pin, was_resting);
 		if (mach_absolute_time() >= summary_at) {
 			summary_at = mach_absolute_time() + minute;
 			say_summary();
@@ -599,7 +670,8 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		key_wait(answered, button_rests(&power) && button_rests(&volume_up) && button_rests(&volume_down));
+		was_resting = button_rests(&power) && button_rests(&volume_up) && button_rests(&volume_down);
+		key_wait(answered, was_resting);
 	}
 out:
 	if (steps < 5) {

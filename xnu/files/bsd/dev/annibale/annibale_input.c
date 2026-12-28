@@ -11,6 +11,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/annibale_fp.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_llcc.h>
 #include <sys/systm.h>
@@ -199,6 +200,7 @@ extern void loader_return_by_gesture(void);
 extern void annibale_var_save_on_return(void);
 extern void annibale_wifi_stop(void);
 extern bool annibale_usb_host_attached(uint32_t *link);
+extern bool annibale_usb_native_owned(void);
 
 static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
@@ -208,6 +210,11 @@ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t 
 {
 	uint32_t link;
 
+	if (annibale_usb_native_owned()) {
+		printf("\n--- %d fingers held on the screen for %d ms: native USB owns controller, the run goes on ---\n",
+		    EXIT_FINGERS, EXIT_HOLD_MS);
+		return;
+	}
 	if (!annibale_usb_host_attached(&link)) {
 		printf("\n--- %d fingers held on the screen for %d ms: no computer on USB (link state %u), the run goes on ---\n",
 		    EXIT_FINGERS, EXIT_HOLD_MS, link);
@@ -297,37 +304,43 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
 }
 
 static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver,
+    enum annibale_contact_route route)
 {
-	struct annibale_touch *t;
+	struct annibale_touch sample;
 
 	lck_mtx_lock(&touch_lock);
-	if (touch_tail - touch_head == TOUCH_QUEUE) {
-		touch_head++;                   /* nobody reads: drop the oldest */
-	}
-	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = mach_absolute_time();
+	sample.time = mach_absolute_time();
 	if (from_driver) {
-		touch_feel_add(type, finger, t->time);
-	}
-	if (type <= ANNIBALE_TOUCH_UP) {
-		__atomic_store_n(&screen_touched, t->time, __ATOMIC_RELAXED);
-	}
-	if (latency_lines()) {
-		uint64_t ns;
-
-		absolutetime_to_nanoseconds(t->time, &ns);
-		annibale_tl("tl: p %u %u %u %u at %llu\n", type, finger, x, y, ns / 1000);
-	}
-	t->type = type;
-	t->finger = finger;
-	t->x = x > 65535 ? 65535 : x;
-	t->y = y > 65535 ? 65535 : y;
-	if (from_driver) {
+		touch_feel_add(type, finger, sample.time);
 		count_fingers(type, finger);
 	}
+	if (type <= ANNIBALE_TOUCH_UP) {
+		__atomic_store_n(&screen_touched, sample.time, __ATOMIC_RELAXED);
+	}
+	if (route != ANNIBALE_CONTACT_SENSOR && latency_lines()) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(sample.time, &ns);
+		annibale_tl("tl: p %u %u %u %u at %llu\n", type, finger, x, y, ns / 1000);
+	}
+	if (route != ANNIBALE_CONTACT_SENSOR) {
+		if (touch_tail - touch_head == TOUCH_QUEUE) {
+			touch_head++;
+		}
+		sample.type = type;
+		sample.finger = finger;
+		sample.x = x > 65535 ? 65535 : x;
+		sample.y = y > 65535 ? 65535 : y;
+		touch_queue[touch_tail++ % TOUCH_QUEUE] = sample;
+	}
 	lck_mtx_unlock(&touch_lock);
-	wakeup(&touch_queue);
+	if (from_driver && route != ANNIBALE_CONTACT_SCREEN) {
+		annibale_fp_notify_touch(type, finger, x, y);
+	}
+	if (route != ANNIBALE_CONTACT_SENSOR) {
+		wakeup(&touch_queue);
+	}
 	annibale_cpufreq_touch();
 	if (type == ANNIBALE_TOUCH_DOWN) {
 		MiniIOMobileFramebufferTouched();
@@ -338,7 +351,13 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 void
 annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	touch_post(type, finger, x, y, true);
+	touch_post(type, finger, x, y, true, ANNIBALE_CONTACT_SHARED);
+}
+
+void
+annibale_contact_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, enum annibale_contact_route route)
+{
+	touch_post(type, finger, x, y, true, route);
 }
 
 /* Samples posted that the input service has not read yet (for the freeze watchdog's line; unlocked). */
@@ -423,7 +442,7 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (t.type < ANNIBALE_TOUCH_DOWN || t.type > ANNIBALE_BUTTON_UP) {
 			return EINVAL;
 		}
-		touch_post(t.type, t.finger, t.x, t.y, false);
+		touch_post(t.type, t.finger, t.x, t.y, false, ANNIBALE_CONTACT_SCREEN);
 	}
 	return error;
 }
@@ -434,6 +453,8 @@ static const struct cdevsw touch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+#include "annibale_ext_hid_dev.inc"
+
 void
 annibale_input_init(void)
 {
@@ -443,6 +464,7 @@ annibale_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-touch") == NULL) {
 		printf("annibale-touch: cannot create the device\n");
 	}
+	annibale_ext_hid_init();
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	if (annibale_platform_is_annibale()) {
 		annibale_llcc_init();           /* before anything that turns a slice of the system cache on */

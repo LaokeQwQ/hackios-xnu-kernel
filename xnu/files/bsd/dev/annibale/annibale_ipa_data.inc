@@ -21,8 +21,8 @@
 #define IPA_GSI_RX_POOL_OFF     0x9000u
 #define IPA_GSI_TX_POOL_OFF     0x10000u
 #define IPA_RX_BUF_COUNT        8u
-#define IPA_RX_BUF_CAP          (IPA_FRAME_MAX + IPA_WAN_STATUS_55_LEN)
-#define IPA_RX_BUF_STRIDE       0x840u          /* 2112: 64-byte aligned, >= IPA_RX_BUF_CAP */
+#define IPA_RX_BUF_STRIDE       0x840u          /* 2112: 64-byte aligned, fits 2048B WDA aggr + 64B status headroom */
+#define IPA_RX_BUF_CAP          IPA_RX_BUF_STRIDE
 #define IPA_TX_BUF_COUNT        16u
 #define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
 #define IPA_TX_BUF_STRIDE       0x840u
@@ -44,6 +44,7 @@
 #define IPA_SMEM_HWLOCK_APPS    1u
 
 _Static_assert(IPA_GSI_EVT_RING_OFF + IPA_GSI_EVT_RING_LEN <= IPA_GSI_RX_POOL_OFF, "event ring overlaps RX");
+_Static_assert(IPA_RX_BUF_CAP >= IPA_FRAME_MAX + IPA_WAN_STATUS_55_LEN, "RX cap below frame+status");
 _Static_assert(IPA_GSI_RX_POOL_OFF + IPA_RX_BUF_COUNT * IPA_RX_BUF_STRIDE <= IPA_GSI_CMD_RING_OFF, "RX overlaps CMD");
 _Static_assert(IPA_GSI_CMD_IMG_OFF + IPA_GSI_CMD_IMG_CAP <= IPA_GSI_TX_POOL_OFF, "CMD scratch overlaps TX");
 _Static_assert(IPA_GSI_TX_POOL_OFF + IPA_TX_BUF_COUNT * IPA_TX_BUF_STRIDE <= IPA_GSI_RING_MEM_SIZE, "TX exceeds allocation");
@@ -436,6 +437,14 @@ ipa_data_rx_feed(const uint8_t *data, size_t len)
 	return rc;
 }
 
+static void
+ipa_data_rx_err(void *ctx, uint8_t code, uint16_t len)
+{
+	(void)ctx; (void)code; (void)len;
+	(void)ipa_wan_rx_finish(&ipa_wan_rx);
+	ipa_rx_err_cnt++;
+}
+
 /* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
 static int
 ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
@@ -449,9 +458,9 @@ ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
 
 /* Shared event-ring dispatch: a TX completion recycles its transport buffer. */
 static void
-ipa_data_tx_complete(void *ctx, uint64_t xfer_ptr)
+ipa_data_tx_complete(void *ctx, uint64_t xfer_ptr, uint8_t code)
 {
-	(void)ctx;
+	(void)ctx; (void)code;
 	lck_mtx_lock(&ipa_lock);
 	ipa_tx_cmpl_cnt += ipa_tx_complete(&ipa_tx_ring, xfer_ptr);
 	lck_mtx_unlock(&ipa_lock);
@@ -461,6 +470,12 @@ static const struct ipa_evt_dispatch ipa_data_dispatch = {
 	IPA_GSI_WAN_TX_CH, ipa_data_tx_complete, NULL,
 };
 
+static bool ipa_lan_owned;
+static int ipa_lan_start(void);
+static int ipa_lan_stop(int cmd_rc);
+static int ipa_q6_shutdown_locked(void);
+bool annibale_ipa_q6_halt_enabled(void);
+
 #include "annibale_ipa_irq.inc"
 
 /*
@@ -469,8 +484,8 @@ static const struct ipa_evt_dispatch ipa_data_dispatch = {
  * channels before the shared event ring, and retains DMA memory whenever hardware stop is not
  * confirmed.
  */
-static void
-ipa_data_gsi_teardown(bool free_ring_if_stopped)
+static int
+ipa_data_gsi_teardown(bool free_ring_if_stopped, bool q6)
 {
 	__atomic_store_n(&ipa_data_is_ready, false, __ATOMIC_RELEASE);
 	annibale_ipa_set_tx_handler(NULL, 0);
@@ -496,18 +511,20 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 		printf("annibale-ipa: rx stop discarded a retained fragment\n");
 	}
 
+	int rc = q6 ? (left == 0 ? ipa_q6_shutdown_locked() : -EBUSY) : 0;
 	bool stopped = left == 0;
 	if (ipa_gsi_vbase != 0) {
 		int rc_tx = annibale_gsi_channel_teardown(IPA_GSI_WAN_TX_CH);
 		int rc_rx = annibale_gsi_channel_teardown(IPA_GSI_WAN_RX_CH);
 		int rc_cmd = annibale_gsi_channel_teardown(IPA_GSI_CMD_TX_CH);
+		int rc_lan = ipa_lan_stop(rc_cmd);
 		int rc_ev = EBUSY;
 		if (rc_tx == 0 && rc_rx == 0 && rc_cmd == 0) {
 			rc_ev = annibale_gsi_evt_ring_teardown(IPA_GSI_WAN_EVT_RING);
 		}
-		if (rc_tx != 0 || rc_rx != 0 || rc_cmd != 0 || rc_ev != 0) {
-			printf("annibale-ipa: GSI stop unconfirmed (tx=%d rx=%d cmd=%d ev=%d); retaining DMA memory\n",
-			    rc_tx, rc_rx, rc_cmd, rc_ev);
+		if (rc_tx != 0 || rc_rx != 0 || rc_cmd != 0 || rc_ev != 0 || rc_lan != 0) {
+			printf("annibale-ipa: GSI stop unconfirmed (tx=%d rx=%d cmd=%d ev=%d lan=%d); retaining DMA memory\n",
+			    rc_tx, rc_rx, rc_cmd, rc_ev, rc_lan);
 			annibale_gsi_dump_diag(rc_cmd != 0 ? IPA_GSI_CMD_TX_CH :
 			    (rc_tx != 0 ? IPA_GSI_WAN_TX_CH : IPA_GSI_WAN_RX_CH), IPA_GSI_WAN_EVT_RING);
 			stopped = false;
@@ -522,26 +539,28 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 	}
 
 	if (!stopped) {
-		return;
+		return -EBUSY;
 	}
 	__atomic_store_n(&ipa_gsi_dma_active, false, __ATOMIC_RELEASE);
+	ipa_rx_ring = (struct ipa_rx_ring){ 0 };
+	ipa_tx_ring = (struct ipa_tx_ring){ 0 };
 	if (free_ring_if_stopped && ipa_gsi_ring_va != 0) {
 		vm_offset_t va = ipa_gsi_ring_va;
 		bool from_lowdma = ipa_gsi_ring_from_lowdma;
 		ipa_gsi_ring_va = 0;
 		ipa_gsi_ring_pa = 0;
 		ipa_gsi_ring_from_lowdma = false;
-		ipa_rx_ring = (struct ipa_rx_ring){ 0 };
-		ipa_tx_ring = (struct ipa_tx_ring){ 0 };
 		if (from_lowdma) {
 			ml_io_unmap(va, IPA_GSI_RING_MEM_SIZE);
 		} else {
 			kmem_free(kernel_map, va, IPA_GSI_RING_MEM_SIZE);
 		}
 	}
+	return rc;
 }
 
 #include "annibale_ipa_smem_cmd.inc"
+#include "annibale_ipa_lan.inc"
 
 static LCK_MTX_DECLARE(ipa_dpm_lock, &ipa_lck_grp);
 static struct ipa_dpm_client ipa_dpm_client;
@@ -822,11 +841,14 @@ ipa_left_off(void)
 	}
 }
 
-static void
-annibale_ipa_modem_stop_locked(void)
+static int
+annibale_ipa_modem_stop_locked(bool q6)
 {
+	int rc = q6 && __atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) ? -ENODEV : 0;
 	__atomic_store_n(&ipa_data_is_ready, false, __ATOMIC_RELEASE);
-	annibale_modem_smp2p_set_ipa_clk(true, false);
+	if (!q6) {
+		annibale_modem_smp2p_set_ipa_clk(true, false);
+	}
 	if (ipa_diag_port != NULL) {
 		annibale_qrtr.close(ipa_diag_port);
 		ipa_diag_port = NULL;
@@ -835,14 +857,17 @@ annibale_ipa_modem_stop_locked(void)
 	ipa_data_close_qmi_ports();
 	if (ipa_bringup_state.gsi_ready || ipa_bringup_state.imm_ready ||
 	    __atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
-		ipa_data_gsi_teardown(false);
+		rc = ipa_data_gsi_teardown(false, q6);
+	}
+	if (q6) {
+		annibale_modem_smp2p_set_ipa_clk(true, false);
 	}
 	ipa_left_off();
 	if (ipa_bringup_state.stage == IPA_BRINGUP_IDLE) {
-		return;
+		return rc;
 	}
 	/* Allow clean SSR re-bringup from GSI stage only if all GSI DMA channels confirmed stopped. */
-	if (ipa_bringup_state.pas_loaded && ipa_bringup_state.mmio_verified &&
+	if (rc == 0 && ipa_bringup_state.pas_loaded && ipa_bringup_state.mmio_verified &&
 	    !__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
 		ipa_ssr_generation++;
 		ipa_bringup_state.stage = IPA_BRINGUP_GSI;
@@ -852,17 +877,27 @@ annibale_ipa_modem_stop_locked(void)
 		ipa_bringup_state.imm_ready = false;
 		ipa_bringup_state.dpm_opened = false;
 		ipa_bringup_state.qmi_ready = false;
-		return;
+		return 0;
 	}
 	ipa_bringup_state.stage = IPA_BRINGUP_FAILED;
 	ipa_data_requested = false;
+	return rc;
+}
+
+int
+annibale_ipa_modem_ssr_stop(void)
+{
+	lck_mtx_lock(&ipa_bringup_lock);
+	int rc = annibale_ipa_modem_stop_locked(annibale_ipa_q6_halt_enabled());
+	lck_mtx_unlock(&ipa_bringup_lock);
+	return rc;
 }
 
 void
 annibale_ipa_modem_stop(void)
 {
 	lck_mtx_lock(&ipa_bringup_lock);
-	annibale_ipa_modem_stop_locked();
+	(void)annibale_ipa_modem_stop_locked(false);
 	lck_mtx_unlock(&ipa_bringup_lock);
 }
 
@@ -907,13 +942,15 @@ annibale_ipa_modem_step(void)
 		lck_mtx_unlock(&ipa_qmi_lock);
 		if (!dpm_online || !qmi_online) {
 			ipa_bringup_state.stop = !dpm_online ? IPA_STOP_DPM : IPA_STOP_QMI;
-			annibale_ipa_modem_stop_locked();
+			(void)annibale_ipa_modem_stop_locked(false);
 			lck_mtx_unlock(&ipa_bringup_lock);
 			return;
 		}
 		(void)ipa_qmi_flush_tx();
 		/* One consumer owns both the RX delivery cursor and the TX completion cursor. */
-		ipa_irq_rearm(ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch) < IPA_RX_POLL_MAX);
+		unsigned wan = ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+		unsigned lan = ipa_lan_owned ? ipa_gsi_evt_poll(&ipa_lan_ring, ipa_lan_feed, NULL) : 0;
+		ipa_irq_rearm(wan < IPA_RX_POLL_MAX && lan < IPA_RX_POLL_MAX);
 		lck_mtx_unlock(&ipa_bringup_lock);
 		return;
 	}
@@ -947,7 +984,7 @@ annibale_ipa_modem_step(void)
 	} else if (ipa_bringup_state.stage == IPA_BRINGUP_FAILED) {
 		ipa_data_close_qmi_ports();
 		if (__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
-			ipa_data_gsi_teardown(false);
+			(void)ipa_data_gsi_teardown(false, false);
 		}
 		ipa_left_off();
 	}
@@ -1059,6 +1096,9 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, ipa_stage, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_PROC(_kern_annibale, OID_AUTO, ipa_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_ipa_status_sysctl, "A", "IPA bring-up status snapshot");
 
+#include "annibale_ipa_q6.inc"
+#include "annibale_ipa_q6_tables.inc"
+
 void
 annibale_ipa_init(void)
 {
@@ -1140,6 +1180,7 @@ annibale_ipa_init(void)
 
 	ipa_data_requested = PE_parse_boot_argn("ipa_data", &ipa_data_arg, sizeof(ipa_data_arg)) && ipa_data_arg == 1;
 	ipa_hold_active = PE_parse_boot_argn("ipa_hold", &ipa_hold_arg, sizeof(ipa_hold_arg)) && ipa_hold_arg == 1;
+	(void)PE_parse_boot_argn("ipa_q6_halt", &ipa_q6_halt_arg, sizeof(ipa_q6_halt_arg));
 	if (PE_parse_boot_argn("ipa_stage", &ipa_stage_arg, sizeof(ipa_stage_arg)) &&
 	    ipa_stage_arg <= 255u && ipa_stage_cap_rank((uint8_t)ipa_stage_arg) != 0u) {
 		ipa_bringup_state.max_stage = (uint8_t)ipa_stage_arg;

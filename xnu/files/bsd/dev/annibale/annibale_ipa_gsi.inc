@@ -15,6 +15,7 @@
 #define GSI_REG_STATUS                  0x25000u
 #define GSI_REG_CH_CMD                  0x25008u
 #define GSI_REG_EV_CH_CMD               0x25010u
+#define GSI_REG_EE_GENERIC_CMD          0x25018u
 #define GSI_REG_HW_PARAM_2              0x25040u
 #define GSI_REG_SW_VERSION              0x25044u
 #define GSI_REG_HW_PARAM_4              0x25050u
@@ -23,6 +24,9 @@
 #define GSI_REG_SRC_GSI_CH_IRQ_CLR      0x25098u
 #define GSI_REG_SRC_EV_CH_IRQ           0x2509cu
 #define GSI_REG_SRC_EV_CH_IRQ_CLR       0x250a4u
+#define GSI_REG_CNTXT_GLOB_IRQ_STTS     0x25200u
+#define GSI_REG_CNTXT_GLOB_IRQ_EN       0x25204u
+#define GSI_REG_CNTXT_GLOB_IRQ_CLR      0x25208u
 #define GSI_REG_CNTXT_INTSET            0x25220u
 #define GSI_REG_CNTXT_MSI_BASE_LSB      0x25230u
 #define GSI_REG_CNTXT_MSI_BASE_MSB      0x25234u
@@ -50,6 +54,7 @@
 
 #define GSI_STATUS_ENABLED              (1u << 0)
 #define GSI_INTR_IRQ                    (1u << 0)
+#define GSI_GLOB_IRQ_GP_INT1            (1u << 1)
 /* CH_CMD / EV_CH_CMD: opcode in bits 31:24, channel id in bits 7:0. */
 #define GSI_CMD_ALLOCATE                0x00u
 #define GSI_CMD_START                   0x01u
@@ -91,6 +96,8 @@
 #define IPA_GSI_WAN_TX_CH               11u
 #define IPA_GSI_WAN_RX_CH               1u
 #define IPA_GSI_CMD_TX_CH               12u
+#define IPA_GSI_LAN_RX_CH               14u     /* ipam.ko ipa3_ep_mapping[22], APPS_LAN_CONS */
+#define IPA_GSI_LAN_EVT_RING            1u
 #define IPA_GSI_MHI_EV_START            9u
 #define IPA_GSI_MHI_EV_END              11u
 #define IPA_GSI_RING_ALLOC_POLLS        2000u
@@ -124,6 +131,19 @@ static uint32_t
 annibale_gsi_chstate(uint32_t cntxt0_off)
 {
 	return (ipa_gsi_rd(cntxt0_off) >> GSI_CHSTATE_SHIFT) & GSI_CHSTATE_MASK;
+}
+
+static inline int
+ipa_gsi_lan_preflight(uint32_t hw_info)
+{
+	if ((hw_info & 0xffffu) <= IPA_GSI_LAN_RX_CH || (hw_info >> 16) <= IPA_GSI_LAN_EVT_RING) {
+		return EIO;
+	}
+	if (annibale_gsi_chstate(GSI_REG_CH_CNTXT_0(IPA_GSI_LAN_RX_CH)) != GSI_STATE_NOT_ALLOCATED ||
+	    annibale_gsi_chstate(GSI_REG_EV_CNTXT_0(IPA_GSI_LAN_EVT_RING)) != GSI_STATE_NOT_ALLOCATED) {
+		return EBUSY;
+	}
+	return 0;
 }
 
 /* GSI 5.5 aligns a ring to the next power of two and allows fewer than 64K elements. */

@@ -608,7 +608,7 @@ static void annibale_qrtr_input(const void *data, uint32_t length);
 #define MPSS_FW_PAS_ID  4u
 #define SMP2P_MPSS_FATAL (1u << 0)
 #define SMP2P_MPSS_READY (1u << 1)
-static void modem_sleep_ms(uint32_t ms) {{ (void)ms; }}
+static void modem_sleep_ms(uint32_t ms) {{ (void)ms; }} static void modem_dsm_unassign(void) {{}}
 static bool annibale_aoss_send_msg(const char *msg) {{
     if (strstr(msg, "val: off") != NULL) mock_aoss_off_sent = true;
     return true;

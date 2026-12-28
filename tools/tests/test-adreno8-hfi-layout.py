@@ -93,6 +93,8 @@ static struct { bool is_on; } adreno8_gmu_space;
 static unsigned adreno8_gmu_demand_count, adreno8_step, contiguous_calls, maps, smmu_calls, hwsched_memory_calls;
 static unsigned barriers, publications, doorbells;
 static bool adreno8_direct_ring;
+static bool unit_awake;
+static bool adreno8_unit_wake(void) { return unit_awake; }
 static bool fail_contiguous, fail_mapping;
 static vm_offset_t adreno8_log_view[4], adreno8_hfi_view_table, adreno8_hfi_view_cmd;
 static vm_offset_t adreno8_hfi_view_resp, adreno8_hfi_view_debug;
@@ -209,6 +211,9 @@ int main(void) {
         message[0] = (words << 8) | 131;
         pending = message; pending_words = words; pending_start = 1020;
         barriers = publications = doorbells = 0;
+        unit_awake = false;
+        assert(!adreno8_queue_write(message, words) && header[11] == 1020 && !publications && !doorbells);
+        unit_awake = true;
         assert(adreno8_queue_write(message, words) && publications == 1 && doorbells == 1);
         assert(!memcmp(saved, (void *)adreno8_hfi_view_resp, sizeof(saved)));
         for (unsigned q = 1; q < 3; q++) {

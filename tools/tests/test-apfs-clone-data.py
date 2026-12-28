@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise wcl_data and the APFS device callbacks on a counted memory disk."""
+"""Check APFS metadata-only extent clones and the data callbacks used for ordinary I/O."""
 import os
 from pathlib import Path
 import shlex
@@ -92,24 +92,15 @@ static int VNOP_STRATEGY(buf_t b) {
 #define buf_setdataptr(b, p) ((b)->data = (p))
 """
 MODEL = r"""
-struct apfs_nx { struct apfs_dev dev; };
-struct apfs_wtx { struct apfs_nx *nx; uint32_t bs; };
-struct winode { uint64_t f[1], size, alloced; };
 struct wext { uint64_t logical, len, phys; };
-static struct wext extents[4];
-static uint64_t max_run, truncated;
-static int map_error;
-#define WINO_PRIVATE 0
-#define w_le64(p) (*(p))
-static void wi_dstream(struct winode *i, uint64_t *size, uint64_t *alloced) {
-    *size = i->size;
-    *alloced = i->alloced;
-}
-static int apfs_w_truncate(struct apfs_wtx *w, uint64_t dst, uint64_t size) {
-    assert(w->bs == BS && dst == 2);
-    truncated = size;
-    return 0;
-}
+struct wpe { uint64_t end; uint32_t refs; };
+struct apfs_wtx { uint32_t bs; int eref; };
+struct wcl { struct apfs_wtx *w; uint64_t blocks; };
+static struct wext extents[4], copied[4];
+static uint32_t refs;
+static unsigned retained, inserted, records;
+static int retain_error, insert_error;
+
 static int we_find(struct apfs_wtx *w, uint64_t stream, uint64_t off, struct wext *e) {
     assert(w->bs == BS && stream == 1);
     for (unsigned j = 0; j < 4; ++j) {
@@ -118,78 +109,115 @@ static int we_find(struct apfs_wtx *w, uint64_t stream, uint64_t off, struct wex
             return 0;
         }
     }
-    return EIO;
+    return ENOENT;
 }
-static int apfs_w_map(struct apfs_wtx *w, uint64_t dst, uint64_t at, uint64_t n, bool alloc,
-                      uint64_t *phys, uint64_t *run) {
-    assert(w->bs == BS && dst == 2 && alloc && at % BS == 0 && n % BS == 0);
-    if (map_error) return map_error;
-    *phys = DST + at / BS;
-    *run = n < max_run ? n : max_run;
+static int wpe_find(struct apfs_wtx *w, int *tree, uint64_t p, struct wpe *r) {
+    assert(tree == &w->eref && p >= SRC && p < DST);
+    /* A logical extent can cross more than one physical reference record. */
+    uint64_t split = SRC + 4;
+    *r = (struct wpe){p < split ? split : DST, refs};
+    records++;
+    return 0;
+}
+static int wpe_change(struct apfs_wtx *w, uint64_t p, uint64_t blocks, bool retain) {
+    assert(retain && inserted < 4 && p != 0);
+    assert(p == extents[inserted].phys && blocks * w->bs == extents[inserted].len);
+    retained++;
+    return retain_error;
+}
+static int we_put(struct apfs_wtx *w, uint64_t dst, const struct wext *e) {
+    assert(w->bs == BS && dst == 2 && inserted < 4);
+    if (insert_error) return insert_error;
+    copied[inserted++] = *e;
     return 0;
 }
 """
 CHECKS = r"""
-static uint8_t scratch[WCL_CHUNK];
-static uint8_t *const src = disk.bytes + BASE + SRC * BS;
-static uint8_t *const dst = disk.bytes + BASE + DST * BS;
 static void reset(void) {
-    memset(&disk, 0, sizeof(disk));
     memset(extents, 0, sizeof(extents));
+    memset(copied, 0, sizeof(copied));
     extents[0] = (struct wext){0, BYTES, SRC};
-    max_run = WCL_CHUNK;
-    truncated = map_error = 0;
-    for (unsigned j = 0; j < BYTES; j++) src[j] = (j * 17 + j / BS * 31 + j / 65536) % 251;
-    memset(dst, 0xa5, BYTES + BS);
+    retained = inserted = records = 0;
+    refs = 1;
+    retain_error = insert_error = 0;
 }
-static void check(uint64_t size, bool data, int want) {
+static void check(uint64_t allocated, int expected) {
+    struct apfs_wtx tx = {.bs = BS};
+    struct wcl c = {.w = &tx};
+    int error = wcl_count_stream(&c, 1, allocated);
+    if (!error) {
+        unsigned holes = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            if (extents[j].logical < allocated && extents[j].len && !extents[j].phys) ++holes;
+        }
+        assert(c.blocks == records + holes);
+        error = wcl_stream(&tx, 1, 2, allocated);
+    }
+    assert(error == expected);
+    for (unsigned j = 0; j < inserted; ++j) {
+        assert(copied[j].logical == extents[j].logical && copied[j].len == extents[j].len);
+        assert(copied[j].phys == extents[j].phys);
+    }
+}
+static void test_clone(void) {
+    reset();
+    check(BYTES, 0);
+    assert(records == 2 && retained == 1 && inserted == 1);
+    reset();
+    extents[0] = (struct wext){0, 3 * BS, SRC + 16};
+    extents[1] = (struct wext){3 * BS, 2 * BS, 0};
+    extents[2] = (struct wext){5 * BS, 5 * BS, SRC + 1};
+    check(10 * BS, 0);
+    assert(records == 3 && retained == 2 && inserted == 3 && copied[1].phys == 0);
+    reset();
+    check(0, 0);
+    assert(!records && !retained && !inserted);
+    reset(); refs = INT32_MAX;
+    check(BYTES, EOVERFLOW);
+    assert(!retained && !inserted);
+    reset();
+    check(BYTES - BS, EIO);
+    assert(!retained && !inserted);
+    reset(); retain_error = EIO;
+    check(BYTES, EIO);
+    assert(retained == 1 && !inserted);
+    reset(); insert_error = ENOSPC;
+    check(BYTES, ENOSPC);
+    assert(retained == 1 && !inserted);
+}
+
+static uint8_t scratch[BYTES];
+static void check_io(int direct, int expected) {
     struct apfs_devctx dev = {&disk, BS, BASE};
-    struct apfs_nx nx = {.dev = {.ctx = &dev, .read = apfs_dev_read, .write = apfs_dev_write,
-                               .read_data = data ? apfs_dev_read_data : NULL}};
-    struct apfs_wtx tx = {&nx, BS};
-    struct winode i = {{1}, size, (size + BS - 1) / BS * BS};
-    int result = wcl_data(&tx, &i, 2, scratch);
-    assert(result == want && !disk.refs && !disk.headers && disk.started == disk.writes);
-    assert(truncated == size && dst[i.alloced] == 0xa5);
+    int error = direct ? apfs_dev_read_data(&dev, SRC * BS, scratch, BYTES)
+                       : apfs_dev_read(&dev, SRC * BS, scratch, BYTES);
+    if (!error) error = apfs_dev_write(&dev, DST * BS, scratch, BYTES);
+    assert(error == expected && !disk.refs && !disk.headers && disk.started == disk.writes);
 }
+
 int main(void) {
+    test_clone();
+    /* Test I/O batching independently. Clones no longer issue full-file reads and writes. */
+    uint8_t *src = disk.bytes + BASE + SRC * BS;
+    uint8_t *dst = disk.bytes + BASE + DST * BS;
     for (int direct = 0; direct < 2; direct++) {
-        reset();
-        check(BYTES, direct, 0);
-        printf("8 MiB data-callback=%d meta=%u data=%u writes=%u\n",
-               direct, disk.meta, disk.reads, disk.writes);
-        fflush(stdout);
+        memset(&disk, 0, sizeof(disk));
+        for (unsigned j = 0; j < BYTES; j++) src[j] = (j * 17 + j / BS * 31 + j / 65536) % 251;
+        check_io(direct, 0);
         assert(!memcmp(src, dst, BYTES) && disk.writes == 64);
         assert(disk.meta == (direct ? 0u : 2048u) && disk.reads == (direct ? 64u : 0u));
-        reset();
-        extents[0] = (struct wext){0, 3 * BS, SRC + 16};
-        extents[1] = (struct wext){3 * BS, 2 * BS, 0};
-        extents[2] = (struct wext){5 * BS, 5 * BS, SRC + 1};
-        max_run = 2 * BS;
-        check(10 * BS - 11, direct, 0);
-        assert(!memcmp(dst, src + 16 * BS, 3 * BS));
-        for (int j = 3 * BS; j < 5 * BS; j++) assert(dst[j] == 0xa5);
-        assert(!memcmp(dst + 5 * BS, src + BS, 5 * BS) && disk.writes == 5);
-        reset();
-        check(0, direct, 0);
-        assert(!disk.writes && !disk.meta && !disk.reads);
     }
-    reset(); disk.meta_fail = 2; check(BYTES, false, EIO);
+    memset(&disk, 0, sizeof(disk)); disk.meta_fail = 2; check_io(0, EIO);
     assert(disk.meta == 2 && !disk.writes);
-    reset(); disk.read_fail = 9; check(BYTES, true, EBUSY);
-    assert(!disk.meta && disk.reads == 9 && disk.writes == 8);
-    assert(!memcmp(src, dst, WCL_CHUNK) && dst[WCL_CHUNK] == 0xa5);
-    reset(); disk.residual = 2; check(BYTES, true, EIO);
+    memset(&disk, 0, sizeof(disk)); disk.read_fail = 9; check_io(1, EBUSY);
+    assert(!disk.meta && disk.reads == 9 && !disk.writes);
+    memset(&disk, 0, sizeof(disk)); disk.residual = 2; check_io(1, EIO);
     assert(!disk.meta && !disk.writes);
-    reset(); disk.short_count = 1; check(BYTES, true, EIO);
+    memset(&disk, 0, sizeof(disk)); disk.short_count = 1; check_io(1, EIO);
     assert(!disk.meta && !disk.writes);
-    reset(); disk.write_fail = 3; check(BYTES, true, ENOSPC);
-    assert(!disk.meta && disk.reads == 8 && disk.writes == 3);
-    reset(); map_error = ENOSPC; check(BYTES, true, ENOSPC);
-    assert(!disk.meta && !disk.reads && !disk.writes);
-    reset(); max_run = 0; check(BYTES, true, EIO);
-    assert(!disk.meta && !disk.reads && !disk.writes);
-    puts("PASS: clone callback choice, short runs, holes, empty files, I/O errors and cleanup");
+    memset(&disk, 0, sizeof(disk)); disk.write_fail = 3; check_io(1, ENOSPC);
+    assert(!disk.meta && disk.reads == 64 && disk.writes == 3);
+    puts("PASS: metadata-only APFS clone, split references, holes, preflight errors and device I/O");
     return 0;
 }
 """
@@ -200,10 +228,9 @@ def main():
         DISK,
         between("apfs_vfsops.c", "#define APFS_META_CHUNK", "/* ---"),
         between("apfs_vfsops_write.inc", "static int\napfs_dev_write(", "/* What the device"),
-        between("apfs_lib.h", "struct apfs_dev {", "/* A cached block"),
         MODEL,
-        between("apfs_wclone.inc", "#define WCL_CHUNK", "struct wcl_item {"),
-        between("apfs_wclone.inc", "static int\nwcl_data(", "struct wcl_xattrs {"),
+        between("apfs_wclone.inc", "static int\nwcl_count_stream(", "static int\nwcl_xattr_count("),
+        between("apfs_wclone.inc", "static int\nwcl_stream(", "static int\nwcl_data("),
         CHECKS,
     ])
     with tempfile.TemporaryDirectory() as tmp:

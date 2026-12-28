@@ -103,7 +103,8 @@ def prepare(folder):
 #define pthread_mutex_unlock fixture_unlock
 #include "submit-extract.inc"
 ''')
-    blocks.append(extract(SOURCE / 'annibalemetal_commandbuffer.inc', '- (void)waitUntilCompleted'))
+    for marker in ['- (void)waitUntilCompleted', '- (void)waitUntilScheduled']:
+        blocks.append(extract(SOURCE / 'annibalemetal_commandbuffer.inc', marker))
     blocks.append('''
 #undef pthread_mutex_unlock
 @end
@@ -246,8 +247,8 @@ def main():
     prepare(folder)
     binary, compilation = build(folder)
     scenarios = ['normal', 'error', 'error-timeout', 'timeout', 'legacy-error', 'legacy-timeout', 'legacy-gpu-timeout',
-                 'oom', 'worker-failure', 'interleave', 'clear-timeout', 'fallback-lock', 'resources', 'phase',
-                 'rotation-failure', 'enqueue-status']
+                 'oom', 'worker-failure', 'interleave', 'clear-timeout', 'uncommitted', 'resources', 'phase',
+                 'rotation-failure', 'enqueue-status', 'handler-before-wait']
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda name: execute(folder, name, [str(binary), name]), scenarios))
     summary = {'compile': compilation, 'scenarios': dict(zip(scenarios, results))}
@@ -259,17 +260,6 @@ def main():
 '''
     late = '\tpthread_mutex_unlock(&rw_commit_lock);\n\t/* and only then the handlers'
     added = late.replace('\n\t/*', '\n' + snapshot + '\t/*')
-    method = extract(SOURCE / 'annibalemetal_commandbuffer.inc', '- (void)waitUntilCompleted')
-    fallback = '''\t/* The uncommitted fallback also changes Mesa pending; serialize it with submission. */
-\tpthread_mutex_lock(&rw_commit_lock);
-\tif (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) >= RW_CB_PHASE_COMMITTED) {
-\t\tpthread_mutex_unlock(&rw_commit_lock);
-\t\t[self annibaleAwaitCompletion];
-\t\treturn;
-\t}
-'''
-    assert fallback in method
-    without_lock = method.replace(fallback, '').replace('\t\tpthread_mutex_unlock(&rw_commit_lock);\n', '').replace('\tpthread_mutex_unlock(&rw_commit_lock);\n', '')
     mutations = [
         ('take-after-unlock', [('submit-extract.inc', snapshot, ''), ('submit-extract.inc', late, added)],
          'clear-timeout', 'FAIL A still waits on its own earlier fence'),
@@ -282,14 +272,27 @@ def main():
          'worker-failure', 'FAIL allocation or worker failure waits for GPU'),
         ('overwrite-original-error', [('completion-extract.inc', 'if (_error == nil)', 'if (YES)')],
          'error-timeout', 'FAIL original error survives fence timeout'),
-        ('fallback-without-lock', [('fixture.m', method, without_lock)],
-         'fallback-lock', 'FAIL uncommitted finish cannot interleave flush and fence retain'),
+        ('finish-uncommitted', [('fixture.m', '[self annibaleAwaitPhase:RW_CB_PHASE_FINISHED];',
+                                 'if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) == RW_CB_PHASE_RECORDING) '
+                                 '{ __atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE); return; } '
+                                 '[self annibaleAwaitPhase:RW_CB_PHASE_FINISHED];')],
+         'uncommitted', 'FAIL waits hold until the buffer is committed'),
+        ('silent-schedule', [('completion-extract.inc',
+                              '__atomic_store_n(&_phase, phase, __ATOMIC_RELEASE);\n\t\t\t}\n\t\t\tpthread_cond_broadcast(&rw_completion_done);',
+                              '__atomic_store_n(&_phase, phase, __ATOMIC_RELEASE);\n\t\t\t}')],
+         'uncommitted', 'FAIL scheduled wait returns while the GPU still works'),
+        ('wake-before-handler', [('completion-extract.inc',
+                                  'if (!defer_finish) {\n\t\t__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);\n\t}',
+                                  '__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);')],
+         'handler-before-wait', 'FAIL waitUntilCompleted waits for completed handlers'),
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         summary['mutations'] = list(pool.map(lambda args: mutation(folder, *args), mutations))
     tsan, compilation = build(folder, 'thread')
     summary['thread_sanitizer'] = {'compile': compilation,
-                                    'run': execute(folder, 'phase-tsan', [str(tsan), 'phase'])}
+                                    'run': execute(folder, 'phase-tsan', [str(tsan), 'phase']),
+                                    'handler_order': execute(folder, 'handler-before-wait-tsan',
+                                                             [str(tsan), 'handler-before-wait'])}
     nonatomic = OUT / 'phase-nonatomic'
     changed = prepare_phase_control(folder, nonatomic)
     summary['phase_store_mutations'] = changed

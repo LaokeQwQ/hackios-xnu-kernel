@@ -96,8 +96,8 @@
 #define FBS_GRANULE             0x1000u
 #define FBS_BLOCK               0x200000u
 
-#define FBS_MAX_TABLES          24u                     /* one level 1, three level 2, the rest level 3 */
-#define FBS_MAX_ARENA_PAGES     8u                      /* kernel pages the tables are carved out of */
+#define FBS_MAX_TABLES          64u                     /* one level 1, up to three level 2, the rest level 3 */
+#define FBS_MAX_ARENA_PAGES     16u                     /* kernel pages the tables are carved out of */
 #define FBS_MAX_SLOTS           4u                      /* stream matches that name the display */
 
 struct fbs_table {
@@ -310,13 +310,13 @@ fbs_map(uint32_t iova, uint64_t pa, uint64_t bytes, bool cached)
 	bytes = (bytes + FBS_GRANULE - 1) & ~(uint64_t) (FBS_GRANULE - 1);
 	while (bytes != 0) {
 		if ((iova & (FBS_BLOCK - 1)) == 0 && (pa & (FBS_BLOCK - 1)) == 0 && bytes >= FBS_BLOCK) {
-			if (!fbs_map_block(iova, pa, pte)) {
-				return false;
+			if (fbs_map_block(iova, pa, pte)) {
+				iova += FBS_BLOCK;
+				pa += FBS_BLOCK;
+				bytes -= FBS_BLOCK;
+				continue;
 			}
-			iova += FBS_BLOCK;
-			pa += FBS_BLOCK;
-			bytes -= FBS_BLOCK;
-			continue;
+			/* L2 slot already holds an L3 page table: fall through to 4 KB pages. */
 		}
 		if (!fbs_map_page(iova, pa, pte)) {
 			return false;

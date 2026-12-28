@@ -96,6 +96,8 @@ def fixture(base, target, fd_size, strict_no_fd=False):
     fx = Path(base)
     (fx / 'bin').mkdir(parents=True)
     shutil.copy(MKXNUIMG, fx / 'mkxnuimg.py')
+    (fx / 'tools').mkdir(exist_ok=True)
+    shutil.copy2(ROOT / 'tools/loader_image.py', fx / 'tools/loader_image.py')
     shim_dir = fx / 'Mu-Silicium/BootShim'
     shim_dir.mkdir(parents=True)
     (fx / 'out').mkdir()

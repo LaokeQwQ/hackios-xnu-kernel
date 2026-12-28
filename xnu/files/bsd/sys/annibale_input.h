@@ -37,6 +37,7 @@ extern uint32_t annibale_frames_shown;
 #define ANNIBALE_TOUCH_UP        3       /* it has lifted (x, y: where it was last) */
 #define ANNIBALE_BUTTON_DOWN     4       /* a hardware button; `finger` says which (ANNIBALE_BUTTON_*), x and y are 0 */
 #define ANNIBALE_BUTTON_UP       5
+#define ANNIBALE_TOUCH_FOD_WAKE  6       /* wake request only, never a coordinate sample */
 
 #define ANNIBALE_BUTTON_LOCK     1       /* the side button */
 #define ANNIBALE_BUTTON_VOLUME_UP 2
@@ -60,6 +61,15 @@ struct annibale_touch {
 };
 
 #ifdef KERNEL
+enum annibale_contact_route {
+	ANNIBALE_CONTACT_SHARED,
+	ANNIBALE_CONTACT_SCREEN,
+	ANNIBALE_CONTACT_SENSOR,
+};
+bool annibale_fp_lock_target(void);
+bool annibale_fp_wake_enabled(void);
+void annibale_contact_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y,
+    enum annibale_contact_route route);
 /* For drivers; not from interrupt context. */
 void annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 
@@ -104,6 +114,7 @@ void annibale_net_init(void);            /* en0, if there is something to carry 
 void annibale_bt_probe_init(void);       /* boot-arg bt_probe=1: the control sockets BlueTool looks for, answered with a log only */
 void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor, 2 a report, 3 the ceiling (bsd/dev/annibale_cpufreq.c) */
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
+void annibale_cpufreq_fingerprint(bool active);
 void annibale_touch_stacks(void);       /* a touch-down: kern.annibale.touch_stacks (annibale_threads.c) */
 void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]); /* current cluster clocks and sensor maxima; 0/-10000 unknown */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
@@ -161,9 +172,11 @@ bool annibale_gpu_progress(uint64_t *sig);
 void annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 void annibale_gpu_busy_total(uint64_t *microseconds);          /* cumulative GPU-active time; does not reset */
 void annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);      /* the A830's speed and its changes; 0 and 0 elsewhere */
+uint32_t annibale_gpu_speed_prepare(void);                      /* non-zero in-flight fence to pre-drain lock-free */
 void annibale_gpu_report(const char *why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
+bool annibale_gpu_restart(void);
 #endif
 
 #endif /* _SYS_ANNIBALE_INPUT_H_ */

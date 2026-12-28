@@ -25,6 +25,19 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		return mesa.texture_rotate([texture mesaTexture], [texture annibaleRotationStorage],
 		    work->copyKind == RW_COPY_ROTATION_LOAD, why, why_size);
 	}
+	if (work->copyKind == RW_COPY_STENCIL_LOAD || work->copyKind == RW_COPY_STENCIL_STORE) {
+		if (mesa.texture_copy_stencil == NULL) {
+			return 0;
+		}
+		struct rwa_texture *src = [work->textures[0] mesaTexture];
+		struct rwa_texture *dst = [work->textures[1] mesaTexture];
+		if (src == NULL || dst == NULL) {
+			snprintf(why, why_size, "separate stencil %s requires AIR textures",
+				 work->copyKind == RW_COPY_STENCIL_LOAD ? "load" : "store");
+			return -1;
+		}
+		return mesa.texture_copy_stencil(src, dst, why, why_size);
+	}
 	if (work->copyKind == RW_COPY_CLEAR) {
 		struct rwa_texture *color[8] = { 0 }, *resolve[8] = { 0 };
 		id owner = work->depth;
@@ -73,20 +86,55 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		return mesa.texture_generate_mipmaps([work->textures[0] mesaTexture], why,
 						     why_size);
 	}
-	/* Written by the processor from the buffer's memory when the command buffer reaches it,
-	 * which is how -replaceRegion: fills a texture; MercuryPosterExtension uploads its KTX
-	 * textures this way. */
-	if (work->copyKind == RW_COPY_BUFFER_TEXTURE && mesa.texture_write) {
-		id owner = work->textures[0] ? (id)work->textures[0] : (id)work->buffers[0];
-		if (mesa.finish != NULL) {
-			if (mesa.finish([[owner device] mesaDevice], why, why_size) != 0)
-				return -1;
+	/* Written from the buffer's memory when the command buffer reaches it, which is how
+	 * -replaceRegion: fills a texture; MercuryPosterExtension and Unity upload textures this way. */
+	if (work->copyKind == RW_COPY_BUFFER_TEXTURE) {
+		if (mesa.buffer_copy_to_texture != NULL && [work->buffers[0] mesaBuffer] != NULL) {
+			return mesa.buffer_copy_to_texture([work->buffers[0] mesaBuffer],
+				work->copyOffsets[0], work->copyLength, work->copyOffsets[1],
+				[work->textures[0] mesaTexture], work->copyLevels[1],
+				work->copySlices[1], work->copyOrigins[1], work->copySize,
+				why, why_size);
 		}
-		const char *bytes = [work->buffers[0] contents];
-
-		return mesa.texture_write([work->textures[0] mesaTexture], work->copyLevels[1],
-			work->copySlices[1], work->copyOrigins[1], work->copySize,
-			bytes ? bytes + work->copyOffsets[0] : NULL, work->copyLength, why, why_size);
+		if (mesa.texture_write != NULL) {
+			id owner = work->textures[0] ? (id)work->textures[0] : (id)work->buffers[0];
+			if (mesa.finish != NULL) {
+				if (mesa.finish([[owner device] mesaDevice], why, why_size) != 0)
+					return -1;
+			}
+			const char *bytes = [work->buffers[0] contents];
+			size_t bufLen = [work->buffers[0] length];
+			if (bytes == NULL || work->copyOffsets[0] > bufLen) {
+				snprintf(why, why_size, "buffer-to-texture source offset %zu exceeds %zu-byte buffer",
+					 work->copyOffsets[0], bufLen);
+				return -1;
+			}
+			const char *base = bytes + work->copyOffsets[0];
+			size_t avail = bufLen - work->copyOffsets[0];
+			if (work->copySize[2] > 1 && work->copyOffsets[1] != 0) {
+				size_t imageStride = work->copyOffsets[1];
+				if ((size_t)(work->copySize[2] - 1) > avail / imageStride) {
+					snprintf(why, why_size, "buffer-to-texture 3D slice stride exceeds buffer bounds");
+					return -1;
+				}
+				for (unsigned z = 0; z < work->copySize[2]; z++) {
+					unsigned sliceOrigin[3] = {
+						work->copyOrigins[1][0],
+						work->copyOrigins[1][1],
+						work->copyOrigins[1][2] + z,
+					};
+					unsigned sliceSize[3] = { work->copySize[0], work->copySize[1], 1 };
+					if (mesa.texture_write([work->textures[0] mesaTexture], work->copyLevels[1],
+						work->copySlices[1], sliceOrigin, sliceSize,
+						base + (size_t)z * imageStride, work->copyLength, why, why_size) != 0)
+						return -1;
+				}
+				return 0;
+			}
+			return mesa.texture_write([work->textures[0] mesaTexture], work->copyLevels[1],
+				work->copySlices[1], work->copyOrigins[1], work->copySize,
+				base, work->copyLength, why, why_size);
+		}
 	}
 	if (work->copyKind == RW_COPY_TEXTURE || work->copyKind == RW_BLIT_TEXTURE) {
 		BOOL isResolve = work->copyKind == RW_BLIT_TEXTURE;
@@ -212,7 +260,6 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)origin
 {
-	(void)bytesPerImage;   /* rwa_texture_write takes a 3D region's slices as packed rows */
 	if (_ended || ![source isKindOfClass:[AnnibaleMetalBuffer class]] ||
 	    ![destination isKindOfClass:[AnnibaleMetalTexture class]] ||
 	    [source device] != [self device] || [destination device] != [self device]) {
@@ -227,6 +274,7 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
 	work->textureCount = 1;
 	work->textures[0] = destination;
 	work->copyOffsets[0] = sourceOffset;
+	work->copyOffsets[1] = bytesPerImage;
 	work->copyLength = bytesPerRow;
 	work->copyLevels[1] = (unsigned)level;
 	work->copySlices[1] = (unsigned)slice;

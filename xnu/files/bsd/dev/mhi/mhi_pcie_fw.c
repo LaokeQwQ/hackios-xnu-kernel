@@ -39,6 +39,7 @@
 #include <sys/systm.h>
 #include <sys/annibale_qrtr.h>
 #include <sys/annibale_rest.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/annibale_wake_pin.h>
 #include <sys/sysctl.h>
 #include <vm/vm_kern.h>
@@ -986,7 +987,8 @@ channel(struct ring *r, uint32_t number, uint32_t type)
  */
 #define IPCR_LIVELY             200
 #define IPCR_QUIET_MS           100
-#define IPCR_OFF_MS             500     /* ... with the panel off */
+/* IPCR_LIVELY already polls at 10 ms for 2 s after traffic to catch M0->M1->M2; coalesce quiet dark standby to 1000 ms. */
+#define IPCR_OFF_MS             1000    /* ... with the panel off */
 
 static void
 ipcr_thread(__unused void *parameter, __unused wait_result_t result)

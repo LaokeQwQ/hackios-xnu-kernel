@@ -37,7 +37,12 @@ typedef struct slot *kern_channel_slot_t;
 typedef struct packet *kern_buflet_t, *kern_packet_t, *kern_pbufpool_t;
 static struct channel a, b;
 static bool bt_serving = true;
+#include <time.h>
 #define PZERO 0
+#define PCATCH 1
+#ifndef ERESTART
+#define ERESTART (-1)
+#endif
 static uint64_t bt_stat_tx_bad_packets, bt_stat_rx_attach_fail;
 #define BT_RING (128u << 10)
 enum { BAUD_IDLE, BAUD_WAITING, BAUD_LATE };
@@ -50,6 +55,8 @@ static unsigned reject_at, tx_notices;
 static int transient;
 static unsigned attempts;
 static uint64_t tick;
+static void close_old(void);
+static bool finish_waiting;
 #define NSEC_PER_MSEC 1000000u
 static uint64_t mach_absolute_time(void) { return tick; }
 static void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out)
@@ -90,7 +97,20 @@ static void lck_mtx_unlock(pthread_mutex_t *l)
 }
 static int msleep(void *chan, pthread_mutex_t *l, int prio, const char *why, void *timeout)
 {
-    assert(locked && chan && l == bt_ring_lock && prio == 0 && why && !timeout);
+    assert(locked && chan && l == bt_ring_lock && why);
+    if (timeout) {
+        struct timespec *ts = timeout;
+        assert(prio == (PZERO | PCATCH) && !strcmp(why, "btskhandoff"));
+        tick += (uint64_t)ts->tv_sec * 1000000000u + ts->tv_nsec;
+        if (finish_waiting) {
+            finish_waiting = false;
+            lck_mtx_unlock(l);
+            close_old();
+            lck_mtx_lock(l);
+        }
+        return 0;
+    }
+    assert(prio == PZERO);
     pthread_mutex_lock(&gate);
     waited = true;
     pthread_cond_broadcast(&reached);
@@ -287,8 +307,20 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "retry-first")) { reject_at=1; transient=EAGAIN; }
     if (!strcmp(argv[1], "retry-second")) { reject_at=2; transient=ENOBUFS; }
     if (!strcmp(argv[1], "retry-handoff")) { reject_at=1; transient=EBUSY; }
-    assert(pause_tx || pause_notify || switch_tx || switch_rx || reject_at);
+    bool rapid = !strcmp(argv[1], "rapid-reopen");
+    assert(rapid || pause_tx || pause_notify || switch_tx || switch_rx || reject_at);
     btsk_bufsz = 2048;
+    assert(bt_handoff_kctl_claim(&bt_handoff, 1) == 0);
+    if (rapid) {
+        /* A partially initialized channel must not keep a pending claim.
+         * A stale callback (including an empty handle) must not clear live rings. */
+        void *pending = NULL;
+        assert(btsk_pre_connect(NULL, NULL, &a, 0, NULL, &pending) == ENXIO);
+        assert(!btsk_pre_connect(NULL, NULL, &a, 0, &a, &pending));
+        assert(!btsk_ring_init(NULL, NULL, &a, &a.tx, true, &pending));
+        assert(btsk_ring_init(NULL, NULL, &a, NULL, false, &pending) == EINVAL);
+        assert(!btsk_txring && !bt_handoff.has_pending && !btsk_pending_ch);
+    }
     prepare(&a);
     bool notify_test = pause_notify;
     pause_notify = false;
@@ -296,6 +328,26 @@ int main(int argc, char **argv)
     pause_notify = notify_test;
     void *ctx = NULL;
     assert(btsk_pre_connect(NULL, NULL, &b, 0, &b, &ctx) == EBUSY);
+    assert(tick == 0); /* A second channel from the same owner must fail at once. */
+    if (rapid) {
+        btsk_pre_disconnect(NULL, NULL, NULL);
+        btsk_disconnected(NULL, NULL, NULL);
+        assert(btsk_txring == &a.tx && btsk_rxring == &a.rx && btsk_up);
+        /* A new control epoch may reuse the same unit before A has torn down. */
+        assert(bt_handoff_kctl_release(&bt_handoff, 1));
+        assert(!bt_handoff_kctl_claim(&bt_handoff, 1));
+        assert(btsk_pre_connect(NULL, NULL, &b, 0, &b, &ctx) == EBUSY);
+        assert(tick == (uint64_t)BT_SK_TEARDOWN_WAIT_MS * NSEC_PER_MSEC);
+        assert(btsk_up && btsk_active_ch == &a && !btsk_pending_ch);
+        btsk_tx_retry = EBUSY;
+        finish_waiting = true;
+        replace();
+        assert(!finish_waiting && !btsk_tx_retry && btsk_up && btsk_active_ch == &b);
+        assert(bt_handoff.active_epoch == bt_handoff.kctl_epoch);
+        close_old();
+        assert(btsk_txring == &b.tx && btsk_rxring == &b.rx && btsk_up);
+        return 0;
+    }
     notices = 0;
     for (unsigned i = 0; i != 2; ++i) {
         a.tx.slots[i].pkt.bytes[2] = (uint8_t)(i + 1);
@@ -429,10 +481,10 @@ def main():
         cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
         checks = [] if os.name == "nt" else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         subprocess.run([*cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                        "-pthread", *checks, str(src), "-o", str(exe)], check=True)
+                        "-pthread", *checks, "-I", str(source.parent), str(src), "-o", str(exe)], check=True)
         failed = []
         for scenario in ("notify-close", "notify-active", "tx-inflight", "tx-failure", "tx-between", "rx-between",
-                         "retry-first", "retry-second", "retry-handoff"):
+                         "retry-first", "retry-second", "retry-handoff", "rapid-reopen"):
             if subprocess.run([str(exe), scenario], timeout=5).returncode:
                 failed.append(scenario)
         if failed:

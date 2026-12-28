@@ -19,7 +19,7 @@ WORK_INTERVAL_PATCH = (ROOT / "xnu26/patches/14-bsd%kern%sys_work_interval.c.pat
 for token in ("CPU_BASE_TIMEBASE", "CPU_PENDING_AST", "annibale_timebase_scale_125",
               "mach_absolutetime_asleep", "ERET_NO_STRAIGHT_LINE_SPECULATION"):
     assert token in LOCORE_PATCH, f"missing {token} in locore.s patch"
-for token in ("annibale_wi_instance", "kern_work_interval_lookup_type",
+for token in ("annibale_wi_instance", "kern_work_interval_instance_ctl",
               "annibale_perfctl_work_interval", "wi_next_instance_id"):
     assert token in WORK_INTERVAL_PATCH, f"missing {token} in sys_work_interval.c patch"
 assert ".version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7" in CPUFREQ_C
@@ -45,10 +45,10 @@ pd_struct = re.search(
     CPUFREQ_C, flags=re.S,
 ).group()
 thermal_constants = "\n".join(line for line in CPUFREQ_C.splitlines() if line.startswith(
-    ("#define BATT_", "#define HOT_TENTHS ", "#define RELEASE_TENTHS ", "#define CUT_TENTHS ")))
+    ("#define BATT_", "#define RISE_MS ", "#define CAP_SRC_", "#define HOT_TENTHS ", "#define RELEASE_TENTHS ", "#define CUT_TENTHS ")))
 thermal_state = next(line for line in CPUFREQ_C.splitlines() if line.startswith("static uint8_t batt_thermal_state;"))
 thermal_block = CPUFREQ_C[
-    CPUFREQ_C.index("static uint32_t\nbatt_level_limit(") :
+    CPUFREQ_C.index("static void\nperfctl_publish_wake_targets(") :
     CPUFREQ_C.index("/* The level late frames ask for")
 ]
 perf_want_match = re.search(
@@ -183,10 +183,12 @@ c_harness = rf'''
 
 #define PERF_DOMAINS 2
 #define MAX_LEVELS 32
+#define MAX_CORES 8
 #define TSENS_SENSORS 15
 #define BUSY_TARGET 800
 {thermal_constants}
-#define RISE_TICKS 4
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_SEC 1000000000ULL
 #define NO_READING (-10000)
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
@@ -207,17 +209,28 @@ c_harness = rf'''
 #define WORK_INTERVAL_TYPE_MASK             (0xF0000000u)
 #define SCHED_PERFCONTROL_CALLBACKS_VERSION_7 7
 #define QUANTUM_EXPIRY 1
+#define PERFCONTROL_CLASS_IDLE 1
+#define PERFCONTROL_CLASS_KERNEL 2
+#define PERFCONTROL_CLASS_REALTIME 3
+#define PERFCONTROL_CLASS_BACKGROUND 4
+#define PERFCONTROL_CLASS_UTILITY 5
+#define PERFCONTROL_CLASS_NONUI 6
+#define PERFCONTROL_CLASS_UI 7
+#define PERFCONTROL_CLASS_ABOVEUI 8
 #define PERFCONTROL_CLASS_USER_INITIATED 9
+#define PERFCONTROL_CLASS_MAX 10
 
 typedef void *event_t;
 typedef void *perfcontrol_state_t;
 typedef int perfcontrol_event;
-struct perfcontrol_thread_data {{ unsigned perfctl_class; }};
+struct perfcontrol_thread_data {{ unsigned perfctl_class; uint64_t scheduling_latency_at_same_basepri; }};
+struct perfcontrol_cpu_counters {{ uint64_t instructions, cycles; }};
 struct perfcontrol_work_interval {{ uint64_t start, finish, deadline; uint32_t create_flags; }};
 typedef struct perfcontrol_work_interval *perfcontrol_work_interval_t;
 struct sched_perfcontrol_callbacks {{
     int version;
     void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
+    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, struct perfcontrol_thread_data *, struct perfcontrol_thread_data *, struct perfcontrol_cpu_counters *, uint64_t *);
     void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, struct perfcontrol_thread_data *, uint64_t *);
 }};
 
@@ -235,6 +248,7 @@ static bool park_parked(uint32_t d) {{ return d == 1 && parked; }}
 static uint64_t mock_now;
 static unsigned wakeups;
 static uint64_t mach_absolute_time(void) {{ return mock_now; }}
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) {{ *out = ns; }}
 static void thread_wakeup(event_t e) {{ (void)e; wakeups++; }}
 
 static int mock_battery = 25;
@@ -265,9 +279,11 @@ int main(void) {{
         perf_domain[d].khz[3] = 3100000;
         perf_domain[d].boost = 2;
         perf_domain[d].ceiling = 3;
-        perf_domain[d].limit = 3;
+        perf_domain[d].limit = perf_domain[d].cap = 3;
         perf_domain[d].now = 0;
+        perf_domain[d].accepted_valid = true;
     }}
+    rise_abs = 200000000ULL;
 
     perfctl_publish_wake_targets();
     mock_now = 100000000ULL;
@@ -331,8 +347,8 @@ int main(void) {{
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000ULL, 112000001ULL, 112000000ULL);
     assert(wi_overrun_until == mock_now + wi_overrun_abs);
     late_percent = 75;
-    // Thermal CUT_TENTHS (750) overrides overrun ceiling boost down to limit 0.
-    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 760, true, true, false) == 0);
+    // The production thermal cutoff overrides a late frame, even with a live boost.
+    assert(perf_want(0, 100, mock_now, 300000000ULL, true, CUT_TENTHS, true, true, false) == 0);
 
     // A frame not finished after cpufreq_rush percent of its time gets the rush clock, and gives it back when it is.
     perfctl_rush_init();
@@ -342,7 +358,12 @@ int main(void) {{
     mock_now = call_at;
     perfctl_rush((thread_call_param_t)0, NULL); perfctl_rush((thread_call_param_t)1, NULL);
     assert(wi_rush_until == mock_now + wi_max_boost_abs && rushes == 1);
-    assert(perf_want(0, 0, mock_now, 0, true, 500, false, false, true) == 2 && perf_domain[0].rushed);
+    assert(perf_want(0, 0, mock_now, 0, true, 500, false, false, true) == 2 && perf_domain[0].rushed &&
+           perf_domain[0].rushed_at == mock_now);
+    // When non-rush demand (overrun/load) already meets or exceeds rush_mhz, rush must not poison pd->rushed.
+    perf_domain[0].now = 3;
+    assert(perf_want(0, 0, mock_now + 1000000ULL, 0, true, 500, false, true, true) == 3 && !perf_domain[0].rushed);
+    perf_domain[0].now = 0;
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 1000000000ULL, mock_now, 1008000000ULL);
     assert(wi_rush_until == 0 && call_at == 0);
 
@@ -354,11 +375,34 @@ int main(void) {{
     mock_now += 100000000ULL; parked = false; perfctl_publish_wake_targets();
     perfctl_maybe_wake(mock_now, false); assert(wakeups == before + 1);
 
-    // IRQ-off state_update tracks UI quantum expiries cleanly.
-    struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_USER_INITIATED }};
-    perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &ui_thr, NULL);
-    perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &ui_thr, NULL);
-    assert(ui_quantum_expiries == 2);
+    // IRQ-off state_update tracks RT/UI/AboveUI/User-Initiated quantum expiries and ignores lower/kernel classes.
+    const unsigned interactive_classes[] = {{
+        PERFCONTROL_CLASS_REALTIME,
+        PERFCONTROL_CLASS_UI,
+        PERFCONTROL_CLASS_ABOVEUI,
+        PERFCONTROL_CLASS_USER_INITIATED,
+    }};
+    const unsigned ignored_classes[] = {{
+        PERFCONTROL_CLASS_IDLE,
+        PERFCONTROL_CLASS_KERNEL,
+        PERFCONTROL_CLASS_BACKGROUND,
+        PERFCONTROL_CLASS_UTILITY,
+        PERFCONTROL_CLASS_NONUI,
+    }};
+    ui_quantum_expiries = 0;
+    for (size_t i = 0; i < sizeof(interactive_classes) / sizeof(interactive_classes[0]); i++) {{
+        struct perfcontrol_thread_data thr = {{ interactive_classes[i], 0 }};
+        perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &thr, NULL);
+        assert(ui_quantum_expiries == (uint32_t)(i + 1));
+    }}
+    for (size_t i = 0; i < sizeof(ignored_classes) / sizeof(ignored_classes[0]); i++) {{
+        struct perfcontrol_thread_data thr = {{ ignored_classes[i], 0 }};
+        perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, &thr, NULL);
+    }}
+    struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_UI, 0 }};
+    perfctl_state_update(QUANTUM_EXPIRY + 1, 0, mock_now, 0, &ui_thr, NULL);
+    perfctl_state_update(QUANTUM_EXPIRY, 0, mock_now, 0, NULL, NULL);
+    assert(ui_quantum_expiries == 4);
     assert(annibale_perfctl_cbs.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_7);
     assert(annibale_perfctl_cbs.work_interval_notify != NULL && annibale_perfctl_cbs.state_update != NULL);
 

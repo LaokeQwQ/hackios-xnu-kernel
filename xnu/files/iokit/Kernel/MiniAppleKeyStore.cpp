@@ -13,16 +13,32 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include "../../bsd/sys/annibale_fp.h"
 
 #include "MiniDrivers.h"
 #include "MiniAppleKeyStoreCore.h"
+#include "MiniAKSHardening.h"
+#include "MiniAKSWrapStats.h"
 
-extern "C" void read_random(void * buffer, unsigned int numBytes);
+extern "C" {
+void read_random(void * buffer, unsigned int numBytes);
+extern const struct ccmode_ecb mc_aes_ecb_encrypt;
+extern const struct ccmode_ecb mc_aes_ecb_decrypt;
+}
 
 #include "MiniAKSRefKey.h"
 #include "MiniAKSRefStorage.h"
+
+static MiniACMAclKeychainDecision
+aksVerifyRefAcl(void * ctx __unused, const uint8_t * acmh, size_t acmh_len,
+    const uint8_t * constraint_der, size_t constraint_len)
+{
+	return (MiniACMAclKeychainDecision)MiniAppleCredentialManagerCheckKeychainAcl(
+	    acmh, acmh_len, constraint_der, constraint_len);
+}
 
 enum {
 	kAKSOpenCheck           = 0x00,
@@ -60,8 +76,56 @@ enum {
 
 static IOLock *gAKSLock;
 static IOLock *gRefLock;
+static IOLock *gAKSStatsLock;
 static MiniAKSState *gAKSState;
+static MiniAKSWrapStats gAKSWrapStats;
+static class AppleKeyStore *gAKSService;
 static uint64_t gAKSLogged[4];   /* selectors already reported */
+
+static void
+aksRecordWrapCall(uint8_t op, const IOExternalMethodArguments * args, bool ok)
+{
+	if (gAKSStatsLock == NULL || args == NULL) {
+		return;
+	}
+	char procname[32] = "";
+	proc_selfname(procname, sizeof(procname));
+	bool has_handle = (args->scalarInputCount >= 1 && args->scalarInput != NULL);
+	bool has_class = (args->scalarInputCount >= 2 && args->scalarInput != NULL);
+	int32_t handle = has_handle ? (int32_t)args->scalarInput[0] : MINI_AKS_WRAP_NO_HANDLE;
+	uint32_t key_class = has_class ? (uint32_t)args->scalarInput[1] : MINI_AKS_WRAP_NO_CLASS;
+	bool used_desc = (args->structureInputDescriptor != NULL);
+	uint32_t in_len = used_desc ? (uint32_t)args->structureInputDescriptor->getLength()
+	    : (uint32_t)args->structureInputSize;
+
+	IOLockLock(gAKSStatsLock);
+	mini_aks_wrap_stats_record(&gAKSWrapStats, op, procname,
+	    has_handle, handle, has_class, key_class, in_len, used_desc, ok);
+	IOLockUnlock(gAKSStatsLock);
+}
+
+SYSCTL_DECL(_kern_annibale);
+
+static int
+aks_wrap_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	MiniAKSWrapStats snap;
+	char text[1536];
+
+	memset(&snap, 0, sizeof(snap));
+	if (gAKSStatsLock != NULL) {
+		IOLockLock(gAKSStatsLock);
+		snap = gAKSWrapStats;
+		IOLockUnlock(gAKSStatsLock);
+	}
+	size_t len = mini_aks_wrap_stats_format(&snap, text, sizeof(text));
+	return SYSCTL_OUT(req, text, len + 1u);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, aks_wrap_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, aks_wrap_stats_sysctl, "A",
+    "Read-only S23 Phase 0B MiniAppleKeyStore 0x0a/0x0b caller/handle/class/length counters");
 
 static void
 aksFillRandom(void * ctx __unused, uint8_t * buf, size_t len)
@@ -89,6 +153,8 @@ aksCallerIsKeybagd(void)
 	proc_selfname(procname, sizeof(procname));
 	return strcmp(procname, "keybagd") == 0;
 }
+
+#include "MiniAKSV2Glue.h"
 
 /*
  * Resolve a secret from user space (or from ACM when isACM != 0).
@@ -167,8 +233,23 @@ AppleKeyStore::start(IOService * provider)
 	}
 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
 	setName("AppleKeyStore");
+	gAKSService = this;
 	registerService();
 	return true;
+}
+
+static bool
+aksHasBioUnlock(void)
+{
+	if (gAKSLock == NULL || gAKSState == NULL) {
+		return false;
+	}
+	uint64_t now = aksNowSec();
+	IOLockLock(gAKSLock);
+	mini_aks_refresh_timers(&gAKSState->bags[0], now);
+	bool armed = gAKSState->bags[0].bio_unlocked;
+	IOLockUnlock(gAKSLock);
+	return armed;
 }
 
 class AppleKeyStoreUserClient : public IOUserClient
@@ -286,7 +367,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
     IOExternalMethodDispatch * dispatch __unused, OSObject * target __unused, void * reference __unused)
 {
 	if (gAKSLock == NULL || gAKSState == NULL || args == NULL) {
-		return (IOReturn)kMiniAKSReturnError;
+		return (IOReturn)kMiniAKSReturnNotFound;
 	}
 
 	const uint64_t * in = args->scalarInput;
@@ -303,6 +384,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return kIOReturnSuccess;
 
 	case kAKSCreateBag: {
+		if (gAKSStatsLock != NULL) {
+			IOLockLock(gAKSStatsLock);
+			mini_aks_wrap_stats_record_create_bag(&gAKSWrapStats);
+			IOLockUnlock(gAKSStatsLock);
+		}
 		if (args->scalarOutputCount < 1) {
 			return (IOReturn)kMiniAKSReturnBadArgument;
 		}
@@ -315,11 +401,14 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 				return sret;
 			}
 		}
+		MiniAKSPrecomputedSecret pre;
+		mini_aks_precompute_secret_unlocked(secret, secretLen, 0u, &gAKSCallbacks, NULL, &pre);
+		mini_aks_zero(secret, sizeof(secret));
 		int32_t handle = -1;
 		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_create_bag(gAKSState, secret, secretLen, &gAKSCallbacks, NULL, &handle);
+		int32_t rc = mini_aks_create_bag_precomputed_locked(gAKSState, &pre, &gAKSCallbacks, NULL, &handle);
 		IOLockUnlock(gAKSLock);
-		mini_aks_zero(secret, sizeof(secret));
+		mini_aks_precomputed_clear(&pre);
 		if (rc == kMiniAKSReturnSuccess) {
 			out[0] = (uint64_t)(int64_t)handle;
 			args->scalarOutputCount = 1;
@@ -329,10 +418,18 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSSaveBag: {
 		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
-		uint8_t blob[kMiniAKSBagBlobSize];
+		uint8_t blob[kMiniAKSV2BagBlobSize];
 		size_t blobLen = sizeof(blob);
+		bool isKeybagd = aksCallerIsKeybagd();
 		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_save_bag(gAKSState, handle, blob, &blobLen);
+		int32_t rc;
+		if (gAKSV2Runtime != NULL && gAKSV2Runtime->active &&
+		    (handle == 0 || (handle > 0 && handle < kMiniAKSMaxBags && gAKSV2Runtime->temp_slots[handle].valid))) {
+			MiniAKSV2TempSlot *ts = (handle > 0) ? &gAKSV2Runtime->temp_slots[handle] : NULL;
+			rc = mini_aks_v2_save_bag_locked(gAKSV2Runtime, handle, isKeybagd, ts, blob, &blobLen);
+		} else {
+			rc = mini_aks_save_bag(gAKSState, handle, blob, &blobLen);
+		}
 		IOLockUnlock(gAKSLock);
 		if (rc != kMiniAKSReturnSuccess) {
 			return (IOReturn)rc;
@@ -344,6 +441,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSUnloadBag: {
 		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
+		aksV2OnUnloadBag(handle);
 		IOLockLock(gAKSLock);
 		int32_t rc = mini_aks_unload_bag(gAKSState, handle);
 		IOLockUnlock(gAKSLock);
@@ -370,12 +468,33 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			}
 		}
 		bool changed = false;
-		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_set_system(gAKSState, srcHandle, targetUid, secret, secretLen, &changed);
-		IOLockUnlock(gAKSLock);
+		int32_t rc = aksV2CommitSetSystem(srcHandle, targetUid, secret, secretLen, &changed);
+		if (rc == kIOReturnUnsupported) {
+			MiniAKSPbkdf2Work work;
+			bool needVerify = false;
+			IOLockLock(gAKSLock);
+			rc = mini_aks_begin_set_system_locked(gAKSState, srcHandle, targetUid, secretLen, &work, &needVerify);
+			IOLockUnlock(gAKSLock);
+			bool secretMatched = false;
+			if (rc == kMiniAKSReturnSuccess && needVerify) {
+				secretMatched = mini_aks_run_verify_unlocked(&work, secret, secretLen);
+			}
+			mini_aks_pbkdf2_work_clear(&work);
+			if (rc == kMiniAKSReturnSuccess) {
+				IOLockLock(gAKSLock);
+				rc = mini_aks_commit_set_system_locked(gAKSState, srcHandle, targetUid, secretMatched, &changed);
+				IOLockUnlock(gAKSLock);
+				if (rc == kMiniAKSReturnSuccess) {
+					aksV2MaybeMigrateNoPasscode(0);
+				}
+			}
+		}
 		mini_aks_zero(secret, sizeof(secret));
-		if (rc == kMiniAKSReturnSuccess && changed) {
-			aksPublishState(getProvider());
+		if (rc == kMiniAKSReturnSuccess) {
+			MiniAppleCredentialManagerClearAllBiometry();
+			if (changed) {
+				aksPublishState(getProvider());
+			}
 		}
 		return (IOReturn)rc;
 	}
@@ -384,18 +503,17 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		if (args->scalarOutputCount < 1) {
 			return (IOReturn)kMiniAKSReturnBadArgument;
 		}
-		uint8_t blob[512];
+		uint8_t blob[1024];
 		size_t blobLen = 0;
 		IOReturn rret = readStructInput(args, blob, sizeof(blob), &blobLen);
 		if (rret != kIOReturnSuccess) {
 			return rret;
 		}
 		int32_t handle = -1;
-		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_load_bag(gAKSState, blob, blobLen, &handle);
-		IOLockUnlock(gAKSLock);
+		int32_t rc = aksV2LoadBag(blob, blobLen, &handle);
 		mini_aks_zero(blob, sizeof(blob));
 		if (rc == kMiniAKSReturnSuccess) {
+			MiniAppleCredentialManagerClearAllBiometry();
 			out[0] = (uint64_t)(int64_t)handle;
 			args->scalarOutputCount = 1;
 		}
@@ -424,10 +542,16 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kAKSLockDeviceNow: {
 		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
 		bool changed = false;
+		bool bioEnr = MiniAKSV2Plat::bioEnrolled(NULL);
+		uint64_t now = aksNowSec();
 		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_lock_device(gAKSState, handle, selector == kAKSLockDeviceNow, aksNowSec(), &changed);
-		uint32_t state = mini_aks_compute_lock_state(&gAKSState->bags[0], aksNowSec());
+		int32_t rc = mini_aks_v2_lock_device_locked(gAKSState, gAKSV2Runtime, handle,
+		    selector == kAKSLockDeviceNow, now, bioEnr, &changed);
+		uint32_t state = mini_aks_compute_lock_state(&gAKSState->bags[0], now);
 		IOLockUnlock(gAKSLock);
+		if (rc == kMiniAKSReturnSuccess && handle == 0) {
+			MiniAppleCredentialManagerClearAllBiometry();
+		}
 		IOLog("MiniAppleKeyStore: lock selector=0x%x handle=%d rc=0x%x state=%u changed=%d\n",
 		    selector, handle, (unsigned int)rc, state, changed);
 		if (rc == kMiniAKSReturnSuccess && changed && handle == 0) {
@@ -442,7 +566,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		uint64_t secPtr = args->scalarInputCount >= 3 ? in[1] : 0;
 		uint64_t secLen = args->scalarInputCount >= 3 ? in[2] : 0;
 		bool isACM = args->scalarInputCount >= 4 && in[3] != 0;
-		bool allowEmpty = !MiniAppleKeyStoreHasPasscode();
+		bool allowEmpty = !MiniAppleKeyStoreHasPasscode() || aksHasBioUnlock();
 		uint8_t secret[kMiniAKSMaxSecretLen];
 		size_t secretLen = 0;
 		IOReturn sret = aksResolveSecret(secPtr, secLen, isACM, 0, allowEmpty,
@@ -452,10 +576,30 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			return sret;
 		}
 		bool changed = false;
-		IOLockLock(gAKSLock);
-		bool firstUnlock = !gAKSState->bags[0].unlocked_since_boot;
-		int32_t rc = mini_aks_unlock_device(gAKSState, handle, secret, secretLen, aksNowSec(), &changed);
-		IOLockUnlock(gAKSLock);
+		bool firstUnlock = false;
+		int32_t rc = aksV2VerifyOrUnlock(handle, secret, secretLen, true, &changed, &firstUnlock);
+		if (rc == kIOReturnUnsupported) {
+			bool done = false;
+			MiniAKSPbkdf2Work work;
+			uint64_t now = aksNowSec();
+			IOLockLock(gAKSLock);
+			firstUnlock = !gAKSState->bags[0].unlocked_since_boot;
+			mini_aks_begin_verify_locked(gAKSState, handle, now, true, secretLen,
+			    &work, &done, &rc, &changed);
+			IOLockUnlock(gAKSLock);
+			if (!done) {
+				bool matched = mini_aks_run_verify_unlocked(&work, secret, secretLen);
+				now = aksNowSec();
+				IOLockLock(gAKSLock);
+				firstUnlock = !gAKSState->bags[0].unlocked_since_boot;
+				rc = mini_aks_finish_verify_locked(gAKSState, handle, now, &work, matched, true, &changed);
+				IOLockUnlock(gAKSLock);
+			}
+			mini_aks_pbkdf2_work_clear(&work);
+			if (rc == kMiniAKSReturnSuccess && handle == 0 && secretLen > 0) {
+				aksV2MaybeMigrateWithPasscode(secret, secretLen);
+			}
+		}
 		mini_aks_zero(secret, sizeof(secret));
 		if (rc == kMiniAKSReturnSuccess && changed && handle == 0) {
 			aksPublishState(getProvider(), firstUnlock);
@@ -464,11 +608,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 
 	case kAKSGetSystem: {
-		bool isKeybagd = aksCallerIsKeybagd();
 		int32_t handle = 0;
-		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_get_system(gAKSState, isKeybagd, &handle);
-		IOLockUnlock(gAKSLock);
+		int32_t rc = aksV2GetSystem(aksCallerIsKeybagd(), &handle);
 		if (rc == kMiniAKSReturnSuccess && args->scalarOutputCount >= 1) {
 			out[0] = (uint64_t)(int64_t)handle;
 			args->scalarOutputCount = 1;
@@ -511,14 +652,35 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		}
 
 		int32_t tempHandle = -1;
-		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_change_secret(gAKSState, handle,
-		    oldSecret, oldSecretLen, newSecret, newSecretLen,
-		    aksNowSec(), &gAKSCallbacks, NULL, &tempHandle);
-		IOLockUnlock(gAKSLock);
+		int32_t rc = aksV2ChangeSecret(handle, oldSecret, oldSecretLen, newSecret, newSecretLen, &tempHandle);
+		if (rc == kIOReturnUnsupported) {
+			MiniAKSPbkdf2Work oldWork;
+			uint32_t nextGen = 1u;
+			uint64_t now = aksNowSec();
+			IOLockLock(gAKSLock);
+			rc = mini_aks_begin_change_secret_locked(gAKSState, handle, now, &oldWork, &nextGen);
+			IOLockUnlock(gAKSLock);
+			if (rc == kMiniAKSReturnSuccess) {
+				bool oldMatched = mini_aks_run_verify_unlocked(&oldWork, oldSecret, oldSecretLen);
+				MiniAKSPrecomputedSecret newPre;
+				mini_aks_precomputed_clear(&newPre);
+				if (oldMatched) {
+					mini_aks_precompute_secret_unlocked(newSecret, newSecretLen, nextGen,
+					    &gAKSCallbacks, NULL, &newPre);
+				}
+				now = aksNowSec();
+				IOLockLock(gAKSLock);
+				rc = mini_aks_commit_change_secret_locked(gAKSState, handle, now,
+				    &oldWork, oldMatched, &newPre, &tempHandle);
+				IOLockUnlock(gAKSLock);
+				mini_aks_precomputed_clear(&newPre);
+			}
+			mini_aks_pbkdf2_work_clear(&oldWork);
+		}
 		mini_aks_zero(oldSecret, sizeof(oldSecret));
 		mini_aks_zero(newSecret, sizeof(newSecret));
 		if (rc == kMiniAKSReturnSuccess) {
+			MiniAppleCredentialManagerClearAllBiometry();
 			out[0] = (uint64_t)(int64_t)tempHandle;
 			args->scalarOutputCount = 1;
 		}
@@ -590,9 +752,24 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			secretLen = itemLen;
 			mini_aks_zero(packed, sizeof(packed));
 		}
-		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_verify_password(gAKSState, handle, secret, secretLen, aksNowSec());
-		IOLockUnlock(gAKSLock);
+		int32_t rc = aksV2VerifyOrUnlock(handle, secret, secretLen, false, NULL, NULL);
+		if (rc == kIOReturnUnsupported) {
+			bool done = false;
+			MiniAKSPbkdf2Work work;
+			uint64_t now = aksNowSec();
+			IOLockLock(gAKSLock);
+			mini_aks_begin_verify_locked(gAKSState, handle, now, false, secretLen,
+			    &work, &done, &rc, NULL);
+			IOLockUnlock(gAKSLock);
+			if (!done) {
+				bool matched = mini_aks_run_verify_unlocked(&work, secret, secretLen);
+				now = aksNowSec();
+				IOLockLock(gAKSLock);
+				rc = mini_aks_finish_verify_locked(gAKSState, handle, now, &work, matched, false, NULL);
+				IOLockUnlock(gAKSLock);
+			}
+			mini_aks_pbkdf2_work_clear(&work);
+		}
 		if (rc == kMiniAKSReturnSuccess && hasStashHandle &&
 		    !MiniAppleCredentialManagerStashPassphrase(stashHandle, 0, secret, secretLen)) {
 			rc = kMiniAKSReturnBadArgument;
@@ -606,10 +783,13 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
 		IOLockLock(gAKSLock);
 		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
-		uint32_t gen = bag != NULL ? bag->generation : 0;
 		IOLockUnlock(gAKSLock);
+		if (bag == NULL) {
+			return (IOReturn)kMiniAKSReturnNotFound;
+		}
+		/* §4.7 / §5.6: securityd interprets bit 0/1 as class-key generation / rollover. */
 		if (args->scalarOutputCount >= 1) {
-			out[0] = gen;
+			out[0] = 0u;
 			args->scalarOutputCount = 1;
 		}
 		return kIOReturnSuccess;
@@ -648,6 +828,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		IOLockLock(gAKSLock);
 		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
 		bool ok = bag != NULL && mini_aks_apply_config_der(bag, der, (size_t)derLen);
+		if (ok && handle == 0 && gAKSV2Runtime != NULL && gAKSV2Runtime->active) {
+			gAKSV2Runtime->bag.max_unlock_attempts = bag->max_unlock_attempts;
+			gAKSV2Runtime->bag.grace_period = bag->grace_period;
+			gAKSV2Runtime->bag.backoff_delay = bag->backoff_delay;
+		}
 		IOLockUnlock(gAKSLock);
 		return ok ? kIOReturnSuccess : (IOReturn)kMiniAKSReturnBadArgument;
 	}
@@ -692,7 +877,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		if (args->scalarInputCount != 1 || !in || in[0] != 0 || !gRefLock || !MiniAKSRef::isKeychainService()) {
 			return kIOReturnUnsupported;
 		}
-		uint8_t input[768], output[320], root[32];
+		uint8_t input[1024], output[MiniAKSRef::kMaxReplyBytes], root[32];
 		size_t length = 0;
 		MiniAKSRef::Writer reply = {output, sizeof(output), 0};
 		MiniAKSRef::Request request = {};
@@ -701,19 +886,38 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			result = request.parse({input, length});
 		}
 		if (!result) {
+			/* Prime persisted biometric DB hash strictly before taking gRefLock (no VFS I/O under lock). */
+			annibale_fp_prime_bio_hash();
+			uint64_t now = aksNowSec();
 			IOLockLock(gRefLock);
 			IOLockLock(gAKSLock);
-			bool available = gAKSState->sys_loaded && gAKSState->bags[0].unlocked_since_boot;
+			mini_aks_v2_sync_timers_locked(gAKSV2Runtime, &gAKSState->bags[0], now,
+			    mini_aks_can_use_biometry(gAKSState, now));
+			bool v2Unavail = (gAKSV2Runtime != NULL && gAKSV2Runtime->dev_key_unavailable);
+			bool v2Active = (gAKSV2Runtime != NULL && gAKSV2Runtime->active);
+			bool v2HasRef = (v2Active && gAKSV2Runtime->vault.has_ref_root);
+			bool v2NeedsUnlockForRef = (v2Active && !v2HasRef &&
+			    (gAKSV2Runtime->bag.flags & kMiniAKSV2FlagHasRefRoot) != 0);
+			if (v2HasRef) {
+				memcpy(root, gAKSV2Runtime->vault.ref_root, sizeof(root));
+			}
+			MiniAKSRef::BagAvailability bag = {
+				.sys_loaded = gAKSState->sys_loaded,
+				.has_passcode = gAKSState->bags[0].has_passcode,
+				.locked = gAKSState->bags[0].locked && !gAKSState->bags[0].bio_unlocked,
+				.unlocked_since_boot = gAKSState->bags[0].unlocked_since_boot,
+			};
 			IOLockUnlock(gAKSLock);
-			if (!available) {
+			if (v2Unavail) {
+				result = kMiniAKSReturnNotFound;
+			} else if (!MiniAKSRef::classAccessible(request.key_class, bag) || v2NeedsUnlockForRef) {
 				result = kMiniAKSReturnNoPermission;
-			} else if (MiniAKSRef::loadKey(root, request.create)) {
+			} else if (!v2HasRef && MiniAKSRef::loadKey(root, request.create)) {
 				result = kIOReturnIOError;
 			} else {
-				IOLockLock(gAKSLock);
-				result = gAKSState->bags[0].unlocked_since_boot ?
-				    MiniAKSRef::process(request, root, gAKSCallbacks, MiniAKSRef::cryptCTR, reply) : kMiniAKSReturnNoPermission;
-				IOLockUnlock(gAKSLock);
+				/* Lock order: gRefLock -> gACMLock -> gAKSLock (gAKSLock is NOT held here). */
+				result = MiniAKSRef::process(request, bag, root, gAKSCallbacks,
+				    MiniAKSRef::cryptCTR, aksVerifyRefAcl, NULL, reply);
 			}
 			IOLockUnlock(gRefLock);
 		}
@@ -730,14 +934,30 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 
 	case kAKSWrapKey: {
-		uint8_t wrapped[8 + 64];
+		uint8_t wrapped[8 + 72];
 		size_t length = args->structureInputSize;
 
 		if (args->structureInput == NULL || length == 0 || length > 64 || args->scalarInputCount < 2) {
+			aksRecordWrapCall(MINI_AKS_WRAP_OP_WRAP, args, false);
 			return kIOReturnBadArgument;
 		}
+		int32_t handle = (int32_t)args->scalarInput[0];
+		uint32_t rawClass = (uint32_t)args->scalarInput[1];
+		size_t v2Len = 0;
+		int32_t v2rc = aksV2TryWrapKey(handle, rawClass,
+		    (const uint8_t *)args->structureInput, length, wrapped, sizeof(wrapped), &v2Len);
+		if (v2rc != kIOReturnUnsupported) {
+			IOReturn ret = (v2rc == kMiniAKSReturnSuccess) ? answer(args, wrapped, v2Len) : (IOReturn)v2rc;
+			if (ret == kIOReturnSuccess && args->scalarOutputCount >= 1) {
+				out[0] = args->scalarInput[1];
+				args->scalarOutputCount = 1;
+			}
+			mini_aks_zero(wrapped, sizeof(wrapped));
+			aksRecordWrapCall(MINI_AKS_WRAP_OP_WRAP, args, ret == kIOReturnSuccess);
+			return ret;
+		}
 		memcpy(wrapped, kWrapMark, sizeof(kWrapMark));
-		wrapped[4] = (uint8_t)args->scalarInput[1];
+		wrapped[4] = (uint8_t)rawClass;
 		wrapped[5] = wrapped[6] = wrapped[7] = 0;
 		memcpy(wrapped + 8, args->structureInput, length);
 		wrapMix(wrapped + 8, length);
@@ -745,20 +965,36 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			out[0] = args->scalarInput[1];
 			args->scalarOutputCount = 1;
 		}
-		return answer(args, wrapped, 8 + length);
+		IOReturn ret = answer(args, wrapped, 8 + length);
+		mini_aks_zero(wrapped, sizeof(wrapped));
+		aksRecordWrapCall(MINI_AKS_WRAP_OP_WRAP, args, ret == kIOReturnSuccess);
+		return ret;
 	}
 
 	case kAKSUnwrapKey: {
 		uint8_t key[64];
 		const uint8_t * wrapped = (const uint8_t *)args->structureInput;
 		size_t length = args->structureInputSize;
-
+		int32_t handle = (args->scalarInputCount >= 1 && in != NULL) ? (int32_t)in[0] : 0;
+		uint32_t rawClass = (args->scalarInputCount >= 2 && in != NULL) ? (uint32_t)in[1] : 0u;
+		size_t outLen = 0;
+		int32_t v2rc = aksV2TryUnwrapKey(handle, rawClass, wrapped, length, key, sizeof(key), &outLen);
+		if (v2rc != kIOReturnUnsupported) {
+			IOReturn ret = (v2rc == kMiniAKSReturnSuccess) ? answer(args, key, outLen) : (IOReturn)v2rc;
+			mini_aks_zero(key, sizeof(key));
+			aksRecordWrapCall(MINI_AKS_WRAP_OP_UNWRAP, args, ret == kIOReturnSuccess);
+			return ret;
+		}
 		if (wrapped == NULL || length <= 8 || length > 8 + sizeof(key) || memcmp(wrapped, kWrapMark, sizeof(kWrapMark)) != 0) {
+			aksRecordWrapCall(MINI_AKS_WRAP_OP_UNWRAP, args, false);
 			return kIOReturnBadArgument;
 		}
 		memcpy(key, wrapped + 8, length - 8);
 		wrapMix(key, length - 8);
-		return answer(args, key, length - 8);
+		IOReturn ret = answer(args, key, length - 8);
+		mini_aks_zero(key, sizeof(key));
+		aksRecordWrapCall(MINI_AKS_WRAP_OP_UNWRAP, args, ret == kIOReturnSuccess);
+		return ret;
 	}
 
 	case kAKSNotifyStateIsSet:
@@ -807,10 +1043,76 @@ MiniAppleKeyStoreVerifyPasscode(const uint8_t * secret, size_t len)
 	if (gAKSLock == NULL || gAKSState == NULL) {
 		return len == 0;
 	}
+	int32_t rc = aksV2VerifyOrUnlock(0, secret, len, false, NULL, NULL);
+	if (rc == kIOReturnUnsupported) {
+		bool done = false;
+		MiniAKSPbkdf2Work work;
+		uint64_t now = aksNowSec();
+		IOLockLock(gAKSLock);
+		mini_aks_begin_verify_locked(gAKSState, 0, now, false, len, &work, &done, &rc, NULL);
+		IOLockUnlock(gAKSLock);
+		if (!done) {
+			bool matched = mini_aks_run_verify_unlocked(&work, secret, len);
+			now = aksNowSec();
+			IOLockLock(gAKSLock);
+			rc = mini_aks_finish_verify_locked(gAKSState, 0, now, &work, matched, false, NULL);
+			IOLockUnlock(gAKSLock);
+		}
+		mini_aks_pbkdf2_work_clear(&work);
+	}
+	return rc == kMiniAKSReturnSuccess;
+}
+
+bool
+MiniAppleKeyStoreCanUseBiometry(void)
+{
+	if (gAKSLock == NULL || gAKSState == NULL) {
+		return false;
+	}
+	uint64_t now = aksNowSec();
 	IOLockLock(gAKSLock);
-	bool ok = mini_aks_check_bag_secret(&gAKSState->bags[0], secret, len);
+	bool ok = mini_aks_can_use_biometry(gAKSState, now);
+	if (ok && gAKSV2Runtime != NULL && gAKSV2Runtime->active &&
+	    gAKSState->bags[0].locked && gAKSV2Runtime->vault.ak_state != kMiniAKSV2KeysRetained) {
+		ok = false;
+	}
 	IOLockUnlock(gAKSLock);
 	return ok;
+}
+
+extern "C" bool
+MiniAppleKeyStoreArmBioUnlock(uint32_t ttl_sec)
+{
+	if (gAKSLock == NULL || gAKSState == NULL) {
+		return false;
+	}
+	bool bioEnr = MiniAKSV2Plat::bioEnrolled(NULL);
+	uint64_t now = aksNowSec();
+	IOLockLock(gAKSLock);
+	bool armed = mini_aks_v2_arm_bio_unlock_locked(gAKSState, gAKSV2Runtime, now, ttl_sec, bioEnr);
+	IOLockUnlock(gAKSLock);
+	if (armed) {
+		aksPublishState(gAKSService, false);
+	}
+	return armed;
+}
+
+extern "C" void
+MiniAppleKeyStoreDropBioUnlock(void)
+{
+	if (gAKSLock == NULL || gAKSState == NULL) {
+		return;
+	}
+	bool changed = false;
+	IOLockLock(gAKSLock);
+	mini_aks_drop_bio_unlock(gAKSState, &changed);
+	if (gAKSV2Runtime != NULL && gAKSV2Runtime->active) {
+		mini_aks_v2_vault_revoke_biometry(&gAKSV2Runtime->vault);
+	}
+	IOLockUnlock(gAKSLock);
+	if (changed) {
+		aksPublishState(gAKSService, false);
+	}
 }
 
 void
@@ -819,13 +1121,25 @@ MiniAppleKeyStoreStart(void)
 	if (gAKSLock == NULL) {
 		gAKSLock = IOLockAlloc();
 	}
+	if (gAKSV2IoLock == NULL) {
+		gAKSV2IoLock = IOLockAlloc();
+	}
 	if (gRefLock == NULL) {
 		gRefLock = IOLockAlloc();
+	}
+	if (gAKSStatsLock == NULL) {
+		gAKSStatsLock = IOLockAlloc();
 	}
 	if (gAKSState == NULL) {
 		gAKSState = (MiniAKSState *)IOMallocData(sizeof(MiniAKSState));
 		if (gAKSState != NULL) {
 			mini_aks_init(gAKSState);
+		}
+	}
+	if (gAKSV2Runtime == NULL) {
+		gAKSV2Runtime = (MiniAKSV2Runtime *)IOMallocData(sizeof(MiniAKSV2Runtime));
+		if (gAKSV2Runtime != NULL) {
+			mini_aks_v2_runtime_init(gAKSV2Runtime);
 		}
 	}
 	if (gAKSLock == NULL || gAKSState == NULL) {

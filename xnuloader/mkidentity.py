@@ -7,8 +7,10 @@ PREFIX goes in front of every name the header defines (identity_root ... become 
 so that the loader can carry the identities of several iPhones (identity_v57.h: --prefix v57_ --buttons
 --audio, from out/ipsw/v57/26/DeviceTree.v57ap.bin).
 --buttons also copies /buttons/home-button-type, which MobileGestalt uses for home-gesture selection.
---audio also copies /product/audio/acoustic-id, MobileGestalt's AcousticID: the number of the phone's
-audio tunings in the system image (/Library/Audio/Tunings/AID<n>). It is the only audio property taken.
+--audio also copies /product/audio/acoustic-id (MobileGestalt's AcousticID: the number of the phone's
+audio tunings in the system image, /Library/Audio/Tunings/AID<n>) and, when present,
+/product/audio/supports-barge-in (MobileGestalt's DeviceSupportsSiriBargeIn, required by AID8023's
+VirtualAudio routing). No other audio properties are taken.
 
 The input is the device tree itself, i.e. the payload of Firmware/all_flash/DeviceTree.<board>.im4p
 of the IPSW, decompressed: "ipsw img4 im4p extract DeviceTree.d22ap.im4p -o DeviceTree.d22ap.bin".
@@ -101,10 +103,17 @@ def main():
     if buttons:
         emit('identity_buttons', [('home-button-type', home_type)], ())
     if audio:
-        acoustic = dict(product.get('audio', ([], []))[0]).get('acoustic-id')
+        audio_props = dict(product.get('audio', ([], []))[0])
+        acoustic = audio_props.get('acoustic-id')
         if acoustic is None or len(acoustic) != 4:
             sys.exit('--audio requires a four-byte /product/audio/acoustic-id')
-        emit('identity_audio', [('acoustic-id', acoustic)], ())
+        kept = [('acoustic-id', acoustic)]
+        if 'supports-barge-in' in audio_props:
+            barge_in = audio_props['supports-barge-in']
+            if len(barge_in) != 4:
+                sys.exit('--audio requires a four-byte /product/audio/supports-barge-in')
+            kept.append(('supports-barge-in', barge_in))
+        emit('identity_audio', kept, ())
 
 
 if __name__ == '__main__':

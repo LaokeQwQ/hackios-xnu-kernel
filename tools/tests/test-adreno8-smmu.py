@@ -55,6 +55,7 @@ static bool adreno8_tlb_by_address = true;
 static unsigned tlbi_count;
 static uint64_t tlbi_page[64];
 static bool adreno8_gpu_coherent;
+static bool adreno8_cb0_actlr;
 static bool adreno8_direct_ring;
 static bool bootarg_present;
 static uint32_t bootarg_value;

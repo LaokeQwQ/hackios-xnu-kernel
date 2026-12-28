@@ -36,7 +36,35 @@ static void nanoseconds_to_absolutetime(uint64_t v, uint64_t *p) { *p = v; }
 static bool fail_alloc;
 static unsigned perf_samples, battery_samples, display_samples, fallback_samples;
 static struct { bool active; } dpuScale;
-static struct { bool ready, drew; unsigned shown; uint8_t *va[2]; } flip;
+static struct {
+    bool ready, drew, pending;
+    unsigned shown, probe_auto;
+    uint64_t probe_deadline;
+    uint8_t *va[2];
+} flip;
+// Exercise the real software blend path. test-fb-direct-hud covers the DMA0 path.
+static struct {
+    bool ready, hudFailed, hud;
+    uint32_t hudRenderedGen, hudRenderedMode;
+    fb_overlay_layout hudLayout;
+} fbd;
+static bool fbd_hud_active() { return false; }
+static bool fbd_active() { return false; }
+static void fbd_hud_unstage_guarded() { assert(false); }
+static void fbd_hud_unstage(bool) { assert(false); }
+static bool fbd_hud_update(const uint32_t *, const fb_overlay_layout *, bool) { assert(false); return false; }
+static struct { bool *lock; } dcs;
+static struct { bool dark; } panel;
+static struct { bool paused; uint64_t busy; } still;
+static bool fb_pcc_mdss_awake_locked() { assert(false); return false; }
+static void panel_rate(bool) { assert(false); }
+static void flip_restore_autorefresh() { assert(false); }
+static void flip_taken(int, bool) { assert(false); }
+static void IOLockWakeup(bool *, void *, bool) { assert(false); }
+struct annibale_sleep_hud;
+extern "C" void annibale_cpufreq_hud_state(uint32_t *c, bool *p) { *c=0; *p=false; }
+extern "C" bool annibale_battery_power_hud(void *, uint32_t) { return false; }
+extern "C" bool annibale_soc_sleep_hud(annibale_sleep_hud *) { return false; }
 struct ml_topology_info_t { uint32_t num_cpus; };
 static const ml_topology_info_t *ml_get_topology_info() { ++perf_samples; return nullptr; }
 uint64_t max_mem = 4ull << 30;
@@ -70,7 +98,9 @@ static void IOLockUnlock(bool *m) { assert(*m); *m=false; }
 struct IOMobileFramebuffer {
     uint32_t fPanelWidth=520, fPanelHeight=640, fRowBytes=528*4;
     uint8_t *fBase=nullptr;
-    bool *fLock=&held;
+    bool *fLock=&held, *fSwapLock=nullptr;
+    void *fSwap=nullptr;
+    bool fGraphics=true, fPowerOffRequested=false;
     bool fLastAllDirty=true;
     int fLastBy0=0, fLastBy1=640;
     struct { int y0=0, h=0; } fIsland;
@@ -84,7 +114,7 @@ struct IOMobileFramebuffer {
 };
 static IOMobileFramebuffer *gFBInstance;
 struct Request { int write, value, result, fail; };
-#define SYSCTL_HANDLER_ARGS (Request *req)
+#define SYSCTL_HANDLER_ARGS (Request *req, int arg2)
 static int sysctl_io_number(Request *req, int value, size_t size, int *input, int *changed) {
     assert(!held && size == sizeof(int));
     req->result=value;
@@ -96,17 +126,17 @@ static int sysctl_io_number(Request *req, int value, size_t size, int *input, in
 @MODE@
 static int mode(int value=-1, int fail=0) {
     Request req={value >= 0, value, 0, fail};
-    int error=fb_overlay_control(&req);
+    int error=fb_overlay_control(&req, FB_OVERLAY_MODE_USAGE);
     assert(!held);
     return req.write ? error : req.result;
 }
 
 int main() {
-    assert(mode(2) == ENOTSUP);
+    assert(mode(3) == ENOTSUP);
     IOMobileFramebuffer small;
     small.fPanelWidth=320;
     small.overlayStart();
-    assert(!small.fOverlay.supported && small.overlaySetMode(2)==ENOTSUP);
+    assert(!small.fOverlay.supported && fb_overlay_configure(&small, 3, 0)==ENOTSUP);
     small.fPanelWidth=520; small.fRowBytes=400*4;
     small.overlayStart();
     assert(!small.fOverlay.supported);
@@ -115,11 +145,16 @@ int main() {
     gFBInstance=&fb;
     fb.overlayStart();
     assert(mode()==0 && !fb.fOverlay.prepared);
-    assert(mode(3)==EINVAL && mode(1,EIO)==EIO && mode()==0);
+    Request saved={1, FB_OVERLAY_TIMING, 0, 0};
+    assert(fb_overlay_control(&saved, FB_OVERLAY_ALL)==0);
+    assert(fb.fOverlay.items==FB_OVERLAY_TIMING && !fb.fOverlay.prepared && !fb.fOverlay.generation);
+    saved.value=0;
+    assert(fb_overlay_control(&saved, FB_OVERLAY_ALL)==0);
+    assert(mode(4)==EINVAL && mode(1,EIO)==EIO && mode()==0);
     fail_alloc=true;
-    assert(mode(2)==ENOMEM && !fb.fOverlay.enabled);
+    assert(mode(3)==ENOMEM && !fb.fOverlay.enabled);
     fail_alloc=false;
-    assert(mode(2)==0 && mode()==2);
+    assert(mode(3)==0 && mode()==3);
     auto &ov=fb.fOverlay;
     const uint32_t stride=fb.fRowBytes/4;
     std::vector<uint32_t> ref(stride*fb.fPanelHeight);
@@ -144,11 +179,13 @@ int main() {
             for (unsigned y=0; y<layout.height; y++) {
                 for (unsigned x=0; x<layout.width; x++) {
                     unsigned sx=x, sy=y;
-                    if (layout.rotation==FB_OVERLAY_ROTATE_CW) { sx=y; sy=149-x; }
-                    if (layout.rotation==FB_OVERLAY_ROTATE_CCW) { sx=439-y; sy=x; }
+                    if (layout.rotation==FB_OVERLAY_ROTATE_CW) { sx=y; sy=layout.width-1-x; }
+                    if (layout.rotation==FB_OVERLAY_ROTATE_CCW) { sx=layout.height-1-y; sy=x; }
                     unsigned at=(layout.y0+y)*stride+layout.x0+x;
-                    assert(at < ref.size() && sx<440 && sy<150);
-                    expected[at]=fb_pixel_src_over_opaque(ref[at],ov.pixels[sy*440+sx]);
+                    const auto w = layout.rotation ? layout.height : layout.width;
+                    const auto h = layout.rotation ? layout.width : layout.height;
+                    assert(at < ref.size() && sx<w && sy<h);
+                    expected[at]=fb_pixel_src_over_opaque(ref[at],ov.pixels[sy*w+sx]);
                 }
             }
             assert(expected==target[next]);
@@ -164,7 +201,7 @@ int main() {
     assert(ov.usage.on_ms==8260000 && ov.usage.known_ms==32703000);
     assert(ov.usage.uwh==4817800 && ov.usage.covered_ms==22065000);
     auto gen=ov.generation;
-    assert(mode(2)==0 && ov.generation==gen);
+    assert(mode(3)==0 && ov.generation==gen);
     for (unsigned tick=1; tick<1000; ++tick) {
         now += NSEC_PER_MSEC;
         fb.overlaySample(now);
@@ -214,29 +251,44 @@ int main() {
     assert(chart.chart_count==FB_OVERLAY_FRAMES);
     for (unsigned i=0; i<chart.chart_count; ++i)
         assert(chart.chart_fps_x100[i]==100000000u/(10000+(i+3)*300));
-    assert(mode(2)==0);
+    assert(mode(3)==0);
     assert(!ov.chart_count && !ov.chart_next);
     fb_overlay_make_input(&fb,&chart);
-    assert(chart.power_page && !chart.chart_count);
+    assert(chart.usage.soh == 94 && !chart.chart_count);
     assert(mode(1)==0);
     fb_overlay_make_input(&fb,&chart);
-    assert(!chart.power_page && !chart.chart_count);
-    assert(mode(2)==0);
+    assert(!chart.usage.soh && !chart.chart_count);
+    assert(mode(3)==0);
     assert(!ov.work.count && !ov.measure_swaps);
     for (auto orientation: {3u,4u,1u}) {
         fb.overlaySetInterfaceOrientation(orientation);
         draw(); draw();
         assert(mode(0)==0 && target[flip.shown]==ref);
-        assert(mode(2)==0);
+        assert(mode(3)==0);
         draw(); draw();
     }
+    Request mask={1, FB_OVERLAY_CPU, 0, 0};
+    gen=ov.generation;
+    assert(fb_overlay_control(&mask, FB_OVERLAY_ALL) == 0);
+    assert(ov.generation==gen && ov.items==FB_OVERLAY_CPU);
+    assert(ov.layout.width == FB_OVERLAY_WIDTH && ov.layout.height == FB_OVERLAY_HEIGHT);
+    draw(); draw();
+    assert(mode(2)==0 && mode()==2 && ov.measure_swaps);
+    assert(ov.layout.width < FB_OVERLAY_WIDTH && ov.layout.height == FB_OVERLAY_COMPACT_HEIGHT);
+    for (auto orientation: {3u,4u,1u}) {
+        fb.overlaySetInterfaceOrientation(orientation);
+        draw(); draw();
+    }
+    assert(mode(3)==0 && !ov.measure_swaps);
+    assert(ov.items == FB_OVERLAY_CPU && ov.layout.width == FB_OVERLAY_WIDTH);
+    draw(); draw();
     assert(mode(0)==0 && mode()==0);
     draw();
     assert(target[0]==ref && target[1]==ref);
-    gFBOverlay=2;
+    gFBOverlay=FB_OVERLAY_MODE_USAGE;
     IOMobileFramebuffer startup;
     startup.overlayStart();
-    assert(startup.fOverlay.enabled && startup.fOverlay.power_page);
+    assert(startup.fOverlay.enabled && startup.fOverlay.mode == FB_OVERLAY_MODE_USAGE);
     puts("PASS: overlay readback, power samples, no forced flip, mode changes, rotations and both buffers restored");
 }
 """

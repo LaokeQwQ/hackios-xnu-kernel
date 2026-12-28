@@ -37,6 +37,9 @@ int ufshc_unmap(uint8_t lun, uint64_t lba, uint32_t blocks);
 int ufshc_rpmb_get_info(uint32_t *size_mult_out, uint32_t *rel_wr_out);
 int ufshc_rpmb_spo(const uint8_t *buf, uint32_t len);
 int ufshc_rpmb_spi(uint8_t *buf, uint32_t len);
+#define UFSHC_TEMP_FLAG_VALID   (1u << 0)
+#define UFSHC_TEMP_FLAG_CACHED  (1u << 1)
+int ufshc_read_case_temp(int32_t *deci_c_out, uint64_t *captured_at_out, uint32_t *raw_out, uint32_t *flags_out);
 void ufshc_report(const char *when);
 bool annibale_ufs_quiesce(void);
 

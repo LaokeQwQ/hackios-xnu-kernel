@@ -15,6 +15,7 @@
 
 #include <lx_os.h>
 #include "lx.h"
+#include "lx_awdl_pace.h"
 #include "lx_wpa.h"
 
 #define HEARD_MOST	128
@@ -23,6 +24,9 @@
 int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency);
 
 unsigned lx_ath12k_tx_rate_mbps(struct ieee80211_hw *hw, unsigned int frequency, const uint8_t *address);
+
+/* the country (two letters) the firmware is to keep to: its domain comes back by itself; 0, or an errno below 0 */
+int lx_ath12k_set_country(struct ieee80211_hw *hw, const uint8_t *alpha2);
 
 /* A network, as its beacons describe it. */
 struct lx_heard {
@@ -70,11 +74,13 @@ struct lx_radio {
 	int applying;				/* a regulatory domain is being applied to the channels right now */
 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
 	struct linuxkpi_ieee80211_regdomain *regd;
+	uint8_t country_asked[2];		/* station thread: the last country the beacons made us ask for */
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
 	void *vif_memory;
 	struct lx_awdl *awdl;			/* only during a P2P dwell, protected by lx_os_lock */
 	bool awdl_offchannel;			/* includes retuning before and after the RX window */
 	struct nw_awdl_proto *awdl_proto;	/* station thread, until disassociation */
+	struct lx_awdl_pace awdl_pace;		/* station thread */
 	bool started;
 
 	/* a scan */
@@ -117,8 +123,9 @@ struct lx_radio {
 		uint16_t ssn, size, timeout;
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
+	int security;				/* ANNIBALE_STA_OPEN or ANNIBALE_STA_WPA2_PSK */
+	uint8_t group_cipher;			/* negotiated RSN group cipher suite (0: none, 2: TKIP, 4: CCMP) */
 	struct ieee80211_key_conf *pairwise_key, *group_key;
-	bool open_network;			/* explicit open intent and verified open BSS */
 	volatile bool joined;			/* association complete; protected links also require keys */
 	volatile bool joining;
 	bool beacon_missed;			/* ath12k is waiting for the associated AP's beacon */
@@ -137,12 +144,29 @@ extern const uint8_t no_network[ETH_ALEN];	/* the address of the network an inte
 extern const uint8_t wmm[4];			/* the start of a vendor element: Microsoft's, which is how WMM is announced */
 
 struct lx_radio *lx_radio_of(struct ieee80211_hw *hw);
+static inline bool lx_band_supported(unsigned band) { return (band == NL80211_BAND_2GHZ || band == NL80211_BAND_5GHZ); }
 unsigned lx_channel_of(unsigned frequency);		/* the channel's number, of its frequency in MHz */
 /* an element of a frame's elements by its number (and a vendor's by the bytes it begins with); NULL if it is not there */
 const uint8_t *lx_element(const uint8_t *elements, unsigned length, unsigned number);
 const uint8_t *lx_vendor_element(const uint8_t *elements, unsigned length, const uint8_t *begins);
+#define LX_TX_DMA_ALIGN 128u
+
+/*
+ * Reserve [128, 255] bytes so (data + reserve + pull_bytes) is 128-byte aligned.
+ * WCN7850 sets iova_mask = 127 and strips 2-byte QoS control via skb_pull() in
+ * ath12k_dp_tx_encap_nwifi(), so pre-offsetting avoids uncached memmove() on every TX.
+ */
+static inline unsigned
+lx_tx_reserve(uintptr_t data, unsigned pull_bytes)
+{
+	unsigned off = (unsigned)((data + LX_TX_DMA_ALIGN + pull_bytes) & (LX_TX_DMA_ALIGN - 1u));
+
+	return (LX_TX_DMA_ALIGN + ((LX_TX_DMA_ALIGN - off) & (LX_TX_DMA_ALIGN - 1u)));
+}
+
 /* frames to send: a buffer, a management frame's header in it, the buffer to the driver; an Ethernet frame to the network */
 struct sk_buff *lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes);
+struct sk_buff *lx_frame_new_aligned(struct lx_radio *radio, unsigned length, unsigned pull_bytes, uint8_t **bytes);
 uint8_t *lx_management(struct lx_radio *radio, uint8_t *frame, unsigned kind);
 void lx_frame_send(struct lx_radio *radio, struct sk_buff *skb);
 bool lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length);
@@ -151,9 +175,11 @@ void lx_handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned
 int lx_station_up(struct lx_radio *radio);
 void lx_station_down(struct lx_radio *radio);
 int lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool quiet, const struct annibale_sta_scan *what);
+void lx_country_follow(struct lx_radio *radio);		/* lx_country.c: after a scan, the country the beacons name */
 
 int lx_radio_state_mode(void);
 int lx_awdl_listen(unsigned frequency);
 void lx_pci_wake_rings(void);
+void lx_pci_wake_rings_tx(void);
 
 #endif

@@ -22,21 +22,27 @@
  *   - never faster than cpufreq_mhz=N when set (default CEILING_MHZ = 0 allows the firmware's full
  *     SCMI table, up to 3532 MHz on domain 0 and 4320 MHz on domain 1);
  *   - a thermal limit caps the level, moved a step at a time the way Linux's step_wise thermal
- *     governor moves a cooling device: one level down each tick that any sensor of the cluster reads
- *     HOT_TENTHS or more, one level up every RISE_TICKS ticks under RELEASE_TENTHS, held in between;
- *     at CUT_TENTHS, or without a valid reading, the limit is the slowest level at once. A sensor whose valid bit is clear
- *     stands by its last reading for TSENS_STALE_MS before it leaves the maximum, because that bit
- *     follows the sensor's own measurement cycle and not its health. CUT_TENTHS (95 C) matches the
- *     stock K90 emerg0 passive trip (95 C, 8 C hysteresis), paired with a battery temperature ceiling
- *     (42 C warm cap to boost level, 45 C hot cap to level 0, 2 C hysteresis).
+ *     governor moves a cooling device: clamping to the current accepted level and dropping one level
+ *     on each tick that any sensor of the cluster reads HOT_TENTHS or more, rising one level after
+ *     RISE_MS (200 ms) of monotonic time under RELEASE_TENTHS, held in between; at CUT_TENTHS, or
+ *     without a valid reading, the limit is the slowest level at once. A sensor whose valid bit is
+ *     clear stands by its last reading for TSENS_STALE_MS before it leaves the maximum.
+ *     CUT_TENTHS (95 C) matches the stock K90 emerg0 passive trip (95 C, 8 C hysteresis), paired
+ *     with a battery temperature ceiling (42 C warm cap to boost level, 45 C hot cap to level 0,
+ *     2 C hysteresis).
  * cpufreq=3 keeps the domain at the ceiling instead (still under the same temperature rule), to
  * compare with.
  *
- * Channel layout: Linux drivers/firmware/arm_scmi/shmem.c; doorbell: drivers/mailbox/qcom-cpucp-mbox.c
- * (TX_MBOX_CMD(chan) + 4; any value); addresses: the stock device tree (mmio-sram@0x17b4e000,
- * qcom,cpucp@0x17830000, channel 0 for "tx"). Temperature sensors: drivers/thermal/qcom/tsens-v2.c.
+ * Split by responsibility:
+ *   - annibale_cpufreq_tsens.inc:  TSENS sampling, CAS cache, gap streaks, 88-byte snapshot
+ *   - annibale_cpufreq_scmi.inc:   SCMI protocol 0x13 transport, validation, fault recovery, GET
+ *   - annibale_cpufreq_report.inc: monotonic duration accounting and 30 s window reporting
+ *   - annibale_cpufreq_park.inc:   fast-core parking via sched_perfcontrol_update_recommended_cores
+ *   - annibale_cpufreq_frames.inc: work-interval and rush-clock perfcontrol callbacks
+ *   - annibale_cpufreq_gemnoc.inc: on-demand root-only read-only SM8750 gem_noc QoS snapshot
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
@@ -45,9 +51,14 @@
 #include <machine/machine_routines.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
-#include <sys/annibale_rest.h>
 #include <sys/annibale_ddr.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rest.h>
+#include <sys/annibale_rpmh.h>
+#include <sys/annibale_sensors.h>
+#include <sys/annibale_spmi_adc5.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/work_interval.h>
@@ -77,6 +88,9 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_rush_mhz, CTLFLAG_RW | CTLFLAG_LOCK
 static uint32_t ddr_mhz = 4224;         /* boot-arg cpufreq_ddr_mhz; kern.annibale.cpufreq_ddr_mhz while running */
 SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_ddr_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &ddr_mhz, 0,
     "MHz the processors ask the memory to run at while a touch or frames in a run keep them up; 0: they do not ask");
+static uint32_t get_interval_ms = 500;  /* kern.annibale.cpufreq_get_ms: periodic SCMI GET interval per domain; 0 disables */
+SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_get_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &get_interval_ms, 0,
+    "Milliseconds between staggered SCMI PERF_LEVEL_GET observation queries per domain; 0: off");
 static uint32_t rushes;
 SYSCTL_INT(_kern_annibale, OID_AUTO, cpufreq_rushes, CTLFLAG_RD | CTLFLAG_LOCKED, &rushes, 0,
     "Frames that got the rush clock since boot");
@@ -84,30 +98,6 @@ static int cpufreq_boost_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, cpufreq_boost_sysctl, "I", "MHz a touch and frames in a run keep the processors at");
 
-#define SCMI_SHMEM_PHYS         0x17b4e000UL
-#define SCMI_SHMEM_SIZE         0x200U
-#define SCMI_DOORBELL_PHYS      0x17830000UL
-#define SCMI_DOORBELL_SIZE      0x300UL
-#define SCMI_DOORBELL           (0x100 + 4)     /* channel 0 */
-#define SHMEM_STATUS            0x04            /* bit 0: free (the platform is done with it), bit 1: error */
-#define SHMEM_FLAGS             0x10            /* bit 0: an interrupt when done; we poll */
-#define SHMEM_LENGTH            0x14            /* bytes of header and payload */
-#define SHMEM_HEADER            0x18
-#define SHMEM_PAYLOAD           0x1c
-#define SHMEM_WORDS             ((SCMI_SHMEM_SIZE - SHMEM_PAYLOAD) / 4)
-#define SCMI_PERF               0x13
-#define PERF_VERSION            0x0
-#define PERF_ATTRIBUTES         0x1
-#define PERF_DOMAIN_ATTRIBUTES  0x3
-#define PERF_DESCRIBE_LEVELS    0x4
-#define PERF_LEVEL_SET          0x7
-#define PERF_LEVEL_GET          0x8
-#define PERF_LEVEL_SET_ALLOWED  (1u << 30)
-#define PERF_LEVEL_INDEXING     (1u << 25)      /* (4.0) levels are asked for and told by index */
-#define SCMI_BUSY               (-100)          /* the channel never came free */
-#define SCMI_TIMEOUT            (-101)          /* no answer */
-#define SCMI_CHANNEL_ERROR      (-102)
-#define SCMI_WRONG_ANSWER       (-103)          /* the answer is to another message */
 #define PERF_DOMAINS            2
 #define MAX_LEVELS              32
 #define MAX_CORES               8
@@ -120,11 +110,19 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | 
 #define BOOST_MHZ               1500            /* cpufreq_boost=N; a frame that needs more than this gets the rush clock */
 #define MEASURE_MS              40              /* the shortest stretch the load is taken over */
 #define RUSH_TICK_MS            4               /* the governor's tick while a frame rushes */
+#define RUSH_HOLD_MS            20              /* brief hold after a rushing frame so back-to-back heavy frames do not sawtooth */
 #define PUSH_GAP_MS             40
 #define PUSH_HOLD_MS            100
 #define CEILING_MHZ             0               /* 0: full SCMI level table (3532 / 4320 MHz); override with cpufreq_mhz=N */
 #define BUSY_TARGET             800             /* thousandths */
 #define REPORT_MS               30000
+#define RISE_MS                 200             /* monotonic ms under RELEASE_TENTHS per thermal limit step up */
+
+#define CAP_SRC_THERMAL         (1u << 0)
+#define CAP_SRC_THERMAL_CUT     (1u << 1)
+#define CAP_SRC_NO_READING      (1u << 2)
+#define CAP_SRC_BATT_WARM       (1u << 3)
+#define CAP_SRC_BATT_HOT        (1u << 4)
 
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))   /* last reading: [11:0] signed tenths of a degree */
 #define TSENS_VALID             (1u << 21)
@@ -137,10 +135,10 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | 
 #define BATT_WARM_RELEASE_C     40
 #define BATT_HOT_C              45
 #define BATT_HOT_RELEASE_C      43
-#define RISE_TICKS              4       /* 200 ms a level on the way back up */
 #define STEP_TENTHS             50      /* a tick-to-tick move of the group maximum this large is counted */
 #define SWING_TENTHS            100     /* a sensor whose own spread over a window reaches this is counted */
 #define NO_READING              (-10000)
+
 static const struct {
 	const char *name;
 	vm_offset_t phys;
@@ -163,8 +161,9 @@ static uint32_t ui_quantum_expiries;
 #define WI_WAKE_CEILING  2u
 static uint32_t wi_wake_targets;
 static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_abs, wi_run_gap_abs;
-static uint64_t push_gap_abs, push_hold_abs;
+static uint64_t push_gap_abs, push_hold_abs, rise_abs;
 static uint64_t wi_rush_until;                  /* a frame takes long: the rush clock, at most until then; 0: none */
+static uint64_t fp_work_until;
 /*
  * The last two frames of each interactive kind of work interval (render server, client, HID
  * delivery, compositor). Only frames that follow one another within wi_run_gap_abs raise the
@@ -177,46 +176,48 @@ static uint32_t boost_mhz = BOOST_MHZ;
 static uint8_t batt_thermal_state;      /* 0: normal, 1: >=42 C (cap at boost), 2: >=45 C (cap at level 0) */
 
 /* domain N is cluster N, whose sensors are tsens_groups[N]; levels slowest first */
+enum {
+	REQ_SRC_LOAD    = 1u << 0,
+	REQ_SRC_TOUCH   = 1u << 1,
+	REQ_SRC_WI      = 1u << 2,
+	REQ_SRC_OVERRUN = 1u << 3,
+	REQ_SRC_RUSH    = 1u << 4,
+};
 static struct {
-	bool ours, known, refused, hot;
+	bool ours, known, table_valid, set_allowed, refused, hot;
+	bool accepted_valid, rb_valid, pending_protective;
 	uint32_t count, key[MAX_LEVELS], khz[MAX_LEVELS];       /* key: what LEVEL_SET takes (index or value) */
-	uint32_t boot, ceiling, boost, now, limit;              /* indices into key[] and khz[]; limit: the thermal one */
-	uint32_t cool_ticks;                                    /* ticks under RELEASE_TENTHS since the limit last moved */
+	uint32_t boot, ceiling, boost, now, limit;              /* indices into key[] and khz[]; limit: thermal cap */
+	uint32_t request, req_src_mask, cap, cap_mask, target;
+	uint32_t rb_index, rb_key, rate_limit_us, fault_streak, last_failed_cap;
+	int32_t last_err;
+	uint64_t rate_limit_abs, last_set_at, retry_after, rb_at, next_get_at;
+	uint64_t eval_at, cool_abs;                             /* monotonic timebase for thermal limit recovery */
 	uint64_t low_since;                                     /* since when a slower level would do; 0: not */
-	bool rushed;                                            /* raised for a rushing frame: comes down without DOWN_MS */
+	uint64_t rushed_at;                                     /* last tick where rush raised the level */
+	bool rushed;                                            /* raised by a rushing frame: drops after RUSH_HOLD_MS without full DOWN_MS */
 	uint32_t push;                                          /* the level late frames ask for (perf_push()); 0: none */
 	uint64_t pushed_at;                                     /* ... and when that last moved */
-	uint64_t work, work_before;     /* clock (kHz) times time, all told and when the load was last taken */
-	uint32_t mean_khz;              /* the mean clock of the stretch the load was taken over */
-	uint64_t at[MAX_LEVELS], asking;                        /* time at each level and in LEVEL_SET, since the last report */
-	uint32_t changes, hot_entries;                          /* (hot_entries: times it reached HOT_TENTHS) */
-	uint32_t hot_by_temp, hot_by_no_reading;                /* ... of those, a reading at or over it, and no reading at all */
+	uint64_t acct_since, work, work_before;                 /* clock (kHz) times time, all told and at last load sample */
+	uint32_t mean_khz;                                      /* the mean clock of the stretch the load was taken over */
+	uint64_t at[MAX_LEVELS], asking;                        /* time at each level and in LEVEL_SET, since last report */
+	uint64_t cap_active_abs, limited_abs, unmet_abs, unknown_abs;
+	uint64_t src_load_abs, src_touch_abs, src_wi_abs, src_overrun_abs, src_rush_abs;
+	uint64_t hot_touch_abs, hot_wi_abs, hot_overrun_abs, hot_rush_abs;
+	uint32_t changes, hot_entries;
+	uint32_t hot_by_temp, hot_by_no_reading;
+	uint32_t set_fail, set_retries, get_ok, get_fail, get_mismatch_low, get_mismatch_high, get_skipped;
 	int32_t hottest, coolest;
-	/*
-	 * What the sensor group looked like, tick by tick, since the last report: how many ticks there
-	 * were, how many of them read at or over HOT_TENTHS, where the level spent that time, and how
-	 * often the set of sensors with a valid reading of their own changed. A set that changes every
-	 * tick is a valid bit dropping out, not a cluster that cooled ten degrees and heated back.
-	 */
 	uint32_t ticks, hot_ticks, mask_changes, valid_mask;
 	uint32_t raw_samples, cached_samples, expired_samples;
 	uint32_t cached_peak_ticks, no_peak_ticks;
 	uint64_t hot_at[MAX_LEVELS];
-	/*
-	 * Per sensor, over the window: the spread of what it contributed, and which of them produced
-	 * the maximum on a tick that read at or over HOT_TENTHS. A maximum that swings by more than
-	 * ten degrees is one sensor moving that far, or the maximum moving between sensors.
-	 */
 	int32_t smin[TSENS_SENSORS], smax[TSENS_SENSORS];
 	uint32_t hot_sensors;
-	/*
-	 * How fast the group maximum moved between ticks: the largest single move and how many reached
-	 * STEP_TENTHS. A twenty degree swing made of half degree moves is a die heating and cooling; the
-	 * same swing inside one tick is a reading. prev is the last maximum and outlives a report, so a
-	 * move across a window boundary is charged to the window it lands in.
-	 */
 	int32_t prev, step_max;
 	uint32_t steps;
+	uint64_t gap_start_stamp[TSENS_SENSORS];                /* per-sensor ongoing missing-VALID streak (ms+1, 0=none) */
+	uint32_t gap_max_ms, gap_events;
 } perf_domain[PERF_DOMAINS];
 
 static uint32_t reports;                /* which 30 s report this is, so a window can be placed in a run */
@@ -257,73 +258,6 @@ chain_mhz(void)
 	return nanos ? (uint32_t)(10000000ULL * 1000 / nanos) : 0;
 }
 
-static bool
-scmi_wait_free(uint32_t ms)
-{
-	uint64_t deadline;
-
-	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &deadline);
-	deadline += mach_absolute_time();
-	while ((scmi_shmem[SHMEM_STATUS / 4] & 3) == 0) {
-		if (mach_absolute_time() > deadline) {
-			return false;
-		}
-		delay_for_interval(10, NSEC_PER_USEC);
-	}
-	return true;
-}
-
-/* One command: `in_words` out; on return *words (at most what it was) back in `out`. The SCMI status
- * (0: success), or one of SCMI_BUSY and the others above. */
-static int32_t
-scmi_call(uint32_t message, const uint32_t *in, uint32_t in_words, uint32_t *out, uint32_t *words)
-{
-	uint32_t header = message | SCMI_PERF << 10 | (scmi_token++ & 0x3ff) << 18, got;
-
-	if (!scmi_wait_free(10)) {
-		return SCMI_BUSY;
-	}
-	scmi_shmem[SHMEM_STATUS / 4] = 0;
-	scmi_shmem[SHMEM_FLAGS / 4] = 0;
-	scmi_shmem[SHMEM_LENGTH / 4] = 4 + 4 * in_words;
-	scmi_shmem[SHMEM_HEADER / 4] = header;
-	for (uint32_t i = 0; i < in_words; i++) {
-		scmi_shmem[SHMEM_PAYLOAD / 4 + i] = in[i];
-	}
-	__builtin_arm_dsb(0xf);
-	*scmi_doorbell = 1;
-	if (!scmi_wait_free(50)) {
-		return SCMI_TIMEOUT;
-	}
-	if (scmi_shmem[SHMEM_STATUS / 4] & 2) {
-		return SCMI_CHANNEL_ERROR;
-	}
-	if (scmi_shmem[SHMEM_HEADER / 4] != header) {
-		return SCMI_WRONG_ANSWER;
-	}
-	got = scmi_shmem[SHMEM_LENGTH / 4];
-	got = got >= 8 ? (got - 8) / 4 : 0;
-	got = MIN(got, MIN(*words, SHMEM_WORDS - 1));
-	for (uint32_t i = 0; i < got; i++) {
-		out[i] = scmi_shmem[SHMEM_PAYLOAD / 4 + 1 + i];
-	}
-	*words = got;
-	return (int32_t)scmi_shmem[SHMEM_PAYLOAD / 4];
-}
-
-struct tsens_masks {
-	uint32_t raw;
-	uint32_t expired;
-};
-
-/*
- * The hottest reading of a group, in tenths of a degree; false if the group has none to give.
- * per[], when not NULL, gets what every sensor of the group contributed on this call: its own
- * reading, the last reading of its own that is still young enough to stand in, or NO_READING.
- * masks distinguishes a raw hardware reading from a cached value, and expiry from missing history.
- */
-static bool tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, struct tsens_masks *masks);
-
 /* For adreno8_speed_tick(): the last touch, which boosts the GPU as it boosts the processors. */
 uint64_t
 annibale_cpufreq_touched(void)
@@ -331,260 +265,15 @@ annibale_cpufreq_touched(void)
 	return os_atomic_load(&touch_at, relaxed);
 }
 
-/* For adreno8_speed_tick(): the GPU group, mapped only with cpufreq=N. */
-bool
-annibale_gpu_temperature(int32_t *tenths)
-{
-	return tsens_base[TSENS_GPU] != 0 && tsens_hottest(TSENS_GPU, tenths, NULL, NULL);
-}
+#include "annibale_cpufreq_tsens.inc"
+#include "annibale_cpufreq_scmi.inc"
 
 /*
- * The last reading of every sensor, so that a sensor whose valid bit happens to be clear on this
- * call still takes part in the maximum. That bit follows the sensor's measurement cycle and not its
- * health: dropping the two core sensors out of cluster 1 for one tick reads as a cluster that cooled
- * by more than ten degrees and heated straight back, which releases the thermal cap every few
- * hundred milliseconds. A reading is packed into one aligned 64-bit word -- milliseconds since boot
- * in the upper 48, signed tenths of a degree in the lower 16 -- because the governor thread and, for
- * the GPU group, whichever thread submits GPU work call this, and a value from one call with a
- * timestamp from another would make a stale reading look fresh.
- */
-static uint64_t tsens_seen[TSENS_GROUPS][TSENS_SENSORS];
-
-static bool
-tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, struct tsens_masks *masks)
-{
-	uint64_t ns, now_ms;
-	bool any = false;
-
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	now_ms = (ns / NSEC_PER_MSEC) & 0xffffffffffffULL;
-	if (per != NULL) {
-		for (uint32_t s = 0; s < TSENS_SENSORS; s++) {
-			per[s] = NO_READING;
-		}
-	}
-	if (masks != NULL) {
-		*masks = (struct tsens_masks){ 0 };
-	}
-	if (tsens_base[group] == 0) {
-		return false;
-	}
-	for (uint32_t s = tsens_groups[group].first; s <= tsens_groups[group].last; s++) {
-		uint32_t status = *(volatile uint32_t *)(tsens_base[group] + TSENS_STATUS(s));
-		uint64_t seen = os_atomic_load(&tsens_seen[group][s], relaxed);
-		int32_t t = (int32_t)(status << 20) >> 20;
-
-		if (status & TSENS_VALID) {
-			if (masks != NULL) {
-				masks->raw |= 1u << s;
-			}
-			os_atomic_store(&tsens_seen[group][s], now_ms << 16 | (uint16_t)(int16_t)t, relaxed);
-		} else if (seen == 0 || now_ms - (seen >> 16) > TSENS_STALE_MS) {
-			if (masks != NULL && seen != 0) {
-				masks->expired |= 1u << s;
-			}
-			continue;           /* nothing of its own for a while: this sensor is out */
-		} else {
-			t = (int16_t)(uint16_t)seen;
-		}
-		if (per != NULL) {
-			per[s] = t;
-		}
-		if (!any || t > *tenths) {
-			*tenths = t;
-			any = true;
-		}
-	}
-	return any;
-}
-
-static int
-temperatures(char *line, size_t size)
-{
-	int at = 0;
-
-	line[0] = 0;
-	for (unsigned g = 0; g < TSENS_GROUPS && at < (int)size; g++) {
-		int32_t t;
-
-		at += tsens_hottest(g, &t, NULL, NULL) ? snprintf(line + at, size - at, "%s%s %d.%d C", g ? ", " : "", tsens_groups[g].name, t / 10,
-		    (t < 0 ? -t : t) % 10) : snprintf(line + at, size - at, "%s%s no reading", g ? ", " : "", tsens_groups[g].name);
-	}
-	return at;
-}
-
-/* PERF_LEVEL_GET returns the key in the firmware's level table. */
-static bool
-perf_read_level(uint32_t d, uint32_t *index)
-{
-	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
-	uint32_t key, words = 1;
-	int32_t status = scmi_call(PERF_LEVEL_GET, &d, 1, &key, &words);
-
-	if (status != 0) {
-		tell("cpufreq: SCMI domain %u: level query failed (status %d)\n", d, status);
-		return false;
-	}
-	if (words == 0) {
-		tell("cpufreq: SCMI domain %u: level reply has no key\n", d);
-		return false;
-	}
-	for (uint32_t i = 0; i < pd->count; i++) {
-		if (pd->key[i] == key) {
-			*index = i;
-			return true;
-		}
-	}
-	tell("cpufreq: SCMI domain %u: unknown firmware level key %u\n", d, key);
-	return false;
-}
-
-/* The boost floor of domain d: its fastest level up to boost_mhz. */
-static void
-perf_set_boost(uint32_t d)
-{
-	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-	uint32_t boost = 0;
-
-	for (uint32_t i = 0; i <= pd->ceiling && i < pd->count; i++) {
-		boost = pd->khz[i] <= boost_mhz * 1000 ? i : boost;
-	}
-	pd->boost = boost;
-}
-
-/* Its attributes and levels (kept, slowest first, with the ceiling and the boost floor among them) to the log. */
-static void
-perf_describe(uint32_t d, uint32_t version)
-{
-	uint32_t out[SHMEM_WORDS], words, attributes, ceiling, cap = CEILING_MHZ;
-	uint32_t entry = version >= 0x40000 ? 5 : 3;    /* words a level takes (4.0 adds a frequency and an index) */
-	char name[17] = { 0 }, list[200];
-	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-	bool indexing;
-	int32_t status;
-	int at = 0;
-
-	words = 8;
-	status = scmi_call(PERF_DOMAIN_ATTRIBUTES, &d, 1, out, &words);
-	if (status != 0 || words < 4) {
-		tell("cpufreq: SCMI domain %u: no attributes (status %d)\n", d, status);
-		return;
-	}
-	attributes = out[0];
-	ceiling = 0;
-	PE_parse_boot_argn("cpufreq_mhz", &cap, sizeof(cap));
-	if (cap != 0) {
-		ceiling = cap * 1000;
-	}
-	indexing = entry == 5 && (attributes & PERF_LEVEL_INDEXING);
-	if (words >= 8) {
-		memcpy(name, &out[4], 16);
-	}
-	tell("cpufreq: SCMI domain %u \"%s\": attributes %#x, rate limit %u us, sustained %u kHz at level %u\n", d, name,
-	    attributes, out[1], out[2], out[3]);
-	pd->count = 0;
-	for (uint32_t index = 0; pd->count < MAX_LEVELS;) {
-		uint32_t in[2] = { d, index }, returned, remaining;
-
-		words = SHMEM_WORDS - 1;
-		status = scmi_call(PERF_DESCRIBE_LEVELS, in, 2, out, &words);
-		if (status != 0 || words < 1) {
-			break;
-		}
-		returned = out[0] & 0xfff;
-		remaining = out[0] >> 16;
-		if (returned == 0 || 1 + returned * entry > words) {
-			break;
-		}
-		for (uint32_t i = 0; i < returned && pd->count < MAX_LEVELS; i++) {
-			const uint32_t *e = &out[1 + i * entry];
-			uint32_t key = indexing ? e[4] : e[0], khz = entry == 5 && e[3] != 0 ? e[3] : e[0], j = pd->count++;
-
-			for (; j > 0 && pd->khz[j - 1] > khz; j--) {
-				pd->khz[j] = pd->khz[j - 1];
-				pd->key[j] = pd->key[j - 1];
-			}
-			pd->khz[j] = khz;
-			pd->key[j] = key;
-		}
-		index += returned;
-		if (remaining == 0) {
-			break;
-		}
-	}
-	list[0] = 0;
-	for (uint32_t i = 0; i < pd->count; i++) {
-		if (at < (int)sizeof(list) - 16) {
-			at += snprintf(list + at, sizeof(list) - at, " %u/%u", pd->khz[i] / 1000, pd->key[i]);
-		}
-	}
-	pd->ceiling = pd->boost = 0;
-	for (uint32_t i = 0; i < pd->count; i++) {
-		pd->ceiling = ceiling == 0 || pd->khz[i] <= ceiling ? i : pd->ceiling;
-	}
-	perf_set_boost(d);
-	pd->limit = pd->ceiling;
-	tell("cpufreq: SCMI domain %u: %u levels (MHz/%s):%s\n", d, pd->count, indexing ? "index" : "value", list);
-	if (pd->count == 0 || !perf_read_level(d, &pd->boot)) {
-		return;
-	}
-	pd->now = pd->boot;
-	tell("cpufreq: SCMI domain %u: at %u MHz; at most %u MHz, at least %u MHz for %u ms after a touch\n", d,
-	    pd->khz[pd->boot] / 1000, pd->khz[pd->ceiling] / 1000, pd->khz[pd->boost] / 1000, BOOST_MS);
-	pd->known = (attributes & PERF_LEVEL_SET_ALLOWED) != 0;
-}
-
-/*
- * The domain to level i (of its own, slowest first); its time at the old one counted up to `now`.
- * `boosts` carries the governor tick's boost states (bit 0 touch, bit 1 work interval, bit 2
- * overrun), which go onto the log line of every change: the 30 s histogram says where the level
- * sat on average, and whether a production stall came with a frequency dive needs the level and
- * the boosts at the moment of the change (b5r22's 10 Hz settle section: the boost mechanism
- * lapses across a wide enough frame gap, and only a per-change line can show it).
- */
-static void
-perf_go(uint32_t d, uint32_t i, uint64_t now, uint64_t *then, uint32_t boosts)
-{
-	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-	uint32_t in[2] = { d, pd->key[i] }, words = 0;
-	uint64_t began = mach_absolute_time(), ns;
-	int32_t status;
-
-	pd->at[pd->now] += now - *then;
-	pd->work += (now - *then) * pd->khz[pd->now];
-	*then = now;
-	if (i == pd->now) {
-		return;
-	}
-	status = scmi_call(PERF_LEVEL_SET, in, 2, NULL, &words);
-	pd->asking += mach_absolute_time() - began;
-	if (status != 0) {
-		pd->refused = true;     /* (not asked again every tick) */
-		tell("cpufreq: SCMI domain %u: level %u MHz refused (status %d); left as it is\n", d, pd->khz[i] / 1000, status);
-		return;
-	}
-	pd->now = i;
-	pd->changes++;
-	if (trace_levels) {
-		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-		annibale_tl("tl: cf %u %u %u at %llu t%u w%u o%u\n", d, i, pd->khz[i] / 1000, ns / 1000,
-		    boosts & 1, (boosts >> 1) & 1, (boosts >> 2) & 1);
-	}
-}
-
-static uint32_t
-batt_level_limit(uint32_t d)
-{
-	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
-
-	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
-}
-
-/*
- * Only the governor owns the live SCMI and thermal state. Publish one word
- * after initialization and after each tick, including refusals and cooling.
- * A callback needs no sensor read or per-domain walk. Blocked boosts still
- * extend their timers, so regular ticks and GPU work see them as before.
+ * Work-interval callbacks only need to know whether an upshift is possible.
+ * Publish the governor's effective thermal and battery caps as a single
+ * eligibility mask after SETs and readback. An uncertain SCMI outcome
+ * must be verified before another boost. Suppressing the wake does not
+ * shorten a work interval or inhibit the governor's regular tick.
  */
 static bool park_parked(uint32_t d);
 
@@ -595,17 +284,13 @@ perfctl_publish_wake_targets(void)
 
 	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 		const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
-		if (!pd->ours || !pd->known || pd->refused || park_parked(d)) {
+		if (!pd->ours || !pd->known || pd->refused || !pd->accepted_valid ||
+		    park_parked(d) || pd->now >= pd->cap || (pd->rb_valid && pd->rb_index > pd->cap)) {
 			continue;
 		}
-		uint32_t cap = batt_level_limit(d);
-		uint32_t limit = MIN(pd->limit, cap);
-
-		if (pd->now < limit) {
-			targets |= WI_WAKE_CEILING;
-			if (pd->now < pd->boost) {
-				targets |= WI_WAKE_BOOST;
-			}
+		targets |= WI_WAKE_CEILING;
+		if (pd->now < pd->boost) {
+			targets |= WI_WAKE_BOOST;
 		}
 	}
 	os_atomic_store(&wi_wake_targets, targets, relaxed);
@@ -614,6 +299,7 @@ perfctl_publish_wake_targets(void)
 static uint32_t
 batt_thermal_cap(uint32_t d)
 {
+	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	int batt_c = annibale_battery_temperature();
 	uint8_t next = batt_thermal_state;
 
@@ -632,7 +318,7 @@ batt_thermal_cap(uint32_t d)
 			tell("cpufreq: battery %d C -> thermal cap state %u\n", batt_c, next);
 		}
 	}
-	return batt_level_limit(d);
+	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
 }
 
 /* The level late frames ask for in domain d, 0 without any: up while they come, down once they stop. */
@@ -663,241 +349,129 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 {
 	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	uint32_t want = 0, khz = (uint32_t)((uint64_t)pd->mean_khz * busy / BUSY_TARGET);
-	uint32_t effective_limit, push = perf_push(d, now, overrun_boost);
+	uint32_t bcap, cap, cap_mask = 0, push = perf_push(d, now, overrun_boost);
 	uint64_t touched = os_atomic_load(&touch_at, relaxed);
+	uint64_t dt_abs = pd->eval_at != 0 && now > pd->eval_at ? now - pd->eval_at : 0;
+	uint64_t step_rise = rise_abs != 0 ? rise_abs : (uint64_t)RISE_MS * NSEC_PER_MSEC;
 	bool was_hot = pd->hot;
 
+	pd->eval_at = now;
 	pd->hot = !valid || t >= HOT_TENTHS;
 	pd->hot_entries += pd->hot && !was_hot;
 	pd->hot_by_temp += pd->hot && !was_hot && valid;
 	pd->hot_by_no_reading += pd->hot && !was_hot && !valid;
-	/*
-	 * Until 12377-cmd33 a hot tick sent the domain to its slowest level until every sensor was under
-	 * 60 C. On kernel-12377-cmd32-bo3 cluster 1 read 70 C on 2 ticks in 30 s and then spent 63-75%
-	 * of the window at 1017 MHz cooling that far; page swipes ran at 23 frames a second in those
-	 * stretches and at 54 outside them.
-	 */
 	if (!valid || t >= CUT_TENTHS) {
 		pd->limit = 0;
-		pd->cool_ticks = 0;
+		pd->cool_abs = 0;
 	} else if (t >= HOT_TENTHS) {
-		pd->limit -= pd->limit > 0;
-		pd->cool_ticks = 0;
-	} else if (t < RELEASE_TENTHS && pd->limit < pd->ceiling && ++pd->cool_ticks >= RISE_TICKS) {
-		pd->limit++;
-		pd->cool_ticks = 0;
+		/* Clamp to current accepted level before stepping down so a domain running below ceiling drops at once. */
+		if (pd->accepted_valid && pd->now < pd->limit) {
+			pd->limit = pd->now;
+		}
+		if (pd->limit > 0) {
+			pd->limit--;
+		}
+		pd->cool_abs = 0;
+	} else if (t < RELEASE_TENTHS && pd->limit < pd->ceiling) {
+		pd->cool_abs += dt_abs;
+		if (pd->cool_abs >= step_rise) {
+			pd->limit++;
+			pd->cool_abs = 0;
+		}
 	}
-	effective_limit = MIN(pd->limit, batt_thermal_cap(d));
+	cap = pd->ceiling;
+	if (pd->limit < pd->ceiling || !valid || t >= CUT_TENTHS) {
+		uint32_t tbits = CAP_SRC_THERMAL | (!valid ? CAP_SRC_NO_READING : 0u) |
+		    (valid && t >= CUT_TENTHS ? CAP_SRC_THERMAL_CUT : 0u);
+		if (pd->limit < cap) {
+			cap = pd->limit;
+			cap_mask = tbits;
+		} else if (pd->limit == cap) {
+			cap_mask |= tbits;
+		}
+	}
+	bcap = batt_thermal_cap(d);
+	if (batt_thermal_state != 0) {
+		uint32_t bbits = batt_thermal_state >= 2 ? CAP_SRC_BATT_HOT : CAP_SRC_BATT_WARM;
+		if (bcap < cap) {
+			cap = bcap;
+			cap_mask = bbits;
+		} else if (bcap == cap) {
+			cap_mask |= bbits;
+		}
+	}
+	pd->cap = cap;
+	pd->cap_mask = cap_mask;
 	if (mode == 3) {
-		return effective_limit;
+		pd->request = pd->ceiling;
+		pd->req_src_mask = pd->ceiling > 0 ? REQ_SRC_LOAD : 0u;
+		return cap;
 	}
+	uint32_t src_mask = 0u;
+	bool touch_active = touched != 0 && now - touched < boost_abs;
 	while (want < pd->ceiling && pd->khz[want] < khz) {
 		want++;
 	}
-	if (((touched != 0 && now - touched < boost_abs) || wi_boost) && want < pd->boost) {
+	if (want > 0) {
+		src_mask |= REQ_SRC_LOAD;
+	}
+	if ((touch_active || wi_boost) && want < pd->boost) {
+		if (touch_active) {
+			src_mask |= REQ_SRC_TOUCH;
+		}
+		if (wi_boost) {
+			src_mask |= REQ_SRC_WI;
+		}
 		want = pd->boost;
 	}
-	want = MAX(want, push);
+	if (push > want) {
+		src_mask |= REQ_SRC_OVERRUN;
+		want = push;
+	}
+	uint32_t before_rush = want;
 	while (rush && want < pd->ceiling && pd->khz[want + 1] <= rush_mhz * 1000) {
 		want++;
 	}
-	pd->rushed |= rush;
-	return MIN(want, effective_limit);
+	if (want > before_rush) {
+		src_mask |= REQ_SRC_RUSH;
+		pd->rushed = true;
+		pd->rushed_at = now;
+	} else if (before_rush >= pd->now && before_rush > 0) {
+		pd->rushed = false;
+	}
+	pd->request = want;
+	pd->req_src_mask = src_mask;
+	return MIN(want, cap);
 }
 
-/*
- * Append to line[at] and say where the line ends now. snprintf returns the length the text wanted,
- * not the length that fitted, so an append to a full line has to be clamped here rather than handed
- * to the next one as a size.
- */
-static int
-catf(char *line, int at, size_t size, const char *format, ...) __printflike(4, 5);
-
-static int
-catf(char *line, int at, size_t size, const char *format, ...)
-{
-	va_list ap;
-	int wanted;
-
-	if (at < 0) {
-		return 0;
-	}
-	if ((size_t)at >= size - 1) {
-		return at;
-	}
-	va_start(ap, format);
-	wanted = vsnprintf(line + at, size - at, format, ap);
-	va_end(ap);
-	return wanted < 0 ? at : MIN(at + wanted, (int)size - 1);
-}
-
-/*
- * Each report line is assembled here and printed on its own. 256 bytes bounds the longest one: the
- * 30 s gear histogram measured 216 characters on the device, and vsnprintf cuts a longer line
- * without saying so. The console printer's own line buffer is the same size and drops what does not
- * fit, newline included, unless it drains when full, which the iOS 26 tree does (xnu26 piece 48a).
- */
-#define REPORT_LINE             256
-
-static void
-report(uint64_t span)
-{
-	char line[REPORT_LINE];
-	int at = 0;
-
-	reports++;
-	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
-		__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-		uint64_t ns, hot_ns = 0;
-		uint32_t seen = 0, swung = 0;
-
-		if (!pd->ours || span == 0) {
-			continue;
-		}
-		if (mode == 2 && pd->count != 0) {
-			uint32_t level;
-			if (perf_read_level(d, &level)) {
-				tell("cpufreq: SCMI domain %u: firmware level %u (%u kHz) at end of window %u\n",
-				    d, pd->key[level], pd->khz[level], reports);
-			}
-		}
-		if (!pd->known) {
-			continue;
-		}
-		at = snprintf(line, sizeof(line), "cpufreq: domain %u in %llu s:", d, span / NSEC_PER_SEC);
-		for (uint32_t i = 0; i < pd->count && at < (int)sizeof(line) - 24; i++) {
-			absolutetime_to_nanoseconds(pd->at[i], &ns);
-			if (ns * 100 / span != 0) {
-				at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, ns * 100 / span);
-			}
-			pd->at[i] = 0;
-		}
-		absolutetime_to_nanoseconds(pd->asking, &ns);
-		if (governing) {
-			at = catf(line, at, sizeof(line), "; %u changes, %llu us each; %u times at the limit; ", pd->changes,
-			    pd->changes ? ns / 1000 / pd->changes : 0, pd->hot_entries);
-		} else {
-			at = catf(line, at, sizeof(line), " ");
-		}
-		if (pd->hottest == NO_READING) {
-			at = catf(line, at, sizeof(line), "no reading");
-		} else {
-			at = catf(line, at, sizeof(line), "hottest %d.%d C", pd->hottest / 10, (pd->hottest < 0 ? -pd->hottest : pd->hottest) % 10);
-		}
-		printf("%s\n", line);
-
-		/* What the window's readings were made of: the spread, why the cap was entered, how
-		 * steady the set of sensors with a reading of their own was, how fast the maximum moved
-		 * from one tick to the next, and how many sensors moved that far themselves. */
-		at = snprintf(line, sizeof(line), "cpufreq: domain %u window %u: ", d, reports);
-		if (pd->coolest == NO_READING) {
-			at = catf(line, at, sizeof(line), "no reading");
-		} else {
-			at = catf(line, at, sizeof(line), "coolest %d.%d C", pd->coolest / 10,
-			    (pd->coolest < 0 ? -pd->coolest : pd->coolest) % 10);
-		}
-		at = catf(line, at, sizeof(line), "; %u by temperature, %u without a reading; %u ticks, sensor sets changed %u",
-		    pd->hot_by_temp, pd->hot_by_no_reading, pd->ticks, pd->mask_changes);
-		for (uint32_t s = tsens_groups[d].first; s <= tsens_groups[d].last; s++) {
-			seen += pd->smin[s] != NO_READING;
-			swung += pd->smin[s] != NO_READING && pd->smax[s] - pd->smin[s] >= SWING_TENTHS;
-		}
-		at = catf(line, at, sizeof(line), "; largest step %d.%d C, %u ticks stepped %d.%d C or more, "
-		    "%u of %u sensors spread %d.%d C or more", pd->step_max / 10, pd->step_max % 10, pd->steps,
-		    STEP_TENTHS / 10, STEP_TENTHS % 10, swung, seen, SWING_TENTHS / 10, SWING_TENTHS % 10);
-		printf("%s\n", line);
-
-		/*
-		 * The ticks that read at or over HOT_TENTHS, and the levels those ticks were spent at. This
-		 * is what says whether the cap held: a window's peak reading says nothing about the 30 s of
-		 * shares next to it.
-		 */
-		for (uint32_t i = 0; i < pd->count; i++) {
-			absolutetime_to_nanoseconds(pd->hot_at[i], &ns);
-			hot_ns += ns;
-		}
-		at = snprintf(line, sizeof(line), "cpufreq: domain %u hot ticks %u of %u, %llu ms of %llu ms%s", d, pd->hot_ticks,
-		    pd->ticks, hot_ns / NSEC_PER_MSEC, span / NSEC_PER_MSEC, (governing || hot_ns == 0) ? ":" : "");
-		if (hot_ns == 0) {
-			catf(line, at, sizeof(line), " none");
-		} else {
-			for (uint32_t i = 0; i < pd->count && at < (int)sizeof(line) - 24; i++) {
-				absolutetime_to_nanoseconds(pd->hot_at[i], &ns);
-				if (governing && ns * 100 / hot_ns != 0) {
-					at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, ns * 100 / hot_ns);
-				}
-				pd->hot_at[i] = 0;
-			}
-		}
-		printf("%s\n", line);
-
-		/*
-		 * Which sensors produced that maximum, and how far each of them moved over the window. A
-		 * group maximum that swings by more than ten degrees is either one sensor moving that far
-		 * in a fraction of a second or the maximum alternating between sensors, and this is what
-		 * tells the two apart.
-		 */
-		if (pd->hot_sensors != 0) {
-			at = snprintf(line, sizeof(line), "cpufreq: domain %u sensors at the maximum on a hot tick:", d);
-			for (uint32_t s = tsens_groups[d].first; s <= tsens_groups[d].last && at < (int)sizeof(line) - 24; s++) {
-				if ((pd->hot_sensors & (1u << s)) == 0) {
-					continue;
-				}
-				at = catf(line, at, sizeof(line), " %u %d.%d-%d.%d C", s, pd->smin[s] / 10,
-				    (pd->smin[s] < 0 ? -pd->smin[s] : pd->smin[s]) % 10, pd->smax[s] / 10,
-				    (pd->smax[s] < 0 ? -pd->smax[s] : pd->smax[s]) % 10);
-			}
-			printf("%s\n", line);
-		}
-
-		uint32_t sensor_ticks = pd->ticks * (tsens_groups[d].last - tsens_groups[d].first + 1);
-		uint32_t unseen = sensor_ticks - pd->raw_samples - pd->cached_samples - pd->expired_samples;
-		printf("cpufreq: domain %u TSENS window %u: sensor-ticks raw %u cached %u expired %u unseen %u; "
-		    "ticks with cached-only peak %u, no peak %u of %u\n", d, reports,
-		    pd->raw_samples, pd->cached_samples, pd->expired_samples, unseen,
-		    pd->cached_peak_ticks, pd->no_peak_ticks, pd->ticks);
-		pd->raw_samples = 0;
-		pd->cached_samples = 0;
-		pd->expired_samples = 0;
-		pd->cached_peak_ticks = 0;
-		pd->no_peak_ticks = 0;
-		pd->changes = 0;
-		pd->hot_entries = 0;
-		pd->hot_by_temp = 0;
-		pd->hot_by_no_reading = 0;
-		pd->asking = 0;
-		pd->hottest = NO_READING;
-		pd->coolest = NO_READING;
-		pd->ticks = 0;
-		pd->hot_ticks = 0;
-		pd->mask_changes = 0;
-		pd->hot_sensors = 0;
-		pd->step_max = 0;
-		pd->steps = 0;
-		for (uint32_t s = 0; s < TSENS_SENSORS; s++) {
-			pd->smin[s] = pd->smax[s] = NO_READING;
-		}
-	}
-	at = snprintf(line, sizeof(line), "cpufreq: ");
-	temperatures(line + at, sizeof(line) - at);
-	printf("%s\n", line);
-}
-
+#include "annibale_cpufreq_report.inc"
+#include "annibale_cpufreq_launch.inc"
 #include "annibale_cpufreq_park.inc"
 
 static void
 governor_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_before[MAX_CORES] = { 0 }, then = mach_absolute_time(), level_since[PERF_DOMAINS], boost_abs, down_abs;
-	uint64_t report_ns = 0, measured = then, measure_abs, ddr_until = 0;
+	uint64_t idle_before[MAX_CORES] = { 0 }, then = mach_absolute_time(), boost_abs, down_abs, rush_hold_abs;
+	uint64_t report_ns = 0, measured = then, measure_abs, ddr_until = 0, get_abs = 0;
 	uint32_t busy[PERF_DOMAINS] = { 0 };
 
 	nanoseconds_to_absolutetime(MEASURE_MS * NSEC_PER_MSEC, &measure_abs);
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
 	nanoseconds_to_absolutetime(DOWN_MS * NSEC_PER_MSEC, &down_abs);
+	nanoseconds_to_absolutetime(RUSH_HOLD_MS * NSEC_PER_MSEC, &rush_hold_abs);
+	if (rise_abs == 0) {
+		nanoseconds_to_absolutetime((uint64_t)RISE_MS * NSEC_PER_MSEC, &rise_abs);
+	}
+	if (get_interval_ms != 0) {
+		nanoseconds_to_absolutetime((uint64_t)get_interval_ms * NSEC_PER_MSEC, &get_abs);
+	}
 	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
-		level_since[d] = then;
+		perf_domain[d].acct_since = then;
+		perf_domain[d].eval_at = then;
+		if (perf_domain[d].next_get_at == 0 && get_abs != 0) {
+			perf_domain[d].next_get_at = then + (get_abs / 2u) * (d + 1u);
+		}
 		perf_domain[d].hottest = NO_READING;
 		perf_domain[d].coolest = NO_READING;
 		perf_domain[d].prev = NO_READING;
@@ -911,15 +485,39 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 	park_init(topology);
 	for (;;) {
 		uint64_t now, span, ns;
+		struct tsens_sample_out samples[TSENS_GROUPS];
+		int32_t per[PERF_DOMAINS][TSENS_SENSORS];
+		bool protective[PERF_DOMAINS] = { false, false };
+		bool urgent_set_ran = false;
 
-		uint32_t tick_ms = mach_absolute_time() < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS;
+		uint64_t sleep_now = mach_absolute_time();
+		uint32_t tick_ms = sleep_now < os_atomic_load(&wi_rush_until, relaxed) ? RUSH_TICK_MS : TICK_MS;
+		if (tick_ms > RUSH_TICK_MS) {
+			uint64_t ovr_until = os_atomic_load(&wi_overrun_until, relaxed);
+			for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+				const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+				if (pd->ours && pd->known && pd->rushed && pd->low_since != 0) {
+					uint64_t hold_until = pd->rushed_at + rush_hold_abs;
+					if (ovr_until > hold_until) {
+						hold_until = ovr_until;
+					}
+					if (hold_until > sleep_now) {
+						uint64_t rem_ns = 0;
+						absolutetime_to_nanoseconds(hold_until - sleep_now, &rem_ns);
+						uint32_t rem_ms = (uint32_t)((rem_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+						tick_ms = MIN(tick_ms, MAX(rem_ms, RUSH_TICK_MS));
+					} else {
+						tick_ms = MIN(tick_ms, RUSH_TICK_MS);
+					}
+				}
+			}
+		}
 
 		/* With the panel off and little to do, the lowest clock and the temperature can wait for a common beat. */
 		assert_wait_deadline((event_t)&touch_at, THREAD_UNINT,
 		    annibale_rest_deadline(tick_ms, MAX(busy[0], busy[1]) < OFF_BUSY ? OFF_TICK_MS : tick_ms));
 		thread_block(THREAD_CONTINUE_NULL);
 		annibale_freeze_check(annibale_touch_last());
-		AnnibaleGPUIdleSpeed();
 		now = mach_absolute_time();
 		span = now - then;
 		if (span == 0) {
@@ -943,10 +541,8 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				core_busy[i] = (uint32_t)((window - idle_span) * 1000 / window);
 				busy[d] = MAX(busy[d], core_busy[i]);
 			}
-			/* Work is busy time at the clock it was busy at: a short rush would otherwise count the whole stretch
-			 * at its own clock, ask for more, and count the next one at that. */
 			for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
-				uint64_t work = perf_domain[d].work + (now - level_since[d]) * perf_domain[d].khz[perf_domain[d].now];
+				uint64_t work = perf_domain[d].work + (now - perf_domain[d].acct_since) * perf_domain[d].khz[perf_domain[d].now];
 
 				perf_domain[d].mean_khz = (uint32_t)((work - perf_domain[d].work_before) / window);
 				perf_domain[d].work_before = work;
@@ -954,50 +550,58 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			park_measure(core_busy, need_khz, now);
 			measured = now;
+		} else {
+			park_launch_sync(now);
 		}
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
-		bool rush = now < os_atomic_load(&wi_rush_until, relaxed);
+		bool fingerprint = now < os_atomic_load(&fp_work_until, relaxed);
+		bool rush = now < os_atomic_load(&wi_rush_until, relaxed) || fingerprint;
 		uint64_t touched = os_atomic_load(&touch_at, relaxed);
 		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
-		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0);
+		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0) | (fingerprint ? 8 : 0);
+
+		/* Sample all three TSENS groups on the same `now` and publish the read-only thermal snapshot. */
+		for (unsigned g = 0; g < TSENS_GROUPS; g++) {
+			(void)tsens_scan_group(g, now, &samples[g], g < PERF_DOMAINS ? per[g] : NULL);
+		}
+		thermal_snapshot_publish(now, samples);
+
+		/* Update per-domain thermal stats, accounting, and desired targets before any SCMI traffic. */
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];
-			int32_t t = 0, per[TSENS_SENSORS];
-			struct tsens_masks masks;
-			bool valid = tsens_hottest(d, &t, per, &masks), hot_tick, raw_peak = false;
+			bool valid = samples[d].valid;
+			int32_t t = samples[d].peak_deci_c;
+			bool hot_tick = valid && t >= HOT_TENTHS;
 			uint32_t want;
 
 			if (!pd->ours || !pd->known) {
 				continue;
 			}
-			hot_tick = valid && t >= HOT_TENTHS;
 			for (uint32_t s = tsens_groups[d].first; s <= tsens_groups[d].last; s++) {
-				if (per[s] == NO_READING) {
+				if (per[d][s] == NO_READING) {
 					continue;
 				}
-				if (masks.raw & (1u << s)) {
-					raw_peak |= per[s] == t;
-				} else {
+				if (!(samples[d].raw_mask & (1u << s))) {
 					pd->cached_samples++;
 				}
-				pd->smin[s] = pd->smin[s] == NO_READING ? per[s] : MIN(pd->smin[s], per[s]);
-				pd->smax[s] = pd->smax[s] == NO_READING ? per[s] : MAX(pd->smax[s], per[s]);
-				if (hot_tick && per[s] == t) {
+				pd->smin[s] = pd->smin[s] == NO_READING ? per[d][s] : MIN(pd->smin[s], per[d][s]);
+				pd->smax[s] = pd->smax[s] == NO_READING ? per[d][s] : MAX(pd->smax[s], per[d][s]);
+				if (hot_tick && per[d][s] == t) {
 					pd->hot_sensors |= 1u << s;
 				}
 			}
-			pd->raw_samples += __builtin_popcount(masks.raw);
-			pd->expired_samples += __builtin_popcount(masks.expired);
-			pd->cached_peak_ticks += valid && !raw_peak;
+			tsens_track_gaps(d, now, samples[d].raw_mask);
+			pd->raw_samples += __builtin_popcount(samples[d].raw_mask);
+			pd->expired_samples += __builtin_popcount(samples[d].expired_mask);
+			pd->cached_peak_ticks += valid && !samples[d].peak_is_raw;
 			pd->no_peak_ticks += !valid;
-			pd->mask_changes += pd->ticks != 0 && masks.raw != pd->valid_mask;
-			pd->valid_mask = masks.raw;
+			pd->mask_changes += pd->ticks != 0 && samples[d].raw_mask != pd->valid_mask;
+			pd->valid_mask = samples[d].raw_mask;
 			pd->ticks++;
 			pd->hot_ticks += hot_tick;
-			/* the interval perf_go() below is about to close, charged to the level in force then */
-			pd->hot_at[pd->now] += hot_tick ? now - level_since[d] : 0;
+			pd->hot_at[pd->now] += hot_tick ? now - pd->acct_since : 0;
 			if (valid) {
 				int32_t step;
 
@@ -1009,43 +613,125 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				pd->steps += step >= STEP_TENTHS;
 			}
 			pd->prev = valid ? t : NO_READING;
-			if (!governing || pd->refused) {
-				if (governing) {
-					pd->at[pd->now] += now - level_since[d];
-				}
-				pd->work += (now - level_since[d]) * pd->khz[pd->now];
-				level_since[d] = now;
+			perf_account_interval(d, now);
+			if (!governing) {
 				continue;
 			}
 			want = perf_want(d, busy[d], now, boost_abs, valid, t, wi_boost, overrun_boost, rush);
-			want = park_level(d, want, now);
-			if (want > pd->now || pd->limit < pd->now || (batt_thermal_state != 0 && want < pd->now)) {
-				pd->low_since = 0;
-				perf_go(d, want, now, &level_since[d], boosts);
-			} else if (want < pd->now) {
-				pd->low_since = pd->low_since ? pd->low_since : now;
-				perf_go(d, pd->rushed || now - pd->low_since >= down_abs ? want : pd->now, now, &level_since[d], boosts);
-				pd->low_since = pd->now == want ? 0 : pd->low_since;
-				pd->rushed &= rush;
-			} else {
-				pd->low_since = 0;
-				perf_go(d, want, now, &level_since[d], boosts);
-			}
+			want = park_level(d, want, pd->cap, now);
+			pd->target = want;
+			protective[d] = (pd->accepted_valid && pd->now > pd->cap) ||
+			    (!pd->accepted_valid && pd->cap < pd->ceiling) ||
+			    (pd->rb_valid && pd->rb_index > pd->cap);
 		}
+
+		/* Pass 1: execute protective downclocks before any upscaling or observation GET. */
 		if (governing) {
+			scmi_channel_try_clear_dirty();
+			for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+				__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+
+				if (!pd->ours || !pd->known || pd->refused || !protective[d]) {
+					continue;
+				}
+				pd->low_since = 0;
+				if (perf_go(d, pd->target, now, boosts, true)) {
+					urgent_set_ran = true;
+					pd->rushed = false;
+				}
+			}
+			/* Pass 2: normal frequency transitions and upscaling. */
+			for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+				__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+				uint32_t want = pd->target;
+
+				if (!pd->ours || !pd->known || pd->refused || protective[d]) {
+					continue;
+				}
+				if (want > pd->now) {
+					pd->low_since = 0;
+					(void)perf_go(d, want, now, boosts, false);
+				} else if (want < pd->now) {
+					bool rush_expired = pd->rushed && !overrun_boost &&
+					    now >= pd->rushed_at && now - pd->rushed_at >= rush_hold_abs;
+					pd->low_since = pd->low_since ? pd->low_since : now;
+					if (park_parked(d) || rush_expired || now - pd->low_since >= down_abs) {
+						(void)perf_go(d, want, now, boosts, false);
+					}
+					if (pd->now == want) {
+						pd->low_since = 0;
+						pd->rushed &= rush;
+					}
+				} else {
+					pd->low_since = 0;
+				}
+			}
+			/* Pass 3: at most one observation or post-fault verification GET per tick. */
+			uint32_t cfg_get_ms = get_interval_ms;
+			if (cfg_get_ms != 0) {
+				nanoseconds_to_absolutetime((uint64_t)cfg_get_ms * NSEC_PER_MSEC, &get_abs);
+			} else {
+				get_abs = 0;
+			}
+			if (urgent_set_ran || scmi_channel_dirty) {
+				for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+					__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+					if (pd->ours && pd->known && pd->accepted_valid && !park_parked(d) &&
+					    get_abs != 0 && now >= pd->next_get_at) {
+						pd->get_skipped++;
+						pd->next_get_at = now + get_abs;
+					}
+				}
+			} else {
+				int pick = -1;
+				for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+					__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+					if (pd->ours && pd->known && !pd->accepted_valid && !pd->refused && now >= pd->next_get_at) {
+						pick = (int)d;
+						break;
+					}
+				}
+				if (pick < 0 && get_abs != 0) {
+					for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+						__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+						if (!pd->ours || !pd->known || now < pd->next_get_at) {
+							continue;
+						}
+						/*
+						 * K90 CPUCP returns SCMI_FW_INVALID_PARAM (-2) for PERF_LEVEL_GET on a
+						 * parked/power-collapsed cluster; skip routine polls while parked so we do
+						 * not wake CPUCP or count spurious GET failures.
+						 */
+						if (park_parked(d) && !pd->pending_protective) {
+							pd->next_get_at = now + get_abs;
+							continue;
+						}
+						pick = (int)d;
+						break;
+					}
+				}
+				if (pick >= 0) {
+					perf_observe_get((uint32_t)pick, now, boosts);
+					perf_domain[pick].next_get_at = now +
+					    (get_abs != 0 ? get_abs : perf_retry_backoff_abs(&perf_domain[pick]));
+				}
+			}
 			perfctl_publish_wake_targets();
 		}
+
 		/*
-		 * The memory's clock follows the fastest of its requesters. With the GPU at a low speed its request is low
-		 * as well, and at 2736 MHz two frames in a hundred came a refresh late for the processors' waiting on it.
+		 * Memory clock request and GPU idle tick run strictly after CPU thermal actions so
+		 * GPU HFI drain never delays an urgent processor downclock.
 		 */
 		ddr_until = (boosts & 3) != 0 ? now + down_abs : ddr_until;
 		annibale_ddr_request(governing && now < ddr_until ? ddr_mhz : 0);
+		AnnibaleGPUIdleSpeed();
 		absolutetime_to_nanoseconds(span, &ns);
 		report_ns += ns;
 		then = now;
 		if (report_ns >= REPORT_MS * NSEC_PER_MSEC) {
-			report(report_ns);
+			tsens_diag_capture();
+			report(report_ns, now);
 			report_ns = 0;
 		}
 	}
@@ -1065,6 +751,46 @@ annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2])
 	}
 }
 
+/* Lock-free thermal cap and fast-cluster park state for the framebuffer performance overlay. */
+void annibale_cpufreq_hud_state(uint32_t *cap_mask, bool *fast_parked);
+void
+annibale_cpufreq_hud_state(uint32_t *cap_mask, bool *fast_parked)
+{
+	uint32_t mask = 0;
+
+	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+		const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+
+		if (pd->ours && pd->known) {
+			mask |= pd->cap_mask;
+		}
+	}
+	if (cap_mask != NULL) {
+		*cap_mask = mask;
+	}
+	if (fast_parked != NULL) {
+		*fast_parked = park_parked(1);
+	}
+}
+
+/* Serialized sensor work starts before the first touch. Bound the request even
+ * if the firmware stalls. The governor still applies thermal and battery caps. */
+void
+annibale_cpufreq_fingerprint(bool active)
+{
+	if (!governing) {
+		return;
+	}
+	uint64_t until = 0;
+	if (active) {
+		uint64_t duration;
+		nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &duration);
+		until = mach_absolute_time() + duration;
+	}
+	os_atomic_store(&fp_work_until, until, relaxed);
+	thread_wakeup((event_t)&touch_at);
+}
+
 /* A touch (annibale_input.c's touch_post()): the governor raises the level now rather than at its next tick. */
 void
 annibale_cpufreq_touch(void)
@@ -1077,6 +803,10 @@ annibale_cpufreq_touch(void)
 	}
 }
 
+#ifdef KERNEL
+static void gemnoc_qos_apply_boot(void);
+#endif
+
 void
 annibale_cpufreq_init(void)
 {
@@ -1086,21 +816,35 @@ annibale_cpufreq_init(void)
 	thread_t thread;
 	int32_t status;
 
+#ifdef KERNEL
+	gemnoc_qos_apply_boot();
+#endif
+	annibale_spmi_adc5_init();
 	if (!PE_parse_boot_argn("cpufreq", &mode, sizeof(mode)) || mode < 1 || mode > 3) {
+		thermal_snapshot_reset(false);
 		return;
 	}
 	for (unsigned g = 0; g < TSENS_GROUPS; g++) {
 		tsens_base[g] = ml_io_map(tsens_groups[g].phys, 0x200);
 	}
-	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+	thermal_snapshot_reset(true);
+	tsens_diag_capture();
+	uint32_t fast_mask = 0, allowed_mask = 0;
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CORES; i++) {
 		uint32_t cluster = (topology->cpus[i].phys_id >> 16) & 0xff;
 
+		allowed_mask |= 1u << i;
+		if (cluster == 1u) {
+			fast_mask |= 1u << i;
+		}
 		if (cluster < PERF_DOMAINS) {
 			perf_domain[cluster].ours = true;
 		}
 	}
+	launch_boost_init(fast_mask, allowed_mask);
 	scmi_shmem = (volatile uint32_t *)ml_io_map(SCMI_SHMEM_PHYS, SCMI_SHMEM_SIZE);
 	scmi_doorbell = (volatile uint32_t *)(ml_io_map(SCMI_DOORBELL_PHYS, SCMI_DOORBELL_SIZE) + SCMI_DOORBELL);
+	scmi_channel_dirty = false;
 	temperatures(line, sizeof(line));
 	tell("cpufreq: %s; SCMI channel status %#x; a chain of adds at %u MHz on core %#llx\n", line, scmi_shmem[SHMEM_STATUS / 4],
 	    chain_mhz(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
@@ -1126,6 +870,7 @@ annibale_cpufreq_init(void)
 	nanoseconds_to_absolutetime(50ULL * NSEC_PER_MSEC, &wi_run_gap_abs);
 	nanoseconds_to_absolutetime(PUSH_GAP_MS * NSEC_PER_MSEC, &push_gap_abs);
 	nanoseconds_to_absolutetime(PUSH_HOLD_MS * NSEC_PER_MSEC, &push_hold_abs);
+	nanoseconds_to_absolutetime((uint64_t)RISE_MS * NSEC_PER_MSEC, &rise_abs);
 	PE_parse_boot_argn("touch_lat", &trace_levels, sizeof(trace_levels));
 	PE_parse_boot_argn("cpufreq_overrun", &overrun_levels, sizeof(overrun_levels));
 	PE_parse_boot_argn("cpufreq_late", &late_percent, sizeof(late_percent));
@@ -1143,6 +888,53 @@ annibale_cpufreq_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+static int
+sched_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint64_t cluster_csw[PERF_DOMAINS] = { 0 };
+	uint64_t cluster_ui_ns[PERF_DOMAINS] = { 0 };
+	uint64_t cluster_bg_ns[PERF_DOMAINS] = { 0 };
+	char text[512];
+	int at = 0;
+
+	if (topology == NULL) {
+		return SYSCTL_OUT(req, "unavailable", sizeof("unavailable"));
+	}
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CORES; i++) {
+		uint32_t d = (topology->cpus[i].phys_id >> 16) & 0xffu;
+		uint64_t ui_ticks, bg_ticks, ui_ns = 0, bg_ns = 0;
+
+		if (d >= PERF_DOMAINS) {
+			continue;
+		}
+		cluster_csw[d] += os_atomic_load(&sched_cpu_stats[i].csw_count, relaxed);
+		ui_ticks = os_atomic_load(&sched_cpu_stats[i].class_ticks[PERFCONTROL_CLASS_UI], relaxed) +
+		    os_atomic_load(&sched_cpu_stats[i].class_ticks[PERFCONTROL_CLASS_ABOVEUI], relaxed) +
+		    os_atomic_load(&sched_cpu_stats[i].class_ticks[PERFCONTROL_CLASS_USER_INITIATED], relaxed);
+		bg_ticks = os_atomic_load(&sched_cpu_stats[i].class_ticks[PERFCONTROL_CLASS_UTILITY], relaxed) +
+		    os_atomic_load(&sched_cpu_stats[i].class_ticks[PERFCONTROL_CLASS_BACKGROUND], relaxed);
+		absolutetime_to_nanoseconds(ui_ticks, &ui_ns);
+		absolutetime_to_nanoseconds(bg_ticks, &bg_ns);
+		cluster_ui_ns[d] += ui_ns;
+		cluster_bg_ns[d] += bg_ns;
+	}
+	at = snprintf(text, sizeof(text), "cpus=%u rec=%#x c0(csw=%llu ui=%llums bg=%llums) c1(csw=%llu ui=%llums bg=%llums)",
+	    topology->num_cpus, park.now,
+	    (unsigned long long)cluster_csw[0], (unsigned long long)(cluster_ui_ns[0] / NSEC_PER_MSEC),
+	    (unsigned long long)(cluster_bg_ns[0] / NSEC_PER_MSEC),
+	    (unsigned long long)cluster_csw[1], (unsigned long long)(cluster_ui_ns[1] / NSEC_PER_MSEC),
+	    (unsigned long long)(cluster_bg_ns[1] / NSEC_PER_MSEC));
+	return SYSCTL_OUT(req, text, MIN((size_t)at + 1u, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sched_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sched_stats_sysctl, "A", "Per-cluster scheduler context switch and QoS residency summary");
+
+#ifdef KERNEL
+#include "annibale_cpufreq_gemnoc.inc"
+#endif
 
 static int
 cpufreq_boost_sysctl SYSCTL_HANDLER_ARGS

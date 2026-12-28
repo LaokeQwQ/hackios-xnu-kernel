@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Compile the production read-only pitch policy without requiring Metal.
+"""Compile the production IOSurface pitch policy without requiring Metal.
 
-Substitute a caller-supplied superclass answer. Exercise the exact predicate
-selecting the copy before direct A830 import, not the GPU copy itself.
+Substitute a caller-supplied superclass answer. Exercise the format and usage
+switch and its early copy predicate, not the GPU copy or backing reuse.
 """
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import tempfile
@@ -24,13 +23,16 @@ def methods(source):
         inherited = f"[super {method}]"
         assert body.count(inherited) == 1
         code.append(f"static size_t {name}(size_t inherited)\n" + body.replace(inherited, "inherited"))
-    route = re.search(r"if \((took\.rowBytes[^\n]+)\) \{\s*copy = rw_surface_through_copy\(", source)
-    assert route, "missing copy route"
-    plane = source.index("if (ann_surface_plane(")
+    # The rotated import has a different plane and never takes this route.
+    plane = source.index("if (ann_surface_plane(s, p,")
     direct = source.index("texture = ann_texture_for_surface(", plane)
-    assert plane < route.start() < direct
-    assert "return copy;" in source[route.end():direct]
-    code.append("static int via_copy(struct plane took) { return " + route[1] + "; }")
+    policy = source.index("NSUInteger row_align", plane, direct)
+    copy = source.index("copy = rw_surface_through_copy(", policy, direct)
+    reuse = source.index("copy = rw_surface_through_copy(", copy + 1, direct)
+    assert "&took, allocation_base)" in source[copy:reuse] and "return copy;" in source[copy:reuse]
+    # Keep the driver's local alignment calculation and actual if statement.
+    code.append("static int via_copy(struct plane took, struct shape shape) {\n"
+                + source[policy:copy] + "return 1;\n    }\n    return 0;\n}")
     return "\n".join(code)
 
 
@@ -38,13 +40,24 @@ PREFIX = r"""
 #include <assert.h>
 #include <stddef.h>
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
+typedef size_t NSUInteger;
 struct plane { unsigned rowBytes, offset; };
+struct shape { unsigned pixel_format, usage; };
+enum { MTLTextureUsageShaderRead = 1, MTLTextureUsageShaderWrite = 2, MTLTextureUsageRenderTarget = 4 };
+/* Distinct switch labels only; no Metal SDK or numeric format ABI needed. */
+enum {
+    MTLPixelFormatBGRA8Unorm, MTLPixelFormatRG32Uint, MTLPixelFormatRG32Sint, MTLPixelFormatRG32Float,
+    MTLPixelFormatRGBA16Unorm, MTLPixelFormatRGBA16Snorm, MTLPixelFormatRGBA16Uint,
+    MTLPixelFormatRGBA16Sint, MTLPixelFormatRGBA16Float,
+    MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA32Sint, MTLPixelFormatRGBA32Float
+};
 """
 CASES = r"""
 int main(void) {
     assert(surface(1) == 16 && surface(16) == 16);
     assert(surface(32) == 32 && surface(64) == 64);
     assert(linear(1) == 64 && linear(16) == 64 && linear(128) == 128);
+    const struct shape readonly = {MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead};
     struct example { unsigned width, pitch, offset; int copied; };
     const struct example images[] = {
         {1206, 4832, 0, 1}, /* ScreenshotServices */
@@ -55,7 +68,33 @@ int main(void) {
     for (size_t i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
         const struct example v = images[i];
         assert(v.pitch >= v.width * 4 && v.pitch % surface(16) == 0);
-        assert(via_copy((struct plane){v.pitch, v.offset}) == v.copied);
+        assert(via_copy((struct plane){v.pitch, v.offset}, readonly) == v.copied);
+    }
+    /* #65: explicit image writes and unspecified usage need 16 texels
+     * per row (minimum 64 B). Offsets stay 64-byte aligned for all formats. */
+    const struct { unsigned format, image_pitch; } formats[] = {
+        {MTLPixelFormatBGRA8Unorm, 64},
+        {MTLPixelFormatRG32Uint, 128}, {MTLPixelFormatRG32Sint, 128}, {MTLPixelFormatRG32Float, 128},
+        {MTLPixelFormatRGBA16Unorm, 128}, {MTLPixelFormatRGBA16Snorm, 128},
+        {MTLPixelFormatRGBA16Uint, 128}, {MTLPixelFormatRGBA16Sint, 128}, {MTLPixelFormatRGBA16Float, 128},
+        {MTLPixelFormatRGBA32Uint, 256}, {MTLPixelFormatRGBA32Sint, 256}, {MTLPixelFormatRGBA32Float, 256}
+    };
+    const struct { unsigned flags, image; } usages[] = {
+        {0, 1}, {MTLTextureUsageShaderRead, 0}, {MTLTextureUsageShaderWrite, 1},
+        {MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 1},
+        {MTLTextureUsageRenderTarget, 0}, {MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite, 1}
+    };
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
+        for (size_t u = 0; u < sizeof(usages) / sizeof(usages[0]); ++u) {
+            struct shape shape = {formats[f].format, usages[u].flags};
+            unsigned alignment = usages[u].image ? formats[f].image_pitch : 64;
+            for (unsigned pitch = 64; pitch <= 320; pitch += 64) {
+                int copy = pitch % alignment != 0;
+                assert(via_copy((struct plane){pitch, 0}, shape) == copy);
+                assert(via_copy((struct plane){pitch, 64}, shape) == copy);
+                assert(via_copy((struct plane){pitch, 16}, shape));
+            }
+        }
     }
     return 0;
 }
@@ -70,7 +109,7 @@ def main():
         subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         str(source), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
-    print("PASS: 8 IOSurface pitch/offset cases and both alignment queries")
+    print("PASS: 8 IOSurface examples, 12 formats x 6 usages x 5 pitches x 3 offsets, both alignment queries")
 
 
 if __name__ == "__main__":

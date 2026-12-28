@@ -4,7 +4,7 @@
  * vnode.  Names are in apfs_vnops_dir.inc, commits in apfs_vfsops_write.inc.
  *
  * A file's contents go through the page cache and the cluster layer.  vnop_blockmap gives the
- * pages their blocks as they go out (a hole gets new blocks, the rest is written where it is)
+ * pages their blocks as they go out (holes and shared blocks get private storage)
  * and vnop_strategy counts every data write for the commit that has to wait for it.  Locks:
  * the node's an_rwlock round a change of its size, then the mount's exclusive lock round each
  * call into apfs_write.c.  The cluster layer is never entered with the mount's lock held,
@@ -119,6 +119,14 @@ apfs_timespec_ns(struct timespec ts)
 	return ts.tv_sec < 0 ? 0 : (uint64_t)ts.tv_sec * NSEC_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 
+static inline void
+apfs_wcheck_ro(struct apfs_mount *am)
+{
+	if (apfs_wtx_broken(apfs_wtx_of(am))) {
+		vfs_setflags(am->am_mp, MNT_RDONLY);
+	}
+}
+
 /* One call into apfs_write.c that changes `an` (and `other`, when not NULL). */
 #define APFS_WCALL(am, an, other, call) ({                              \
 	int __e;                                                        \
@@ -128,6 +136,8 @@ apfs_timespec_ns(struct timespec ts)
 	        apfs_node_refresh((am), (an));                          \
 	        apfs_node_refresh((am), (other));                       \
 	        apfs_wdirty(am, true);                                  \
+	} else {                                                        \
+	        apfs_wcheck_ro((am));                                   \
 	}                                                               \
 	apfs_unlock_exclusive(am);                                      \
 	__e;                                                            \
@@ -203,7 +213,7 @@ apfs_vnop_write(struct vnop_write_args *ap)
 	user_ssize_t resid = uio_resid(uio);
 	off_t old, end, size;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		printf("apfs: write ino %llu refused: no write transaction (EROFS)\n", an->an_id);
 		return EROFS;
 	}
@@ -234,24 +244,43 @@ apfs_vnop_write(struct vnop_write_args *ap)
 	size = MAX(old, end);
 	uint64_t bs = am->am_nx.block_size;
 	uint64_t need_blocks = ((uint64_t)uio_offset(uio) % bs + (uint64_t)resid + bs - 1) / bs;
-	if (apfs_wtx_free_blocks(w) < need_blocks + APFS_WSPARE_BLOCKS) {
+	if (need_blocks > UINT64_MAX - APFS_WSPARE_BLOCKS ||
+	    apfs_wtx_free_blocks(w) < need_blocks + APFS_WSPARE_BLOCKS) {
 		error = ENOSPC;
 		goto out;
 	}
 	bool was_open = false;
-	uint64_t after_ops = 0, saved_wseq = an->an_wseq;
+	uint64_t resize_ops = 0, saved_wseq = an->an_wseq;
 	struct apfs_inode saved_ino = an->an_ino;
 	if (size > old) {
 		apfs_lock(am);
 		was_open = apfs_wtx_dirty(w);
+		/*
+		 * Growth starts one truncate.  Count it before dropping the lock:
+		 * another vnode can join even before tail zeroing returns.
+		 */
+		resize_ops = apfs_wtx_ops(w) + 1;
 		apfs_unlock(am);
 		error = apfs_wresize(vp, an, (uint64_t)size, 0);
 		if (error) {
+			if (an->an_size > (uint64_t)old) {
+				bool reverted = false;
+
+				apfs_lock_exclusive(am);
+				if (!was_open && apfs_wtx_discard_solo(w, resize_ops)) {
+					ubc_setsize(vp, (off_t)old);
+					an->an_size = (uint64_t)old;
+					an->an_ino = saved_ino;
+					an->an_wseq = saved_wseq;
+					reverted = true;
+				}
+				apfs_unlock_exclusive(am);
+				if (!reverted) {
+					(void)apfs_wresize(vp, an, (uint64_t)old, 0);
+				}
+			}
 			goto out;
 		}
-		apfs_lock(am);
-		after_ops = apfs_wtx_ops(w);
-		apfs_unlock(am);
 	}
 	error = cluster_write(vp, uio, old, size, 0, 0,
 	    ioflag & ~(IO_TAILZEROFILL | IO_HEADZEROFILL | IO_NOZEROVALID | IO_NOZERODIRTY));
@@ -259,7 +288,7 @@ apfs_vnop_write(struct vnop_write_args *ap)
 		bool reverted = false;
 
 		apfs_lock_exclusive(am);
-		if (!was_open && apfs_wtx_discard_solo(w, after_ops)) {
+		if (!was_open && apfs_wtx_discard_solo(w, resize_ops)) {
 			ubc_setsize(vp, (off_t)old);
 			an->an_size = (uint64_t)old;
 			an->an_ino = saved_ino;
@@ -303,20 +332,30 @@ out:
 static int
 apfs_vnop_pageout(struct vnop_pageout_args *ap)
 {
-	struct apfs_node *an = APFS_VP(ap->a_vp);
+	vnode_t vp = ap->a_vp;
+	struct apfs_node *an = APFS_VP(vp);
+	struct apfs_mount *am = an->an_mount;
+	struct apfs_wtx *w = apfs_wtx_of(am);
 
 	if (ap->a_pl == NULL) {
 		return EINVAL;
 	}
-	if (apfs_wtx_of(an->an_mount) == NULL || !vnode_isreg(ap->a_vp)) {
+	if (apfs_wtx_broken(w) || !vnode_isreg(vp)) {
 		if (!(ap->a_flags & UPL_NOCOMMIT)) {
 			ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size,
 			    UPL_ABORT_FREE_ON_EMPTY);
 		}
 		return EROFS;
 	}
-	return cluster_pageout(ap->a_vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
-	           (off_t)an->an_size, ap->a_flags);
+	int error = cluster_pageout(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
+	    (off_t)an->an_size, ap->a_flags);
+	if (error == 0 && ap->a_size != 0 && ap->a_f_offset < (off_t)an->an_size &&
+	    ubc_is_mapped_writable(vp)) {
+		struct apfs_wattr t = { .set = APFS_WA_MTIME, .mtime = apfs_now_ns() };
+
+		(void)APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &t));
+	}
+	return error;
 }
 
 /*
@@ -340,20 +379,21 @@ apfs_vnop_blockmap(struct vnop_blockmap_args *ap)
 		return ENOTSUP;
 	}
 	if (ap->a_flags & VNODE_WRITE) {
-		bool grew = false;
-
 		apfs_lock_exclusive(am);
-		error = apfs_w_map(w, an->an_id, off, ap->a_size, false, &phys, &run);
-		if (error == 0 && phys == 0) {
+		uint64_t before = apfs_wtx_ops(w);
+
+		error = apfs_wmap_wait(am);
+		if (!error) {
 			error = apfs_w_map(w, an->an_id, off, ap->a_size, true, &phys, &run);
-			grew = error == 0;
 		}
 		if (error == 0 && phys != 0) {
 			apfs_wmap_add(am, phys, (MIN(run, (uint64_t)ap->a_size) + off % bs + bs - 1) / bs, an->an_id, off);
 		}
-		if (grew) {             /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
+		if (!error && apfs_wtx_ops(w) != before) { /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
 			apfs_node_refresh(am, an);
 			apfs_wdirty(am, false);
+		} else if (error) {
+			apfs_wcheck_ro(am);
 		}
 		apfs_unlock_exclusive(am);
 	} else {
@@ -393,7 +433,15 @@ apfs_vnop_strategy(struct vnop_strategy_args *ap)
 		buf_biodone(bp);
 		return error;
 	}
-	if (!(buf_flags(bp) & B_READ) && apfs_wtx_of(am) != NULL) {
+	if (!(buf_flags(bp) & B_READ)) {
+		struct apfs_wtx *w = apfs_wtx_of(am);
+		if (apfs_wtx_broken(w)) {
+			apfs_wio_cancel(am, bp);
+			vnode_put(devvp);
+			buf_seterror(bp, EROFS);
+			buf_biodone(bp);
+			return EROFS;
+		}
 		apfs_wio_start(am, bp);
 	}
 	error = buf_strategy(devvp, ap);
@@ -454,8 +502,13 @@ apfs_vnop_fsync(struct vnop_fsync_args *ap)
 	struct apfs_mount *am = an->an_mount;
 	bool wait = ap->a_waitfor == MNT_WAIT;
 
-	if (apfs_wtx_of(am) == NULL) {
+	struct apfs_wtx *w = apfs_wtx_of(am);
+
+	if (w == NULL) {
 		return 0;
+	}
+	if (apfs_wtx_broken(w)) {
+		return EIO;
 	}
 	int error = apfs_sync_pages(vp, wait);
 	if (error != 0) {
@@ -684,7 +737,7 @@ apfs_dir_stats_op(struct apfs_mount *am, vnode_t vp, struct apfs_node *an, struc
 		if (!vnode_isdir(vp)) {
 			return EINVAL;
 		}
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		error = apfs_dirstat_enable(am, an->an_id);
@@ -766,6 +819,9 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		if (w == NULL) {
 			return 0;
 		}
+		if (apfs_wtx_broken(w)) {
+			return EIO;
+		}
 		int error = apfs_sync_pages(vp, true);
 		if (error != 0) {
 			return error;
@@ -777,7 +833,7 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		bool compressible = !(cas->new_flags & UF_COMPRESSED) || apfs_has_decmpfs(am, an);
 		int error = 0;
 
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		apfs_lock_exclusive(am);
@@ -802,7 +858,7 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		if (!vnode_isdir(vp)) {
 			return EINVAL;
 		}
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		return apfs_dirstat_enable(am, an->an_id);
@@ -846,7 +902,7 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		if (!vnode_isdir(vp)) {
 			return ENOTDIR;
 		}
-		if (w == NULL) {
+		if (apfs_wtx_broken(w)) {
 			return EROFS;
 		}
 		a.set = APFS_WA_IFLAGS;
@@ -880,7 +936,7 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	struct apfs_wattr a = { 0 };
 	int error = 0;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
@@ -968,6 +1024,8 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	if (error == 0) {
 		apfs_node_refresh(am, an);
 		apfs_wdirty(am, true);
+	} else {
+		apfs_wcheck_ro(am);
 	}
 	apfs_unlock_exclusive(am);
 	return error;
@@ -985,7 +1043,7 @@ apfs_vnop_setxattr(struct vnop_setxattr_args *ap)
 	void *data;
 	int error;
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (ap->a_name == NULL) {
@@ -1013,7 +1071,7 @@ apfs_vnop_removexattr(struct vnop_removexattr_args *ap)
 	struct apfs_mount *am = an->an_mount;
 	struct apfs_wtx *w = apfs_wtx_of(am);
 
-	if (w == NULL) {
+	if (apfs_wtx_broken(w)) {
 		return EROFS;
 	}
 	if (ap->a_name == NULL) {
@@ -1025,42 +1083,9 @@ apfs_vnop_removexattr(struct vnop_removexattr_args *ap)
 /* ------------------------------------------------------------------ the vnode's life */
 
 static int
-apfs_vnop_pathconf(struct vnop_pathconf_args *ap)
-{
-	switch (ap->a_name) {
-	case _PC_LINK_MAX:
-		*ap->a_retval = 32767;
-		return 0;
-	case _PC_NAME_MAX:
-		*ap->a_retval = 255;
-		return 0;
-	case _PC_PATH_MAX:
-		*ap->a_retval = PATH_MAX;
-		return 0;
-	case _PC_CHOWN_RESTRICTED:
-	case _PC_NO_TRUNC:
-	case _PC_CASE_PRESERVING:
-		*ap->a_retval = 1;
-		return 0;
-	case _PC_CASE_SENSITIVE:
-		*ap->a_retval = (APFS_VP_MOUNT(ap->a_vp)->am_vol.incompat &
-		    APFS_INCOMPAT_CASE_INSENSITIVE) ? 0 : 1;
-		return 0;
-	case _PC_XATTR_SIZE_BITS:
-		*ap->a_retval = 32;
-		return 0;
-	case _PC_FILESIZEBITS:
-		*ap->a_retval = 64;
-		return 0;
-	default:
-		return EINVAL;
-	}
-}
-
-static int
 apfs_vnop_open(struct vnop_open_args *ap)
 {
-	if ((ap->a_mode & (FWRITE | O_TRUNC)) && apfs_wtx_of(APFS_VP_MOUNT(ap->a_vp)) == NULL) {
+	if ((ap->a_mode & (FWRITE | O_TRUNC)) && apfs_wtx_broken(apfs_wtx_of(APFS_VP_MOUNT(ap->a_vp)))) {
 		printf("apfs: open ino %llu for write refused: no write transaction (EROFS)\n",
 		    APFS_VP(ap->a_vp)->an_id);
 		return EROFS;
@@ -1081,8 +1106,22 @@ apfs_vnop_mmap(__unused struct vnop_mmap_args *ap)
 }
 
 static int
-apfs_vnop_mnomap(__unused struct vnop_mnomap_args *ap)
+apfs_vnop_mnomap(struct vnop_mnomap_args *ap)
 {
+	vnode_t vp = ap->a_vp;
+	struct apfs_node *an = APFS_VP(vp);
+
+	if (an == NULL) {
+		return 0;
+	}
+	struct apfs_mount *am = an->an_mount;
+	struct apfs_wtx *w = apfs_wtx_of(am);
+
+	if (w != NULL && vnode_isreg(vp) && ubc_is_mapped_writable(vp)) {
+		struct apfs_wattr t = { .set = APFS_WA_CTIME, .ctime = apfs_now_ns() };
+
+		(void)APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &t));
+	}
 	return 0;
 }
 

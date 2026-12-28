@@ -122,6 +122,11 @@ static void firmware_packet(uint32_t sid, const uint8_t *p)
 	static uint32_t avc_start;
 	if (type == 0x01000005u && port == 1 && g_iris.sessions[0].bitrate) avc_start = id;
 	if (type == 0x01000006u && avc_start) id = avc_start;
+	if (avc_start && type == 0x01000009u && port == 2 && get32(p + 32) == 2) {
+		uint64_t timestamp;
+		memcpy(&timestamp, p + 64, sizeof(timestamp));
+		assert(timestamp == (uint64_t)get32(p + 36) * 1000000000u / g_iris.sessions[0].fps);
+	}
 #endif
 	if (type == 0x01000006u) reply(sid, type, id, port, port == stop_port ? stop_mode : 0);
 	if (type == 0x01000004u) {
@@ -162,13 +167,16 @@ void iris_cache_clean_inval(const void *address, size_t length)
 	if (block_after && tx_messages >= block_after) q->read_idx = (q->write_idx + 1) % 0x32000u;
 }
 void iris_sleep_us(uint32_t us) { assert(us == 250); sleeps++; }
+uint64_t iris_now_us(void) { return 0; }
 bool iris_hw_probe_firmware(void) { return true; }
 bool iris_hw_ensure_ready(void) { return g_iris.hw_ready; }
+bool iris_hw_set_opp(uint32_t target_opp) { g_iris.opp_index = target_opp; return true; }
 bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached)
 {
 	(void)cached; alloc_calls++; size = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	if (alloc_calls == alloc_fail_at && !alloc_retained) return false;
-	assert(size > 0 && size <= (iova >= IRIS_IOVA_RAW_BASE ? IRIS_IOVA_RAW_SESSION_STRIDE : IRIS_IOVA_SESSION_STRIDE));
+	bool is_raw = iova >= IRIS_IOVA_RAW_BASE && iova < IRIS_IOVA_INTERNAL_HI_BASE;
+	assert(size > 0 && size <= (is_raw ? IRIS_IOVA_RAW_SESSION_STRIDE : IRIS_IOVA_SESSION_STRIDE));
 	buf->kva = (uintptr_t)calloc(1, size); assert(buf->kva); buf->iova = iova; buf->size = size;
 	return alloc_calls != alloc_fail_at;
 }
@@ -531,7 +539,7 @@ static void output_copy_check(struct iris_session *s, bool hevc10)
 	assert(iris_take_output(s, &req) == -EFAULT && s->raw_state[0] == 2 && tx_size == before);
 	copyout_fail = false; copyout_calls = 0;
 	assert(iris_take_output(s, &req) == 1 && s->raw_state[0] == 1 && tx_size > before);
-	assert(req.out_tag == 0x2345 && req.flags == 1 && copyout_calls == s->height * 3 / 2);
+	assert(req.out_tag == 0x2345 && req.flags == 1 && copyout_calls == 2);
 	if (hevc10) {
 		assert(y[s->width * bpp - 1u] == 0x5c && uv[s->width * bpp - 1u] == 0x5c);
 	}
@@ -653,7 +661,7 @@ static void corrupt_check(struct iris_session *s, const char *name)
 	emit_buffer(s->wire_session_id, 2, 2, 0, s->raw[0].iova, s->raw[0].size, s->raw[0].size, 0x9999, 0);
 	assert(iris_receive(s, NULL) == 1 && s->raw_state[0] == IRIS_RAW_RETURNED);
 	assert(iris_take_output(s, &req) == 1 && req.flags == 1 && req.out_tag == 0x9999);
-	assert(copyout_calls == s->height * 3 / 2);
+	assert(copyout_calls == 2);
 	assert(iris_hfi_session_close(s) == 0 && free_calls == 11);
 }
 #endif
@@ -674,7 +682,7 @@ static bool comv_replacement_check(struct iris_session *s, size_t before, unsign
 {
     const struct iris_dma_buf *old = &s->intern_comv, *new = &s->psc_comv;
     assert(old->kva && new->kva && new->size > old->size);
-    assert(new->iova == 0x48000000u + (s->session_id - 1u) * 0x06000000u);
+    assert(new->iova == iris_session_psc_comv_iova(s->session_id));
     uint32_t per_frame = s->codec_type == IRIS_CODEC_H264 ? 159232u : 307200u;
     assert(new->size == ((per_frame * minimum + 512u + 65535u) & ~65535u));
     unsigned phase = 0;
@@ -902,18 +910,34 @@ static void input_return_order_check(struct iris_session *s, const char *name)
 #ifndef IRIS_LEGACY_WIRE
 static void encode_check(struct iris_session *s, const char *name)
 {
-	s->bitrate = 4000000; s->fps = 30; s->key_interval = 60;
+	uint32_t target = !strcmp(name, "encode-20m") ? 20000000 : 4000000;
+	s->bitrate = target; s->fps = 30; s->key_interval = 60;
 	assert(iris_hfi_session_open(s) == 0);
 	bool dpb = false, avc = false;
+	bool rate_control = false, bitrate = false, peak = false, output_started = false;
 	for (size_t j = 0; j < tx_size; j += get32(tx + j)) {
 		for (size_t i = j + 32; i < j + get32(tx + j); i += get32(tx + i)) {
 			const uint8_t *p = tx + i;
+			uint32_t type = get32(p + 4), port = get32(p + 16);
+			if (type == 0x0300012a && port == 1) rate_control = true;
+			if (type == 0x0300013b || type == 0x0300017c) {
+				assert(rate_control && !output_started && port == 1);
+				assert(get32(p) == 36 && get32(p + 12) == 1 && get32(p + 32) == target);
+				if (type == 0x0300013b) {
+					assert(!bitrate);
+					bitrate = true;
+				} else {
+					assert(bitrate && !peak);
+					peak = true;
+				}
+			}
+			if (type == 0x01000005 && port == 1) output_started = true;
 			if (get32(p + 4) == 0x03000100) avc = get32(p + 32) == 2;
 			if (get32(p + 4) == 0x01000009 && get32(p + 32) == 6)
 				dpb = get32(p + 16) == 1 && get32(p + 52) >= 4 * (640 * (480 + 256) + 8192) + 4096;
 		}
 	}
-	assert(avc && dpb);
+	assert(avc && dpb && peak && output_started);
 	uint8_t *pixels = calloc(480 + 240, 672);
 	uint8_t dest[16] = {0};
 	struct iris_encode_frame req = {1, 0, (uintptr_t)pixels, (uintptr_t)(pixels + 480 * 672),
@@ -926,6 +950,13 @@ static void encode_check(struct iris_session *s, const char *name)
 	emit_buffer(s->wire_session_id, 1, 1, 0, s->bitstream.iova + wrong, s->bitstream.size, 7, 0, 0);
 	emit_buffer(s->wire_session_id, 2, 2, 0, s->raw[0].iova, s->raw[0].size, 0, 0, 0);
 	int rc = iris_hfi_encode_frame(s, &req);
+	/* Frame zero has a zero timestamp in every timebase. Exercise the next RAW packet too. */
+	if (!strcmp(name, "encode-normal") || !strcmp(name, "encode-20m")) {
+		assert(rc == 0 && req.bytes == 7);
+		emit_buffer(s->wire_session_id, 1, 1, 1, s->bitstream.iova, s->bitstream.size, 7, 0, 0);
+		emit_buffer(s->wire_session_id, 2, 2, 1, s->raw[0].iova, s->raw[0].size, 0, 0, 0);
+		rc = iris_hfi_encode_frame(s, &req);
+	}
 	free(pixels);
 	assert(*(uint8_t *)(s->raw[0].kva + 480 * 640 - 1) == 101);
 	assert(*(uint8_t *)(s->raw[0].kva + 480 * 640) == 81);

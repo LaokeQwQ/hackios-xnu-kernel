@@ -52,6 +52,8 @@ static uint64_t sim_cmd_rp;
 static uint64_t sim_ev_rp;
 static uint16_t seen_cmd_opcodes[8];
 static unsigned seen_cmd_n, cmd_db0_writes;
+static bool ssr_test;
+static void ssr_write(uint32_t off, uint32_t v);
 static void set_gsi_state(uint32_t off, uint32_t st)
 {
     uint32_t *r = &gsi_regs[off / 4];
@@ -72,6 +74,7 @@ void ipa_gsi_host_wr(uint32_t off, uint32_t v)
         v = (v & ~(GSI_CHSTATE_MASK << GSI_CHSTATE_SHIFT)) |
             (gsi_regs[off / 4] & (GSI_CHSTATE_MASK << GSI_CHSTATE_SHIFT));
     gsi_regs[off / 4] = v;
+    if (ssr_test) ssr_write(off, v);
     if (off == GSI_REG_CH_DOORBELL_0(IPA_GSI_CMD_TX_CH)) {
         cmd_db0_writes++;
         if (auto_complete_cmd) {
@@ -159,12 +162,28 @@ static void kmem_free(int map, vm_offset_t va, vm_size_t sz)
 { (void)map; assert(va != 0 && sz == IPA_GSI_RING_MEM_SIZE); kmem_free_calls++; }
 static void ml_io_unmap(vm_offset_t va, vm_size_t sz)
 { assert(va != 0 && sz == IPA_GSI_RING_MEM_SIZE); ml_unmap_calls++; }
-static void host_tx_complete(void *ctx, uint64_t ptr) { (void)ctx; ipa_tx_complete(&ipa_tx_ring, ptr); }
+static void host_tx_complete(void *ctx, uint64_t ptr, uint8_t code) { (void)ctx; (void)code; ipa_tx_complete(&ipa_tx_ring, ptr); }
 static const struct ipa_evt_dispatch ipa_data_dispatch = { IPA_GSI_WAN_TX_CH, host_tx_complete, NULL };
 
 __RETURN_SAFE__
-__TEARDOWN__
 __CMD_PIPE__
+#define IPA_GSI_EVT_RING_LEN 0x1000u
+#define IPA_GSI_TX_POOL_OFF 0x10000u
+#define IPA_TX_BUF_COUNT 16u
+#define IPA_TX_BUF_STRIDE 0x840u
+#define IPA_Q6_HOST_TEST 1
+static uint32_t ipa_gsi_hw_info = (27u << 16) | 28u;
+static bool ipa_lan_owned;
+static int ipa_bringup_lock;
+static void lck_mtx_lock(int *m) { assert(!*m); *m = 1; }
+static void lck_mtx_unlock(int *m) { assert(*m); *m = 0; }
+static void ipa_q6_sleep_ms(uint32_t ms) { (void)ms; }
+#define IPA_BRINGUP_FAILED 12
+static struct { int stage; bool imm_ready; } ipa_bringup_state;
+#include "annibale_ipa_lan.inc"
+#include "annibale_ipa_q6.inc"
+#include "annibale_ipa_q6_tables.inc"
+__TEARDOWN__
 
 static void test_sram_validation_and_init(void)
 {
@@ -342,7 +361,7 @@ static void test_unified_teardown_dma_retention(void)
 
     /* Case 1: hardware channel stop fails -> DMA memory MUST be retained and return_safe stays false. */
     gsi_stop_ok = false;
-    ipa_data_gsi_teardown(true);
+    ipa_data_gsi_teardown(true, false);
     assert(!ipa_data_is_ready && tx_handler_clears == 1);
     assert(ipa_tx_ring.inflight == 0);
     assert(ipa_regs[IPA_EP_CTRL(IPA_EP_WAN_TX) / 4] == IPA_EP_CTRL_DELAY_BMSK);
@@ -355,7 +374,7 @@ static void test_unified_teardown_dma_retention(void)
 
     /* Case 2: hardware confirms channel + event-ring stop -> DMA cleared and ring freed when requested. */
     gsi_stop_ok = true;
-    ipa_data_gsi_teardown(true);
+    ipa_data_gsi_teardown(true, false);
     assert(!ipa_gsi_dma_active && annibale_ipa_return_safe());
     assert(kmem_free_calls == 1 && ml_unmap_calls == 0 && ipa_gsi_ring_va == 0);
     assert(annibale_gsi_chstate(GSI_REG_EV_CNTXT_0(0)) == GSI_STATE_NOT_ALLOCATED);
@@ -365,7 +384,7 @@ static void test_unified_teardown_dma_retention(void)
     ipa_gsi_ring_pa = 0xcf6c0000ULL;
     ipa_gsi_ring_from_lowdma = true;
     ipa_gsi_dma_active = true;
-    ipa_data_gsi_teardown(true);
+    ipa_data_gsi_teardown(true, false);
     assert(!ipa_gsi_dma_active && !ipa_gsi_ring_from_lowdma && ml_unmap_calls == 1 && kmem_free_calls == 1);
 }
 
@@ -557,7 +576,7 @@ static void test_split_stage15_prep_and_stage18_imm_cmds(void)
     assert(ipa_rx_ring_reset(&ipa_rx_ring) == 0);
 
     /* Sub-stage 15: core/SRAM init + CMD endpoint apply + ch 12 ALLOCATED only, zero doorbells. */
-    assert(ipa_data_prep_hw_and_cmd_pipe() == 0);
+    assert(ipa_data_prep_hw_and_cmd_pipe(IPA_GSI_WAN_EVT_RING) == 0);
     assert(annibale_gsi_chstate(GSI_REG_CH_CNTXT_0(IPA_GSI_CMD_TX_CH)) == GSI_STATE_ALLOCATED);
     assert(cmd_db0_writes == 0 && seen_cmd_n == 0);
     assert(ipa_regs[IPA_EP_MODE(IPA_EP_CMD_TX) / 4] == 0x113u);
@@ -573,6 +592,173 @@ static void test_split_stage15_prep_and_stage18_imm_cmds(void)
     auto_complete_cmd = false;
 }
 
+
+enum ssr_case { SSR_OK, SSR_STALE_TAG, SSR_BAD_TX, SSR_BLOCKED };
+static enum ssr_case ssr_case;
+static unsigned ee_count, cmd_slot, cmd_chains, ev_slot, num_tables, close_count, status_mask;
+static bool cache_flushed, full_clear, packet_init, tag_status;
+
+static void post_ssr_event(unsigned channel, uint64_t ptr, uint16_t len, uint8_t code)
+{
+    uint8_t *e = ipa_lan_ring.evt_va + ev_slot * 16u;
+    memcpy(e, &ptr, 8);
+    memcpy(e + 8, &len, 2);
+    e[11] = code;
+    e[14] = 2;
+    e[15] = (uint8_t)channel;
+    uint64_t rp = ipa_lan_ring.evt_pa + (++ev_slot * 16u);
+    gsi_regs[GSI_REG_EV_CNTXT_4(1) / 4] = (uint32_t)rp;
+    gsi_regs[GSI_REG_EV_CNTXT_5(1) / 4] = (uint32_t)(rp >> 32);
+}
+
+static void fill_status(uint8_t *buf, uint64_t payload)
+{
+    memset(buf, 0, 40u);
+    buf[0] = 1u; buf[2] = 0x10u; buf[4] = 8u; buf[6] = 14u; buf[30] = 17u;
+    uint64_t tag = 0x57831603ULL << 16;
+    memcpy(buf + 16, &tag, 8);
+    memcpy(buf + 32, &payload, 8);
+}
+
+static void ssr_desc(uint16_t op, uint64_t lo, uint64_t hi)
+{
+    if (op == 12) {
+        unsigned reg = (lo >> 16) & 0xffffu, value = lo >> 32;
+        if (reg == 0x6b0) {
+            assert(value == (1u << 23) && hi == 0xffffffffu);
+            close_count++;
+        } else if (reg == 0x404) {
+            assert(value == 0x11 && hi == 0x11 && num_tables == 32);
+            cache_flushed = true;
+        } else {
+            assert(cache_flushed && value == 0 && hi == 0xffffffffu);
+            assert(reg >= 0x1040 && reg <= 0x17c0 && (reg - 0x1040) % 0x80 == 0);
+            status_mask |= 1u << ((reg - 0x1040) / 0x80);
+        }
+    } else if (op == 19) {
+        static const unsigned bases[] = { 0x1288, 0x1388, 0x1308, 0x1408, 0x1488, 0x15c8, 0x1528, 0x1668 };
+        static const unsigned flt_slots[] = { 1, 3, 4, 5, 6, 7, 8 };
+        assert(cmd_chains < 8 && hi == ipa_gsi_ring_pa + 0xd600u);
+        unsigned addr = bases[cmd_chains] + (cmd_chains < 4 ? 8u * flt_slots[num_tables % 7] : 0u);
+        unsigned len = cmd_chains < 4 ? 8u : 88u;
+        assert(lo == (((uint64_t)addr << 32) | ((uint64_t)len << 16)));
+        for (unsigned i = 0; i < len; i += 8) {
+            uint64_t entry;
+            memcpy(&entry, (void *)(ipa_gsi_ring_va + 0xd600u + i), 8);
+            assert(entry == 0x10001u);
+        }
+        num_tables++;
+    } else if (op == 0x40c) {
+        assert(cache_flushed && !lo && !hi && status_mask == 0xb024u && close_count == 11);
+        full_clear = true;
+    } else if (op == 16) {
+        assert(full_clear && lo == 17u);
+        packet_init = true;
+    } else {
+        assert(packet_init && op == 20 && lo == (0x57831603ULL << 16));
+        tag_status = true;
+    }
+}
+
+static void ssr_write(uint32_t off, uint32_t v)
+{
+    assert(off < 0x26000u);
+    if (off == GSI_REG_EE_GENERIC_CMD) {
+        static const unsigned ch[] = { 0, 1, 2, 8 };
+        unsigned op = ee_count < 4 ? 3 : ee_count < 8 ? 4 : 1;
+        unsigned channel = ee_count < 8 ? ch[ee_count % 4] : ee_count - 8;
+        assert(ee_count < 17 && v == (0x2000u | (channel << 5) | op));
+        if (op == 3) assert(cmd_chains == 0);
+        if (op == 4) assert(cmd_chains == (ssr_case == SSR_BAD_TX ? 1u : 10u));
+        assert(annibale_gsi_chstate(GSI_REG_CH_CNTXT_0(14)) == GSI_STATE_STARTED);
+        gsi_regs[GSI_REG_CNTXT_SCRATCH_0 / 4] = 1u << 5;
+        ee_count++;
+    } else if (off == GSI_REG_CH_CMD && v >> 24 == GSI_CMD_STOP) {
+        assert(ee_count == 17);
+    } else if (off == GSI_REG_CH_DOORBELL_0(12)) {
+        assert(ee_count == 4);
+        for (unsigned i = 0; i < 15; i++) {
+            uint8_t *tre = (uint8_t *)ipa_gsi_ring_va + 0xd400u + cmd_slot * 16u;
+            uint64_t ptr, lo, hi;
+            uint16_t op, flags;
+            memcpy(&ptr, tre, 8); memcpy(&op, tre + 8, 2); memcpy(&flags, tre + 12, 2);
+            assert(ptr == ipa_gsi_ring_pa + 0xd500u + cmd_slot * 16u);
+            uint8_t *pyld = (uint8_t *)ipa_gsi_ring_va + (ptr - ipa_gsi_ring_pa);
+            memcpy(&lo, pyld, 8); memcpy(&hi, pyld + 8, 8);
+            if (tre[14] == 3) {
+                ssr_desc(op, lo, hi);
+            } else {
+                assert(tre[14] == 2 && flags == 0x200 && tag_status && op == 8 && lo != 0);
+                fill_status(ipa_lan_ring.pool_va, ssr_case == SSR_STALE_TAG ? lo - 1 : lo);
+                post_ssr_event(14, ipa_lan_ring.xfer_pa, 40, IPA_GSI_EVT_EOT);
+            }
+            uint64_t done = ipa_gsi_ring_pa + 0xd400u + cmd_slot * 16u;
+            cmd_slot = (cmd_slot + 1) % 16u;
+            if (flags == 0x200) {
+                assert(v == ipa_gsi_ring_pa + 0xd400u + cmd_slot * 16u);
+                post_ssr_event(12, done, 0, ssr_case == SSR_BAD_TX ? 0x10 : IPA_GSI_EVT_EOT);
+                cmd_chains++;
+                return;
+            }
+            assert(flags == 1);
+        }
+        assert(0);
+    }
+}
+
+static void test_lan_ssr(enum ssr_case which)
+{
+    static uint8_t arena[IPA_GSI_RING_MEM_SIZE];
+    memset(arena, 0, sizeof(arena));
+    memset(gsi_regs, 0, sizeof(gsi_regs));
+    ipa_sram_cfg = (struct ipa_sram_info){ .smem_sz = 0x5000u };
+    ipa_gsi_ring_va = (uintptr_t)arena;
+    ipa_gsi_ring_pa = 0xcf6a0000u;
+    ipa_q6_halt_arg = 1;
+    ipa_gsi_vbase = ipa_reg_vbase = 1;
+    ipa_bringup_state.imm_ready = true;
+    ipa_power_started = ipa_gsi_dma_active = true;
+    assert(ipa_lan_start() == 0 && ipa_lan_owned && ipa_lan_ring.posted == 3);
+    assert(gsi_regs[GSI_REG_CH_CNTXT_1(14) / 4] == 0x01000400u);
+    assert(gsi_regs[GSI_REG_CH_CNTXT_1(12) / 4] == 0x01000100u);
+    assert(ipa_regs[IPA_EP_STATUS(17) / 4] == 1 && ipa_regs[IPA_EP_CTRL(17) / 4] == 0);
+    ssr_case = which;
+    gsi_stop_ok = which != SSR_BLOCKED;
+    ee_count = cmd_slot = cmd_chains = ev_slot = num_tables = close_count = status_mask = 0;
+    cache_flushed = full_clear = packet_init = tag_status = false;
+    ssr_test = true;
+    int rc = ipa_data_gsi_teardown(false, true);
+    ssr_test = false;
+    assert(ee_count == 17u && ipa_lan_rx.expected == 0);
+    if (which == SSR_BLOCKED) {
+        assert(rc == -EBUSY && ipa_gsi_dma_active && ipa_lan_owned);
+        assert(annibale_gsi_chstate(GSI_REG_EV_CNTXT_0(1)) == GSI_STATE_ALLOCATED);
+        gsi_stop_ok = true;
+        assert(ipa_data_gsi_teardown(false, false) == 0);
+    } else {
+        assert(rc == (which == SSR_OK ? 0 : which == SSR_STALE_TAG ? -ETIMEDOUT : -EIO));
+    }
+    assert(!ipa_gsi_dma_active && !ipa_lan_owned);
+    assert(annibale_gsi_chstate(GSI_REG_EV_CNTXT_0(1)) == GSI_STATE_NOT_ALLOCATED);
+    assert(annibale_gsi_chstate(GSI_REG_CH_CNTXT_0(14)) == GSI_STATE_NOT_ALLOCATED);
+    assert(annibale_gsi_chstate(GSI_REG_CH_CNTXT_0(12)) == GSI_STATE_NOT_ALLOCATED);
+}
+
+static void test_lan_framing(void)
+{
+    uint8_t data[108] = { 0 };
+    data[0] = 1; data[4] = 5; data[30] = 24; /* status only */
+    data[32] = 1; data[36] = 3; data[62] = 17; /* three bytes + padding */
+    fill_status(data + 68, 23);
+    ipa_lan_rx.expected = 23;
+    ipa_lan_rx.matched = false;
+    ipa_lan_feed(data, 48);
+    ipa_lan_feed(data + 48, 56);
+    assert(!ipa_lan_rx.matched);
+    ipa_lan_feed(data + 104, 4);
+    assert(ipa_lan_rx.matched);
+}
+
 int main(void)
 {
     test_sram_validation_and_init();
@@ -581,6 +767,11 @@ int main(void)
     test_unified_teardown_dma_retention();
     test_qmi_init_modem_encoding();
     test_qmi_state_machine_and_filter_echo();
+    test_lan_ssr(SSR_OK);
+    test_lan_ssr(SSR_STALE_TAG);
+    test_lan_ssr(SSR_BAD_TX);
+    test_lan_ssr(SSR_BLOCKED);
+    test_lan_framing();
     printf("PASS: IPA 5.5 0x03f40000 SRAM/core/imm-cmd layout, unified GSI teardown DMA retention, and QMI 0x31 FSM\n");
     return 0;
 }
@@ -594,7 +785,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cmd_pipe = smem_src[smem_src.index("struct ipa_cmd_wait_ctx {"):smem_src.index("static int\nipa_data_gsi_prep(void)")]
     code = (HARNESS
             .replace("__RETURN_SAFE__", extract(data_src, "annibale_ipa_return_safe(void)"))
-            .replace("__TEARDOWN__", extract(data_src, "ipa_data_gsi_teardown(bool free_ring_if_stopped)"))
+            .replace("__TEARDOWN__", extract(data_src, "ipa_data_gsi_teardown(bool free_ring_if_stopped, bool q6)"))
             .replace("__CMD_PIPE__", cmd_pipe))
     source.write_text(code)
     subprocess.run(["clang", "-std=c17", "-Wall", "-Wextra", "-Werror",

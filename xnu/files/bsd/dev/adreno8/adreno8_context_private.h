@@ -8,11 +8,17 @@
 bool adreno8_gpu_commands_ready(void);
 bool adreno8_gpu_wait_idle(const char *what);
 void adreno8_gpu_oob_release(void);
+void adreno8_gpu_oob_force_release(void);
 bool adreno8_gpu_oob_acquire(void);
 /* After a reported hang: the RBBM and CP status, and for each pipe the IB levels the CP is in
  * with the command words around its position. Reads only, once per boot; prints one line when GX
  * is off. */
 void adreno8_gpu_hang_dump(void);
+/* Sample CX-domain GMU/GBIF counters and, when GX is already up, GX-domain CP0 clock cycles.
+ * out[0..13] = {xo_busy, xo_thr, ifpc, ram_stall0, ram_stall1, ram_beats, gx_cycles, recovery_gen,
+ *               ch0_ho_rd, ch0_ho_wr, smmu_rd_cyc, rbuf_rd_cyc, smmu_rd_smp, rbuf_rd_smp}. */
+#define ADRENO8_GPU_TL_SAMPLES 14u
+bool adreno8_gpu_tl_sample(uint64_t out[ADRENO8_GPU_TL_SAMPLES], bool *gx_valid);
 
 #define ADRENO8_CONTEXT_SLOTS 16u
 #define ADRENO8_CONTEXT_SLOT_HIGH 0u
@@ -29,6 +35,11 @@ void adreno8_context_release(uint32_t slot);
 bool adreno8_context_healthy(uint32_t slot);
 uint32_t adreno8_context_faults(uint32_t slot);
 bool adreno8_context_record_fault(uint32_t context_id, uint32_t timestamp, uint32_t error);
+/* A process the GPU stood in 3 times within 60 s (a recovery's given-up submission or a GMU
+ * report of its context) is refused from then on, the compositor (backboardd) excepted, until
+ * forget_pid at the close of its GPU connection. */
+bool adreno8_context_pid_disabled(int pid);
+void adreno8_context_forget_pid(int pid);
 uint32_t adreno8_context_depth_target(uint32_t slot, uint32_t depth);
 /* Addresses use the current 32-bit GPU VA space; lengths are dwords. Zero reports
  * failure and is never a fence. */
@@ -49,6 +60,7 @@ bool adreno8_context_test(void);
 /* Require the completed stage-22 self-test, latest EOP and GPU idle. The caller
  * keeps submissions serialized until its page-table operation has finished. */
 bool adreno8_context_wait_idle(const char *what);
+uint32_t adreno8_context_pending_fence(void);
 bool adreno8_context_drained(const char *what, uint32_t limit_us);
 
 #endif

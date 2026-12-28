@@ -48,7 +48,7 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 		retry = btsk_tx_due_locked(&next);
 		/* Only the pump can park SE14. A concurrent TX may resume it
 		 * after unlock; its event will cancel this wait. */
-		arm_uart = !ibs_resting;
+		arm_uart = !__atomic_load_n(&ibs_resting, __ATOMIC_ACQUIRE);
 		if (!annibale_bt_uart_irq_ready() && arm_uart) {
 			uint64_t poll = ibs_in(20);
 			next = next == 0 ? poll : MIN(next, poll);

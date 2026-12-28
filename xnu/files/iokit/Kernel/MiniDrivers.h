@@ -17,6 +17,8 @@
 
 void MiniIOSurfaceStart(IOService * provider);
 void MiniM2ScalerStart(IOService * provider);
+void MiniAppleJPEGStart(IOService * provider);
+void MiniIOHIDResourceStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
 void MiniAppleARMBacklightStart(IOService * provider);
 void MiniAppleKeyStoreStart(void);
@@ -26,14 +28,22 @@ extern "C" void MiniAHSFirmwareReadyNotifierStart(void);
 extern "C" void AnnibaleBTStart(const char * bsdname, const uint8_t * address);
 extern "C" void AnnibaleBTSetAddress(const uint8_t * address);
 extern "C" bool AnnibaleSPUStart(void);
+extern "C" void AnnibaleUsbScheduleInit(void);
 
 /* Between AppleKeyStore and AppleCredentialManager: passcode state and ACM passphrase lookup. */
 bool MiniAppleKeyStoreHasPasscode(void);
 bool MiniAppleKeyStoreVerifyPasscode(const uint8_t * secret, size_t len);
+bool MiniAppleKeyStoreCanUseBiometry(void);
 bool MiniAppleCredentialManagerLookupPassphrase(const uint8_t handle[16],
     uint32_t purpose, uint8_t * outBuf, size_t * ioLen);
 bool MiniAppleCredentialManagerStashPassphrase(const uint8_t handle[16],
     uint32_t purpose, const uint8_t * secret, size_t len);
+
+/* Kernel-internal biometric policy hooks driven exclusively by /dev/annibale-fp. */
+extern "C" bool MiniAppleKeyStoreArmBioUnlock(uint32_t ttl_sec);
+extern "C" void MiniAppleKeyStoreDropBioUnlock(void);
+extern "C" bool MiniAppleCredentialManagerGrantBiometry(const uint8_t * ext_buf, size_t ext_len);
+extern "C" void MiniAppleCredentialManagerClearAllBiometry(void);
 
 /* A 32-bit number into a property dictionary (IOMobileFramebuffer's modes, the backlight's parameters). */
 static inline void

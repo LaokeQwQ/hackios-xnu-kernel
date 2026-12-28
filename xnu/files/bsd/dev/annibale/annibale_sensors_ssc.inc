@@ -43,7 +43,9 @@
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
 #define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
 #define SSC_MOTION_RATE_F32              0x40a00000u /* 5.0 Hz, sns_std_sensor_config.sample_rate */
+#define SSC_MAG_RATE_F32                 0x41200000u /* 10.0 Hz, QMC6308 lowest native ODR */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
+#define SNS_CAL_MSGID_EVENT             1022u       /* sns_cal_event: bias[3], scale[3], comp_matrix[9], status */
 #define SNS_STD_SENSOR_MSGID_EVENT      1025u
 
 struct ssc_suid {
@@ -57,10 +59,11 @@ static uint32_t ssc_srv_node, ssc_srv_port;
 static bool ssc_srv_up;
 static uint32_t ssc_pending_lookups, ssc_pending_configs, ssc_pending_stops;
 static uint32_t ssc_streaming;          /* the sensors that were asked to report, a bit each */
+static uint32_t ssc_failed;             /* sensors whose config permanently failed in this generation */
 static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
-static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_mag_suid __attribute__((unused));
-static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
+static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_cct_suid, ssc_mag_cal_suid, ssc_pedometer_suid;
+static uint32_t ssc_resp_logs, ssc_als_logs, ssc_cct_logs, ssc_prox_logs, ssc_mag_cal_logs, ssc_ind_count, ssc_rx_diag_logs;
 static uint32_t ssc_cfg_logs;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
@@ -70,11 +73,12 @@ static struct ssc_motion_stream {
 } ssc_accel, ssc_gyro, ssc_mag;
 
 enum ssc_sensor_id {
-	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_MAG, SSC_SENSOR_COUNT
+	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_MAG, SSC_CCT, SSC_MAG_CAL, SSC_PEDOMETER, SSC_SENSOR_COUNT
 };
 
-/* what stops while the panel is off */
-#define SSC_RESTS       (1u << SSC_ACCEL | 1u << SSC_GYRO | 1u << SSC_MAG | 1u << SSC_ALS)
+/* what stops while the panel is off (SSC_PEDOMETER stays active in ADSP low-power AMD/WALK mode) */
+#define SSC_RESTS       (1u << SSC_ACCEL | 1u << SSC_GYRO | 1u << SSC_MAG | 1u << SSC_ALS | 1u << SSC_CCT)
+#define SSC_PANEL_REST  (SSC_RESTS | (1u << SSC_MAG_CAL))
 
 static uint32_t ssc_unwanted;           /* what iOS has no use for at present: ANNIBALE_SENSORS_PROX_MODE */
 
@@ -88,6 +92,9 @@ static const struct {
 	[SSC_ACCEL] = { "accel", &ssc_accel.suid },
 	[SSC_GYRO] = { "gyro", &ssc_gyro.suid },
 	[SSC_MAG] = { "mag", &ssc_mag.suid },
+	[SSC_CCT] = { "cct_front", &ssc_cct_suid },
+	[SSC_MAG_CAL] = { "mag_cal", &ssc_mag_cal_suid },
+	[SSC_PEDOMETER] = { "pedometer", &ssc_pedometer_suid },
 };
 
 static int
@@ -481,7 +488,7 @@ ssc_handle_suid_event(const uint8_t *buf, size_t len)
 		struct ssc_suid *suid = ssc_sensors[i].suid;
 		if (suid != NULL && !suid->valid &&
 		    (i != SSC_GYRO || gyro_diag_enabled == 1) &&
-		    (i != SSC_MAG || mag_diag_enabled == 1) &&
+		    ((i != SSC_MAG && i != SSC_MAG_CAL) || mag_diag_enabled == 1) &&
 		    strcmp(dtype, ssc_sensors[i].name) == 0) {
 			*suid = first;
 			ssc_pending_configs |= 1u << i;
@@ -518,12 +525,17 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 		ssc_cfg_logs++;
 		say("sensors-ssc: %s stream config: %u Hz\n",
 		    ssc_suid_is(uid, &ssc_accel.suid) ? "accel" : ssc_suid_is(uid, &ssc_gyro.suid) ? "gyro" :
-		    ssc_suid_is(uid, &ssc_mag.suid) ? "mag" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
-		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor")), ssc_f32_bits_to_u32(rate, 100000u));
+		    ssc_suid_is(uid, &ssc_mag.suid) ? "mag" : ssc_suid_is(uid, &ssc_mag_cal_suid) ? "mag_cal" :
+		    ssc_suid_is(uid, &ssc_pedometer_suid) ? "pedometer" :
+		    ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
+		    ssc_suid_is(uid, &ssc_cct_suid) ? "cct_front" :
+		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor"), ssc_f32_bits_to_u32(rate, 100000u));
 	}
 }
 
-/* QSH sns_std_sensor_event axes are m/s² for accel and rad/s for gyro. */
+#include "annibale_sensors_ssc_extra.inc"
+
+/* QSH sns_std_sensor_event axes are m/s² for accel, rad/s for gyro, and uT for mag. */
 static void
 ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid *uid, const uint32_t *f32,
     uint32_t n, uint64_t status, const uint64_t *ssc_ticks)
@@ -541,6 +553,9 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 	}
 	for (uint32_t i = 0; i < 3u; i++) {
 		stream->sample.sensor_xyz_milli[i] = ssc_f32_bits_to_milli(f32[i]);
+	}
+	if (stream == &ssc_mag) {
+		ssc_apply_mag_cal_locked(stream->sample.sensor_xyz_milli, &status);
 	}
 	stream->ssc_ticks = ssc_ticks ? *ssc_ticks : 0;
 	stream->has_ssc_ticks = ssc_ticks != NULL;
@@ -631,6 +646,32 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 			say("sensors-ssc: ambient_light lux=%u raw=%u status=%llu (n=%u)\n",
 			    lux, raw, (unsigned long long)status, n);
 		}
+	} else if (ssc_suid_is(uid, &ssc_cct_suid)) {
+		/* GLS6151 cct_front emits f32[0] = calibrated front CCT in Kelvin. */
+		if (((f32[0] >> 23) & 0xffu) == 0xffu) {
+			return;
+		}
+		uint32_t cct = ssc_f32_bits_to_u32(f32[0], ANNIBALE_ALS_CCT_MAX_K + 1u);
+		if (cct < ANNIBALE_ALS_CCT_MIN_K || cct > ANNIBALE_ALS_CCT_MAX_K) {
+			return;
+		}
+		lck_mtx_lock(&sensors_lck);
+		if (!ssc_srv_up || !ssc_suid_is(uid, &ssc_cct_suid)) {
+			lck_mtx_unlock(&sensors_lck);
+			return;
+		}
+		front_cct_kelvin = cct;
+		front_cct_status = (uint32_t)status;
+		front_cct_flags = ANNIBALE_SENSOR_SRC_ADSP_SSC | ANNIBALE_SENSOR_SRC_FRONT_OK;
+		record_environment_locked(ENV_CCT, true);
+		lck_mtx_unlock(&sensors_lck);
+		if (ssc_cct_logs < 8u) {
+			ssc_cct_logs++;
+			say("sensors-ssc: cct_front cct=%uK status=%llu (n=%u)\n",
+			    cct, (unsigned long long)status, n);
+		}
+	} else if (ssc_suid_is(uid, &ssc_pedometer_suid)) {
+		ssc_handle_pedometer_std_event(uid, f32[0], ssc_ticks);
 	}
 }
 
@@ -733,6 +774,11 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 					ssc_handle_physical_config(&uid, epayload, epayload_len);
 				} else if (msg_id == SNS_STD_SENSOR_MSGID_EVENT) {
 					ssc_handle_std_sensor_event(&uid, epayload, epayload_len, has_ssc_ticks ? &ssc_ticks : NULL);
+				} else if (msg_id == SNS_CAL_MSGID_EVENT) {
+					ssc_handle_cal_event(&uid, epayload, epayload_len);
+				} else if (msg_id == SNS_PEDOMETER_MSGID_CONFIG || msg_id == SNS_PEDOMETER_MSGID_EVENT) {
+					ssc_handle_pedometer_event(&uid, msg_id, epayload, epayload_len,
+					    has_ssc_ticks ? &ssc_ticks : NULL);
 				} else if (msg_id == SNS_PROXIMITY_MSGID_EVENT) {
 					ssc_handle_prox_event(&uid, epayload, epayload_len);
 				} else if (ssc_rx_diag_logs < 16u) {
@@ -836,11 +882,19 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
 	if (ssc_channels & ENV_ALS) als_received_at = 0;
 	if (ssc_channels & ENV_PROX) prox_received_at = 0;
+	if (ssc_channels & ENV_CCT) {
+		cct_received_at = 0;
+		front_cct_kelvin = 0;
+		front_cct_status = 0;
+		front_cct_flags = 0;
+	}
 	ssc_channels = 0;
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
-	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid =
-	    ssc_gyro.suid.valid = ssc_mag.suid.valid = false;
-	ssc_pending_configs = ssc_pending_stops = ssc_streaming = 0;
+	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_cct_suid.valid = ssc_mag_cal_suid.valid =
+	    ssc_pedometer_suid.valid = ssc_accel.suid.valid = ssc_gyro.suid.valid = ssc_mag.suid.valid = false;
+	memset(&ssc_mag_cal, 0, sizeof(ssc_mag_cal));
+	ssc_pedometer_reset_session_locked();
+	ssc_pending_configs = ssc_pending_stops = ssc_streaming = ssc_failed = 0;
 	ssc_pending_lookups = 0;
 	ssc_service_generation++;
 	if (!arrived) {
@@ -856,7 +910,7 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 		ssc_pending_lookups &= ~(1u << SSC_GYRO);
 	}
 	if (mag_diag_enabled != 1) {
-		ssc_pending_lookups &= ~(1u << SSC_MAG);
+		ssc_pending_lookups &= ~((1u << SSC_MAG) | (1u << SSC_MAG_CAL));
 	}
 	lck_mtx_unlock(&sensors_lck);
 	say("sensors-ssc: SNS_CLIENT online at node %u port %u\n", node, port);
@@ -868,7 +922,7 @@ ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_
 	if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
 		uint8_t cfg[8];
 		struct pb_writer w = { cfg, sizeof(cfg), 0, false };
-		pb_put_fixed32(&w, 1u, SSC_MOTION_RATE_F32);
+		pb_put_fixed32(&w, 1u, sensor == SSC_MAG ? SSC_MAG_RATE_F32 : SSC_MOTION_RATE_F32);
 		return ssc_send_pb(node, port, suid->low, suid->high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
 	}
 	return ssc_send_pb(node, port, suid->low, suid->high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
@@ -886,13 +940,14 @@ enum ssc_request { SSC_LOOKUP, SSC_CONFIG, SSC_STOP };
 static void
 ssc_follow_demand(void)
 {
-	uint32_t rest = (annibale_panel_is_off() ? SSC_RESTS : 0) | os_atomic_load(&ssc_unwanted, relaxed);
+	uint32_t rest = (annibale_panel_is_off() ? SSC_PANEL_REST : 0) | os_atomic_load(&ssc_unwanted, relaxed);
 
 	lck_mtx_lock(&sensors_lck);
 	ssc_pending_stops = ssc_streaming & rest;
 	ssc_pending_configs &= ~rest;
 	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
-		if (((SSC_RESTS | 1u << SSC_PROX) & ~rest & ~ssc_streaming & 1u << i) != 0 && ssc_sensors[i].suid->valid) {
+		if (((SSC_PANEL_REST | 1u << SSC_PROX | 1u << SSC_PEDOMETER) & ~rest & ~ssc_streaming & ~ssc_failed & 1u << i) != 0 &&
+		    ssc_sensors[i].suid != NULL && ssc_sensors[i].suid->valid) {
 			ssc_pending_configs |= 1u << i;
 		}
 	}
@@ -935,6 +990,8 @@ ssc_run_request(unsigned sensor, enum ssc_request request, uint64_t generation)
 				prox_received_at = 0;
 				prox_edge_have_last = false;
 			}
+		} else if (err != 0 && request == SSC_CONFIG) {
+			ssc_failed |= bit;
 		}
 	}
 	lck_mtx_unlock(&sensors_lck);
@@ -946,7 +1003,7 @@ ssc_run_request(unsigned sensor, enum ssc_request request, uint64_t generation)
 		say("sensors-ssc: SUID lookup \"%s\" -> err=%d\n", name, err);
 	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
 		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
-		    ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+		    ssc_f32_bits_to_u32(sensor == SSC_MAG ? SSC_MAG_RATE_F32 : SSC_MOTION_RATE_F32, 1000u), err);
 	} else {
 		say("sensors-ssc: subscribed %s (on-change) err=%d\n", name, err);
 	}

@@ -51,9 +51,9 @@ def harness():
     assert fallback
     pieces = {
         "macros": "\n".join(macros),
-        "functions": "".join(function(base, n) for n in ("print", "str_len", "compose_logs",
+        "functions": "".join(function(base, n) for n in ("print", "compose_logs",
                                                            "write_logs", "flush_log"))
-                     + function(run, "set_result") + function(run, "stage_poweroff_failure"),
+                     + function(run, "set_result"),
         "guest": cut(ret, "void\nloader_return_for(bool poweroff)", "\n/* A person held")
                  + cut(ret, "void\nloader_return_by_gesture(void)", "\n/* Bring-up aid")
                  + "static int " + cut(pe, "GenericARMPE::haltRestart(unsigned int type)",
@@ -61,7 +61,7 @@ def harness():
         "fallback": fallback,
         "clear": cut(run, "\tstruct payload_info pi;\n\n", "\tif (!parse_payload(&pi, 1)")
                  .split(";", 1)[1],
-        "result": cut(run, "\t/* LC-RESULT-BEGIN", "\n\treturn 1;\n}"),
+        "result": cut(run, "\t/* LC-RESULT-BEGIN", "\n\tif (usb_handed_off &&"),
         "menu": cut(usb, "\tif (menu_choice == MENU_CHOICE_IOS && have_payload && !pi.usb_mode)",
                     "\n\tif (USB != NULL || usb_start())"),
         "host": cut(usb, "\t\t\tusb_run_requested = 1;", "\n\t\t\tif (!ok)"),
@@ -87,7 +87,7 @@ FIXTURE = r"""
 enum { kPEHaltCPU, kPERestartCPU, kPEUPSDelayHaltCPU, kPEPanicSync, kPEPagingOff, kPEPanicBegin,
        kPEPanicEnd, kPEPanicDiagnosticsDone, kPEPanicDiagnosticsInProgress };
 enum { CTX_ELR, CTX_ESR, CTX_LOG_PA, CTX_LOG_LEN, CTX_FAR, CTX_LR, CTX_KSP };
-enum { OFF = 1, RESET, FALLBACK };
+enum { OFF = 1, RESET, FALLBACK, HALT };
 static uint64_t loader_ctx[7], loader_return_intent, kernel_return_intent, reason;
 static int kernel_resources_held, firmware_fault, active_watch, skip_ufs_arbitration, hc_log_skips;
 static int usb_connected, usb_run_requested, usb_menu_interrupted, boot_fallback_stay;
@@ -97,6 +97,7 @@ static uint64_t staged_len;
 static uint32_t log_len;
 static int queries, off_calls, no_return, blanks, guest_calls;
 static int64_t status_code;
+static int usb_handed_off, usb_run_reply_ok;
 static jmp_buf event;
 typedef uint64_t efi_status;
 typedef struct bio {
@@ -112,6 +113,7 @@ static void hc_print_state(const char *s) { (void)s; CHECK(0); }
 static void put_char(char c) { if (log_len < sizeof(log_buf) - 1) log_buf[log_len++] = c; }
 /*@functions*/
 static void loader_return(void) { guest_calls++; }
+static void annibale_usb_graceful_quiesce(void) {}
 static void hv_wdt_pet_NOW(void) {}
 static void MiniIOMobileFramebufferPowerOff(void) { blanks++; }
 #define kprintf print
@@ -121,12 +123,20 @@ static void platform_returned(int reboot) {
 }
 static void boot_fallback_enter(void) { longjmp(event, FALLBACK); }
 static void reboot(void) { longjmp(event, RESET); }
-static int64_t psci_call(uint64_t f, uint64_t a, uint64_t b, uint64_t c) {
-    CHECK(f == 0x84000008u && !a && !b && !c);
+/* The physical USB/PON decision and firmware are covered separately by
+ * test-loader-poweroff-log and test-annibale-pon-poweroff. Exercise the
+ * actual menu here with a non-returning poweroff or a returned status. */
+static int loader_handle_poweroff(void) {
     off_calls++;
+    if (usb_connected && !usb_handed_off) {
+        set_result("poweroff-usb", 0, 0);
+        return 1;
+    }
     if (no_return) longjmp(event, OFF);
-    return status_code;
+    set_result("poweroff-failed", (uint64_t)status_code, 0);
+    return 0;
 }
+static void loader_poweroff_halt(void) { longjmp(event, HALT); }
 static int run_kernel(int have_cp, uint64_t checkpoint) {
     (void)have_cp;
     uint64_t slide = 0;
@@ -149,6 +159,7 @@ static void host(void) {
 }
 static void reset_case(void) {
     usb_connected = 1;
+    usb_handed_off = 0;
     usb_menu_interrupted = 1;
     queries = off_calls = no_return = blanks = guest_calls = boot_fallback_stay = 0;
     loader_return_intent = log_len = reason = kernel_resources_held = 0;
@@ -168,20 +179,22 @@ static void power(int fallback, int held, int cable, int result) {
     CHECK(guest_calls == 1 && blanks == fallback);
     kernel_resources_held = held;
     if (held) { reason = 3; loader_ctx[CTX_ESR] = 4; }
-    usb_connected = cable;
+    usb_connected = cable != 0;
+    usb_handed_off = cable == 2;
     no_return = result == 1;
     status_code = result;
-    CHECK(dispatch() == (no_return ? OFF : cable ? FALLBACK : RESET));
-    CHECK(off_calls == 1 && queries == !held && !boot_fallback_stay);
-    CHECK(staged_data == out_buf && staged_len > sizeof(ktext));
-    CHECK(log_len == sizeof(log_buf) - 1 && out_buf[staged_len] == 0);
-    CHECK(strstr(out_buf, "TAIL\n== END OF LOG ==\n"));
-    if (no_return) {
-        CHECK(!strstr(out_buf, "poweroff-failed"));
-    } else {
-        CHECK(strstr(out_buf, result ? "poweroff-failed 18446744073709551613 0" : "poweroff-failed 0 0"));
-        CHECK(strstr(out_buf, held ? " held=1" : " held=0"));
-        CHECK(strstr(out_buf, cable ? " usb=1\n" : " usb=0\n"));
+    int host = usb_connected && !usb_handed_off;
+    CHECK(dispatch() == (host ? FALLBACK : no_return ? OFF : HALT));
+    CHECK(off_calls == 1 && boot_fallback_stay == host);
+    if (host) {
+        /* No second flush may destroy the only copy of the terminal log. */
+        CHECK(queries == !held);
+        CHECK(staged_data == out_buf && staged_len > sizeof(ktext));
+        CHECK(log_len == sizeof(log_buf) - 1 && out_buf[staged_len] == 0);
+        CHECK(strstr(out_buf, "TAIL\n== END OF LOG ==\n"));
+        CHECK(!strcmp(last_result, "poweroff-usb 0 0"));
+    } else if (!no_return) {
+        CHECK(!strcmp(last_result, result ? "poweroff-failed 18446744073709551613 0" : "poweroff-failed 0 0"));
     }
 }
 int main(void) {
@@ -189,7 +202,7 @@ int main(void) {
     memcpy(ktext + sizeof(ktext) - 4, "TAIL", 4);
     for (int f = 0; f < 2; f++) {
         for (int h = 0; h < 2; h++) {
-            for (int c = 0; c < 2; c++) {
+            for (int c = 0; c < 3; c++) {
                 power(f, h, c, 1); power(f, h, c, 0); power(f, h, c, -3);
             }
         }
@@ -214,18 +227,6 @@ int main(void) {
     CHECK(!off_calls && kernel_return_intent == LOADER_INTENT_POWEROFF);
     reset_case(); haltRestart(kPERestartCPU); host();
     CHECK(!off_calls && kernel_return_intent == LOADER_INTENT_RESTART);
-    /* A stale or non-log stage must not be modified. */
-    staged_data = ktext;
-    uint64_t len = staged_len;
-    stage_poweroff_failure(1);
-    CHECK(staged_data == ktext && staged_len == len);
-    staged_data = out_buf;
-    staged_len = sizeof(out_buf) - 1;
-    stage_poweroff_failure(1);
-    CHECK(staged_len == sizeof(out_buf) - 1);
-    staged_len = UINT64_MAX;
-    stage_poweroff_failure(1);
-    CHECK(staged_len == UINT64_MAX);
     return 0;
 }
 """
@@ -256,12 +257,12 @@ def main():
                 assert result.returncode == 1 and "FAIL " + expected in result.stderr, result.stderr
 
         check(source)
-        print("PASS: 24 shutdown paths, restart, gesture, invalid returns, host mode and stage bounds")
+        print("PASS: 36 shutdown paths, restart, gesture, invalid returns, USB handoff and log preservation")
         if args.mutations:
             cases = [
                 ("loader_return_for(!reboot);", "(void)reboot; loader_return();", "dispatch() =="),
-                ("int64_t status = psci_call(", "flush_log(); int64_t status = psci_call(", "off_calls == 1"),
-                ("stage_poweroff_failure(usb_connected);", "", "strstr(out_buf, result"),
+                ("if (!usb_connected || usb_handed_off) {", "if (1) {", "queries == !held"),
+                ("loader_poweroff_halt();", "reboot(); loader_poweroff_halt();", "dispatch() =="),
                 ("kernel_return_intent = 0;", "", "dispatch() =="),
             ]
             for old, new, failure in cases:

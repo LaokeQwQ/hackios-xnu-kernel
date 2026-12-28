@@ -29,7 +29,7 @@ typedef int64_t user_ssize_t;
 #define WCL_CHUNK (64 * 1024)
 #define WCL_MAX_ITEMS 1024
 #define WCL_NONE UINT32_MAX
-#define WCL_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define WINO_PRIVATE 8
 #define APFS_XATTR_MAX_EMBEDDED_SIZE 3804u
 #define APFS_XATTR_DATA_STREAM 0x1u
 #define APFS_S_IFMT 0170000
@@ -175,7 +175,7 @@ struct vnop_write_args {
 };
 
 struct apfs_wattr { uint32_t set; uint64_t mtime; };
-struct winode { uint64_t id; uint64_t size; };
+struct winode { uint64_t id; uint8_t f[16]; };
 
 #define APFS_VP(vp) (&(vp)->node)
 #define APFS_WCALL(am, an, other, call) ((void)(am), (void)(an), (void)(other), (call))
@@ -238,9 +238,11 @@ static int wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count) {
     return 0;
 }
 
-static void wtx_poison(struct apfs_wtx *w, int error) { (void)error; w->broken = true; }
+static void apfs_wtx_poison(struct apfs_wtx *w, int error) { (void)error; w->broken = true; }
 
 static int mock_cluster_err = 0;
+static int mock_wresize_tail_err = 0;
+static bool mock_join_during_resize;
 static user_ssize_t mock_cluster_consume = 0;
 static int mock_setattr_calls = 0;
 static int mock_wnote_calls = 0;
@@ -268,6 +270,7 @@ static int apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wat
 }
 static int apfs_wresize(vnode_t vp, struct apfs_node *an, uint64_t size, int ioflag) {
     (void)ioflag;
+    uint64_t old_size_before = an->an_size;
     mock_wresize_calls++;
     struct apfs_wtx *w = an->an_mount->am_w;
     if (size > an->an_size) {
@@ -299,7 +302,12 @@ static int apfs_wresize(vnode_t vp, struct apfs_node *an, uint64_t size, int iof
     an->an_ino.mod_time = apfs_now_ns();
     an->an_wseq = w->commits + 1;
     ubc_setsize(vp, (off_t)size);
-    return 0;
+    if (size > old_size_before && mock_join_during_resize) {
+        /* Another vnode joins after the truncate but before tail zeroing returns. */
+        assert(wop_begin(w, 0) == 0);
+        w->next_oid++;
+    }
+    return (size > old_size_before && mock_wresize_tail_err != 0) ? mock_wresize_tail_err : 0;
 }
 static int cluster_write(vnode_t vp, struct uio *uio, off_t old, off_t size, off_t h, off_t t, int flags) {
     (void)vp; (void)old; (void)size; (void)h; (void)t; (void)flags;
@@ -316,7 +324,15 @@ static bool wi_isdir(const struct winode *i) { (void)i; return false; }
 static uint16_t wi_mode(const struct winode *i) { (void)i; return APFS_S_IFREG; }
 static const void *wi_xf(const struct winode *i, int t) { (void)i; (void)t; return &mock_file_alloced; }
 static void wi_dstream(const struct winode *i, uint64_t *s, uint64_t *a) { (void)i; *s = mock_file_alloced; *a = mock_file_alloced; }
-static uint64_t wi_sparse(const struct winode *i) { (void)i; return 0; }
+static uint64_t w_le64(const uint8_t *p) { (void)p; return 16384; }
+struct wpe { uint64_t end; uint32_t refs; };
+static int wpe_find(struct apfs_wtx *w, struct wtree *tree, uint64_t p, struct wpe *r) {
+    (void)w; (void)tree; *r = (struct wpe){ .end = p + 50000, .refs = 1 }; return 0;
+}
+struct wext { uint64_t logical, len, phys; };
+static int we_find(struct apfs_wtx *w, uint64_t stream, uint64_t off, struct wext *e) {
+    (void)w; *e = (struct wext){ off, stream == 56 ? 16384 : mock_file_alloced, 33 }; return 0;
+}
 static int apfs_readdir(struct apfs_vol *v, uint64_t id, void *cb, void *ctx) { (void)v; (void)id; (void)cb; (void)ctx; return 0; }
 static int apfs_xattr_list(struct apfs_vol *v, uint64_t id, apfs_xattr_cb cb, void *ctx) {
     (void)v; (void)id;
@@ -347,7 +363,7 @@ def extract():
               wops[wops.index("uint64_t\napfs_wtx_free_blocks("):wops.index("\nvoid\napfs_wtx_stats(")]
     discard_fn = wtx[wtx.index("bool\napfs_wtx_discard_solo("):wtx.index("\n/* ------------------------------------------------------------------ commit */")]
 
-    wcl_collect = wclone[wclone.index("static int\nwcl_xattr_count("):wclone.index("\n/* The source's extents")]
+    wcl_collect = wclone[wclone.index("static int\nwcl_count_stream("):wclone.index("\nstatic int\nwcl_stream(")]
     vnop_write = "#define APFS_WSPARE_BLOCKS 16384\n" + \
                  vnops_w[vnops_w.index("static int\napfs_vnop_write("):vnops_w.index("\nstatic int\napfs_vnop_pageout(")]
 
@@ -418,19 +434,21 @@ int main(void) {
     w.open = false;
     wtx_drop_all(&w);
 
-    /* 5. wcl_collect includes APFS_XATTR_DATA_STREAM blocks, and wop_begin catches ENOSPC without wtx_poison. */
+    /* 5. Clone reserves metadata per extent and attribute, independent of the number of data blocks. */
     struct wcl_item items[1] = { { .src = 55 } };
     struct wcl clone_ctx = { .w = &w, .items = items, .n = 1 };
-    mock_file_alloced = 4096; /* 1 data block */
+    mock_file_alloced = 100000ULL * 4096; /* one large extent */
     mock_nxattrs = 1;
-    mock_xattrs[0] = (struct apfs_xattr){ .flags = APFS_XATTR_DATA_STREAM, .stream_size = 12289 }; /* +4 blocks */
+    uint8_t attr_stream[48] = {0};
+    mock_xattrs[0] = (struct apfs_xattr){ .flags = APFS_XATTR_DATA_STREAM, .stream_size = 12289,
+        .stream_id = 56, .data = attr_stream, .data_len = sizeof(attr_stream) };
     assert(wcl_collect(&clone_ctx) == 0);
-    assert(clone_ctx.blocks == 5);
+    assert(clone_ctx.blocks == 4); /* two physical runs, an xattr and its stream */
     w.sp.free_count = WOP_RESERVE + clone_ctx.blocks + 3; /* 1 block short of c.blocks + c.n * 4 */
     assert(wop_begin(&w, clone_ctx.blocks + (uint64_t)clone_ctx.n * 4) == ENOSPC);
     assert(!w.broken);
 
-    /* 6. wsp_ip_alloc internal pool precheck: low ip_bm rejects cleanly with ENOSPC before wtx_poison. */
+    /* 6. wsp_ip_alloc internal pool precheck: low ip_bm rejects cleanly with ENOSPC before apfs_wtx_poison. */
     w.sp.free_count = 40000;
     /* ip_blocks = 8, mark 6 bits used => 2 free IP blocks; 1 dirty chunk + 1 dirty cib + 2 new chunks + 0 new cib = 4 > 2 */
     for (uint32_t i = 0; i < 6; i++) bit_set(ip_bm, i, true);
@@ -439,6 +457,52 @@ int main(void) {
     assert(wsp_ip_free_blocks(&w) == 2);
     assert(wop_begin(&w, 1) == ENOSPC);
     assert(!w.broken);
+
+    /* 7. Overflow guard in wop_begin and deferred-free (sp->nfreed) IP-pool precheck. */
+    assert(wop_begin(&w, UINT64_MAX - 10) == ENOSPC);
+    assert(!w.broken);
+    chunks[0].dirty = false;
+    cib_dirty[0] = false;
+    /* 3 free IP blocks: 0 dirty chunks + 2 chunks needed for nfreed=1 + 1 new chunk = 2 chunks + 1 cib = 3..4 */
+    memset(ip_bm, 0, sizeof(ip_bm));
+    for (uint32_t i = 0; i < 6; i++) bit_set(ip_bm, i, true); /* 2 free IP blocks */
+    w.sp.nfreed = 2; /* deferred frees across 2 clean chunks need 2 bitmaps + 1 cib = 3 > 2 */
+    assert(wsp_ip_commit_need(&w, 0) == 3);
+    assert(wop_begin(&w, 0) == ENOSPC);
+    w.sp.nfreed = 0;
+
+    /* 8. apfs_wresize tail-zero failure after growing file rolls back solo tx cleanly. */
+    memset(ip_bm, 0, sizeof(ip_bm));
+    vp.node.an_size = 4096;
+    vp.ubc_size = 4096;
+    vp.node.an_ino.mod_time = 222;
+    w.open = false;
+    free_before = w.sp.free_count;
+    mock_wresize_tail_err = ENOSPC;
+    struct uio u_tail = { .offset = 4096, .resid = 512 };
+    wap.a_uio = &u_tail;
+    assert(apfs_vnop_write(&wap) == ENOSPC);
+    assert(!w.open && !w.broken && w.nblk == 0 && w.sp.free_count == free_before);
+    assert(vp.node.an_size == 4096 && vp.ubc_size == 4096 && vp.node.an_ino.mod_time == 222);
+    mock_wresize_tail_err = 0;
+
+    /* 9. Neither a tail-zero error nor a zero-byte write may undo a joined operation. */
+    mock_join_during_resize = true;
+    mock_cluster_consume = 0;
+    mock_cluster_err = EFAULT;
+    for (int tail = 0; tail < 2; ++tail) {
+        struct uio u_join = { .offset = 4096, .resid = 512 };
+        uint64_t other_oid = w.next_oid;
+        int before = mock_wresize_calls;
+        wap.a_uio = &u_join;
+        mock_wresize_tail_err = tail ? ENOSPC : 0;
+        assert(apfs_vnop_write(&wap) == (tail ? ENOSPC : EFAULT));
+        assert(w.open && !w.broken && w.nblk == 1 && w.next_oid == other_oid + 1);
+        assert(vp.node.an_size == 4096 && vp.ubc_size == 4096 && mock_wresize_calls == before + 2);
+        assert(wsp_free_now(&w, 10, 1) == 0);
+        wtx_drop_all(&w);
+        w.open = false;
+    }
 
     free(w.hash);
     return 0;

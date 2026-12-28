@@ -2,7 +2,7 @@
 """Host ASan+UBSan unit test for MiniFramebufferDpuScale.inc (SM8750 DPU 12.0 QSEED3LITE scaling).
 
 Compiles MiniFramebufferDpuScale.inc directly against a mock MMIO register space and verifies:
-  1. fb_dpu_scale=0 default leaves all registers untouched and rejects scaling.
+  1. Only disabling both direct scanout and DPU scaling leaves registers untouched.
   2. 1206x2622 -> 1156x2510 (BGRA8888): dual-VIG split (603+603 -> 578+578), QSEED3LITE
      phase_step_h/v, seam horizontal init_phase continuity, preload, op_mode (8-bit BIT(14)),
      SW_PIX_EXT_*_REQ_PIXELS, and fast-path 0-MMIO-write repeat frame.
@@ -28,6 +28,9 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef bzero
+#define bzero(p, n) memset((p), 0, (n))
+#endif
 
 #define FB_DPU_SCALE_HOST_TEST 1
 
@@ -131,19 +134,66 @@ static void seed_k90_boot_regs(void) {
     flip.ready = true;
 }
 
-static void test_default_off(void) {
+static void test_scaler_selection(void) {
     seed_k90_boot_regs();
     uint32_t snapshot[MOCK_MMIO_WORDS];
     memcpy(snapshot, gMmio, sizeof(snapshot));
 
-    gDpuScale = 0;
-    dpu_scale_init();
-    assert(!dpuScale.capable);
-    assert(!dpuScale.active);
-    assert(!flip_config_scale(1206, 2622, 1206 * 4, FLIP_FOURCC_BGRA));
-    assert(gWriteCount == 0);
-    assert(memcmp(snapshot, gMmio, sizeof(snapshot)) == 0);
-    printf("  [PASS] default fb_dpu_scale=0 leaves MMIO untouched\n");
+    /* On a production boot the direct path requests both scalers even
+     * though the copy path setting defaults to zero. A useful software
+     * control for #78/#84 must explicitly opt out of both requests. */
+    for (gFbDirect = 0; gFbDirect <= 2; ++gFbDirect) {
+        for (gDpuScale = 0; gDpuScale <= 1; ++gDpuScale) {
+            seed_k90_boot_regs();
+            bool wanted = gFbDirect != 0 || gDpuScale != 0;
+            dpu_scale_init();
+            assert(dpuScale.capable == wanted && !dpuScale.active);
+            assert(flip_config_scale(1206, 2622, 4864, FLIP_FOURCC_BGRA) == wanted);
+            assert(dpuScale.active == wanted);
+            if (wanted) {
+                assert(gWriteCount > 0);
+                assert(flip_dpu_scale_fallback());
+                assert(!dpuScale.active);
+            } else {
+                assert(gWriteCount == 0);
+            }
+            assert(memcmp(snapshot, gMmio, sizeof(snapshot)) == 0);
+        }
+    }
+    gDpuScale = gFbDirect = 0;
+    puts("  [PASS] six direct/copy combinations: shared scaler, CPU control and register restore");
+}
+
+/* #84: a one-pixel diagonal crossing the split. Read back the programmed
+ * mock registers, not the plan. Compare each row's marker with one continuous
+ * 1206/1156 rational bilinear sampler (no Q21 step rounding in the oracle).
+ * This checks sample geometry, not the panel's actual filtering. */
+static unsigned marker(uint64_t pos, uint64_t unit, unsigned column, unsigned peak) {
+    uint64_t target = column * unit;
+    uint64_t distance = pos > target ? pos - target : target - pos;
+    return distance >= unit ? 0 : (unsigned)(((unit - distance) * peak + unit / 2) / unit);
+}
+
+static void check_seam_pixels(unsigned peak) {
+    const uint64_t unit = 1ull << 21;
+    for (unsigned x = 574; x <= 581; ++x) {
+        uint32_t b = FLIP_MDP + flipPipe[x >= 578].base;
+        uint32_t q = b + FLIP_QSEED3_OFFSET;
+        unsigned src = flip_rd(b + FLIP_SSPP_SRC_XY) & 0xffff;
+        unsigned dst = flip_rd(b + FLIP_SSPP_OUT_XY) & 0xffff;
+        unsigned width = flip_rd(b + FLIP_SSPP_SRC_SIZE) & 0xffff;
+        assert(x >= dst && x - dst < (flip_rd(b + FLIP_SSPP_OUT_SIZE) & 0xffff));
+        uint64_t local = ((uint64_t)flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H) << 6)
+                       + (uint64_t)(x - dst) * flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H);
+        assert((local + unit - 1) / unit < width);
+        uint64_t pos = src * unit + local;
+        if (x == 578) assert(pos == 603 * unit);
+        for (unsigned column = 598; column <= 608; ++column) {
+            unsigned got = marker(pos, unit, column, peak);
+            unsigned ref = marker(x * 1206ull, 1156, column, peak);
+            assert(got <= ref + 1 && ref <= got + 1);
+        }
+    }
 }
 
 static void test_bgra_and_l10r_programming(void) {
@@ -165,14 +215,10 @@ static void test_bgra_and_l10r_programming(void) {
 
     uint32_t expected_step_h = (uint32_t)(((uint64_t)1206 << 21) / 1156); /* 2187859 */
     uint32_t expected_step_v = (uint32_t)(((uint64_t)2622 << 21) / 2510); /* 2190730 */
-    int64_t init_x0 = (int64_t)(expected_step_h - (1u << 21)) / 2;
-    int64_t seam_pos = init_x0 + 578LL * (int64_t)expected_step_h;
-    assert((seam_pos >> 21) == 603);
-    uint32_t expected_init_x0 = (uint32_t)init_x0;
-    uint32_t expected_init_x1 = (uint32_t)(seam_pos - (603LL << 21));
-    uint32_t expected_init_y = (uint32_t)((int64_t)(expected_step_v - (1u << 21)) / 2);
 
-    /* Verify vig0 (left 603 -> 578) and vig1 (right 603 -> 578) */
+    /* Verify vig0 (left 603 -> 578) and vig1 (right 603 -> 578):
+     * 1206 -> 603+603 matches mainline dpu_plane.c / Qualcomm sde_plane.c with init_phase=0
+     * on both pipes, and vig1 sets SSPP_OP_MODE BIT(4) (MDSS_MDP_OP_SPLIT_ORDER). */
     for (unsigned p = 0; p < 2; p++) {
         uint32_t b = FLIP_MDP + flipPipe[p].base;
         uint32_t q = b + FLIP_QSEED3_OFFSET;
@@ -185,23 +231,30 @@ static void test_bgra_and_l10r_programming(void) {
         assert(flip_rd(b + FLIP_SSPP_YSTRIDE0) == stride);
         assert(flip_rd(b + FLIP_SSPP_SRC_FORMAT) == 0x000237ffu);
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
+        assert(flip_rd(b + FLIP_SSPP_OP_MODE) == (p == 0 ? 0x80000000u : 0x80000010u));
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) == exp_src_sz);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ) == exp_src_sz);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ) == exp_src_sz);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H) == expected_step_h);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_V) == expected_step_v);
-        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H) == (p == 0 ? expected_init_x0 : expected_init_x1));
-        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_V) == expected_init_y);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H) == 0u);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_V) == 0u);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_H) == 0u);
+        assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_V) == 0u);
         assert(flip_rd(q + FLIP_QSEED3_PRELOAD) == 0x02040204u);
         assert(flip_rd(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) == exp_src_sz);
         assert(flip_rd(q + FLIP_QSEED3_DST_SIZE) == exp_dst_sz);
         assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0034401u);
     }
 
-    /* Verify seam step continuity: (603 + init_x1/2^21) - (init_x0/2^21 + 577*step_h/2^21) == step_h */
-    int64_t left_last = (int64_t)expected_init_x0 + 577LL * (int64_t)expected_step_h;
-    int64_t right_first = (603LL << 21) + (int64_t)expected_init_x1;
-    assert(right_first - left_last == (int64_t)expected_step_h);
+    /* Verify seam step continuity across x=577 -> x=578 within 1/1024 pixel and zero right-edge clamp */
+    int64_t left_last = 577LL * (int64_t)expected_step_h;
+    int64_t right_first = 603LL << 21;
+    int64_t seam_delta = right_first - left_last - (int64_t)expected_step_h;
+    assert(seam_delta >= -2048 && seam_delta <= 2048);
+    assert(((left_last + (1LL << 21) - 1) >> 21) == 602);
+
+    check_seam_pixels(255);
 
     /* 2) Repeat identical config must be a 0-MMIO-write no-op */
     assert(flip_config_scale(1206, 2622, stride, FLIP_FOURCC_BGRA));
@@ -217,6 +270,8 @@ static void test_bgra_and_l10r_programming(void) {
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
         assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0030401u);
     }
+
+    check_seam_pixels(1023);
 
     /* 4) Restore boot registers bit-for-bit */
     flip_restore_boot_scale();
@@ -369,12 +424,58 @@ static void test_scanout_mode_and_striped_copy(void) {
     printf("  [PASS] live scanout metadata + striped dpu_scale_copy_rows + fallback\n");
 }
 
+/* Compare both pipes with one full-width scaler under QSEED3 S5.15 init_phase
+ * decoding, including inner-edge taps, even/odd widths, and asymmetric splits. */
+static void test_center_sampling(void) {
+    const unsigned widths[] = {1156, 1204, 1205, 1206, 1207, 1208, 1280, 1440};
+    const unsigned heights[] = {2510, 2622};
+    const unsigned splits[][2] = {{578, 578}, {577, 579}};
+    const uint64_t unit = 1ull << 21;
+    for (unsigned s = 0; s < sizeof(splits) / sizeof(splits[0]); ++s) {
+        const unsigned dw0 = splits[s][0], dw1 = splits[s][1];
+        for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            for (unsigned j = 0; j < 2; ++j) {
+                struct dpu_scale_plan_t plan = {0};
+                assert(dpu_scale_plan(widths[i], heights[j], dw0, dw1, 2510,
+                    widths[i] * 4, FLIP_FOURCC_BGRA, 0, 0, 0x80000010u, 0x80000000u, &plan));
+                assert(plan.scale_enable == (i != 0 || j != 0));
+                assert(plan.op_mode[0] == 0x80000000u);
+                assert(plan.op_mode[1] == 0x80000010u);
+                assert(plan.init_phase_x[0] == 0u && plan.init_phase_y == 0u);
+                assert((plan.init_phase_x[1] & 0x100000u) == 0u);
+                assert(plan.init_phase_x[1] < (1u << FLIP_QSEED3_PHASE_INIT_SHIFT));
+                if (((uint64_t)widths[i] * dw0) % (dw0 + dw1) == 0) {
+                    assert(plan.init_phase_x[1] == 0u);
+                }
+                uint64_t step = (uint64_t)widths[i] * unit / (dw0 + dw1);
+                for (unsigned x = 0; x < dw0 + dw1; ++x) {
+                    unsigned pipe = x >= dw0;
+                    uint64_t init_q21 = (uint64_t)plan.init_phase_x[pipe] << FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT;
+                    uint64_t local = init_q21 + (uint64_t)(x - plan.dst_x[pipe]) * plan.phase_step_h;
+                    uint64_t global = (uint64_t)plan.src_x[pipe] * unit + local;
+                    uint64_t ideal = (uint64_t)x * step;
+                    int64_t diff = (int64_t)global - (int64_t)ideal;
+                    assert(diff >= -2048 && diff <= 2048); /* <= 1/1024 pixel across all 1156 columns */
+                    assert((local + unit - 1) / unit < plan.src_w[pipe]);
+                }
+            }
+        }
+    }
+    /* Regression proof for #78: writing Q21 (45353) into S5.15 shifted vig0 x=576..577 past col 602 */
+    uint64_t step_1206 = (1206ull << 21) / 1156ull;
+    uint64_t legacy_q21_init = (step_1206 - unit) / 2ull; /* 45353 */
+    uint64_t legacy_s515_pos_577 = (legacy_q21_init << 6) + 577ull * step_1206;
+    assert((legacy_s515_pos_577 >> 21) == 603); /* exceeded vig0 src_w=603 (max index 602) */
+    puts("  [PASS] dual-pipe S5.15 phase continuity, split order, and tap bounds across even/odd widths");
+}
+
 int main(void) {
-    test_default_off();
+    test_scaler_selection();
     test_bgra_and_l10r_programming();
     test_guards_and_quiesce();
     test_scanout_mode_and_striped_copy();
-    printf("MiniFramebufferDpuScale host tests: PASS (4/4)\n");
+    test_center_sampling();
+    printf("MiniFramebufferDpuScale host tests: PASS (5/5)\n");
     return 0;
 }
 '''

@@ -1,27 +1,9 @@
 /*
- * Where the driver meets 802.11 itself: under Linux that is mac80211 and cfg80211, under FreeBSD
- * LinuxKPI's stand-in for them on top of net80211, and here it is ours -- the functions that
- * LinuxKPI's headers (net/mac80211.h, net/cfg80211.h) declare under linuxkpi_ names, as far as
- * the driver calls them, and a station: the layer that asks the driver for things, in
- * mac80211's order (FreeBSD's linux_80211.c shows it).
- *
- * What is here: the radio as the driver describes it when it registers; the regulatory domain
- * the driver hands over, applied to the radio's channels the way cfg80211 applies it; one
- * interface in station mode; a scan of every channel the domain allows; and the joining of one
- * explicitly open network or one protected with WPA2 and a passphrase -- selected, authenticated to
- * (open system), associated with, and for WPA2, keys agreed in the four-way handshake (lx_wpa.c) and
- * given to the driver --, after which Ethernet frames pass between the kernel and the driver
- * (the firmware puts them into 802.11 and ciphers them: the driver's "frame mode" Ethernet).
- *
- * What is not: more than one network, roaming, power saving, 40 MHz and wider channels, HE,
- * protected management frames, and the check of the packet numbers of the group's frames that
- * the driver leaves to this layer.
- *
- * On the phone, 13 October, this scans -- 26 channels in 4.1 s, the access points around heard
- * with their channels and strengths -- and joins: the handshake is through 130 ms after the
- * association, and iOS has the network (bsd/dev/annibale_wifi.c, step_driver(), has the
- * account). What is said of other people's networks names them: it is for the log of the run.
- * The name of the network to join and its passphrase are never said, only their lengths.
+ * 802.11 station and LinuxKPI mac80211/cfg80211 shim for ath12k (lx_80211.h):
+ * radio registration, regulatory domain application, station interface lifecycle,
+ * channel scans, 802.11/Ethernet frame conversion, and RX/TX data path dispatch.
+ * Association, WPA2 four-way handshake, block-ack, and station boundary callbacks
+ * live in lx_join.c.
  */
 #include "lx_80211.h"
 #include "lx_open.h"
@@ -239,6 +221,7 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_iee
 {
 	struct lx_radio *radio = (struct lx_radio *)wiphy->priv;
 	struct linuxkpi_ieee80211_regdomain *copy, *old;
+	struct regulatory_request request = { .initiator = NL80211_REGDOM_SET_BY_DRIVER };
 	size_t size;
 
 	if (regd == NULL) {
@@ -262,6 +245,14 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_iee
 	radio->regd = copy;
 	wiphy->regd = copy;
 	regd_apply(radio);
+	/*
+	 * As Linux's reg_process_self_managed_hint(): in another country the driver tells the firmware the channels
+	 * anew. The driver also brings the same country's domain again, for an interface or a join: that is not told.
+	 */
+	if (wiphy->reg_notifier != NULL && (old == NULL || memcmp(old->alpha2, copy->alpha2, sizeof(request.alpha2)) != 0)) {
+		memcpy(request.alpha2, copy->alpha2, sizeof(request.alpha2));
+		wiphy->reg_notifier(wiphy, &request);
+	}
 	lx_os_lock();
 	radio->applying--;
 	lx_os_wakeup(&radio->applying);
@@ -656,23 +647,29 @@ linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_
 
 /* ---- frames ------------------------------------------------------------------------------------------ */
 
-/* A frame for the driver to send: `length` bytes at the returned place, in a buffer the radio can read. */
+/* A frame for the driver to send: `length` bytes at *bytes, aligned so data + pull_bytes hits 128 B. */
 struct sk_buff *
-lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes)
+lx_frame_new_aligned(struct lx_radio *radio, unsigned length, unsigned pull_bytes, uint8_t **bytes)
 {
-	struct sk_buff *skb = dev_alloc_skb(length + 256);
+	struct sk_buff *skb = dev_alloc_skb(length + 384);
 	struct ieee80211_tx_info *info;
 
 	if (skb == NULL) {
 		return (NULL);
 	}
-	skb_reserve(skb, 128);			/* (room in front for what the driver puts there) */
+	skb_reserve(skb, lx_tx_reserve((uintptr_t)skb->data, pull_bytes));
 	*bytes = skb_put(skb, length);
 	info = IEEE80211_SKB_CB(skb);
 	bzero(info, sizeof(*info));
 	info->control.vif = radio->vif;
 	info->band = radio->channel != NULL ? radio->channel->def.chan->band : NL80211_BAND_2GHZ;
 	return (skb);
+}
+
+struct sk_buff *
+lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes)
+{
+	return (lx_frame_new_aligned(radio, length, 0, bytes));
 }
 
 void
@@ -695,14 +692,7 @@ lx_management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 	return (frame + 24);
 }
 
-/*
- * An Ethernet frame, through the driver's data path. When the interface is in the firmware's Ethernet mode
- * (IEEE80211_OFFLOAD_ENCAP_ENABLED) the firmware makes 802.11 of it, and ciphers it once there is a key. Otherwise it
- * goes as mac80211 sends one: a data frame to the access point (QoS data if it has WMM: TID 7 for the handshake, 0 for
- * the rest), LLC and SNAP before the type, marked protected once there is a key, which the hardware applies. ath12k's
- * Wi-Fi 7 descriptors take the frame's kind from the interface and not from the frame, and the WCN7850's firmware on
- * this phone offers no Ethernet mode.
- */
+/* Ethernet frame through ath12k's data path (native 802.11 QoS + LLC/SNAP on WCN7850). */
 bool
 lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
@@ -714,7 +704,8 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	uint8_t *bytes;
 
 	if (radio->vif == NULL || radio->sta == NULL || length < 14 ||
-	    (skb = lx_frame_new(radio, ethernet ? length : header + 8 + length - 12, &bytes)) == NULL) {
+	    (skb = lx_frame_new_aligned(radio, ethernet ? length : header + 8 + length - 12,
+	    !ethernet && qos ? 2u : 0u, &bytes)) == NULL) {
 		radio->sent_lost++;
 		return (false);
 	}
@@ -738,7 +729,7 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
 	radio->sent++;
 	lx_frame_send(radio, skb);
-	lx_pci_wake_rings();
+	lx_pci_wake_rings_tx();
 	return (true);
 }
 
@@ -817,10 +808,7 @@ lx_handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned leng
 static void
 ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 {
-	if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
-		if (__atomic_load_n(&radio->open_network, __ATOMIC_ACQUIRE)) {
-			return; /* Never dispatch open-link data to the WPA2 client. */
-		}
+	if (__atomic_load_n(&radio->security, __ATOMIC_ACQUIRE) == ANNIBALE_STA_WPA2_PSK && skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
 		if (radio->reached < IEEE80211_STA_ASSOC && skb->len <= sizeof(radio->pending_eapol)) {
 			lx_os_lock();
 			if (radio->reached < IEEE80211_STA_ASSOC) {
@@ -863,7 +851,7 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
 		status = f[26] | f[27] << 8;
 		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
-		if (__atomic_load_n(&radio->open_network, __ATOMIC_ACQUIRE) &&
+		if (__atomic_load_n(&radio->security, __ATOMIC_ACQUIRE) == ANNIBALE_STA_OPEN &&
 		    (!lx_open_association(f[24] | f[25] << 8, f + 30, length - 30) ||
 		     memcmp(f + 16, radio->target.address, ETH_ALEN) != 0)) {
 			answer = ANSWER_REFUSED;
@@ -938,7 +926,11 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 
 	radio->frames++;
 	if (status->flag & RX_FLAG_8023) {
-		ethernet_received(radio, skb);
+		if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR))) {
+			ethernet_received(radio, skb);
+		} else {
+			radio->others++;
+		}
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		if (skb->data[0] == 0x80 && status->freq && !(status->flag & RX_FLAG_FAILED_FCS_CRC)) {
 			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
@@ -951,7 +943,8 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
 		}
 		management_received(radio, skb->data, skb->len, status);
-	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
+	} else if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR)) &&
+	    to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb);
 	} else {
 		radio->others++;
@@ -1006,9 +999,16 @@ lx_station_up(struct lx_radio *radio)
 		    IEEE80211_OFFLOAD_DECAP_ENABLED ? "from" : "NOT from");
 		if (ret == 0) {
 			radio->vif = vif;
+		} else {
+			radio->ops->stop(hw, false);
+			radio->started = false;
 		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
+	if (ret != 0) {
+		kfree(radio->vif_memory);
+		radio->vif_memory = NULL;
+	}
 	return (-ret);
 }
 
@@ -1045,10 +1045,10 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	struct ieee80211_scan_request *request;
 	struct cfg80211_ssid asked;
 	unsigned long long began;
-	int channels = 0, ret, status;
+	int channels = 0, ret;
 
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		channels += hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
+		channels += lx_band_supported(band) && hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
 	}
 	request = kzalloc(sizeof(*request) + channels * sizeof(request->req.channels[0]), GFP_KERNEL);
 	if (request == NULL) {
@@ -1056,7 +1056,7 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	}
 	request->req.wiphy = hw->wiphy;
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		struct ieee80211_supported_band *has = hw->wiphy->bands[band];
+		struct ieee80211_supported_band *has = lx_band_supported(band) ? hw->wiphy->bands[band] : NULL;
 
 		for (int i = 0; has != NULL && i < has->n_channels; i++) {
 			bool wanted = what == NULL || what->frequency_count == 0;
@@ -1106,32 +1106,48 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	mutex_unlock(&hw->wiphy->mtx);
 	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s: %d\n", request->req.n_channels, quiet ? "listening only" :
 	    name_length != 0 ? "asking for one network by name where it may send" : "asking for any network where it may send", ret);
-	lx_os_lock();
-	if (ret != 0) {
-		/* A refused submission has no completion to move us out of SCANNING. */
+	if (ret == 0) {
+		bool aborted = false;
+
+		lx_os_lock();
+		while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
+			if (what != NULL && lx_os_scan_cancelled()) {
+				aborted = true;
+				break;
+			}
+			lx_os_sleep(&radio->scan, 100 * 1000000ull);
+		}
+		/* The driver may complete synchronously during cancel_hw_scan.
+		 * Retire the request under the lock before dropping it to cancel. */
+		int status = radio->scan;
+		if (status == 1) {
+			radio->scan = 3;
+		}
+		lx_os_unlock();
+		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, aborted ?
+		    "CANCELLED by power-off" : status == 2 ? "OVER" : status == 3 ? "GIVEN UP by the driver" :
+		    "NOT OVER: the driver has not said so");
+		if (status == 1 && radio->ops->cancel_hw_scan != NULL) {
+			mutex_lock(&hw->wiphy->mtx);
+			radio->ops->cancel_hw_scan(hw, radio->vif);
+			mutex_unlock(&hw->wiphy->mtx);
+		}
+		say_heard(radio);
+		if (!aborted && status == 2 && radio->sta == NULL && !(radio->joining && radio->target.found)) {
+			lx_country_follow(radio);
+		}
+		if (aborted) {
+			kfree(request);
+			return (ECANCELED);
+		}
+	} else {
+		/* A refused submission has no completion to retire the request. */
+		lx_os_lock();
 		radio->scan = 0;
 		lx_os_unlock();
-		kfree(request);
-		return (-ret);
 	}
-	while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
-		lx_os_sleep(&radio->scan, 100 * 1000000ull);
-	}
-	status = radio->scan;
-	if (status == 1) {
-		radio->scan = 3;
-	}
-	lx_os_unlock();
-	if (status == 1 && radio->ops->cancel_hw_scan != NULL) {
-		mutex_lock(&hw->wiphy->mtx);
-		radio->ops->cancel_hw_scan(hw, radio->vif);
-		mutex_unlock(&hw->wiphy->mtx);
-	}
-	printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, status == 2 ? "OVER" :
-	    status == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
-	say_heard(radio);
 	kfree(request);
-	return (status == 2 ? 0 : ETIMEDOUT);
+	return (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);
 }
 
 /* An interface, a scan that only listens, and down again: what the radio hears is said. 0, or an errno. */

@@ -7,7 +7,7 @@
 
 #define printf adreno8_say
 
-static enum { BO_COLD, BO_ENABLED, BO_FAILED } bo_state;
+static enum { BO_COLD, BO_ENABLED, BO_STOPPED, BO_FAILED } bo_state;
 
 /*
  * A zeroed read-only page mapped after every BO, as KGSL maps its guard page: the GPU reads a
@@ -17,6 +17,8 @@ static enum { BO_COLD, BO_ENABLED, BO_FAILED } bo_state;
  */
 static vm_offset_t bo_guard;
 static uint64_t bo_guard_pte;
+/* The pages entered since the last commit, which cleans just their entries out of the cache. */
+static uint64_t bo_mapped_low = UINT64_MAX, bo_mapped_high;
 
 void
 adreno8_bo_stop(void)
@@ -59,8 +61,7 @@ adreno8_bo_ready(void)
 }
 
 /*
- * The state alone, for a caller that cannot take part in the health check: once BO_ENABLED is
- * left it is never entered again in this run (adreno8_bo_stop, bo_fail), so a stale answer only
+ * The state alone, for a caller that cannot take part in the health check: a stale answer only
  * ever says "enabled" a moment too long, and whoever was let through meets the real check under
  * the GPU lock. A single aligned word, so the unlocked read cannot tear.
  */
@@ -73,7 +74,7 @@ adreno8_bo_enabled(void)
 bool
 adreno8_bo_enable(void)
 {
-	if (bo_state == BO_FAILED) return false;
+	if (bo_state == BO_FAILED || bo_state == BO_STOPPED) return false;
 	if (bo_state == BO_ENABLED) return adreno8_bo_ready();
 	if (!adreno8_context_wait_idle("external BO enable")) return false;
 	if (!adreno8_gpu_memory_verify() || !adreno8_hfi_poll()) return false;
@@ -88,12 +89,31 @@ adreno8_bo_enable(void)
 	return adreno8_bo_ready();
 }
 
+void
+adreno8_bo_suspend(void)
+{
+	if (bo_state == BO_ENABLED) {
+		bo_state = BO_STOPPED;
+		bo_checked = 0;
+	}
+}
+
+bool
+adreno8_bo_resume(void)
+{
+	if (bo_state != BO_STOPPED)
+		return false;
+	return adreno8_bo_reset_for_recovery();
+}
+
 bool
 adreno8_bo_reset_for_recovery(void)
 {
 	if (bo_guard == 0)
 		return false;
 	bo_checked = 0;
+	bo_mapped_low = UINT64_MAX;
+	bo_mapped_high = 0;
 	bo_state = BO_ENABLED;
 	return adreno8_bo_ready();
 }
@@ -106,10 +126,11 @@ bo_range(uint64_t address, uint64_t size)
 	    size <= ADRENO8_GPU_BO_END - address;
 }
 
-/* The space has a slot for every table below ADRENO8_GPU_BO_END: no BO is refused for want of one. */
+/* leaf_slot indexes every 2 MiB leaf below ADRENO8_GPU_BO_END in O(1), and tables[] holds L0, all
+ * L1 tables below ADRENO8_GPU_BO_END, and at least 8128 active L2 leaves (~16 GiB). */
 _Static_assert(sizeof(adreno8_gpu_space.leaf_slot) / sizeof(adreno8_gpu_space.leaf_slot[0]) >=
     (ADRENO8_GPU_BO_END >> 21) && sizeof(adreno8_gpu_space.tables) / sizeof(adreno8_gpu_space.tables[0]) >=
-    1 + (ADRENO8_GPU_BO_END >> 30) + (ADRENO8_GPU_BO_END >> 21), "table slots below ADRENO8_GPU_BO_END");
+    1 + (ADRENO8_GPU_BO_END >> 30) + 8128, "table slots below ADRENO8_GPU_BO_END");
 
 /*
  * Where the search for room starts: just past the last reservation, wrapping to the start of the
@@ -126,6 +147,31 @@ _Static_assert(sizeof(adreno8_gpu_space.leaf_slot) / sizeof(adreno8_gpu_space.le
  */
 #define BO_WINDOW       (512u << 20)
 static uint64_t bo_free_from = ADRENO8_GPU_BO_START;
+
+/*
+ * No reservation crosses a multiple of 4 GiB. Adreno firmware fetches the wrong words of an IB1
+ * that crosses such a line once the IB is resumed after a preemption (adreno8_preempt=1); Turnip
+ * keeps IB1 BOs inside one 4 GiB block for that reason (onepluspad-2pro-macos 30a2e338, citing
+ * TU_BO_ALLOC_NO_32B_ROLLOVER in upstream Mesa). The kernel chooses every address of this
+ * interface and cannot tell an IB from data, so the rule holds for every BO. The window starts on
+ * such a line, so each block is searched as a range of its own.
+ */
+#define BO_BLOCK        (1ULL << 32)
+_Static_assert((ADRENO8_GPU_BO_START & (BO_BLOCK - 1)) == 0, "the BO window starts on a 4 GiB line");
+
+static bool
+bo_find_range(uint64_t from, uint64_t span, uint64_t *address)
+{
+	for (uint64_t at = from; at < ADRENO8_GPU_BO_END; at = (at | (BO_BLOCK - 1)) + 1) {
+		uint64_t end = (at | (BO_BLOCK - 1)) + 1;
+
+		if (end > ADRENO8_GPU_BO_END) end = ADRENO8_GPU_BO_END;
+		if (span <= end - at &&
+		    adreno8_space_find_range(&adreno8_gpu_space, at, end, span, SMMU_GRANULE, address))
+			return true;
+	}
+	return false;
+}
 
 /* What the live reservations hold, guard pages included. */
 static uint64_t bo_held_bytes;
@@ -312,9 +358,6 @@ adreno8_bo_describe_owner(const char *what, uint64_t address)
 		printf("adreno8: %s %#llx: no matching BO in last %u reservations\n", what, address, BO_HISTORY);
 }
 
-/* The pages entered since the last commit, which cleans just their entries out of the cache. */
-static uint64_t bo_mapped_low = UINT64_MAX, bo_mapped_high;
-
 uint64_t
 adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
 {
@@ -326,9 +369,8 @@ adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
 	}
 	/* size 0 has to be refused here: its span is the guard page alone, which bo_range accepts */
 	if (!size || !bo_range(ADRENO8_GPU_BO_START, span) ||
-	    (!adreno8_space_find_range(&adreno8_gpu_space, from, ADRENO8_GPU_BO_END, span, SMMU_GRANULE, &address) &&
-	    (from == ADRENO8_GPU_BO_START || !adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START,
-	    ADRENO8_GPU_BO_END, span, SMMU_GRANULE, &address)))) {
+	    (!bo_find_range(from, span, &address) &&
+	    (from == ADRENO8_GPU_BO_START || !bo_find_range(ADRENO8_GPU_BO_START, span, &address)))) {
 		bo_say_no_range(size, false, 0);
 		*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
 		return 0;
@@ -742,11 +784,28 @@ adreno8_bo_release(uint64_t address, uint64_t size)
 	}
 	uint64_t *guard = adreno8_space_entry(&adreno8_gpu_space, address + size);
 	if (!guard || *guard != bo_guard_pte) return bo_fail("release guard page");
-	/* The guard's TLB entry may outlive this: it names the zero page, read-only, and the next
-	 * BO placed here is published before the GPU is given it. */
+	/* Clean and invalidate the read-only guard PTE before VA reuse so a stale TLB or DRAM
+	 * entry cannot trigger a write permission fault on a subsequent writable BO here. */
 	*guard = 0;
+	if (!adreno8_space_publish_range(&adreno8_gpu_space, address + size, SMMU_GRANULE))
+		return bo_fail("release TLB synchronization");
 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
 		*adreno8_space_entry(&adreno8_gpu_space, address + at) = 0;
+	uint64_t end = address + size + SMMU_GRANULE;
+	if (bo_mapped_low < bo_mapped_high) {
+		if (bo_mapped_low >= address && bo_mapped_high <= end) {
+			bo_mapped_low = UINT64_MAX;
+			bo_mapped_high = 0;
+		} else if (bo_mapped_low >= address && bo_mapped_low < end) {
+			bo_mapped_low = end;
+		} else if (bo_mapped_high > address && bo_mapped_high <= end) {
+			bo_mapped_high = address;
+		}
+		if (bo_mapped_low >= bo_mapped_high) {
+			bo_mapped_low = UINT64_MAX;
+			bo_mapped_high = 0;
+		}
+	}
 	bo_note_release(address, size);
 	bo_held_bytes -= size + SMMU_GRANULE;
 	bo_held_count--;

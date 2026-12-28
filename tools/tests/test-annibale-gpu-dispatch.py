@@ -26,7 +26,10 @@ struct adreno8_gpu_space { bool is_on; };
 #define SCTLR_CFCFG (1u << 7)
 #define SECURE_CONTEXT 3
 static struct adreno8_gpu_space adreno8_gpu_space, adreno8_gmu_space, adreno8_secure_space;
+static bool adreno8_gmu_runs, adreno8_fw_loaded;
 void adreno8_gmu_reset_for_recovery(void);
+bool adreno8_gmu_clean_stop(void);
+void adreno8_gmu_prepare_for_restart(void);
 bool adreno8_step_firmware(void);
 bool adreno8_step_gmu_start(void);
 bool adreno8_step_queues(void);
@@ -48,6 +51,7 @@ static int adreno8_say(const char *format, ...) { (void)format; return 0; }
 static bool PE_parse_boot_argn(const char *key, void *value, unsigned size) {
     assert(!strcmp(key, "gpu_log") && size == 4); *(uint32_t *)value = 1; return true;
 }
+uint32_t adreno8_speed_prepare(uint32_t in_flight_fence);
 void adreno8_speed_tick(void);
 void adreno8_speed_idle_tick(void);
 extern uint64_t adreno8_retired_total;
@@ -59,6 +63,7 @@ static void adreno8_to_memory(vm_offset_t address, uint64_t size) {
 static void delay_for_interval(uint32_t interval, uint64_t unit) { (void)interval; (void)unit; }
 static void proc_selfname(char *buf, int size) { snprintf(buf, (size_t)size, "testapp"); }
 static int proc_selfpid(void) { return 42; }
+static void proc_name(int pid, char *buf, int size) { snprintf(buf, (size_t)size, "%s", pid == 10 ? "backboardd" : "app"); }
 static void adreno8_sleep_us(uint32_t us) { (void)us; }
 #endif
 '''
@@ -68,6 +73,8 @@ bool adreno8_bo_enable(void) { enable_calls++; bo_open = self_test; return bo_op
 bool adreno8_bo_ready(void) { ready_checks++; return bo_open; }
 bool adreno8_bo_enabled(void) { return bo_open; }
 void adreno8_bo_stop(void) { stop_calls++; bo_open = false; }
+void adreno8_bo_suspend(void) { bo_open = false; }
+bool adreno8_bo_resume(void) { bo_open = true; return true; }
 uint64_t adreno8_bo_reserve(uint64_t size, uint32_t *refusal) {
     assert(size == 4096 && refusal);
     if (!bo_open) *refusal = ADRENO8_BO_REFUSE_NOT_READY;
@@ -98,6 +105,7 @@ uint32_t adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, c
     (void)slot; return adreno8_context_submit(addresses, words, count);
 }
 bool adreno8_context_done(uint32_t fence) { assert(bo_open && fence == 17); return true; }
+uint32_t adreno8_context_pending_fence(void) { return bo_open ? 17u : 0u; }
 uint32_t adreno8_context_last(void) { return 17; }
 uint32_t adreno8_context_last_slot(uint32_t slot) { return slot < 16u && last_by_slot[slot] ? last_by_slot[slot] : 17u; }
 uint32_t adreno8_context_retired(void) { return 17; }
@@ -105,8 +113,12 @@ uint32_t adreno8_context_retired_for(uint32_t fence) { return (fence & ADRENO8_C
 void adreno8_gpu_hang_dump(void) {}
 void adreno8_gpu_reset_for_recovery(void) {}
 void adreno8_gmu_reset_for_recovery(void) {}
+bool adreno8_gmu_clean_stop(void) { adreno8_gmu_runs = false; adreno8_fw_loaded = false; return true; }
+void adreno8_gmu_prepare_for_restart(void) {}
 void adreno8_hfi_reset_for_recovery(void) {}
+void adreno8_hfi_irq_quiesce(void) {}
 void adreno8_hfi_irq_resume(void) {}
+bool adreno8_hfi_quiesce(void) { return true; }
 void adreno8_hwsched_reset_for_recovery(void) {}
 bool adreno8_hwsched_start(void) { return true; }
 bool adreno8_memory_reset_for_recovery(void) { return true; }
@@ -131,13 +143,16 @@ void adreno8_context_reset_for_recovery(void) {}
 bool adreno8_context_rebind_for_recovery(void) { return true; }
 bool adreno8_bo_reset_for_recovery(void) { bo_open = true; return true; }
 void adreno8_gpu_oob_release(void) { oob_release_calls++; }
+void adreno8_gpu_oob_force_release(void) {}
 bool adreno8_gpu_oob_acquire(void) { return true; }
+bool adreno8_context_wait_idle(const char *what) { (void)what; return bo_open; }
 bool adreno8_hfi_poll(void) { return false; }
 void adreno8_hfi_irq_attach(void) {}
 uint32_t adreno8_hfi_irq_count(void) { return 0; }
 void adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us) { (void)seen; (void)poll_us; (void)longest_us; }
 bool adreno8_context_close(void) { assert(bo_open); close_calls++; return true; }
 bool adreno8_gpu_faulted(void) { return !bo_open; }
+uint32_t adreno8_speed_prepare(uint32_t f) { assert(bo_open); return f; }
 void adreno8_speed_tick(void) { assert(bo_open); speed_ticks++; }
 void adreno8_speed_idle_tick(void) { assert(bo_open); }
 uint64_t adreno8_retired_total = 1920;
@@ -262,18 +277,35 @@ using IOOptionBits = unsigned;
 enum { kIOServiceInactiveState=1, kIOServiceRegisteredState=2, kIOServiceSynchronous=2 };
 static const char *kIOUserClientClassKey="IOUserClientClass";
 static unsigned mode, allocated, released, attached, detached, registrations, lock_allocations, lock_frees, stopped;
-static bool cached_arg;
+static unsigned idle_calls_alloc, idle_calls_free, idle_calls_enter, idle_calls_cancel, idle_speed_runs;
+static bool cached_arg, gpu_accepting = true;
 struct IOLock { unsigned depth=0; };
 struct IOSimpleLock { unsigned depth=0; };
 static IOLock *IOLockAlloc() { if(mode==1) return nullptr; lock_allocations++; return new IOLock; }
 static void IOLockFree(IOLock *p) { assert(p && !p->depth); lock_frees++; delete p; }
 static void IOLockLock(IOLock *p) { assert(p && p->depth++==0); }
+static bool IOLockTryLock(IOLock *p) { if (!p || p->depth != 0) return false; p->depth = 1; return true; }
 static void IOLockUnlock(IOLock *p) { assert(p && p->depth--==1); }
 static IOSimpleLock *IOSimpleLockAlloc() { lock_allocations++; return new IOSimpleLock; }
 static void IOSimpleLockFree(IOSimpleLock *p) { assert(p && !p->depth); lock_frees++; delete p; }
 static IOLock *gGPULock;
 static IOSimpleLock *gGPURoleLock;
 static bool gGPUCached, gGPUCoherent;
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+struct fake_thread_call { thread_call_func_t fn; thread_call_param_t p0; bool queued; };
+using thread_call_t = fake_thread_call *;
+static thread_call_t thread_call_allocate(thread_call_func_t fn, thread_call_param_t p0) {
+    idle_calls_alloc++; return new fake_thread_call{fn, p0, false};
+}
+static bool thread_call_enter(thread_call_t call) {
+    assert(call); idle_calls_enter++; bool was = call->queued; call->queued = true; return was;
+}
+static bool thread_call_cancel_wait(thread_call_t call) {
+    assert(call && stopped > 0 && !gpu_accepting); idle_calls_cancel++; bool was = call->queued; call->queued = false; return was;
+}
+static void thread_call_free(thread_call_t call) { assert(call && !call->queued); idle_calls_free++; delete call; }
+static void annibale_gpu_speed_idle() { assert(gGPULock && gGPULock->depth == 1 && gpu_accepting); idle_speed_runs++; }
 static void IOLog(const char *, ...) {}
 static bool PE_parse_boot_argn(const char *, void *v, unsigned) { *(uint32_t *)v=cached_arg; return true; }
 struct IOService {
@@ -295,7 +327,8 @@ struct AnnibaleGPU : IOGPU { bool start(IOService *) override; };
 static AnnibaleGPU *make_gpu() { if(mode==3) return nullptr; allocated++; return new AnnibaleGPU; }
 #define OSTypeAlloc(type) make_gpu()
 #define OSSafeReleaseNULL(p) do { if(p) { (p)->release(); (p)=nullptr; } } while(0)
-static void annibale_gpu_stop() { assert(gGPULock && gGPULock->depth==1); stopped++; }
+static void annibale_gpu_stop() { assert(gGPULock && gGPULock->depth==1 && idle_calls_cancel==0); gpu_accepting = false; stopped++; }
+static bool annibale_gpu_restart() { assert(gGPULock && gGPULock->depth==1); gpu_accepting = true; return true; }
 '''
 
 PUBLISH_CASES = r'''
@@ -307,11 +340,35 @@ int main() {
         AnnibaleGPUStop(); assert(!stopped);
     }
     mode=0; assert(AnnibaleGPUStart() && gGPUService && gGPULock && gGPURoleLock);
+    assert(gGPUIdleCall && idle_calls_alloc == 1 && idle_calls_free == 0);
+    /* Async AnnibaleGPUIdleSpeed: never takes gGPULock on caller thread and coalesces while pending. */
+    IOLockLock(gGPULock);
+    AnnibaleGPUIdleSpeed();
+    AnnibaleGPUIdleSpeed();
+    assert(idle_calls_enter == 1 && idle_speed_runs == 0 && gGPUIdleCall->queued);
+    /* Callback invoked while gGPULock is held skips safely without blocking. */
+    gGPUIdleCall->queued = false; gGPUIdleCall->fn(gGPUIdleCall->p0, nullptr);
+    assert(idle_speed_runs == 0 && !gGPUIdlePending);
+    IOLockUnlock(gGPULock);
+    /* Re-schedule and fire with lock free: runs annibale_gpu_speed_idle() under gGPULock. */
+    AnnibaleGPUIdleSpeed();
+    assert(idle_calls_enter == 2 && gGPUIdleCall->queued);
+    gGPUIdleCall->queued = false; gGPUIdleCall->fn(gGPUIdleCall->p0, nullptr);
+    assert(idle_speed_runs == 1 && !gGPULock->depth);
+    /* Simulate preempted cpufreq-governor holding call pointer across AnnibaleGPUStop(). */
+    thread_call_t saved_call = gGPUIdleCall;
     unsigned count=allocated, locks=lock_allocations, regs=registrations;
     assert(AnnibaleGPUStart() && allocated==count && locks==lock_allocations && regs==registrations);
-    AnnibaleGPUStop(); assert(stopped==1 && !gGPULock->depth);
+    AnnibaleGPUStop();
+    assert(stopped==1 && !gGPULock->depth && gGPUIdleCall == saved_call &&
+           idle_calls_cancel == 1 && idle_calls_free == 0);
+    /* Late entry / callback after stop cannot UAF or touch stopped GPU under gGPULock. */
+    thread_call_enter(saved_call);
+    saved_call->queued = false; saved_call->fn(saved_call->p0, nullptr);
+    assert(idle_speed_runs == 1 && !gGPULock->depth);
     gGPUService->state=3; assert(!AnnibaleGPUStart() && allocated==count);
     gGPUService->detach(IOService::getPlatform()); gGPUService->release(); gGPUService=nullptr;
+    thread_call_free(gGPUIdleCall); gGPUIdleCall = nullptr;
     IOSimpleLockFree(gGPURoleLock); gGPURoleLock=nullptr;
     IOLockFree(gGPULock); gGPULock=nullptr;
     puts("IOKit publication: real registered state, sync registration, cleanup, repeat and stop lock: PASS");
@@ -356,6 +413,31 @@ static void a830_boundaries() {
     }
     reset();
     puts("IOKit A830 admission: 26 count, flags, syncobj, length and address cases before cache: PASS");
+    /* Verify submit() pre-drains a pending speed transition via gpuWait() with gGPULock unlocked. */
+    static unsigned pre_calls;
+    static bool fence42_done;
+    pre_calls = 0; fence42_done = false;
+    reset(); a830 = true; auto c = client(); auto *b = allocate(c, 8u << 20);
+    msm_gem_submit_bo bo{0, 1, 0}; msm_gem_submit_cmd cmd{};
+    cmd.type = MSM_SUBMIT_CMD_BUF; cmd.size = 4;
+    msm_gem_submit req{}; req.nr_bos = 1; req.nr_cmds = 1; req.flags = MSM_PIPE_3D0;
+    req.bos = reinterpret_cast<uint64_t>(&bo); req.cmds = reinterpret_cast<uint64_t>(&cmd);
+    speed_prepare_hook = []() -> uint32_t {
+        pre_calls++;
+        return fence42_done ? 0u : 42u;
+    };
+    done_hook = [](uint32_t f) -> bool {
+        if (f != 42u) return true;
+        bool was = fence42_done;
+        fence42_done = true;
+        return was;
+    };
+    struct gpu_io_stat io{};
+    assert(c.submit(&req, &io) == kIOReturnSuccess);
+    assert(pre_calls == 2u && fence42_done && submit_calls == 1u && gGPUStat.waits == 1u);
+    speed_prepare_hook = nullptr; done_hook = nullptr;
+    c.clientClose(); c.free(); reset();
+    puts("IOKit A830 speed pre-drain: gpuWait releases gGPULock before speed vote: PASS");
 }
 '''
 
@@ -389,7 +471,9 @@ def main():
     source=(original.replace('#include "AnnibaleGPUSubmit.inc"',(IOKIT/"AnnibaleGPUSubmit.inc").read_text())
             .replace('#include "AnnibaleGPUWait.inc"',(IOKIT/"AnnibaleGPUWait.inc").read_text()))
     dispatch=(DEV/"annibale/annibale_gpu_dispatch.c").read_text().replace('#include "../adreno8/','#include "')
-    publisher=(function(source,"AnnibaleGPU::start")+"\nstatic AnnibaleGPU *gGPUService;\n"
+    idle_src=(IOKIT/"AnnibaleGPUWait.inc").read_text()
+    idle_code="static bool gGPUReported;\nstatic bool annibale_gpu_accepting() { return gpu_accepting; }\n"+idle_src[idle_src.index("static thread_call_t gGPUIdleCall;"):]
+    publisher=(idle_code+"\n"+function(source,"AnnibaleGPU::start")+"\nstatic AnnibaleGPU *gGPUService;\n"
                +function(source,"AnnibaleGPUStart")+function(source,"AnnibaleGPUStop"))
     with tempfile.TemporaryDirectory(prefix="annibale-gpu-dispatch-") as folder:
         target=Path(folder); (target/"sys").mkdir()
@@ -416,7 +500,7 @@ def main():
         worked=source[source.index('\tcase kAnnibaleGPUWorked:'):source.index('\tcase kAnnibaleSurface:')]
         set_param=source[source.index('\tcase kMsmSetParam:'):source.index('\tcase kMsmGemCpuFini:')]
         queue_unit='''#include <cassert>\n#include <cstdint>\n#include <cstring>\nstatic bool a830, gpu_ready=true, gpu_preempt; static bool annibale_platform_is_annibale(){return a830;}
-        enum { kMsmSubmitQueueNew, kMsmSubmitQueueClose, kMsmSubmitQueueQuery, kAnnibaleGPUWorked, kMsmSetParam, kIOReturnSuccess, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNotReady, kIOReturnNoMemory };
+        enum { kMsmSubmitQueueNew, kMsmSubmitQueueClose, kMsmSubmitQueueQuery, kAnnibaleGPUWorked, kMsmSetParam, kIOReturnSuccess, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNotReady, kIOReturnNoMemory, kIOReturnNotPermitted };
         #define MSM_PARAM_COMM 0x0c
         #define MSM_PARAM_CMDLINE 0x0d
         #define GPU_CLIENT_QUEUES 16
@@ -435,7 +519,9 @@ def main():
         static bool gpuWait(uint32_t, uint64_t){return true;}
         static int copyout(const void *src, user_addr_t dst, size_t len){memcpy(reinterpret_cast<void*>(dst), src, len); return 0;}
         static bool annibale_gpu_parameter(uint32_t w,uint64_t *v){assert(depth==1);if(w==0x07&&gpu_ready){*v=gpu_preempt?2:1;return true;}return false;}
+        static bool mock_pid_disabled; static bool adreno8_context_pid_disabled(int){return mock_pid_disabled;}
         struct AnnibaleGPUUserClient {
+            int fPid = 42;
             uint32_t fNextQueue = 0; struct gpu_queue fQueues[GPU_CLIENT_QUEUES]{};
             int32_t submitQueueSlot(uint32_t queueId);
             IOReturn submitQueueNew(struct msm_submitqueue *request);
@@ -464,6 +550,8 @@ def main():
         for(unsigned param=0;param<0x18;param++)
         assert(c.call(kMsmSetParam,param,0)==((param==0x0c||param==0x0d)?kIOReturnSuccess:kIOReturnBadArgument));}
         a830=true; gpu_preempt=true; gpu_ready=true; AnnibaleGPUUserClient c;
+        mock_pid_disabled=true; struct msm_submitqueue qd{0,1,0};
+        assert(c.submitQueueNew(&qd)==kIOReturnNotPermitted && !depth); mock_pid_disabled=false;
         struct msm_submitqueue q{0,1,0}; assert(c.submitQueueNew(&q)==kIOReturnSuccess && q.id==1 && c.submitQueueSlot(1)==2);
         mock_faults[2]=3; uint64_t faults=0;
         assert(c.call(kMsmSubmitQueueQuery,0,0,1,reinterpret_cast<uint64_t>(&faults),0)==kIOReturnSuccess && faults==3);

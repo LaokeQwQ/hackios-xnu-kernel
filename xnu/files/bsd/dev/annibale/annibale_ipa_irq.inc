@@ -21,6 +21,12 @@ extern void annibale_modem_kick(void);  /* the worker calls annibale_ipa_modem_s
 static bool ipa_irq_on;                 /* under ipa_bringup_lock */
 static uint64_t ipa_irq_count;
 
+static uint32_t
+ipa_irq_ring_mask(void)
+{
+	return (1u << IPA_GSI_WAN_EVT_RING) | (ipa_lan_owned ? 1u << IPA_GSI_LAN_EVT_RING : 0u);
+}
+
 /* Interrupt context. */
 static void
 ipa_gsi_interrupt(__unused void *context, __unused uint32_t intid)
@@ -37,7 +43,7 @@ static void
 ipa_irq_start(void)
 {
 	ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_MSK, 0u);
-	ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_CLR, 1u << IPA_GSI_WAN_EVT_RING);
+	ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_CLR, ipa_irq_ring_mask());
 	ipa_gsi_wr(GSI_REG_CNTXT_TYPE_IRQ_MSK, GSI_TYPE_IEOB);
 	ipa_irq_on = gic_v3_spi_attach(IPA_GSI_INTID, false, ipa_gsi_interrupt, NULL) == KERN_SUCCESS;
 	/* The modem keeps the hardware's clock going for its own packets, and one of them interrupts. */
@@ -68,7 +74,7 @@ ipa_irq_rearm(bool emptied)
 		return;
 	}
 	if (emptied) {
-		ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_MSK, 1u << IPA_GSI_WAN_EVT_RING);
+		ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_MSK, ipa_irq_ring_mask());
 	} else {
 		annibale_modem_kick();
 	}

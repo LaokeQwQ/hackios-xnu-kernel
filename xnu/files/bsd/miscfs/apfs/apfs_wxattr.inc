@@ -62,12 +62,13 @@ apfs_w_setxattr(struct apfs_wtx *w, uint64_t id, const char *name, const void *d
 	if (error == 0) {
 		error = wi_load(w, id, i);
 	}
-	if (error == 0) {
-		kl = wk_xattr(key, id, name, nl);
-		error = wbt_get(w, &w->fs, key, kl, v, &vl, WVAL_MAX);
-		exists = error == 0;
-		error = error == ENOENT ? 0 : error;
+	if (error != 0) {
+		goto out;
 	}
+	kl = wk_xattr(key, id, name, nl);
+	error = wbt_get(w, &w->fs, key, kl, v, &vl, WVAL_MAX);
+	exists = error == 0;
+	error = error == ENOENT ? 0 : error;
 	if (error == 0 && exists && (flags & APFS_WX_CREATE)) {
 		error = EEXIST;
 	}

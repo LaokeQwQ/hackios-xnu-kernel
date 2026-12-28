@@ -96,7 +96,9 @@ bool annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const 
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
+bool annibale_audio_reach_init_pending(void);
 bool annibale_audio_reach_is_active(void);
+void annibale_audio_reach_wake(void);
 void annibale_audio_reach_init(void);
 
 #define RATE                    48000u
@@ -124,7 +126,9 @@ static volatile uint32_t reach_sent_count;
 static volatile uint32_t reach_done_count;
 static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
+static volatile bool reach_init_pending;
 static volatile bool reach_stream_active;
+static volatile uint32_t reach_vol_wake_gen;
 static uint32_t reach_sync_mode;
 
 static int16_t *ring_storage;
@@ -416,9 +420,15 @@ annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
 		*dsp_addr_out = dsp_address;
 	}
 	if (map_handle_out != NULL) {
-		*map_handle_out = map_handle;
+		*map_handle_out = __atomic_load_n(&map_handle, __ATOMIC_ACQUIRE);
 	}
 	return true;
+}
+
+bool
+annibale_audio_reach_init_pending(void)
+{
+	return __atomic_load_n(&reach_init_pending, __ATOMIC_ACQUIRE);
 }
 
 /* GPR channel publication can precede APM port registration. Graph setup requires SPF Ready. */
@@ -526,9 +536,10 @@ build_audioreach_graphs(void)
 	rwords[0] = 0;
 	if (!annibale_audio_reach_send_cmd(p.buf, p.len, "MEM_MAP", &rop, rwords, 4) ||
 	    rop != OP_MEM_MAP_DONE || rwords[0] == 0) return false;
-	map_handle = rwords[0];
+	__atomic_store_n(&map_handle, rwords[0], __ATOMIC_RELEASE);
+	__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	say("OP_MEM_MAP_DONE: dsp_address=%#llx size=%#x map_handle=%#x\n",
-	    dsp_address, BUFFER_BYTES, map_handle);
+	    dsp_address, BUFFER_BYTES, rwords[0]);
 
 	/* 2. Open SG_SPEAKER */
 	gpr_graph_open(&p, SG_SPEAKER, 1, speaker_mods, 1, NULL, 0);
@@ -661,6 +672,15 @@ annibale_audio_reach_is_active(void)
 {
 	return __atomic_load_n(&reach_stream_active, __ATOMIC_RELAXED) ||
 	    __atomic_load_n(&in_flight_mask, __ATOMIC_RELAXED) != 0;
+}
+
+void
+annibale_audio_reach_wake(void)
+{
+	__atomic_add_fetch(&reach_vol_wake_gen, 1u, __ATOMIC_RELEASE);
+	if (reach_buffer != NULL) {
+		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
+	}
 }
 
 extern bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
@@ -817,6 +837,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		annibale_busy(ANNIBALE_BUSY_SPEAKER, true);     /* (they run once built) */
 		graphs_built_on_hw = build_audioreach_graphs();
 	}
+	__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	if (!graphs_built_on_hw) {
 		annibale_busy(ANNIBALE_BUSY_SPEAKER, false);
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
@@ -831,6 +852,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			return;
 		}
 
+		uint32_t cur_wake = __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE);
 		uint32_t cur_below = 0, cur_gen = 0;
 		bool cur_muted = false;
 		if (annibale_audio_volume(&cur_below, &cur_muted, &cur_gen) && cur_gen != last_vol_gen) {
@@ -994,7 +1016,8 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		    (cur_backlog >= PERIOD_FRAMES || (cur_backlog > 0 && cur_inflight == 0));
 		lck_spin_unlock(audio_spin_lock);
 
-		if (can_feed || __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+		if (can_feed || __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE) != cur_wake ||
+		    __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
@@ -1109,9 +1132,12 @@ annibale_audio_reach_init(void)
 
 	/* 8. Launch feeder thread */
 	thread_t th;
+	__atomic_store_n(&reach_init_pending, true, __ATOMIC_RELEASE);
 	if (kernel_thread_start(reach_feeder_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_set_thread_name(th, "reach-audio-feeder");
 		thread_deallocate(th);
+	} else {
+		__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	}
 	say("ADSP AudioReach initialization completed\n");
 }

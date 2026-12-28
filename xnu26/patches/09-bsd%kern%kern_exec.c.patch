@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 2467b24..96f1f5e 100644
+index 2467b24..b7443b3 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -1919,6 +1919,9 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
@@ -42,7 +42,30 @@ index 2467b24..96f1f5e 100644
  	if (error) {
  		goto bad;
  	}
-@@ -3517,6 +3529,58 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+@@ -3125,6 +3137,22 @@ bad:
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++	if (error == 0 && imgp->ip_new_thread != THREAD_NULL && imgp->ip_ndp != NULL &&
++	    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL) {
++		extern void annibale_launch_boost_exec(const char *path, uint32_t apptype, bool blocked,
++		    thread_t main_thread, task_t task);
++		uint32_t apptype = 0;
++		bool blocked = false;
++		if (imgp->ip_px_sa != NULL) {
++			const struct _posix_spawnattr *psa = (const struct _posix_spawnattr *)imgp->ip_px_sa;
++			apptype = psa->psa_apptype;
++			blocked = (psa->psa_flags & POSIX_SPAWN_START_SUSPENDED) != 0 ||
++			    psa->psa_pcontrol == POSIX_SPAWN_PCONTROL_SUSPEND ||
++			    psa->psa_pcontrol == POSIX_SPAWN_PCONTROL_THROTTLE;
++		}
++		annibale_launch_boost_exec(imgp->ip_ndp->ni_cnd.cn_pnbuf, apptype, blocked,
++		    imgp->ip_new_thread, get_threadtask(imgp->ip_new_thread));
++	}
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}
+@@ -3517,6 +3545,58 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
  }
  
  
@@ -101,7 +124,7 @@ index 2467b24..96f1f5e 100644
  /*
   * exec_handle_file_actions
   *
-@@ -3587,7 +3651,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -3587,7 +3667,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
  
  			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
@@ -110,7 +133,7 @@ index 2467b24..96f1f5e 100644
  			    imgp->ip_vfs_context);
  
  			error = open1(imgp->ip_vfs_context, ndp,
-@@ -3750,6 +3814,12 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -3750,6 +3830,12 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  
  		/* All file actions failures are considered fatal, per POSIX */
  
@@ -123,7 +146,7 @@ index 2467b24..96f1f5e 100644
  		if (error) {
  			if (PSFA_OPEN == psfa->psfaa_type) {
  				DTRACE_PROC1(spawn__open__failure, uintptr_t,
-@@ -3968,12 +4038,17 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3968,12 +4054,17 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  {
  	int error = 0;
  	struct persona *persona = NULL;
@@ -146,27 +169,27 @@ index 2467b24..96f1f5e 100644
  	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
  		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
  			return EINVAL;
-@@ -3981,17 +4056,9 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3981,17 +4072,9 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	}
  
  	persona = persona_lookup(px_persona->pspi_id);
 -	if (!persona) {
 -		return ESRCH;
--	}
++	if (persona) {
++		persona_put(persona);
+ 	}
 -
 -	// non-root process should not be allowed to set persona with uid/gid 0
 -	if (!kauth_cred_issuser(mycred) &&
 -	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
 -		error = EPERM;
-+	if (persona) {
-+		persona_put(persona);
- 	}
+-	}
 -
 -	persona_put(persona);
  	return error;
  }
  
-@@ -4038,7 +4105,38 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -4038,7 +4121,38 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  	 */
  	persona = persona_lookup(px_persona->pspi_id);
  	if (!persona) {
@@ -206,7 +229,7 @@ index 2467b24..96f1f5e 100644
  	}
  
  	return persona_proc_adopt(p, persona,
-@@ -4913,6 +5011,9 @@ do_fork1:
+@@ -4913,6 +5027,9 @@ do_fork1:
  		uthread->uu_ar = NULL;
  #endif
  		error = exec_handle_port_actions(imgp, &port_actions);
@@ -216,7 +239,7 @@ index 2467b24..96f1f5e 100644
  #if CONFIG_AUDIT
  		/* Restore the AUE_POSIX_SPAWN audit record. */
  		uthread->uu_ar = save_uu_ar;
-@@ -4954,6 +5055,9 @@ do_fork1:
+@@ -4954,6 +5071,9 @@ do_fork1:
  			}
  
  			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
@@ -226,7 +249,7 @@ index 2467b24..96f1f5e 100644
  			if (error != 0) {
  				goto bad;
  			}
-@@ -4975,6 +5079,9 @@ do_fork1:
+@@ -4975,6 +5095,9 @@ do_fork1:
  			 * being executed.
  			 */
  			error = spawn_persona_adopt(p, imgp->ip_px_persona);
@@ -236,7 +259,7 @@ index 2467b24..96f1f5e 100644
  			if (error != 0) {
  				goto bad;
  			}
-@@ -5219,6 +5326,9 @@ bad_px_sa:
+@@ -5219,6 +5342,9 @@ bad_px_sa:
  	}
  
  bad:
@@ -246,7 +269,7 @@ index 2467b24..96f1f5e 100644
  
  	if (error == 0) {
  		/* reset delay idle sleep status if set */
-@@ -6724,10 +6834,75 @@ bad:
+@@ -6724,10 +6850,75 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -322,7 +345,7 @@ index 2467b24..96f1f5e 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -6897,6 +7072,41 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7088,41 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -364,7 +387,7 @@ index 2467b24..96f1f5e 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7788,12 +7998,26 @@ handle_mac_transition:
+@@ -7788,12 +8014,26 @@ handle_mac_transition:
  	/* Update the process' identity version and set the security token.
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
@@ -397,7 +420,7 @@ index 2467b24..96f1f5e 100644
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +8991,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9007,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

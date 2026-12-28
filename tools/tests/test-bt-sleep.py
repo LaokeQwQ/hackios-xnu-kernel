@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 BSD = Path(__file__).resolve().parents[2] / "xnu/files/bsd"
@@ -193,6 +194,30 @@ int main(void)
 	packet(); bt_baud_owner = BAUD_WAITING; run(1000); assert(ibs_host == IBS_AWAKE && busy); bt_baud_owner = BAUD_IDLE;
 	stuck_byte = true; run(300); assert(ibs_host == IBS_ASLEEP && busy && receiving); stuck_byte = false; run(600); assert(both_asleep());
 
+	/* full-ring IBS wake: bt_ring is 100% full at an H4 boundary, yet IBS_WAKE_ACK is still read in 4 ms */
+	assert(both_asleep());
+	uint32_t saved_out = bt_ring_out, saved_in = bt_ring_in, saved_staged = bt_ring_staged;
+	bt_ring_out = 0; bt_ring_in = bt_ring_staged = BT_RING;
+	uint32_t unanswered_before = ibs_said.unanswered;
+	sents = 0; t = now; packet();
+	assert(sents == 1 && sent[0] == IBS_WAKE_IND && now - t >= chip_takes && now - t < 6 * MS);
+	assert(ibs_said.unanswered == unanswered_before);
+	bt_ring_out = saved_out; bt_ring_in = saved_in; bt_ring_staged = saved_staged;
+	run(300); assert(both_asleep());
+
+	/* simultaneous chip pin-wake and host TX: bt_wake_locked() answers the pin wake first, no spurious false_call */
+	uint32_t calls_before = ibs_said.calls, false_before = ibs_said.false_calls;
+	sents = 0;
+	chip_says(0, IBS_WAKE_IND);
+	deliver();
+	assert(pin_falls > 0 && ibs_called == 1);
+	packet();
+	assert(sents == 2 && sent[0] == IBS_WAKE_ACK && sent[1] == IBS_WAKE_IND);
+	assert(ibs_said.calls == calls_before + 1 && ibs_called == 0);
+	chip_says(1 * MS, IBS_SLEEP_IND);
+	run(300);
+	assert(both_asleep() && ibs_said.false_calls == false_before);
+
 	/* a pin that cannot wake the phone: the receiver runs on, and the phone does not sleep as a whole */
 	packet(); ibs_pin.pin = 0; pin_wakes = false; ibs_start(); run(61000); assert(ibs_host == IBS_ASLEEP && busy && receiving);
 	assert(!bt_stat_bad_h4);
@@ -207,8 +232,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bt-sleep-") as directory:
         source, binary = Path(directory) / "sleep.c", Path(directory) / "sleep"
         source.write_text(FIXTURE.replace("@FILL@", fill))
+        if sys.platform != "darwin":
+            # Keep the real wake-pin layout; the UART model needs no Mach APIs.
+            (Path(directory) / "mach").mkdir()
+            (Path(directory) / "mach/mach_types.h").write_text("#include <stdint.h>\ntypedef uintptr_t vm_offset_t;\n")
         subprocess.run(["clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
-                        "-I", str(SOURCE), "-I", str(BSD), str(source), "-o", str(binary)], check=True)
+                        "-I", directory, "-I", str(SOURCE), "-I", str(BSD), str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
     print("in-band sleep: the first session, both sides' questions, lost ones, the pin, a spike, a change of speed: PASS")
 

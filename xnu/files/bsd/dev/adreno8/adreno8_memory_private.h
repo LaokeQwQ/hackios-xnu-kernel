@@ -12,10 +12,11 @@
 #define ADRENO8_GPU_IOVA_START 0x10000000u
 #define ADRENO8_GPU_IOVA_END   0xe0000000u
 
-/* External BOs (adreno8_bo_reserve) are placed only here: 12 GiB above the 32-bit range, inside
- * the 39-bit TTBR0 range. struct adreno8_gpu_space has a table slot for every 2 MB below the end. */
+/* External BOs (adreno8_bo_reserve) are placed only here: 60 GiB above the 32-bit range, inside
+ * the 39-bit TTBR0 range (SMMU_VA_LIMIT = 512 GiB). struct adreno8_gpu_space indexes every 2 MiB
+ * leaf below ADRENO8_GPU_BO_END in O(1) via leaf_slot[]. */
 #define ADRENO8_GPU_BO_START   0x100000000ULL
-#define ADRENO8_GPU_BO_END     0x400000000ULL
+#define ADRENO8_GPU_BO_END     0x1000000000ULL
 
 /* kgsl_iommu.h at d50b305f7da9: KGSL_IOMMU_SECURE_BASE32 starts the 32-bit secure
  * subset of the SECVID trusted range. The allocator's uint32_t exclusive
@@ -49,6 +50,8 @@ bool adreno8_gpu_faulted(void);
 bool adreno8_memory_retained(void);
 void adreno8_memory_set_recover_armed(bool armed);
 bool adreno8_memory_reset_for_recovery(void);
+/* Lockless return-path SMMU teardown for CB0 and its LPAC route after GX/GMU force-off. */
+void adreno8_gpu_memory_quiesce(void);
 /* CPU writes require publish before device access. Acquire requires clean CPU lines;
  * the CPU and device must not write the same cache line concurrently. */
 bool adreno8_memory_publish(const struct adreno8_memory *, uint32_t offset, uint32_t size);

@@ -51,6 +51,8 @@ static unsigned adreno8_gmu_demand_count, adreno8_step, writes, allocations, fai
 static bool adreno8_direct_ring;
 static bool adreno8_fw_loaded, adreno8_gmu_runs, adreno8_rsc_asleep_at_first, adreno8_rsc_woken_by_us;
 static bool fail_allocation, corrupt_readback, emulate_start = true, scm_ok = true;
+enum { ANNIBALE_BUSY_GPU = 1 };
+static void annibale_busy(int who, bool busy) { (void)who; (void)busy; }
 static bool adreno8_scm_gpu_init(void) { scm_calls++; return scm_ok; }
 static const uint8_t *adreno8_gmu_firmware;
 static uint32_t adreno8_gmu_firmware_size;

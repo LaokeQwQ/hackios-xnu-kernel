@@ -119,6 +119,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 
 			rw_image_uuid((const void *)&rw_print, drv_uuid, sizeof(drv_uuid));
 			rw_image_uuid((const void *)mesa.device_open, air_uuid, sizeof(air_uuid));
+			rw_prewarm_set_identity(air_uuid, drv_uuid);
 			snprintf(say_line, sizeof(say_line),
 			         "annibalemetal: uuid=%s air_uuid=%s backend=%s\n",
 			         drv_uuid, air_uuid, _mesa != NULL ? mesa.device_name(_mesa) : "none");
@@ -168,6 +169,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 
 - (void)dealloc
 {
+	rw_prewarm_shutdown();
 	if (_mesa != NULL) {
 		rw_pipe_forget(_mesa);
 		rw_compute_pipe_forget(_mesa);
@@ -402,20 +404,22 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 	 * defaults. One grep over a boot log then says which of the two the home screen is
 	 * made of, which no amount of reading the enumerations can.
 	 */
-	bool blend_is_new = false;
+	if (rw_log_verbose) {
+		bool blend_is_new = false;
 
-	for (unsigned i = 0; i < shape.color_count; i++) {
-		blend_is_new |= rw_blend_line(i, shape.color_format[i],
-		                              &shape.color_blend[i]);
-	}
-	/* and the label, on a pipeline whose blend configuration has not been seen before:
-	 * one per distinct configuration is the whole of what the label has to say, and the
-	 * compositor has over a hundred of them per boot */
-	if (blend_is_new) {
-		NSString *label = [descriptor label];
+		for (unsigned i = 0; i < shape.color_count; i++) {
+			blend_is_new |= rw_blend_line(i, shape.color_format[i],
+			                              &shape.color_blend[i]);
+		}
+		/* and the label, on a pipeline whose blend configuration has not been seen before:
+		 * one per distinct configuration is the whole of what the label has to say, and the
+		 * compositor has over a hundred of them per boot */
+		if (blend_is_new) {
+			NSString *label = [descriptor label];
 
-		rw_print("blend: ... and the first such pipeline's label is %s\n",
-		         label != nil ? [label UTF8String] : "(none)");
+			rw_print("blend: ... and the first such pipeline's label is %s\n",
+			         label != nil ? [label UTF8String] : "(none)");
+		}
 	}
 	/* Both aspect formats, as Metal's descriptor has them, and the library requires
 	 * them to name one texture: an application with a combined format sets the same
@@ -504,7 +508,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 			shape.vertex_layout[k].step_function = (unsigned)[l stepFunction];
 			shape.vertex_layout[k].step_rate = (unsigned)[l stepRate];
 		}
-		if (configured > 0) {
+		if (configured > 0 && rw_log_verbose) {
 			rw_print("this pipeline's vertex descriptor configures %u "
 			         "attribute%s, the highest from buffer index %u\n", configured,
 			         configured == 1 ? "" : "s", highest);
@@ -541,6 +545,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		}
 	}
 	if (!reused) {
+		rw_fg_compile_enter();
 		render = mesa.render_create_linked != NULL
 		    ? mesa.render_create_linked(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
 			  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
@@ -548,6 +553,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		    : mesa.render_create(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
 			  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
 			  &shape, &info, why, sizeof(why));
+		rw_fg_compile_leave();
 		if (render != NULL) {
 			rw_pipe_keep(_mesa, key, render, &info);
 		}
@@ -566,6 +572,8 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 					  fragment != nil ? fragment_name : NULL,
 					  &shape, linked, num_linked);
 		}
+	} else {
+		rw_harvest_touch(key);
 	}
 	rw_linked_free(linked_scratch);
 	{
@@ -580,16 +588,16 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		} else {
 			++built;
 		}
-		/* The entry names are here because a picture that is wrong needs to be traced back to
-		 * the pipeline that drew it, and Apple's own names for the compiler library's
-		 * functions are the only handle this process has on them: "air.fragment.blur" says
-		 * what an address does not. Every pipeline, with its handle, which is what the first
-		 * commits' trace lines name. */
-		rw_print("render pipelines: %lu built, this one %llu us (%s %p) vertex %s "
-		         "fragment %s label %s; %lu reused\n", built, us,
-		         reused ? "reused" : render != NULL ? "ok" : "refused", (void *)render,
-		         vertex_name != NULL ? vertex_name : "(none)", fragment_name,
-		         [descriptor label] != nil ? [[descriptor label] UTF8String] : "(none)", reuses);
+		/* Emit newly built and refused pipelines unconditionally; gate cache reuse lines
+		 * behind ANNIBALE_METAL_LOG_VERBOSE=1 so hot CoreAnimation/IconServices lookups
+		 * do not pay synchronous stdio/kern.annibale.say syscalls per reuse. */
+		if (!reused || rw_log_verbose) {
+			rw_print("render pipelines: %lu built, this one %llu us (%s %p) vertex %s "
+			         "fragment %s label %s; %lu reused\n", built, us,
+			         reused ? "reused" : render != NULL ? "ok" : "refused", (void *)render,
+			         vertex_name != NULL ? vertex_name : "(none)", fragment_name,
+			         [descriptor label] != nil ? [[descriptor label] UTF8String] : "(none)", reuses);
+		}
 	}
 
 	if (render == NULL) {
@@ -616,7 +624,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 	 * green|blue and red|alpha these nibbles must DIFFER from the writeMask printed
 	 * above, because the two enumerations number their channels in opposite directions.
 	 * A log where 0xe went in and 0xe came back is a log saying nothing reversed them. */
-	if (shape.color_count > 0) {
+	if (rw_log_verbose && shape.color_count > 0) {
 		rw_blend_result(info.blend_enabled_mask, info.color_write_masks);
 	}
 	{

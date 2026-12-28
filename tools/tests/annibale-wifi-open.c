@@ -36,7 +36,7 @@ static int lx_scan(struct lx_radio *r, const uint8_t *name, unsigned len, bool q
 	scans++;
 	return 0;
 }
-#include "selection.inc"
+#include "lx_scan_target.inc"
 
 static const uint8_t cafe[] = { 0, 4, 'C', 'a', 'f', 'e', 1, 1, 2 };
 static const uint8_t wmm[] = { 221, 4, 0, 0x50, 0xf2, 2 };
@@ -236,17 +236,17 @@ static void adapters(void)
 	uint32_t auth[4];
 	r.req_data = auth;
 	r.req_len = sizeof(auth);
-	struct annibale_sta_state state = { .open_network = true, .phase = ANNIBALE_STA_IDLE };
+	struct annibale_sta_state state = { .security = ANNIBALE_STA_OPEN, .phase = ANNIBALE_STA_IDLE };
 	assert(auth_response(&r, &state) == ENXIO);
 	state.phase = ANNIBALE_STA_JOINED;
 	assert(!auth_response(&r, &state) && auth[1] == 1 && auth[2] == 0);
-	state.open_network = false;
+	state.security = ANNIBALE_STA_WPA2_PSK;
 	assert(!auth_response(&r, &state) && auth[1] == 1 && auth[2] == 8);
 }
 
 static void responses(void)
 {
-	struct lx_radio r = { .open_network = true };
+	struct lx_radio r = { .security = ANNIBALE_STA_OPEN };
 	uint8_t msg[30 + ELEMENTS_MOST + 1] = {0};
 	r.target.address[0] = msg[16] = 2;
 	msg[24] = 1;
@@ -262,7 +262,7 @@ static void responses(void)
 	memcpy(msg + 30, rsn, sizeof(rsn));
 	assert(reply(&r, msg, 30 + sizeof(rsn)) == ANSWER_REFUSED);
 	assert(reply(&r, msg, sizeof(msg)) == ANSWER_REFUSED);
-	r.open_network = false;
+	r.security = ANNIBALE_STA_WPA2_PSK;
 	msg[24] = 17;
 	assert(reply(&r, msg, 30 + sizeof(rsn)) == ANSWER_ASSOCIATED);
 	msg[26] = 1;
@@ -271,6 +271,7 @@ static void responses(void)
 
 int main(void)
 {
+	assert(ANNIBALE_STA_UNSPECIFIED == 0 && ANNIBALE_STA_WPA2_PSK == 1 && ANNIBALE_STA_OPEN == 2);
 	policy();
 	selection();
 	adapters();

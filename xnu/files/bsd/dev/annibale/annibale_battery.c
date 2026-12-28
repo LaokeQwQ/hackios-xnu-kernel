@@ -2,8 +2,9 @@
  * annibale: TI BQ27Z561 at 0x55 on QUP1 SE5, SDA=GPIO52, SCL=GPIO53.
  * Read standard commands with open-drain GPIO and restore both pins after each
  * sample. The gauge's configuration remains firmware-owned; the DSP's charger gets its
- * limits by battery temperature and charger type from Xiaomi's tables (charge_bands, charge_inputs).
- * Sources: live Android DT/driver and TI SLUUBO7 chapters 10 and 13.
+ * limits by battery temperature and charger type from Xiaomi's tables
+ * (annibale_charger_policy.inc) over ADSP pmic_glink (annibale_charger_mca.inc).
+ * Sources: live Android DT/driver, OS3.0.303.0 vendor_dlkm, and TI SLUUBO7 ch. 10 & 13.
  * The battery trace (kern.annibale.battery_trace) is in annibale_battery_trace.inc.
  */
 #include <kern/clock.h>
@@ -20,6 +21,7 @@
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
+#include <sys/annibale_spmi_adc5.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
@@ -54,131 +56,13 @@ struct spmi_peripheral {
 static struct spmi_peripheral qbg_mod;
 /*
  * The CHGR block of PMIH010X (slave 7, the DSP's), read through its observer channel: bits 2:0 of
- * BATTERY_CHARGER_STATUS_1 are the charger state that the DSP answers as MCA 0x2001 (all 1781 samples
- * of the s2i battery trace: 0x83, 0x84, 0x85, 0x87 and 0xc3 with 3, 4, 5, 7 and 3; 0x07 with 7 and no
- * supply).
+ * BATTERY_CHARGER_STATUS_1 are the charger state that the DSP answers as MCA 0x2001.
  */
 #define CHGR_PPID               0x726u
 #define CHGR_STATUS_1           0x06
 #define CHGR_STATE_MASK         0x07u
 static struct spmi_peripheral chgr_mod;
 static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
-
-/*
- * SM8750 PMIC_RTR_ADSP_APPS (pmic_glink) Battery Manager & Xiaomi MCA protocol.
- * Owner ID 32778 (0x800a), request/response type 1.
- * The property ids and sizes are those of enum mca_subpmic_prop and its getters and setters in
- * Xiaomi's mca_qcom_subpmic_proxy.c (drivers/power/supply/mca, published for another SM87xx phone in
- * github.com/xiaomi-onyx-dev/android_kernel_xiaomi_sm8735). Notes marked "piano" are from the MCA
- * driver for another Xiaomi SM8750 phone in github.com/slwyts/Project-SunUEFI (patches/linux/7.3/0217
- * and 0387, piano_mca.c).
- */
-#define BATTMGR_OWNER           32778u          /* 0x800a */
-#define BATTMGR_TYPE_REQ        1u
-/*
- * What the DSP sends unasked (pmic_glink.h PMIC_GLINK_NOTIFY). Xiaomi's mca_adsp_glink.c takes every
- * message of this type as a notification: after the header the notification (enum mca_subpmic_notify,
- * 0 = SUBPMIC_NOTIFY_USB_TYPE on a supply that comes, goes or changes type) and its value. On annibale
- * mca,adsp_glink is the owner's only client (qcom,battery_charger is disabled in the device tree), and
- * neither it nor mca_qcom_subpmic_proxy.c asks for notifications; Linux's qcom_battmgr.c, which does
- * (BATTMGR_REQUEST_NOTIFICATION), receives them as opcode 7 with the code in the same word.
- */
-#define BATTMGR_TYPE_NOTIFY     2u
-#define BATTMGR_OP_BAT_INFO     0x0001u         /* also MCA_READ when size == 276 */
-#define BATTMGR_OP_CHG_CTRL     0x0002u         /* also MCA_WRITE when size == 276 */
-
-#define MCA_PROP_CHG_STATUS     0x2001u         /* 4B: the charger's state, enum chgr_state */
-#define MCA_PROP_CHG_TYPE       0x2002u
-#define MCA_PROP_CHG_ENABLE     0x2003u         /* 1B: 1=enable, 0=disable */
-#define MCA_PROP_ICHG           0x2005u         /* 4B: fast charge current limit in mA; reads back 0 (piano) */
-#define MCA_PROP_ITERM          0x2006u         /* 4B: termination current in mA; reads back 0 (piano) */
-#define MCA_PROP_VTERM          0x2007u         /* 4B: float voltage in mV; read back at twice the step (piano) */
-#define MCA_PROP_INPUT_CURR     0x2008u         /* 4B: USB input current limit (ICL) in mA */
-#define MCA_PROP_AICL_CONT_THD  0x2015u         /* 4B: USB AICL continuous threshold in mV */
-#define MCA_PROP_INPUT_SUSPEND  0x2019u         /* 1B: 0=unsuspend, 1=suspend */
-#define MCA_PROP_PACK_VBAT      0x2026u         /* 4B: mV */
-#define MCA_PROP_PACK_IBAT      0x2027u         /* 4B: mA */
-#define MCA_PROP_AICL_STATUS    0x2029u         /* 4B */
-#define MCA_PROP_PACK_TBAT      0x202au         /* 4B: deg C or 0.1 C */
-#define MCA_PROP_USB_ONLINE     0x20001u        /* 4B: what qcom_subpmic_update_usb_type_work() takes for a supply */
-#define MCA_PROP_VBUS_UV        0x20002u        /* 4B: uV (> 4000000 means VBUS present) */
-#define MCA_PROP_IBUS_UA        0x20004u        /* 4B: uA */
-#define MCA_PROP_USB_REAL_TYPE  0x2000cu        /* 4B: the charger's type, enum xm_charger_type */
-#define MCA_PROP_PDOS           0x21011u        /* the PD source's PDOs, 3 x 4B each: min mV, max mV, max mA */
-
-struct pmic_mca_request {
-	uint32_t owner;
-	uint32_t type;
-	uint32_t opcode;
-	uint32_t property;
-	uint32_t seq;
-	uint8_t  data[256];
-};
-
-/*
- * The MCA properties whose answers are kept. The first MCA_POLLED are asked for on every sample; a
- * battery trace (annibale_battery_trace.inc) asks for all of them. The enumeration of CHG_TYPE is not
- * known, so it is kept as the DSP answers it and decides nothing. USB_ONLINE also decides nothing
- * until a battery trace shows what this DSP answers for it. Of MCA_PDOS the first PDO's current is
- * kept, the vSafe5V one of every PD source.
- */
-enum {
-	MCA_VBUS, MCA_CHG_STATUS, MCA_USB_REAL_TYPE, MCA_PDOS, MCA_IBUS, MCA_CHG_TYPE, MCA_CHG_ENABLE,
-	MCA_INPUT_SUSPEND, MCA_INPUT_CURR, MCA_ICHG, MCA_ITERM, MCA_VTERM, MCA_AICL_CONT_THD, MCA_AICL_STATUS,
-	MCA_PACK_VBAT, MCA_PACK_IBAT, MCA_PACK_TBAT, MCA_USB_ONLINE, MCA_KEPT
-};
-#define MCA_POLLED              5
-static const uint32_t mca_kept[MCA_KEPT] = {
-	MCA_PROP_VBUS_UV, MCA_PROP_CHG_STATUS, MCA_PROP_USB_REAL_TYPE, MCA_PROP_PDOS, MCA_PROP_IBUS_UA,
-	MCA_PROP_CHG_TYPE, MCA_PROP_CHG_ENABLE, MCA_PROP_INPUT_SUSPEND, MCA_PROP_INPUT_CURR, MCA_PROP_ICHG,
-	MCA_PROP_ITERM, MCA_PROP_VTERM, MCA_PROP_AICL_CONT_THD, MCA_PROP_AICL_STATUS, MCA_PROP_PACK_VBAT,
-	MCA_PROP_PACK_IBAT, MCA_PROP_PACK_TBAT, MCA_PROP_USB_ONLINE
-};
-
-/*
- * MCA_PROP_CHG_STATUS, taken as the charger state of the PM8550B CHGR block (BATTERY_CHARGER_STATUS_1
- * bits 2:0, named as in Qualcomm's smb5-reg.h): Xiaomi's driver takes 5 for charge done
- * (qcom_subpmic_is_charge_done()), and on a computer's port the DSP answered 3, then 4 at the float
- * voltage with the current falling off, then 5 with none.
- */
-enum chgr_state {
-	CHGR_INHIBIT, CHGR_TRICKLE, CHGR_PRECHARGE, CHGR_FULLON, CHGR_TAPER, CHGR_TERMINATE, CHGR_PAUSE,
-	CHGR_DISABLE
-};
-struct mca_answer {
-	int32_t  value;         /* of the last read that succeeded */
-	uint32_t result;        /* of the last read, 0 for success */
-	uint64_t at;            /* mach_absolute_time() of the last read's answer, 0 before the first */
-	uint32_t sent;          /* value of the last write */
-	uint32_t written;       /* result of the last write */
-	uint64_t written_at;
-};
-/* A VBUS answer older than this no longer says whether a supply is there: two samples and a margin. */
-#define MCA_RECENT_NS           (12ULL * NSEC_PER_SEC)
-
-/*
- * What the charger is told: charge enable (0x2003), input current (0x2008), charge current (0x2005),
- * float voltage (0x2007) and termination current (0x2006).
- */
-struct charge_limits {
-	bool     enable;
-	uint32_t icl_ma, ichg_ma, fv_mv, iterm_ma;
-};
-
-static struct {
-	bool     applied_set;   /* applied went to this DSP session */
-	struct charge_limits applied;
-	uint32_t seq;
-	struct mca_answer mca[MCA_KEPT];
-	int      (*tx_fn)(const void *data, uint32_t len);
-	bool     notified;      /* a notification came since the battery thread last looked; its wait event */
-	uint32_t notices;       /* notifications since boot, and the last one's opcode, notification and value */
-	uint32_t notice_op, notice_id;
-	int32_t  notice_value;
-} pmic_glink_state;
-
-static LCK_GRP_DECLARE(pmic_glink_lck_grp, "pmic-glink");
-static LCK_MTX_DECLARE(pmic_glink_lock, &pmic_glink_lck_grp);
 
 #define SDA 0
 #define SCL 1
@@ -343,8 +227,32 @@ spmi_read_reg(struct spmi_peripheral *mod, uint8_t reg, uint8_t *val)
 	return false;
 }
 
+#include "annibale_charger_policy.inc"
+#include "annibale_smc.h"
+#include "annibale_charger_probe.h"
+
+/* Forward declarations needed by annibale_charger_mca.inc before trace/power includes. */
+static int battery_trace;
+static uint32_t trace_refused;
+static int battery_power_capture;
+static int battery_only;
+static bool chg_hv_enabled;
+static uint64_t adc5_abs_to_ms(uint64_t abs_time);
+
+#include "annibale_charger_mca.inc"
+#include "annibale_charger_hv.inc"
 #include "annibale_battery_trace.inc"
 #include "annibale_battery_power.inc"
+
+/* UCSI may itself have failed during takeover. Only use fresh USB data-port readings. */
+bool annibale_charger_data_port(void);
+bool
+annibale_charger_data_port(void)
+{
+	int32_t type, vbus;
+	return mca_recent(MCA_USB_REAL_TYPE, &type) && (type == XM_SDP || type == XM_CDP) &&
+	       mca_recent(MCA_VBUS, &vbus) && vbus > VBUS_PRESENT_UV;
+}
 
 /* Maps the SPMI arbiter's windows for the observer reads and finds the QBG and CHGR (the last channel of each). */
 static void
@@ -387,377 +295,6 @@ spmi_probe(void)
 	}
 }
 
-/* ---- SM8750 PMIC_RTR_ADSP_APPS (pmic_glink owner 0x800a) & Xiaomi MCA charging -------------------- */
-
-void
-annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
-{
-	lck_mtx_lock(&pmic_glink_lock);
-	pmic_glink_state.tx_fn = tx_fn;
-	pmic_glink_state.applied_set = false;
-	bzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));
-	lck_mtx_unlock(&pmic_glink_lock);
-}
-
-/*
- * From the ADSP's receive path (annibale_adsp.c glink_poll_rx()), under its receive lock: keeps the
- * answers and wakes the battery thread for a notification, nothing more.
- */
-void
-annibale_pmic_glink_rx(const void *data, uint32_t len)
-{
-	uint32_t header[9] = {0};
-
-	if (data == NULL || len < 16) {
-		return;
-	}
-	memcpy(header, data, len < sizeof(header) ? len : sizeof(header));
-	if (header[0] != BATTMGR_OWNER) {
-		return;
-	}
-
-	lck_mtx_lock(&pmic_glink_lock);
-	uint64_t now = mach_absolute_time();
-	if (header[1] == BATTMGR_TYPE_NOTIFY) {
-		/* Xiaomi's 272 bytes: owner, type, opcode, notification, value (256 bytes); Qualcomm's 16 */
-		pmic_glink_state.notices++;
-		pmic_glink_state.notice_op = header[2];
-		pmic_glink_state.notice_id = header[3];
-		pmic_glink_state.notice_value = len >= 20 ? (int32_t)header[4] : 0;
-		pmic_glink_state.notified = true;
-		thread_wakeup((event_t)&pmic_glink_state.notified);
-	}
-	/*
-	 * Xiaomi MCA 280-byte response: owner, type, opcode(1=read,2=write), property, result, seq, value
-	 * (256 bytes, of MCA_PROP_PDOS the first PDO's min mV, max mV and max mA)
-	 */
-	if (len >= sizeof(header)) {
-		uint32_t type = header[1];
-		uint32_t op = header[2];
-		if (type == BATTMGR_TYPE_REQ && (op == BATTMGR_OP_BAT_INFO || op == BATTMGR_OP_CHG_CTRL)) {
-			for (unsigned i = 0; i < MCA_KEPT; i++) {
-				struct mca_answer *answer = &pmic_glink_state.mca[i];
-
-				if (mca_kept[i] != header[3]) {
-					continue;
-				}
-				if (op == BATTMGR_OP_CHG_CTRL) {
-					answer->written = header[4];
-					answer->written_at = now;
-				} else {
-					answer->result = header[4];
-					answer->at = now;
-					if (header[4] == 0) {
-						answer->value = (int32_t)header[mca_kept[i] == MCA_PROP_PDOS ? 8 : 6];
-					}
-				}
-				break;
-			}
-		}
-	}
-	lck_mtx_unlock(&pmic_glink_lock);
-}
-
-/* WHICH's value when the DSP answered it with success at mach_absolute_time() SINCE or later. */
-static bool
-mca_since(unsigned which, uint64_t since, int32_t *value)
-{
-	bool answered;
-
-	lck_mtx_lock(&pmic_glink_lock);
-	const struct mca_answer *answer = &pmic_glink_state.mca[which];
-	answered = answer->at != 0 && answer->result == 0 && answer->at >= since;
-	*value = answer->value;
-	lck_mtx_unlock(&pmic_glink_lock);
-	return answered;
-}
-
-/* WHICH's value when the DSP answered it with success within MCA_RECENT_NS. */
-static bool
-mca_recent(unsigned which, int32_t *value)
-{
-	uint64_t window = 0, now = mach_absolute_time();
-
-	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
-	return mca_since(which, now > window ? now - window : 0, value);
-}
-
-static void
-pmic_glink_mca_send_buf(uint32_t opcode, uint32_t property, const void *buf, uint32_t buf_len)
-{
-	struct pmic_mca_request req;
-	int (*tx_fn)(const void *data, uint32_t len) = NULL;
-
-	lck_mtx_lock(&pmic_glink_lock);
-	tx_fn = pmic_glink_state.tx_fn;
-	if (tx_fn == NULL) {
-		lck_mtx_unlock(&pmic_glink_lock);
-		return;
-	}
-	bzero(&req, sizeof(req));
-	req.owner = BATTMGR_OWNER;
-	req.type = BATTMGR_TYPE_REQ;
-	req.opcode = opcode;
-	req.property = property;
-	req.seq = ++pmic_glink_state.seq;
-	if (opcode == BATTMGR_OP_CHG_CTRL && buf != NULL && buf_len > 0 && buf_len <= sizeof(req.data)) {
-		memcpy(req.data, buf, buf_len);
-		for (unsigned i = 0; i < MCA_KEPT; i++) {
-			if (mca_kept[i] == property) {
-				pmic_glink_state.mca[i].sent = 0;
-				memcpy(&pmic_glink_state.mca[i].sent, buf, buf_len < 4 ? buf_len : 4);
-			}
-		}
-	}
-	lck_mtx_unlock(&pmic_glink_lock);
-
-	if (tx_fn(&req, sizeof(req)) != 0) {
-		trace_refused++;
-	}
-}
-
-static void
-pmic_glink_mca_send(uint32_t opcode, uint32_t property, uint32_t write_val)
-{
-	pmic_glink_mca_send_buf(opcode, property, &write_val, sizeof(write_val));
-}
-
-/*
- * Buck charging by battery temperature, from the CN normal table of MiCode kernel_devicetree
- * annibale-charger-common.dtsi (mca_buckchg_jeita jeita_para with its para_* voltage stages; the gauge's
- * 7100 mAh design capacity is the CN cell's): the range in degrees C, the hysteresis to leave it, the
- * charge current up to CHARGE_STAGE_MV and above it, float voltage and termination current. A current
- * of 0 stops charging. Android's MCA writes these; without them the DSP's charger floats at its own
- * default (CV at 4390 mV on the gauge, s1129 at 36 C).
- */
-#define CHARGE_BAND_MIDDLE      6       /* 23..35 C, the band the others are restrictions of */
-#define CHARGE_STAGE_MV         4200    /* para_*: the first current up to this battery voltage */
-#define CHARGE_STAGE_HYST_MV    50      /* vbat_low_hyst, vbat_low_cold_hyst: back to the first current */
-#define CHARGE_ITERM_COMP_MA    30      /* pmic_iterm_compensation (pmic_fv_compensation is 0) */
-
-struct charge_band {
-	int8_t   low_c, high_c;         /* [low_c, high_c) */
-	uint8_t  low_hys_c, high_hys_c;
-	uint16_t ma, staged_ma, fv_mv, iterm_ma;
-};
-
-static const struct charge_band charge_bands[] = {
-	{ INT8_MIN, -9, 0, 0,     0,     0, 4500, 344 },
-	{ -9,        3, 1, 2,   688,   535, 4500, 344 },
-	{  3,        8, 1, 2,  1376,  1032, 4500, 344 },
-	{  8,       13, 1, 2,  2064,  1376, 4500, 344 },
-	{ 13,       18, 1, 2,  8256,  6880, 4500, 344 },
-	{ 18,       23, 2, 0, 12400, 12400, 4480, 344 },
-	{ 23,       35, 2, 0, 17600, 17600, 4480, 344 },
-	{ 35,       40, 2, 0, 17600, 17600, 4470, 344 },
-	{ 40,       48, 2, 0, 17600, 17600, 4460, 344 },
-	{ 48,       55, 2, 2,  3440,  3440, 4070, 344 },
-	{ 55, INT8_MAX, 2, 2,     0,     0, 4070, 344 },
-};
-#define CHARGE_BANDS            (sizeof(charge_bands) / sizeof(charge_bands[0]))
-
-/*
- * Charging stopped by battery voltage as Xiaomi's MCA stops it: in a band whose float voltage is at most
- * CHARGE_HOT_FV_MV, from that voltage less CHARGE_HOT_STOP_MV until below it less CHARGE_HOT_RESUME_MV
- * (mca_buckchg_jeita_update()); and above the VBAT OVP threshold plus its hysteresis until the threshold
- * less the recharge delta (mca_vbat_ovp_monitor.c with mca_vbat_ovp_mon). Xiaomi does not watch for
- * OVP from 48 C; here the watch stays on.
- */
-#define CHARGE_HOT_FV_MV        4200    /* ABNORMAL_BATT_FV_MAX */
-#define CHARGE_HOT_STOP_MV      20      /* mca_buckchg_jeita jeita_hot_termination_hyst */
-#define CHARGE_HOT_RESUME_MV    150     /* JEITA_HOT_RECHARGE_VBAT_HYS */
-#define CHARGE_VBAT_OVP_MV      4530    /* vbat_ovp_threshold_normal */
-#define CHARGE_VBAT_OVP_HYS_MV  15      /* vbat_ovp_threshold_hys */
-#define CHARGE_VBAT_OVP_BACK_MV 50      /* vbat_ovp_recharge_delta */
-
-/*
- * The charger's type as the DSP answers MCA 0x2000c: enum xm_charger_type of Xiaomi's
- * mca/protocol/protocol_class.h, which qcom_subpmic_update_usb_type_work() passes on as it comes.
- */
-enum xm_charger_type {
-	XM_UNKNOWN, XM_SDP, XM_CDP, XM_DCP, XM_FLOAT, XM_HVDCP2, XM_HVDCP3, XM_HVDCP3_B, XM_HVDCP3P5, XM_TYPEC,
-	XM_PD, XM_PD_VERIFY, XM_PPS, XM_RESERVED_13, XM_ACA, XM_OCP, XM_TYPES
-};
-
-/*
- * The input current limit (in_*) and charge current limit (chg_*) in mA by charger type at 5 V, as
- * strategy_buckchg_select_charg_para() takes them from mca_strategy_buckchg_class of MiCode
- * kernel_devicetree mca.dtsi for a CN phone. Quick charge types count as DCP at 5 V, types it does not
- * name take its default (in_sdp, chg_sdp, 500 mA each), and PD takes in_pd up to the first PDO's current.
- * SDP keeps the 2500 mA input and 3000 mA charge current these limits had before the table: iOS here
- * draws more than in_sdp gives (a Mac's USB-A port on 11-30: 494 mA in, the battery at -261 mA), while
- * that port gave up to 2.24 A at 4.63 V VBUS under 2500 mA (s2b). The charger's AICL takes the input
- * current down when VBUS falls to its threshold (MCA 0x2015, 4100 mV); in s2b it settled at 1900..2250 mA.
- */
-#define CHARGE_PD_NO_PDO_MA     500     /* DEFAULT_PD_CURRENT_MA: PD without a PDO current */
-
-struct charge_input {
-	uint16_t icl_ma, ichg_ma;
-};
-
-static const struct charge_input charge_inputs[XM_TYPES] = {
-	{ 100, 100 },           /* unknown: STATEGY_INPUT_DEFAULT_VALUE until the type is known */
-	{ 2500, 3000 },         /* SDP, a computer's port: not in_sdp, see above */
-	{ 900, 900 },           /* CDP */
-	{ 1500, 2000 },         /* DCP */
-	{ 1000, 1000 },         /* float */
-	{ 1500, 2000 }, { 1500, 2000 }, { 1500, 2000 }, { 1500, 2000 },        /* HVDCP2, 3, 3_B, 3P5 */
-	{ 1500, 2000 },         /* Type-C current */
-	{ 1600, 3000 }, { 1600, 3000 }, { 1600, 3000 },                        /* PD, PD_VERIFY, PPS */
-	{ 500, 500 },           /* 13: the default */
-	{ 500, 500 },           /* ACA: the default */
-	{ 1000, 1000 },         /* OCP */
-};
-
-/* What a decision keeps for the next one. */
-struct charge_latch {
-	int  band;              /* -1 before the first */
-	bool staged;            /* the band's current above CHARGE_STAGE_MV */
-	bool hot_stop, ovp;
-};
-
-/*
- * The band for a temperature in hundredths of a degree. PREVIOUS (-1 for none) is kept while the
- * temperature is within its hysteresis, but only on the way towards CHARGE_BAND_MIDDLE: a band with
- * tighter limits always takes over at its edge. Xiaomi's mca_buckchg_jeita_update() keeps it both ways,
- * which would charge at 48..55 C's limits up to 57 C.
- */
-static unsigned
-charge_band_for(int32_t hundredths, int previous)
-{
-	unsigned band = 0, away, was_away;
-
-	while (band + 1 < CHARGE_BANDS && hundredths >= charge_bands[band].high_c * 100) {
-		band++;
-	}
-	if (previous < 0 || (unsigned)previous == band) {
-		return band;
-	}
-	const struct charge_band *was = &charge_bands[previous];
-	away = band > CHARGE_BAND_MIDDLE ? band - CHARGE_BAND_MIDDLE : CHARGE_BAND_MIDDLE - band;
-	was_away = (unsigned)previous > CHARGE_BAND_MIDDLE ? (unsigned)previous - CHARGE_BAND_MIDDLE :
-	    CHARGE_BAND_MIDDLE - (unsigned)previous;
-	if (away < was_away && hundredths >= (was->low_c - was->low_hys_c) * 100 &&
-	    hundredths < (was->high_c + was->high_hys_c) * 100) {
-		return (unsigned)previous;
-	}
-	return band;
-}
-
-/*
- * The limits for a temperature in hundredths of a degree, the gauge's voltage, the charger's type
- * (XM_UNKNOWN until the DSP says) and the first PDO's current (0 for none): the smaller of the band's
- * and the type's charge current. The band's second current takes over above CHARGE_STAGE_MV and the
- * first comes back below it less CHARGE_STAGE_HYST_MV; a new band starts by the voltage alone
- * (mca_buckchg_jeita_get_curr() and mca_buckchg_jeita_update()).
- */
-static void
-charge_limits_for(int32_t hundredths, int32_t vbat_mv, int32_t type, int32_t pdo_ma, struct charge_latch *latch,
-    struct charge_limits *limits)
-{
-	unsigned band = charge_band_for(hundredths, latch->band);
-	const struct charge_band *b = &charge_bands[band];
-	const struct charge_input *in = &charge_inputs[type >= 0 && type < XM_TYPES ? type : XM_RESERVED_13];
-	uint32_t ma, icl_ma = in->icl_ma;
-
-	if ((int)band != latch->band) {
-		latch->staged = vbat_mv > CHARGE_STAGE_MV;
-	} else if (latch->staged ? vbat_mv < CHARGE_STAGE_MV - CHARGE_STAGE_HYST_MV : vbat_mv > CHARGE_STAGE_MV) {
-		latch->staged = !latch->staged;
-	}
-	latch->band = (int)band;
-	if (b->fv_mv > CHARGE_HOT_FV_MV || vbat_mv < b->fv_mv - CHARGE_HOT_RESUME_MV) {
-		latch->hot_stop = false;
-	} else if (vbat_mv >= b->fv_mv - CHARGE_HOT_STOP_MV) {
-		latch->hot_stop = true;
-	}
-	if (vbat_mv > CHARGE_VBAT_OVP_MV + CHARGE_VBAT_OVP_HYS_MV) {
-		latch->ovp = true;
-	} else if (vbat_mv <= CHARGE_VBAT_OVP_MV - CHARGE_VBAT_OVP_BACK_MV) {
-		latch->ovp = false;
-	}
-	if (type >= XM_PD && type <= XM_PPS) {
-		uint32_t pdo = pdo_ma > 0 ? (uint32_t)pdo_ma : CHARGE_PD_NO_PDO_MA;
-
-		icl_ma = pdo < icl_ma ? pdo : icl_ma;
-	}
-	ma = latch->staged ? b->staged_ma : b->ma;
-	limits->enable = ma != 0 && !latch->hot_stop && !latch->ovp;
-	limits->icl_ma = icl_ma;
-	limits->ichg_ma = ma < in->ichg_ma ? ma : in->ichg_ma;
-	limits->fv_mv = b->fv_mv;
-	limits->iterm_ma = b->iterm_ma + CHARGE_ITERM_COMP_MA;
-}
-
-/*
- * The limits to the DSP's charger. A new float voltage or termination current goes in with charging
- * paused through 0x2003, as piano_mca_normal_buck() does, so that the PMIC takes it up from any state.
- */
-static void
-pmic_glink_write_limits(const struct charge_limits *limits, bool pause)
-{
-	uint8_t zero_u8 = 0, paused_u8 = battery_only != 0, enable_u8 = limits->enable ? 1u : 0u;
-
-	if (pause) {
-		pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_CHG_ENABLE, &zero_u8, 1);
-	}
-	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_VTERM, limits->fv_mv);
-	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_ITERM, limits->iterm_ma);
-	pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_SUSPEND, &paused_u8, 1);
-	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_CURR, limits->icl_ma);
-	if (limits->enable) {
-		pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_ICHG, limits->ichg_ma);
-	}
-	pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_CHG_ENABLE, &enable_u8, 1);
-}
-
-/*
- * LIMITS on every sample with a temperature, NULL without one (the charger keeps what it was told).
- * Changed limits are written at once, the same ones again every third sample.
- */
-static void
-pmic_glink_poll_and_control(const struct charge_limits *limits)
-{
-	static uint32_t poll_tick = 0;
-	bool voltage = false, changed = false;
-
-	lck_mtx_lock(&pmic_glink_lock);
-	if (pmic_glink_state.tx_fn == NULL) {
-		lck_mtx_unlock(&pmic_glink_lock);
-		return;
-	}
-	poll_tick++;
-	if (limits != NULL) {
-		const struct charge_limits *was = &pmic_glink_state.applied;
-
-		voltage = !pmic_glink_state.applied_set || limits->fv_mv != was->fv_mv ||
-		    limits->iterm_ma != was->iterm_ma;
-		changed = voltage || limits->enable != was->enable || limits->icl_ma != was->icl_ma ||
-		    limits->ichg_ma != was->ichg_ma;
-		pmic_glink_state.applied = *limits;
-		pmic_glink_state.applied_set = true;
-	}
-	lck_mtx_unlock(&pmic_glink_lock);
-
-	if (limits != NULL && (changed || (poll_tick % 3) == 1)) {
-		pmic_glink_write_limits(limits, voltage);
-		if (changed) {
-			printf("battery: MCA charging %s: FV %u mV, ITERM %u mA, ICHG %u mA, ICL %u mA\n",
-			    limits->enable ? "on" : "stopped", limits->fv_mv, limits->iterm_ma, limits->ichg_ma, limits->icl_ma);
-		}
-	}
-	/*
-	 * VBUS last and the charger's state before it: sample() reads them right after this returns, and
-	 * adsp_pmic_glink_tx() takes the answers in
-	 */
-	/* Keep input-current telemetry live for truthful AdapterDetails even when the optional power
-	 * capture window is off. The fifth read is bounded and does not alter charge limits. */
-	unsigned queries = MCA_POLLED;
-	for (unsigned i = battery_trace ? MCA_KEPT : queries; i-- > 0;) {
-		pmic_glink_mca_send(BATTMGR_OP_BAT_INFO, mca_kept[i], 0);
-	}
-}
-
 /* Fallback SPMI slave 2 qbg@4c00 read if BQ27Z561 I2C sample fails. */
 static bool
 qbg_read_fallback(uint16_t *soc_pct, uint16_t *vbat_mv, int16_t *ibat_ma)
@@ -785,11 +322,8 @@ qbg_read_fallback(uint16_t *soc_pct, uint16_t *vbat_mv, int16_t *ibat_ma)
 }
 
 /*
- * The percentage this phone's own system shows. Xiaomi's gauge strategy for annibale (strategy_fg in
- * MiCode kernel_devicetree annibale-charger-common.dtsi: report-full-rsoc = <9700>, soc-proportion =
- * <97>) shows 100% from a RemainingCapacity/FullChargeCapacity of 97.00% up and scales the raw value
- * by that proportion below it. The rounding up and the cap at 99% follow Xiaomi's BQ gauge driver for
- * other phones (bq28z610.c, bq_battery_soc_smooth_tracking_new: (raw + 97) / 98 for a 98% proportion).
+ * The percentage this phone's own system shows (strategy_fg: report-full-rsoc=9700,
+ * soc-proportion=97).
  */
 #define SHOWN_FULL_RAW          9700    /* hundredths of a percent */
 #define SHOWN_PROPORTION        97
@@ -808,8 +342,7 @@ shown_percent(uint32_t remaining_mah, uint32_t full_mah, uint32_t rsoc)
 
 /*
  * The loader's firmware USB drives the DWC3 controller. DCTL.RUN_STOP (bit 31) set with DSTS.USBLNKST
- * (bits 21:18) 0 is a link in ON (L0, high speed) or U0 (SuperSpeed), the state a host's traffic keeps
- * it in; suspend is 3, disconnected 4.
+ * (bits 21:18) 0 is a link in ON (L0, high speed) or U0 (SuperSpeed).
  */
 static bool
 usb_host_link(uint32_t dctl, uint32_t dsts)
@@ -817,16 +350,16 @@ usb_host_link(uint32_t dctl, uint32_t dsts)
 	return (dctl & (1u << 31)) != 0 && ((dsts >> 18) & 0x0fu) == 0;
 }
 
-/*
- * Whether a computer is on the USB link now, by the controller's own registers as above; the
- * loader's record of the cable can be older than the run. *link gets DSTS.USBLNKST, or 0xff
- * when the controller is not mapped (battery=0): then nothing can be told, and true is answered.
- */
+extern bool annibale_usb_native_link_state(bool *attached_out, uint32_t *link_out);
 bool annibale_usb_host_attached(uint32_t *link);
 
 bool
 annibale_usb_host_attached(uint32_t *link)
 {
+	bool native_attached = false;
+	if (annibale_usb_native_link_state(&native_attached, link)) {
+		return native_attached;
+	}
 	if (dwc3_dev == 0) {
 		*link = 0xff;
 		return true;
@@ -838,22 +371,6 @@ annibale_usb_host_attached(uint32_t *link)
 	return usb_host_link(dctl, dsts);
 }
 
-/*
- * Whether a supply is attached. The charger is the audio DSP's (its PMIH010X peripherals belong to
- * system 4), so its own VBUS measurement (MCA 0x20002) decides while the DSP answers for it: VBUS_NOW
- * when it answered this sample's request, VBUS_KNOWN within MCA_RECENT_NS. Without a recent answer, a
- * battery taking charge or a host holding the USB link up says so. Current into the battery needs a
- * supply whatever VBUS reads.
- *
- * GONE is the DSP's own word, in its answers to this sample, that nothing is attached: no charger type
- * (0x2000c 0) with the charger disabled (0x2001 7), as in all 13 samples without a supply of the s2i
- * trace. It decides before the current (with the charger disabled no charge flows in, so a current
- * that still reads as charging is the gauge's reading from before the cable was pulled) and before an
- * older VBUS answer; but not against VBUS present in the same answers, where the DSP is still finding
- * the type. Either alone says nothing: the type is unknown for a moment after a plug, and the state was
- * 7 with 5.1 V on a computer's port while charging was paused for a new float voltage (s2i, three
- * samples).
- */
 static bool
 external_power(bool vbus_now, bool vbus_known, int32_t vbus_uv, bool gone, int32_t current_ua, bool host_link)
 {
@@ -871,15 +388,6 @@ external_power(bool vbus_now, bool vbus_known, int32_t vbus_uv, bool gone, int32
 	return host_link;
 }
 
-/*
- * POWER_SUPPLY_STATUS_* on a supply. Charging is the charger's: trickle, precharge, constant current or
- * constant voltage (CHGR, enum chgr_state, -1 while the DSP has not answered for it), as Qualcomm's
- * smblib_get_prop_batt_status() reports it and as AppleSmartBattery sets IsCharging from the charger's
- * status, also when the supply is weaker than the phone's draw. Without the charger's state, charge
- * flowing in counts; within CHARGE_FLOW_UA of 0 the gauge's reading counts as no flow (near full on USB
- * it read +17 mA once). A charger that does not charge is full at the shown 100%, otherwise not
- * charging: terminated below full, inhibited, paused, or stopped for temperature.
- */
 static int32_t
 charge_status(bool external, int32_t chgr, int32_t current_ua, int percent)
 {
@@ -901,19 +409,173 @@ charge_status(bool external, int32_t chgr, int32_t current_ua, int percent)
 
 #include "annibale_battery_gauge.inc"
 
-/*
- * The battery thread samples every SAMPLE_MS, and SAMPLE_SOON_MS after a sample that found a change
- * (battery_soon) or that a wake brought. A notification from the DSP or a new state of the charger,
- * read every CHGR_POLL_MS, wakes it (battery_wait()), but not within SAMPLE_GAP_MS of the last sample,
- * so that a stream of notifications cannot keep the gauge's pins busy. With the panel off and no supply, whose
- * charging would need a look at the temperature, SAMPLE_REST_MS do, and the charger is looked at half as often.
- */
 #define SAMPLE_MS               5000
 #define SAMPLE_REST_MS          30000
 #define SAMPLE_SOON_MS          1000
 #define SAMPLE_GAP_MS           250
 #define CHGR_POLL_MS            500
 static bool battery_soon;
+
+static void
+sample_note_invalid(void)
+{
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.diag_temp_valid = false;
+	pmic_glink_state.diag_fsm = (pmic_glink_state.fault_mask & CHG_FAULT_ISOLATE_MASK) != 0 ||
+	    pmic_glink_state.stop_unconfirmed ? CHG_STATE_FAULT : CHG_STATE_HOLD;
+	lck_mtx_unlock(&pmic_glink_lock);
+	pmic_glink_poll_and_control(NULL);
+	pmic_glink_hv_fallback_if_active();
+
+	lck_mtx_lock(&pmic_glink_lock);
+	uint32_t faults = pmic_glink_state.fault_mask |
+	    (pmic_glink_state.stop_unconfirmed ? CHG_FAULT_STOP_UNCONF : 0u);
+	enum charger_fsm_state fsm = (faults & (CHG_FAULT_ISOLATE_MASK | CHG_FAULT_STOP_UNCONF | CHG_FAULT_CP_SHUTDOWN)) != 0 ?
+	    CHG_STATE_FAULT : CHG_STATE_HOLD;
+	pmic_glink_state.diag_fsm = fsm;
+	bool chg_en = pmic_glink_state.applied_set &&
+	    pmic_glink_state.applied_gen == pmic_glink_state.glink_gen &&
+	    pmic_glink_state.applied.enable;
+	uint32_t supply_gen = pmic_glink_state.supply_gen;
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	struct annibale_power_hud hud = power_hud_snap;
+	if (hud.size == 0) {
+		hud.ibus_ma = -1;
+		hud.xm_type = -1;
+	}
+	hud.supply_gen = supply_gen;
+	hud.fsm = (uint8_t)fsm;
+	hud.flags &= ~(POWER_HUD_FLAG_VALID | POWER_HUD_FLAG_SUSP_SETTLED |
+	    POWER_HUD_FLAG_CHG_ENABLED | POWER_HUD_FLAG_FAULT | POWER_HUD_FLAG_SUSP_REQ);
+	if (chg_en) {
+		hud.flags |= POWER_HUD_FLAG_CHG_ENABLED;
+	}
+	if ((faults & CHG_FAULT_STOP_MASK) != 0 || fsm == CHG_STATE_FAULT) {
+		hud.flags |= POWER_HUD_FLAG_FAULT;
+	}
+	if (os_atomic_load(&battery_only, relaxed) != 0 || (faults & CHG_FAULT_ISOLATE_MASK) != 0) {
+		hud.flags |= POWER_HUD_FLAG_SUSP_REQ;
+	}
+	power_hud_publish(&hud);
+}
+
+static uint64_t
+adc5_abs_to_ms(uint64_t abs_time)
+{
+	if (abs_time == 0ULL) {
+		return 0ULL;
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(abs_time, &ns);
+	uint64_t ms = ns / NSEC_PER_MSEC;
+	return ms != 0ULL ? ms : 1ULL;
+}
+
+/*
+ * Stage 2 observe-only SPMI ADC5 charging thermistor telemetry and shadow
+ * dual-NTC connector antiburn evaluation.
+ *
+ * Must be called strictly outside pmic_glink_lock because annibale_adc5_read()
+ * acquires sleepable adc5_sdam_mtx. When pmic_adc5=0/1 (inactive), the first
+ * call returns immediately with zero MMIO and clears shadow antiburn baselines.
+ * Never latches CHG_FAULT_ANTIBURN or writes GPIO9 before K90 scaling audit.
+ */
+static void
+stage2_adc5_observe_unlocked(bool usb_online)
+{
+	static const enum annibale_adc5_chan_id chans[5] = {
+		ANN_ADC5_USB_THERM,      /* 0x747 pmih010x_usb_therm (conn_therm) */
+		ANN_ADC5_CONN_THERM2,    /* 0x14b pm8550_conn_therm2 (conn_therm2) */
+		ANN_ADC5_QUIET_THERM,    /* 0x74a pmih010x_quiet_therm */
+		ANN_ADC5_CHARGER_THERM0, /* 0x046 pmk8550_charger_therm0 */
+		ANN_ADC5_CHG_TEMP,       /* 0x710 pmih010x_chg_temp */
+	};
+	static struct charger_antiburn_state ab_state;
+	uint8_t valid_mask = 0;
+	int32_t mc[5] = { 0, 0, 0, 0, 0 };
+	uint16_t raw_ntc[2] = { 0, 0 };
+	uint64_t ntc_ms[2] = { 0, 0 };
+	enum annibale_adc5_err last_err = ANN_ADC5_OK;
+	bool inactive = false;
+
+	for (unsigned i = 0; i < 5u; i++) {
+		struct annibale_adc5_reading r;
+		enum annibale_adc5_err err = annibale_adc5_read(chans[i], &r);
+
+		if (err == ANN_ADC5_ERR_INVAL || err == ANN_ADC5_ERR_NOT_OWNER ||
+		    err == ANN_ADC5_ERR_QUARANTINED) {
+			inactive = true;
+			last_err = err;
+			break;
+		}
+		if (err == ANN_ADC5_OK && r.valid) {
+			valid_mask |= (uint8_t)(1u << i);
+			mc[i] = r.temp_mc;
+			if (i < 2u) {
+				raw_ntc[i] = r.raw_code;
+				ntc_ms[i] = adc5_abs_to_ms(r.completed_at);
+			}
+		} else if (err != ANN_ADC5_OK) {
+			last_err = err;
+		}
+	}
+
+	if (inactive) {
+		charger_antiburn_init(&ab_state);
+		lck_mtx_lock(&pmic_glink_lock);
+		pmic_glink_state.diag_adc5_active = false;
+		pmic_glink_state.diag_adc5_err = (int8_t)last_err;
+		pmic_glink_state.diag_adc5_valid_mask = 0;
+		bzero(pmic_glink_state.diag_adc5_mc, sizeof(pmic_glink_state.diag_adc5_mc));
+		bzero(pmic_glink_state.diag_adc5_raw, sizeof(pmic_glink_state.diag_adc5_raw));
+		pmic_glink_state.diag_ab_active = false;
+		pmic_glink_state.diag_ab_hv_allowed = false;
+		pmic_glink_state.diag_ab_hot_valid = false;
+		pmic_glink_state.diag_ab_rate_valid = false;
+		pmic_glink_state.diag_ab_reason = 0;
+		pmic_glink_state.diag_ab_hot_ch = 0;
+		pmic_glink_state.diag_ab_hot_c = 0;
+		pmic_glink_state.diag_ab_rate_cs = 0;
+		lck_mtx_unlock(&pmic_glink_lock);
+		return;
+	}
+
+	struct charger_antiburn_input ab_in;
+	struct charger_antiburn_decision ab_dec;
+	bzero(&ab_in, sizeof(ab_in));
+	ab_in.ntc_valid[0] = (valid_mask & (1u << 0)) != 0u;
+	ab_in.ntc_mc[0] = mc[0];
+	ab_in.ntc_ms[0] = ntc_ms[0];
+	ab_in.ntc_valid[1] = (valid_mask & (1u << 1)) != 0u;
+	ab_in.ntc_mc[1] = mc[1];
+	ab_in.ntc_ms[1] = ntc_ms[1];
+	if ((valid_mask & (1u << 2)) != 0u) {
+		ab_in.board_valid = true;
+		ab_in.board_mc = mc[2];
+	} else if ((valid_mask & (1u << 3)) != 0u) {
+		ab_in.board_valid = true;
+		ab_in.board_mc = mc[3];
+	}
+	ab_in.usb_online = usb_online;
+	charger_antiburn_step(&ab_state, &ab_in, &ab_dec);
+
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.diag_adc5_active = true;
+	pmic_glink_state.diag_adc5_err = (int8_t)last_err;
+	pmic_glink_state.diag_adc5_valid_mask = valid_mask;
+	memcpy(pmic_glink_state.diag_adc5_mc, mc, sizeof(mc));
+	memcpy(pmic_glink_state.diag_adc5_raw, raw_ntc, sizeof(raw_ntc));
+	pmic_glink_state.diag_ab_active = ab_dec.active;
+	pmic_glink_state.diag_ab_hv_allowed = ab_dec.hv_allowed;
+	pmic_glink_state.diag_ab_hot_valid = ab_dec.hot_valid;
+	pmic_glink_state.diag_ab_rate_valid = ab_dec.rate_valid;
+	pmic_glink_state.diag_ab_reason = (uint8_t)ab_dec.trigger_reason;
+	pmic_glink_state.diag_ab_hot_ch = ab_dec.hot_channel;
+	pmic_glink_state.diag_ab_hot_c = ab_dec.hot_temp_c;
+	pmic_glink_state.diag_ab_rate_cs = ab_dec.hot_rate_cs;
+	lck_mtx_unlock(&pmic_glink_lock);
+}
 
 static bool
 sample(void)
@@ -922,7 +584,14 @@ sample(void)
 	uint16_t values[sizeof(registers)] = {0};
 	uint16_t traced[TRACE_REGISTERS] = {0};
 	bool traced_ok = false;
+	bool susp_before = false;
 	unsigned count = 0;
+
+	lck_mtx_lock(&pmic_glink_lock);
+	susp_before = pmic_glink_state.applied_set &&
+	    pmic_glink_state.applied_gen == pmic_glink_state.glink_gen &&
+	    pmic_glink_state.applied.input_suspend;
+	lck_mtx_unlock(&pmic_glink_lock);
 	for (unsigned pin = 0; pin < 2; pin++) {
 		saved_cfg[pin] = rd(pin, 0);
 		saved_io[pin] = rd(pin, 4) & 2;
@@ -963,18 +632,19 @@ sample(void)
 			/* QBG supplies only these three fields. Retain completed BQ words. */
 		} else {
 			printf("battery: BQ27Z561 read failed at command %#x (%u completed)\n", registers[count], count);
+			sample_note_invalid();
 			return false;
 		}
 	}
 	if (!gauge_values_valid(values, has_temperature)) {
 		printf("battery: BQ27Z561 invalid sample: SOC=%u voltage=%u temperature=%u RM=%u FCC=%u DC=%u\n",
 		    values[0], values[1], values[3], values[4], values[5], values[6]);
+		sample_note_invalid();
 		return false;
 	}
 	if (!has_temperature) {
-		/* QBG supplies no temperature. Keep charging control active for valid fallback
-		 * data without publishing a sample; the charger keeps the limits it has. */
-		pmic_glink_poll_and_control(NULL);
+		/* QBG supplies no temperature. Notify fail-closed protection without publishing a sample. */
+		sample_note_invalid();
 		printf("battery: BQ27Z561 read failed at command %#x (%u completed)\n", registers[count], count);
 		return false;
 	}
@@ -989,17 +659,41 @@ sample(void)
 	state.present = 1;
 	static struct charge_latch latch = { .band = -1 };
 	struct charge_limits limits;
-	int32_t type = XM_UNKNOWN, pdo_ma = 0;
-	/* the type and PDO answered to the previous sample's requests */
-	if (!mca_recent(MCA_USB_REAL_TYPE, &type)) {
+	int32_t type = XM_UNKNOWN, pdo_ma = 0, prev_vbus_uv = 0;
+	bool prev_type_valid = mca_recent(MCA_USB_REAL_TYPE, &type);
+	if (!prev_type_valid) {
 		type = XM_UNKNOWN;
 	}
 	if (!mca_recent(MCA_PDOS, &pdo_ma)) {
 		pdo_ma = 0;
 	}
-	charge_limits_for(state.temperature_hundredths, (int32_t)values[1], type, pdo_ma, &latch, &limits);
+	bool prev_vbus_valid = mca_recent(MCA_VBUS, &prev_vbus_uv);
+	struct mca_pdo_table prev_pdos;
+	mca_copy_pdos(&prev_pdos);
+	bool prev_vbus_5v = prev_vbus_valid && prev_vbus_uv > VBUS_PRESENT_UV &&
+	    prev_vbus_uv <= CHARGE_PD_5V_MAX_UV;
+	bool pdo0_is_5v = pdo_ma > 0 && prev_pdos.slots[0].valid && !prev_pdos.slots[0].is_pps &&
+	    prev_pdos.slots[0].min_mv >= 4500u && prev_pdos.slots[0].max_mv <= 5500u;
+	uint32_t faults = mca_fault_mask_snapshot();
+	struct annibale_smc_charge_limit chls = { 0 };
+	annibale_smc_get_charge_limit(&chls);
+	struct charger_chls_eval chls_eval;
+	charger_chls_evaluate(chls.written != 0u, chls.soc, chls.flags, percent, true, battery_only != 0,
+	    &chls_eval);
+	uint32_t hv_icl_cap_ma = 0u;
+	bool hv_hold_9v_cap = pmic_glink_hv_precheck_icl_cap(state.temperature_hundredths, type, &prev_pdos,
+	    faults, chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT, battery_only != 0,
+	    prev_vbus_valid, prev_vbus_uv, &hv_icl_cap_ma);
+	struct charge_policy_constraints policy_c = {
+		.confirmed_volt_mv = (!hv_hold_9v_cap && prev_vbus_5v && pdo0_is_5v) ? CHARGE_PD_5V_MV : 0u,
+		.port_icl_cap_ma = hv_hold_9v_cap ? hv_icl_cap_ma : 0u,
+		.fault_mask = faults,
+		.battery_only = battery_only != 0,
+		.force_stop = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT,
+	};
+	charge_limits_for_ex(state.temperature_hundredths, (int32_t)values[1], type, pdo_ma, &policy_c,
+	    &latch, &limits);
 	uint64_t asked = mach_absolute_time();
-	/* also asks the DSP for VBUS, the charger's state and type, whose answers come in while the requests are sent */
 	pmic_glink_poll_and_control(&limits);
 	uint32_t dctl = 0, dsts = 0;
 	if (dwc3_dev != 0) {
@@ -1007,46 +701,140 @@ sample(void)
 		dsts = *(volatile uint32_t *)(dwc3_dev + 0x70c);
 	}
 	bool host_link = usb_host_link(dctl, dsts);
-	int32_t vbus_uv = 0, ibus_ua = 0, chgr = 0, type_now = XM_UNKNOWN, pdo_now = 0;
+	int32_t vbus_uv = 0, chgr = 0, type_now = XM_UNKNOWN, pdo_now = 0;
 	bool vbus_now = mca_since(MCA_VBUS, asked, &vbus_uv);
 	bool vbus_known = mca_recent(MCA_VBUS, &vbus_uv);
-	/* IBUS is the charger input measurement; never substitute pack current for it. */
-	bool ibus_now = mca_since(MCA_IBUS, asked, &ibus_ua);
 	bool chgr_now = mca_since(MCA_CHG_STATUS, asked, &chgr);
 	if (!chgr_now && !mca_recent(MCA_CHG_STATUS, &chgr)) {
 		chgr = -1;
 	}
 	bool type_answered = mca_since(MCA_USB_REAL_TYPE, asked, &type_now);
-	bool gone = type_answered && type_now == XM_UNKNOWN && chgr_now && chgr == CHGR_DISABLE;
-	state.external = external_power(vbus_now, vbus_known, vbus_uv, gone, state.current_ua, host_link);
+	bool otg_sourcing = mca_otg_sourcing();
+	bool gone = (type_answered && type_now == XM_UNKNOWN && chgr_now && chgr == CHGR_DISABLE) ||
+	    otg_sourcing;
+	state.external = (otg_sourcing && state.current_ua < CHARGE_FLOW_UA) ? 0 :
+	    external_power(vbus_now, vbus_known, vbus_uv, gone, state.current_ua, host_link);
 	state.status = charge_status(state.external, chgr, state.current_ua, percent);
-	/*
-	 * Once more after SAMPLE_SOON_MS when the published supply or charging changed, or the DSP has
-	 * answered another type or PDO than the limits were made for: what follows a plug (the type's
-	 * limits, a PD contract) is then on the charger and in the published state within a second.
-	 */
+
 	static int32_t was_external = -1, was_status = -1;
+	bool vbus_safe = (vbus_now || vbus_known) && vbus_uv <= VBUS_PRESENT_UV;
+	if (!state.external && was_external != 0) {
+		mca_invalidate_supply(vbus_safe);
+	} else if (!state.external && vbus_safe) {
+		mca_note_detached_vbus_safe();
+	}
+	bool pdo_answered = mca_since(MCA_PDOS, asked, &pdo_now);
+	bool retry_write = false;
+	lck_mtx_lock(&pmic_glink_lock);
+	retry_write = pmic_glink_state.tx_fn != NULL &&
+	    (pmic_glink_state.stop_unconfirmed ||
+	    ((state.external != 0 || (pmic_glink_state.fault_mask & CHG_FAULT_ISOLATE_MASK) != 0) &&
+	    !pmic_glink_state.applied_set));
+	lck_mtx_unlock(&pmic_glink_lock);
+	bool now_vbus_5v = vbus_now && vbus_uv > VBUS_PRESENT_UV && vbus_uv <= CHARGE_PD_5V_MAX_UV;
 	battery_soon = state.external != was_external || state.status != was_status ||
-	    (type_answered && type_now != type) || (mca_since(MCA_PDOS, asked, &pdo_now) && pdo_now != pdo_ma);
+	    (type_answered && type_now != type) || (pdo_answered && pdo_now != pdo_ma) ||
+	    (vbus_now && now_vbus_5v != prev_vbus_5v) || retry_write;
 	was_external = state.external;
 	was_status = state.status;
-	/* AdapterDetails must use input values answered after this sample's requests. A recent cached
-	 * VBUS/IBUS pair can span a detach/re-attach and must not be reused as if freshly measured. */
+
+	int32_t cur_type = type_now;
+	bool cur_type_valid = type_answered;
+	if (!cur_type_valid && state.external) {
+		cur_type_valid = mca_recent(MCA_USB_REAL_TYPE, &cur_type);
+	}
+	struct mca_pdo_table pdos;
+	mca_copy_pdos(&pdos);
+	struct charger_contract contract;
+	charger_select_contract(state.external != 0, vbus_now || vbus_known, vbus_uv, cur_type_valid, cur_type,
+	    &pdos, &contract);
+
 	if (state.external) {
-		if (vbus_now && vbus_uv > VBUS_PRESENT_UV) {
-			state.usb_voltage_uv = vbus_uv;
-		}
-		if (ibus_now && ibus_ua > 0) {
-			state.usb_current_ua = ibus_ua;
-		}
-		if (host_link) {
-			state.usb_type = 1;
-		} else if (type_now >= XM_PD && type_now <= XM_PPS) {
-			state.usb_type = 6;
+		state.usb_type = charger_xm_to_usb_type(cur_type_valid, cur_type, host_link);
+		if (contract.confirmed) {
+			state.usb_voltage_uv = (int32_t)(contract.voltage_mv * 1000u);
+			state.usb_current_ua = (int32_t)(contract.current_ma * 1000u);
 		} else {
-			state.usb_type = state.usb_voltage_uv >= 8000000 ? 6 : 2;
+			state.usb_voltage_uv = 0;
+			state.usb_current_ua = 0;
 		}
 	}
+	stage2_adc5_observe_unlocked(state.external != 0);
+	faults = mca_fault_mask_snapshot();
+	if (pmic_glink_hv_step(state.external != 0, otg_sourcing, state.temperature_hundredths,
+	    cur_type_valid, cur_type, &pdos, vbus_now || vbus_known, vbus_uv, limits.enable,
+	    chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT, faults)) {
+		battery_soon = true;
+	}
+	uint64_t recent_win = 0, hud_now = mach_absolute_time(), recent_min;
+	nanoseconds_to_absolutetime(MCA_RECENT_NS, &recent_win);
+	recent_min = hud_now > recent_win ? hud_now - recent_win : 0;
+
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.diag_temp_valid = true;
+	pmic_glink_state.diag_contract = contract;
+	pmic_glink_state.diag_chls_written = chls.written;
+	pmic_glink_state.diag_chls_soc = chls.soc;
+	pmic_glink_state.diag_chls_flags = chls.flags;
+	pmic_glink_state.diag_chls_gen = chls.gen;
+	pmic_glink_state.diag_chls_hold = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT;
+	enum charger_fsm_state fsm = charger_fsm_evaluate(state.external != 0, true, cur_type_valid, cur_type,
+	    limits.enable, faults, &pmic_glink_state.diag_cp);
+	pmic_glink_state.diag_fsm = fsm;
+	uint32_t cur_gen = pmic_glink_state.glink_gen;
+	uint32_t hud_supply_gen = pmic_glink_state.supply_gen;
+	bool app_ok = pmic_glink_state.applied_set && pmic_glink_state.applied_gen == cur_gen;
+	bool susp_after = app_ok && pmic_glink_state.applied.input_suspend;
+	bool chg_en = app_ok && pmic_glink_state.applied.enable;
+	struct mca_answer vbus_ans = pmic_glink_state.mca[MCA_VBUS];
+	struct mca_answer ibus_ans = pmic_glink_state.mca[MCA_IBUS];
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	bool hud_vbus_ok = vbus_ans.valid && vbus_ans.gen == cur_gen && vbus_ans.at != 0 &&
+	    vbus_ans.result == 0 && vbus_ans.at >= recent_min;
+	bool hud_ibus_ok = ibus_ans.valid && ibus_ans.gen == cur_gen && ibus_ans.at != 0 &&
+	    ibus_ans.result == 0 && ibus_ans.at >= recent_min && ibus_ans.value >= 0;
+	uint64_t bus_at = (hud_vbus_ok && hud_ibus_ok) ?
+	    (vbus_ans.at < ibus_ans.at ? vbus_ans.at : ibus_ans.at) : (hud_vbus_ok ? vbus_ans.at : 0ULL);
+	uint32_t hud_flags = POWER_HUD_FLAG_VALID;
+	if (state.external != 0) {
+		hud_flags |= POWER_HUD_FLAG_PHYS_EXTERNAL;
+	}
+	if (limits.input_suspend || os_atomic_load(&battery_only, relaxed) != 0) {
+		hud_flags |= POWER_HUD_FLAG_SUSP_REQ;
+	}
+	if (susp_before && susp_after) {
+		hud_flags |= POWER_HUD_FLAG_SUSP_SETTLED;
+	}
+	if (chg_en) {
+		hud_flags |= POWER_HUD_FLAG_CHG_ENABLED;
+	}
+	if (hud_vbus_ok) {
+		hud_flags |= POWER_HUD_FLAG_VBUS_VALID;
+	}
+	if (hud_ibus_ok) {
+		hud_flags |= POWER_HUD_FLAG_IBUS_VALID;
+	}
+	if ((faults & CHG_FAULT_STOP_MASK) != 0 || fsm == CHG_STATE_FAULT) {
+		hud_flags |= POWER_HUD_FLAG_FAULT;
+	}
+	struct annibale_power_hud hud = {
+		.sample_at = asked,
+		.bus_at = bus_at,
+		.supply_gen = hud_supply_gen,
+		.soc_pct = percent < 0 ? 0 : (percent > 100 ? 100 : percent),
+		.vbat_mv = (int32_t)values[1],
+		.ibat_ma = (int32_t)(int16_t)values[2],
+		.temp_c = (state.temperature_hundredths + (state.temperature_hundredths < 0 ? -50 : 50)) / 100,
+		.vbus_mv = hud_vbus_ok ? (vbus_ans.value / 1000) : 0,
+		.ibus_ma = hud_ibus_ok ? (ibus_ans.value / 1000) : -1,
+		.flags = hud_flags,
+		.status = (uint8_t)state.status,
+		.fsm = (uint8_t)fsm,
+		.xm_type = (cur_type_valid && cur_type >= 0 && cur_type < XM_TYPES) ? (int8_t)cur_type : (int8_t)-1,
+	};
+	power_hud_publish(&hud);
+
 	state.charge_uah = count > 4 ? values[4] * 1000 : -1;
 	state.full_uah = values[5] * 1000;
 	state.design_uah = values[6] * 1000;
@@ -1089,7 +877,192 @@ bus_reinit(void)
 	delay_for_interval(100, NSEC_PER_MSEC);
 }
 
+/*
+ * Stage 2 read-only I2C helpers on QUP1 SE5 (GPIO52/53) and TLMM GPIO68/110.
+ * Strictly zero writes to Charge Pump registers, GPIO68/110, or BQ Data Flash.
+ */
+#define TLMM_BASE_PHYS          0x0f100000UL
+#define TLMM_PIN_PHYS(n)        (TLMM_BASE_PHYS + 0x1000UL * (unsigned long)(n))
+
+static bool
+i2c_read_reg_byte(uint8_t addr7, uint8_t reg, uint8_t *val)
+{
+	uint8_t b = 0;
+
+	bus_ok = true;
+	bool acknowledged = start() && send_byte((uint8_t)(addr7 << 1)) && send_byte(reg) &&
+	    start() && send_byte((uint8_t)((addr7 << 1) | 1u));
+	if (acknowledged) {
+		b = read_byte(false);
+	}
+	stop();
+	if (val != NULL) {
+		*val = b;
+	}
+	return acknowledged && bus_ok;
+}
+
+static bool
+se5_bus_acquire(void)
+{
+	for (unsigned pin = 0; pin < 2; pin++) {
+		saved_cfg[pin] = rd(pin, 0);
+		saved_io[pin] = rd(pin, 4) & 2;
+		input_cfg[pin] = (saved_cfg[pin] & ~(0x3fu | OUTPUT)) | 3;
+		wr(pin, 0, input_cfg[pin]);
+		wr(pin, 4, 0);
+	}
+	return (rd(SDA, 4) & 1) != 0 && (rd(SCL, 4) & 1) != 0;
+}
+
+static void
+se5_bus_release(void)
+{
+	line(SDA, true);
+	line(SCL, true);
+	for (unsigned pin = 0; pin < 2; pin++) {
+		wr(pin, 4, saved_io[pin]);
+		wr(pin, 0, saved_cfg[pin]);
+	}
+}
+
+/* Standard BQ27Z561 AltManufacturerAccess (0x3e) read-only block query (SLUUBO7). */
+static bool
+bq_mac_read_block(uint16_t subcmd, uint8_t raw[BQ27Z561_MAC_RAW_LEN])
+{
+	bool ok = false;
+
+	if (se5_bus_acquire()) {
+		bus_ok = true;
+		ok = start() && send_byte((uint8_t)(GAUGE_ADDRESS << 1)) &&
+		    send_byte(BQ27Z561_REG_ALT_MAC) &&
+		    send_byte((uint8_t)(subcmd & 0xffu)) &&
+		    send_byte((uint8_t)((subcmd >> 8) & 0xffu));
+		stop();
+		ok = ok && bus_ok;
+	}
+	se5_bus_release();
+	if (!ok) {
+		return false;
+	}
+	/* Release SE5 pins during the 4 ms gauge MAC preparation window. */
+	delay_for_interval(4, NSEC_PER_MSEC);
+
+	ok = false;
+	if (se5_bus_acquire()) {
+		bus_ok = true;
+		ok = start() && send_byte((uint8_t)(GAUGE_ADDRESS << 1)) &&
+		    send_byte(BQ27Z561_REG_ALT_MAC) &&
+		    start() && send_byte((uint8_t)((GAUGE_ADDRESS << 1) | 1u));
+		if (ok) {
+			for (unsigned i = 0; i < BQ27Z561_MAC_RAW_LEN; i++) {
+				raw[i] = read_byte(i + 1u < BQ27Z561_MAC_RAW_LEN);
+			}
+		}
+		stop();
+		ok = ok && bus_ok;
+	}
+	se5_bus_release();
+	return ok;
+}
+
+/*
+ * One-shot Stage 2 read-only hardware probe run once in battery_thread after
+ * the first valid BQ27Z561 sample: identifies cell vendor (ATL vs LWN) and
+ * reads Charge Pump 0x6e status without any CP or GPIO110/68 writes.
+ */
+static void
+stage2_probe_once(void)
+{
+	uint8_t raw[BQ27Z561_MAC_RAW_LEN];
+	struct bq_mac_block blk;
+	enum bq_cell_vendor vendor = BQ_CELL_UNKNOWN;
+	char dev_name[9];
+
+	memset(dev_name, 0, sizeof(dev_name));
+	if (bq_mac_read_block(BQ27Z561_MAC_CMD_CELL_VENDOR, raw) &&
+	    bq27z561_mac_validate(BQ27Z561_MAC_CMD_CELL_VENDOR, raw, &blk)) {
+		vendor = bq27z561_decode_cell_vendor(&blk);
+	}
+	if (bq_mac_read_block(BQ27Z561_MAC_CMD_DEVICE_NAME, raw) &&
+	    bq27z561_mac_validate(BQ27Z561_MAC_CMD_DEVICE_NAME, raw, &blk)) {
+		(void)bq27z561_decode_device_name(&blk, dev_name);
+	}
+
+	struct cp_readonly_raw cp_raw;
+	struct cp_probe_result cp_res;
+	uint8_t errhl_reg = 0, int_reg = 0;
+	enum cp_errorhl_stat errhl = CP_ERRORHL_NONE;
+
+	memset(&cp_raw, 0, sizeof(cp_raw));
+	cp_raw.i2c_addr = CP_I2C_ADDR_DEFAULT;
+
+	vm_offset_t gpio_nlpm = ml_io_map(TLMM_PIN_PHYS(CP_TLMM_GPIO_NLPM), 0x1000);
+	vm_offset_t gpio_int = ml_io_map(TLMM_PIN_PHYS(CP_TLMM_GPIO_INT), 0x1000);
+	if (gpio_nlpm != 0) {
+		cp_raw.nlpm_gpio110_known = true;
+		cp_raw.nlpm_gpio110_high = ((*(volatile uint32_t *)(gpio_nlpm + 4)) & 1u) != 0u;
+	}
+	if (gpio_int != 0) {
+		cp_raw.int_gpio68_known = true;
+		cp_raw.int_gpio68_high = ((*(volatile uint32_t *)(gpio_int + 4)) & 1u) != 0u;
+	}
+
+	if (se5_bus_acquire()) {
+		if (i2c_read_reg_byte(cp_raw.i2c_addr, CP_REG_DEVICE_ID, &cp_raw.reg_6e_id)) {
+			cp_raw.id_acked = true;
+			enum cp_chip_kind kind = cp_probe_classify_id(cp_raw.reg_6e_id);
+			if (kind != CP_CHIP_UNKNOWN) {
+				cp_raw.enable_reg_ok = i2c_read_reg_byte(cp_raw.i2c_addr,
+				    cp_enable_read_reg_for(kind), &cp_raw.enable_reg_val);
+				cp_raw.mode_reg_ok = i2c_read_reg_byte(cp_raw.i2c_addr,
+				    CP_REG_WORK_MODE, &cp_raw.mode_reg_val);
+				if (i2c_read_reg_byte(cp_raw.i2c_addr, CP_REG_ERRORHL_STAT, &errhl_reg)) {
+					errhl = cp_decode_errorhl_stat(errhl_reg);
+				}
+				(void)i2c_read_reg_byte(cp_raw.i2c_addr, CP_REG_INT_STAT, &int_reg);
+			}
+		}
+	}
+	se5_bus_release();
+	cp_probe_decode_readonly(&cp_raw, &cp_res);
+
+	const char *vname = bq27z561_cell_vendor_name(vendor);
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.diag_stage2_probed = true;
+	pmic_glink_state.diag_cell_vendor = (uint8_t)vendor;
+	strlcpy(pmic_glink_state.diag_cell_name, vname, sizeof(pmic_glink_state.diag_cell_name));
+	strlcpy(pmic_glink_state.diag_dev_name, dev_name, sizeof(pmic_glink_state.diag_dev_name));
+	pmic_glink_state.diag_cp_probe_status = (uint8_t)cp_res.status;
+	pmic_glink_state.diag_cp_nlpm_high = cp_res.nlpm_high;
+	pmic_glink_state.diag_cp_int_high = cp_res.int_high;
+	pmic_glink_state.diag_cp_errorhl = (uint8_t)errhl;
+	pmic_glink_state.diag_cp_int_reg = int_reg;
+	pmic_glink_state.diag_cp.present = (cp_res.status == CP_PROBE_READY_IDENTIFIED);
+	pmic_glink_state.diag_cp.enabled = cp_res.chg_enabled;
+	pmic_glink_state.diag_cp.chip_id = cp_res.chip_id;
+	pmic_glink_state.diag_cp.mode_valid = cp_res.work_mode_valid;
+	pmic_glink_state.diag_cp.mode = cp_res.work_mode_valid ? (int8_t)cp_res.work_mode : (int8_t)CP_MODE_UNKNOWN;
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	printf("battery: stage2 probe cell=%s dev=%s cp=%s(id=%#x st=%u en=%u mode=%u nlpm=%u int=%u errhl=%u irq=%#x)\n",
+	    vname, dev_name[0] ? dev_name : "-", cp_chip_name(cp_res.chip), cp_res.chip_id,
+	    (unsigned)cp_res.status, cp_res.chg_enabled ? 1u : 0u, (unsigned)cp_res.work_mode,
+	    cp_res.nlpm_high ? 1u : 0u, cp_res.int_high ? 1u : 0u, (unsigned)errhl, (unsigned)int_reg);
+}
+
+/* Invoked by AnnibaleSMC.cpp strictly outside its own fLock on 'CHLS' write. */
+static void
+battery_on_chls_write(__unused uint8_t soc, __unused uint8_t flags, __unused uint32_t gen)
+{
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.chls_changed = true;
+	thread_wakeup((event_t)&pmic_glink_state.notified);
+	lck_mtx_unlock(&pmic_glink_lock);
+}
+
 #include "annibale_battery_wait.inc"
+#include "annibale_usbc_switch_sysctl.inc"
 
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)
@@ -1101,6 +1074,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	spmi_probe();
 	if (pins) {
 		bool woken = false;
+		bool stage2_done = false;
 
 		for (;;) {
 			bool sampled = sample();
@@ -1109,6 +1083,10 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 				battery_usage_sample(NULL);
 				bus_reinit();
 				sampled = sample();
+			}
+			if (sampled && !stage2_done) {
+				stage2_done = true;
+				stage2_probe_once();
 			}
 			woken = battery_wait(battery_power_interval(sampled && (battery_soon || woken) ? SAMPLE_SOON_MS : SAMPLE_MS));
 		}
@@ -1135,9 +1113,12 @@ annibale_battery_init(void)
 	/* batteryintelligenced aborts without an AppleSMC service to enumerate keys from, and again
 	 * when its first XPC activity finds no IOPMPowerSource (readings start seconds later) */
 	if (!AnnibaleSMCStart()) { printf("battery: the AppleSMC stub failed to register\n"); }
+	annibale_smc_set_chls_callback(battery_on_chls_write);
 	if (!AnnibaleSPUStart()) { printf("battery: the AppleSPUHIDDevice provider failed to register\n"); }
 	if (!AnnibaleBatteryStart()) { printf("battery: the power source service failed to register\n"); }
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) { return; }
+	uint32_t hv_arg = 0;
+	chg_hv_enabled = PE_parse_boot_argn("chg_hv", &hv_arg, sizeof(hv_arg)) && hv_arg == 1u;
 	battery_trace_boot();
 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) { thread_deallocate(thread); }
 }

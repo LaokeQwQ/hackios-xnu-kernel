@@ -1,5 +1,6 @@
 /* GPU/GMU shared allocations retained until a full device reset. */
 #include "adreno8_memory_private.h"
+#include "adreno8_smmu_private.h"
 #include "adreno8_hwsched_private.h"
 #include "adreno8_secure_private.h"
 
@@ -474,6 +475,20 @@ adreno8_memory_reset_for_recovery(void)
 	}
 	adreno8_memory_failed = false;
 	return true;
+}
+
+void
+adreno8_gpu_memory_quiesce(void)
+{
+	if (!adreno8_gpu_space.is_on) {
+		return;
+	}
+	if (adreno8_smmu.base != 0) {
+		adreno8_put(&adreno8_smmu, "lpac s2cr fault", SMMU_S2CR(LPAC_MATCH),
+		    SMMU_S2CR_FAULT | SMMU_S2CR_SHCFG_NSH);
+		adreno8_settle();
+	}
+	adreno8_space_off(&adreno8_gpu_space, GPU_MATCH);
 }
 
 /* HFI owns the failure notification; this module owns allocation admission.

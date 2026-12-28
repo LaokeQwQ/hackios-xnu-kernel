@@ -39,6 +39,7 @@
 #ifndef _MINI_FRAMEBUFFER_ISLAND_H
 #define _MINI_FRAMEBUFFER_ISLAND_H
 
+#include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
 #include <stdbool.h>
@@ -51,6 +52,19 @@
 #define FB_ISLAND_WIDTH                 376     /* 125.333 pt (sensorRegionSize width) */
 #define FB_ISLAND_HEIGHT                (110 - FB_ISLAND_TOP_INSET - FB_ISLAND_BOTTOM_INSET) /* 107 px */
 #define FB_ISLAND_TOP                   (42 + FB_ISLAND_TOP_INSET)                           /* 44 px */
+#define FB_ISLAND_DEF_X                 (((int32_t) FB_ISLAND_DISPLAY_WIDTH - FB_ISLAND_WIDTH) / 2) /* 415 */
+#define FB_ISLAND_DEF_Y                 FB_ISLAND_TOP                                        /* 44 */
+#define FB_ISLAND_DEF_W                 FB_ISLAND_WIDTH                                      /* 376 */
+#define FB_ISLAND_DEF_H                 FB_ISLAND_HEIGHT                                     /* 107 */
+#define FB_ISLAND_DEF_R                 ((FB_ISLAND_HEIGHT + 1) / 2)                         /* 54 (clamped to 53.5) */
+
+/* Safe runtime bounds: bitmap <= 720 * 240 * 4 = 691 KB (< 2 MiB FBD_IOVA_ISLAND) and top zone only. */
+#define FB_ISLAND_MIN_W                 48
+#define FB_ISLAND_MAX_W                 720
+#define FB_ISLAND_MIN_H                 24
+#define FB_ISLAND_MAX_H                 240
+#define FB_ISLAND_MAX_Y                 360
+#define FB_ISLAND_MAX_BOTTOM            500
 
 /*
  * The K90's camera hole: its bounding rectangle in panel pixels (1156 x 2510), as Android's
@@ -79,39 +93,177 @@ struct fb_island_shape {
 	struct fb_island_capsule island, hole;
 };
 
+/* Runtime-configurable island parameters in display pixels (1206 x 2622). */
+struct fb_island_config {
+	bool            enabled;
+	int32_t         x, y, w, h, r;
+	uint32_t        gen;
+};
+
+#define FB_ISLAND_CONFIG_INIT \
+	{ true, FB_ISLAND_DEF_X, FB_ISLAND_DEF_Y, FB_ISLAND_DEF_W, FB_ISLAND_DEF_H, FB_ISLAND_DEF_R, 0u }
+
 /* A mask on a grid: the box it covers and, for each pixel of the box, how much of it is black (of 255). */
 struct fb_island_mask {
 	uint32_t        gw, gh;                 /* the grid it was made for */
+	uint32_t        gen;                    /* fb_island_config.gen it was built from */
 	int32_t         x0, y0, w, h;           /* the box within the grid; h = 0: no mask */
 	uint8_t *       cover;                  /* w * h */
 	uint16_t *      span;                   /* per row of the box: nz0, nz1, f0, f1 (fb_island_build) */
 };
 
 static inline struct fb_island_capsule
-fb_island_capsule_of(int64_t l, int64_t t, int64_t r, int64_t b)
+fb_island_capsule_r(int64_t l, int64_t t, int64_t r, int64_t b, int64_t radius)
 {
-	struct fb_island_capsule c = { l, t, r, b, (r - l < b - t ? r - l : b - t) / 2 };
+	int64_t max_r = (r - l < b - t ? r - l : b - t) / 2;
+	int64_t clamped = radius < 0 ? 0 : (radius > max_r ? max_r : radius);
+	struct fb_island_capsule c = { l, t, r, b, clamped };
 
 	return c;
 }
 
-/* The shape on a display of W x H pixels; false where iOS has no island there. */
-static inline bool
-fb_island_shape_for_display(uint32_t W, uint32_t H, struct fb_island_shape * s)
+static inline struct fb_island_capsule
+fb_island_capsule_of(int64_t l, int64_t t, int64_t r, int64_t b)
 {
-	int64_t x = ((int64_t) W - FB_ISLAND_WIDTH) / 2;
+	return fb_island_capsule_r(l, t, r, b, (r - l < b - t ? r - l : b - t) / 2);
+}
 
-	if (W != FB_ISLAND_DISPLAY_WIDTH || H != FB_ISLAND_DISPLAY_HEIGHT) {
+static inline bool
+fb_island_config_valid(const struct fb_island_config * cfg)
+{
+	if (cfg == NULL) {
 		return false;
 	}
-	s->island = fb_island_capsule_of(x * FB_ISLAND_Q, (int64_t) FB_ISLAND_TOP * FB_ISLAND_Q,
-	    (x + FB_ISLAND_WIDTH) * FB_ISLAND_Q, (int64_t) (FB_ISLAND_TOP + FB_ISLAND_HEIGHT) * FB_ISLAND_Q);
+	if (cfg->w < FB_ISLAND_MIN_W || cfg->w > FB_ISLAND_MAX_W ||
+	    cfg->h < FB_ISLAND_MIN_H || cfg->h > FB_ISLAND_MAX_H) {
+		return false;
+	}
+	if (cfg->x < 0 || cfg->x + cfg->w > (int32_t) FB_ISLAND_DISPLAY_WIDTH) {
+		return false;
+	}
+	if (cfg->y < 0 || cfg->y > FB_ISLAND_MAX_Y || cfg->y + cfg->h > FB_ISLAND_MAX_BOTTOM) {
+		return false;
+	}
+	int32_t min_dim = cfg->w < cfg->h ? cfg->w : cfg->h;
+	if (cfg->r < 0 || cfg->r > (min_dim + 1) / 2) {
+		return false;
+	}
+	return true;
+}
+
+/* The shape on a display of W x H pixels for a runtime config; false if disabled, invalid, or non-island display. */
+static inline bool
+fb_island_shape_for_config(uint32_t W, uint32_t H, const struct fb_island_config * cfg, struct fb_island_shape * s)
+{
+	if (W != FB_ISLAND_DISPLAY_WIDTH || H != FB_ISLAND_DISPLAY_HEIGHT || s == NULL) {
+		return false;
+	}
+	if (cfg == NULL) {
+		int64_t x = ((int64_t) W - FB_ISLAND_WIDTH) / 2;
+
+		s->island = fb_island_capsule_of(x * FB_ISLAND_Q, (int64_t) FB_ISLAND_TOP * FB_ISLAND_Q,
+		    (x + FB_ISLAND_WIDTH) * FB_ISLAND_Q, (int64_t) (FB_ISLAND_TOP + FB_ISLAND_HEIGHT) * FB_ISLAND_Q);
+	} else {
+		if (!cfg->enabled || !fb_island_config_valid(cfg)) {
+			return false;
+		}
+		s->island = fb_island_capsule_r(
+		    (int64_t) cfg->x * FB_ISLAND_Q,
+		    (int64_t) cfg->y * FB_ISLAND_Q,
+		    (int64_t) (cfg->x + cfg->w) * FB_ISLAND_Q,
+		    (int64_t) (cfg->y + cfg->h) * FB_ISLAND_Q,
+		    (int64_t) cfg->r * FB_ISLAND_Q);
+	}
 	/* the panel shows the whole display: panel pixel edge p is at p * W / panel width of it */
 	s->hole = fb_island_capsule_of(
 	    (int64_t) FB_ISLAND_HOLE_LEFT * W * FB_ISLAND_Q / FB_ISLAND_HOLE_PANEL_WIDTH,
 	    (int64_t) FB_ISLAND_HOLE_TOP * H * FB_ISLAND_Q / FB_ISLAND_HOLE_PANEL_HEIGHT,
 	    (int64_t) FB_ISLAND_HOLE_RIGHT * W * FB_ISLAND_Q / FB_ISLAND_HOLE_PANEL_WIDTH,
 	    (int64_t) FB_ISLAND_HOLE_BOTTOM * H * FB_ISLAND_Q / FB_ISLAND_HOLE_PANEL_HEIGHT);
+	return true;
+}
+
+/* The shape on a display of W x H pixels; false where iOS has no island there. */
+static inline bool
+fb_island_shape_for_display(uint32_t W, uint32_t H, struct fb_island_shape * s)
+{
+	return fb_island_shape_for_config(W, H, NULL, s);
+}
+
+/* Parse "default" or "x,y,w,h,r" into out (preserving out->enabled and out->gen); freestanding. */
+static inline bool
+fb_island_parse_rect(const char * text, struct fb_island_config * out)
+{
+	static const char def_kw[] = "default";
+	int32_t vals[5] = { 0, 0, 0, 0, 0 };
+	const char * p = text;
+
+	if (text == NULL || out == NULL) {
+		return false;
+	}
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	bool is_def = true;
+	for (unsigned i = 0; i < 7u; i++) {
+		if (p[i] != def_kw[i]) {
+			is_def = false;
+			break;
+		}
+	}
+	if (is_def) {
+		const char * tail = p + 7;
+		while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') {
+			tail++;
+		}
+		if (*tail == '\0') {
+			out->x = FB_ISLAND_DEF_X;
+			out->y = FB_ISLAND_DEF_Y;
+			out->w = FB_ISLAND_DEF_W;
+			out->h = FB_ISLAND_DEF_H;
+			out->r = FB_ISLAND_DEF_R;
+			return true;
+		}
+	}
+	for (unsigned k = 0; k < 5u; k++) {
+		int64_t acc = 0;
+		unsigned digits = 0;
+
+		while (*p >= '0' && *p <= '9') {
+			acc = acc * 10 + (*p - '0');
+			if (acc > 10000) {
+				return false;
+			}
+			digits++;
+			p++;
+		}
+		if (digits == 0) {
+			return false;
+		}
+		vals[k] = (int32_t) acc;
+		if (k < 4u) {
+			if (*p != ',') {
+				return false;
+			}
+			p++;
+		}
+	}
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+		p++;
+	}
+	if (*p != '\0') {
+		return false;
+	}
+	struct fb_island_config cand = *out;
+	cand.x = vals[0];
+	cand.y = vals[1];
+	cand.w = vals[2];
+	cand.h = vals[3];
+	cand.r = vals[4];
+	if (!fb_island_config_valid(&cand)) {
+		return false;
+	}
+	*out = cand;
 	return true;
 }
 

@@ -66,6 +66,7 @@ HARNESS = r"""
 #define APFS_OBJ_ID_MASK 0x0fffffffffffffffULL
 #define APFS_OBJ_TYPE_SHIFT 60
 #define APFS_TYPE_FILE_EXTENT 8
+#define APFS_J_DREC_LEN_MASK 0x3ffu
 #define APFS_J_FILE_EXTENT_LEN_MASK 0x00ffffffffffffffULL
 #define EXTENTS 8192
 #define BS 4096ULL

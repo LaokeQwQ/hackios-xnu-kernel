@@ -128,6 +128,8 @@ LCK_MTX_DECLARE(annibale_smem_alloc_lock, &annibale_ipc_lock_group);
 #define OP_READ_BUF_DONE          0x05001005u
 #define PRM_CMD_REQUEST_HW_RSC    0x0100100fu
 #define PRM_CMD_RSP_REQUEST_HW_RSC 0x02001002u
+#define PRM_CMD_RELEASE_HW_RSC    0x01001010u
+#define PRM_CMD_RSP_RELEASE_HW_RSC 0x02001003u
 
 struct smem_table_entry {
 	uint32_t offset, size, flags;
@@ -1034,6 +1036,11 @@ bool annibale_adsp_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
 				ok = waited_opcode == PRM_CMD_RSP_REQUEST_HW_RSC &&
 				    ((waited_word_count >= 2 && waited_words[1] == 0) ||
 				     (waited_word_count == 1 && waited_words[0] == 0));
+			else if (request_opcode == PRM_CMD_RELEASE_HW_RSC) {
+				/* In-band PRM releases echo the parameter ID after the GPR, APM and module ID fields. */
+				ok = waited_opcode == PRM_CMD_RSP_RELEASE_HW_RSC && waited_word_count >= 2 &&
+				    waited_words[1] == 0 && len >= 48 && memcmp(bytes + 44, waited_words, 4) == 0;
+			}
 			lck_mtx_unlock(&aadsp_gpr_lock);
 			break;
 		}

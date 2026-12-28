@@ -200,6 +200,7 @@ struct gpr_pkt { uint8_t buf[1024]; uint32_t len; };
 struct reach_module { uint32_t module, iid, inputs, outputs; };
 struct reach_link { uint32_t from, to; };
 static uint32_t gpr_token = 0, map_handle = 0x4321;
+static volatile bool reach_init_pending = true;
 static uint64_t dsp_address = 0x1cf66f000ULL;
 static unsigned commands = 0;
 
@@ -237,7 +238,7 @@ int main(void) {
     amp_power_calls = 0;
 
     bool ok = build_audioreach_graphs();
-    assert(ok);
+    assert(ok && !reach_init_pending);
     assert(commands == 11);
     /* Verify exactly 4 zero-PCM periods were sent */
     assert(zero_periods_sent == 4);
@@ -289,6 +290,8 @@ static uint32_t ring_head = 960, ring_tail = 0;
 static uint32_t in_flight_mask = 0, reach_sent_count = 0, reach_done_count = 0;
 static uint32_t reach_sync_mode = 0;
 static bool reach_write_failed = false, reach_stream_active = false, locked = false;
+static volatile bool reach_init_pending = true;
+static volatile uint32_t reach_vol_wake_gen = 0;
 
 #define CHANNELS 2u
 #define PERIOD_BYTES (PERIOD_FRAMES * CHANNELS * 2u)
@@ -508,6 +511,7 @@ static uint32_t reach_sync_mode;
 static uint64_t buffer_pa, dsp_address;
 static uint8_t dma[BUFFER_BYTES];
 static volatile uint8_t *reach_buffer;
+static volatile bool reach_init_pending;
 static bool has_speaker_arg;
 static uint32_t speaker_arg;
 static unsigned locks, adsp, smmu, maps, rings, guard, pins, amps, events, sinks, threads;
@@ -559,6 +563,7 @@ int main(int argc, char **argv) {
     annibale_audio_reach_init();
     assert(locks == want && adsp == want && smmu == 3 * want && maps == want && rings == want);
     assert(guard == 2 * want && pins == want && amps == want && events == want && sinks == want && threads == want);
+    assert(reach_init_pending == (want != 0));
     return 0;
 }
 '''

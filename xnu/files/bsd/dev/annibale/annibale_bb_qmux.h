@@ -65,6 +65,7 @@
 #define BBQ_CTL_SET_DATA_FORMAT 0x0026u
 #define BBQ_CTL_SYNC            0x0027u
 #define BBQ_SERVICE_WDS         0x01u
+#define BBQ_SERVICE_DMS         0x02u
 #define BBQ_SERVICE_PDS         0x06u
 #define BBQ_SERVICE_NAS         0x03u
 #define BBQ_SERVICE_QOS         0x04u
@@ -225,6 +226,7 @@ struct bbq_result {
 	/* WDS reconciliation outcome for the caller (0 unless bbq_modem matched a tracked WDS request). */
 	uint32_t wds_event;
 	uint8_t wds_mux, wds_ip_ver;            /* mux/ip_ver snapshot for the event (mux 0: the default PDN) */
+	uint16_t ctl_error;                     /* A successful CTL reply can also have slot -1. */
 };
 
 enum bbq_wds_event {
@@ -502,7 +504,7 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 
 		v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
 		if (!v || vlen < 1u) {
-			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_MISSING_ARGUMENT, 0, BBQ_NULL, 0);
+			r.ctl_error = BBQ_ERR_MISSING_ARGUMENT;
 			break;
 		}
 		service = v[0];
@@ -515,12 +517,12 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 			proxy = 1;
 		} else if (service == 0 || (!bbq_private_service(service) &&
 		    (b->find_server == BBQ_NULL || (generation = b->find_server(b->context, service, &node, &port)) == 0))) {
-			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_INVALID_SERVICE_TYPE, 0, BBQ_NULL, 0);
+			r.ctl_error = BBQ_ERR_INVALID_SERVICE_TYPE;
 			break;
 		}
 		slot = bbq_alloc_client(b, channel, service, node, port, generation);
 		if (slot < 0) {
-			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_CLIENT_IDS_EXHAUSTED, 0, BBQ_NULL, 0);
+			r.ctl_error = BBQ_ERR_CLIENT_IDS_EXHAUSTED;
 			break;
 		}
 		b->client[slot].pds_proxy = (uint8_t)proxy;
@@ -540,12 +542,12 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 
 		v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
 		if (!v || vlen < 2u) {
-			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_MISSING_ARGUMENT, 0, BBQ_NULL, 0);
+			r.ctl_error = BBQ_ERR_MISSING_ARGUMENT;
 			break;
 		}
 		slot = bbq_find_client(b, channel, v[0], v[1]);
 		if (slot < 0 || b->client[slot].state != BBQ_OPEN) {
-			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_INVALID_CLIENT_ID, 0, BBQ_NULL, 0);
+			r.ctl_error = BBQ_ERR_INVALID_CLIENT_ID;
 			break;
 		}
 		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, 0, 0x01, v, 2);
@@ -577,6 +579,9 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 		b->ctl_accepted++;
 		b->last_ctl = id;
 		break;
+	}
+	if (r.ctl_error != 0) {
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, r.ctl_error, 0, BBQ_NULL, 0);
 	}
 	if (r.len) {
 		r.action = BBQ_REPLY;
@@ -946,8 +951,8 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 	} else {
 		for (i = first; i < BBQ_MAX_CLIENTS && c == BBQ_NULL; i++) {
 			const struct bbq_client *k = &b->client[i];
-			if (k->state == BBQ_OPEN && bbq_mux_client_index(k) == (int)m && k->node == node && k->port == port &&
-			    bbq_client_current(b, k)) {
+			if (k->state == BBQ_OPEN && k->nas_sub < BBQ_NAS_SUBS && bbq_mux_client_index(k) == (int)m &&
+			    k->node == node && k->port == port && bbq_client_current(b, k)) {
 				c = k;
 			}
 		}
@@ -984,7 +989,8 @@ bbq_mux_idle(const struct bbq_bridge *b, unsigned m)
 		return 0;
 	}
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-		if (b->client[i].state == BBQ_OPEN && bbq_mux_client_index(&b->client[i]) == (int)m) {
+		if (b->client[i].state == BBQ_OPEN && b->client[i].nas_sub < BBQ_NAS_SUBS &&
+		    bbq_mux_client_index(&b->client[i]) == (int)m) {
 			return 0;
 		}
 	}

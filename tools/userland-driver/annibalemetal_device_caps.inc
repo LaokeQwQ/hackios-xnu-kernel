@@ -453,12 +453,15 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		struct rwa_linked_function graph = { 0 };
 		NSMutableData *scratch = [NSMutableData data];
 		BOOL valid = rw_stitched_nodes(function, &graph, scratch, &kernel);
-		if (valid && mesa.compute_create_stitched != NULL)
+		if (valid && mesa.compute_create_stitched != NULL) {
+			rw_fg_compile_enter();
 			compute = mesa.compute_create_stitched(_mesa, &kernel, &info, why, sizeof(why));
-		else
+			rw_fg_compile_leave();
+		} else {
 			snprintf(why, sizeof(why), "%s", valid ?
 				 "the AIR library has no stitched compute entry point" :
 				 "invalid stitched compute graph, input type, or dependency order");
+		}
 		rw_linked_free(scratch);
 	} else {
 		if (![function respondsToSelector:bitcode])
@@ -473,8 +476,10 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 			    const char *, struct rwa_compute_info *, char *, size_t) =
 			    mesa.compute_create_deferred != NULL ? mesa.compute_create_deferred :
 			    mesa.compute_create;
+			rw_fg_compile_enter();
 			compute = create_fn(_mesa, [air bytes], [air length],
 				[[function name] UTF8String], &info, why, sizeof(why));
+			rw_fg_compile_leave();
 			if (compute != NULL)
 				rw_compute_pipe_keep(_mesa, key, compute, &info);
 			else
@@ -647,17 +652,19 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	/* 1440-wide BGRA video can occupy more than 16 MiB before import.
-	 * The 3170- and 3122-row frames are 0x116c000 and 0x1128000 after
-	 * 16 KiB page rounding. Allow up to 18 MiB, including a 3200-row
-	 * surface, without opening the copy fallback to arbitrary GPU sizes. */
-	enum { NOCOPY_LIMIT = 18u << 20 };
+	/* Match maxBufferLengthInternal / kernel GPU_BUFFER_MAX (256 MiB): when gpu_coherent=1
+	 * memoryBuffer maps the caller's pages zero-copy; a 16 MiB cap previously rejected
+	 * 1440x3170 BGRA video frames (0x116c000 B) in backboardd. Guard against 4 KiB page
+	 * rounding in -initWithDevice:gpu:bytes:length:deallocator: exceeding the kernel cap. */
+	NSUInteger limit = (NSUInteger)[self maxBufferLengthInternal];
+	NSUInteger rounded = length <= NSUIntegerMax - 4095 ?
+	    ((length + 4095) & ~(NSUInteger)4095) : NSUIntegerMax;
 
 	(void)options;
-	if (bytes == NULL || length == 0 || length > NOCOPY_LIMIT) {
-		if (length > NOCOPY_LIMIT) {
-			rw_print("rwa buffer: %lu bytes left nil, over the %u this path copies\n",
-				 (unsigned long)length, (unsigned)NOCOPY_LIMIT);
+	if (bytes == NULL || length == 0 || rounded > limit) {
+		if (length > 0 && rounded > limit) {
+			rw_print("rwa buffer: %lu bytes left nil, over the %lu byte limit\n",
+				 (unsigned long)length, (unsigned long)limit);
 		}
 		return nil;
 	}

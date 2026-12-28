@@ -11,7 +11,8 @@ root = Path(__file__).resolve().parents[2]
 lx = root / "wifi/lx/src"
 header = (lx / "lx_80211.h").read_text()
 mac = (lx / "lx_80211.c").read_text()
-join = (lx / "lx_join.c").read_text()
+target = (lx / "lx_scan_target.inc").read_text()
+band = next(line for line in header.splitlines() if line.startswith("static inline bool lx_band_supported("))
 
 
 
@@ -38,6 +39,8 @@ fixture = r"""
 #define min(x, y) ((x) < (y) ? (x) : (y))
 #define printf(...) ((void)0)
 enum { IEEE80211_CHAN_DISABLED = 1, NUM_NL80211_BANDS = 4 };
+enum { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ };
+""" + band + r"""
 enum { RX_FLAG_NO_SIGNAL_VAL = 1, RX_FLAG_FAILED_FCS_CRC = 2 };
 struct chan { unsigned center_freq, flags; };
 struct ieee80211_supported_band { int n_channels; struct chan *channels; };
@@ -64,7 +67,7 @@ struct lx_radio {
     struct operations *ops;
     void *vif, *sta;
     int signal, weakest;
-    bool awdl_offchannel, beacon_missed;
+    bool awdl_offchannel, beacon_missed, joining;
     unsigned beacons;
 """ + section(header, "\tvolatile int scan;", "\tunsigned width;") + r"""
     struct lx_target target;
@@ -73,13 +76,15 @@ static struct lx_radio radio;
 static unsigned long long clock_ns = 70000000000ull;
 static unsigned wakeups, cancels, submits;
 static bool locked, wiphy_locked;
-static enum { NORMAL, REFUSED, ASYNC, ABORTED, TIMEOUT, LATE_OK, MULTI } mode;
+static enum { NORMAL, REFUSED, ASYNC, ABORTED, TIMEOUT, LATE_OK, MULTI, CANCEL } mode;
 static unsigned long long lx_os_nanoseconds(void) { return clock_ns; }
 static void lx_os_lock(void) { assert(!locked); locked = true; }
 static void lx_os_unlock(void) { assert(locked); locked = false; }
 static void lx_os_wakeup(volatile int *p) { assert(locked && p == &radio.scan); wakeups++; }
 static void mutex_lock(int *p) { assert(!locked && !wiphy_locked && p == &radio.hw.wiphy->mtx); wiphy_locked = true; }
 static void mutex_unlock(int *p) { assert(!locked && wiphy_locked && p == &radio.hw.wiphy->mtx); wiphy_locked = false; }
+static void lx_country_follow(struct lx_radio *r) { assert(!locked && !wiphy_locked && r == &radio); }
+static bool lx_os_scan_cancelled(void) { assert(locked); return mode == CANCEL; }
 static void say_heard(struct lx_radio *r) { assert(!locked && !wiphy_locked && r == &radio); }
 static struct lx_radio *lx_radio_of(struct ieee80211_hw *hw) { assert(hw == &radio.hw); return &radio; }
 static bool is_zero_ether_addr(const uint8_t *addr) {
@@ -114,10 +119,9 @@ static int submit(struct ieee80211_hw *hw, void *vif, struct ieee80211_scan_requ
         assert(request->req.n_ssids == 0 && request->req.n_channels == 1);
         assert(request->req.channels[0]->center_freq == 5180);
     } else {
-        assert(request->req.n_ssids == 1 && request->req.n_channels == 3);
+        assert(request->req.n_ssids == 1 && request->req.n_channels == 2); /* no 6 GHz */
         assert(request->req.channels[0]->center_freq == 2412);
         assert(request->req.channels[1]->center_freq == 5180);
-        assert(request->req.channels[2]->center_freq == 5955);
     }
     if (mode == REFUSED) return -EBUSY;
     if (mode == NORMAL || mode == ABORTED || mode == MULTI) {
@@ -142,7 +146,7 @@ static void cancel(struct ieee80211_hw *hw, void *vif) {
 }
 """ + section(mac, "int\nlx_scan(", "/* An interface, a scan that only listens") + r"""
 #define lx_tell(...) ((void)0)
-""" + section(join, "static int\nstation_find_target(", "/*\n * Join the network of that name") + r"""
+""" + target + r"""
 static int run(int next, const struct annibale_sta_scan *request) {
     mode = next;
     clock_ns++;
@@ -199,6 +203,11 @@ int main(void) {
     network.bssid[0] = 6;
     assert(station_find_target(&radio, &network) == ENOENT && !radio.target.found && submits == 17);
     assert(!radio.collecting_target && !locked && !wiphy_locked);
+    ops.cancel_hw_scan = cancel;
+    unsigned before = cancels;
+    assert(run(CANCEL, &all) == ECANCELED && cancels == before + 1 && radio.scan == 3);
+    linuxkpi_ieee80211_scan_completed(&radio.hw, NULL);
+    assert(radio.scan == 3);
     /* Only a valid beacon from the associated AP can clear loss. */
     uint8_t beacon[39] = { [0] = 0x80, [16] = 2, [37] = 1, [38] = 'X' };
     struct ieee80211_rx_status sample = { .freq = 2412, .signal = -55 };

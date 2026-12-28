@@ -53,7 +53,7 @@ enum { NORMAL, BAD_SIZE_0, BAD_SIZE_1, BAD_SIZE_4095, BAD_SIZE_MAX, BAD_SIZE_4G,
        TWO_LEAVES, PA_ZERO, PA_UNALIGNED, PA_LIMIT, PA_MAX, UNMAP_FOREIGN, RELEASE_FOREIGN, DOUBLE_MAP,
        COMMIT_SYNC, RELEASE_MAPPED, HEALTH, UNMAP_SYNC, CORRUPT_PTE, GMU_TAG, SECURE_TAG,
        REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, FRAGMENTED_40M,
-       HIGH_WINDOW, MODES };
+       HIGH_WINDOW, LINE_CROSS, WIDE_60G, RELEASE_SYNC, RELEASE_UNCOMMITTED, RECOVERY_DIRTY_RESET, MODES };
 static uint32_t fit_seed = 12345;
 static uint32_t fit_next(void) { fit_seed = fit_seed * 1103515245u + 12345u; return fit_seed >> 8; }
 static vm_offset_t startup_memory;
@@ -301,6 +301,95 @@ int main(int argc, char **argv) {
         assert(adreno8_bo_ready() && !closed);
         release_all(); return 0;
     }
+    if (mode == LINE_CROSS) {
+        /* Buffers fill the first block up to 1 MB before the 8 GiB line; the cursor went back to the start
+         * of the window. A 2 MB buffer does not fit in the 1 MB left below the line and starts on it
+         * instead of across it; a 512 KB one still takes the room below. A span of more than 4 GiB fits
+         * no block. */
+        const uint64_t line = ADRENO8_GPU_BO_START + (1ULL << 32), mb = 1ULL << 20, gib = 1ULL << 30;
+        for (unsigned i = 0; i < 4; i++) {
+            uint64_t size = (i < 3 ? gib : gib - mb) - SMMU_GRANULE;
+            assert(bo_reserve(size) == ADRENO8_GPU_BO_START + i * gib && bo_free_from == ADRENO8_GPU_BO_START);
+            clean_count = 0;
+        }
+        uint64_t b = bo_reserve(2 * mb);
+        assert(b == line && b + 2 * mb + SMMU_GRANULE <= line + (1ULL << 32));
+        uint64_t c = bo_reserve(512u << 10);
+        assert(c == line - mb && c + (512u << 10) + SMMU_GRANULE <= line);
+        clean_count = 0;
+        assert(!bo_reserve(1ULL << 32) && last_refusal == ADRENO8_BO_REFUSE_NO_RANGE);
+        assert(adreno8_bo_ready() && !closed);
+        release_all(); return 0;
+    }
+    if (mode == WIDE_60G) {
+        /* Pin a 4 KiB island every 32 MiB across the old 12 GiB window [4 GiB, 16 GiB) so no
+         * 40 MiB contiguous span fits below 16 GiB; verify a 40 MiB BO lands above 16 GiB in the
+         * widened 60 GiB window [4 GiB, 64 GiB) and is indexed in O(1) by leaf_slot[]. */
+        const uint64_t old_end = 0x400000000ULL, stride = 32ULL << 20, req = 40ULL << 20;
+        _Static_assert(ADRENO8_GPU_BO_END == 0x1000000000ULL, "64 GiB BO end (60 GiB window)");
+        for (uint64_t at = ADRENO8_GPU_BO_START; at < old_end; at += stride) {
+            assert(adreno8_space_prepare_page(&adreno8_gpu_space, at));
+            *adreno8_space_entry(&adreno8_gpu_space, at) = ADRENO8_PTE_EXTERNAL;
+            clean_count = 0;
+        }
+        uint64_t got = 0;
+        assert(!adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START, old_end,
+            req + SMMU_GRANULE, SMMU_GRANULE, &got));
+        uint64_t big = bo_reserve(req);
+        assert(big >= old_end && big + req + SMMU_GRANULE <= ADRENO8_GPU_BO_END);
+        assert((big >> 32) == ((big + req + SMMU_GRANULE - 1) >> 32)); /* stays within one 4 GiB block */
+        assert(adreno8_gpu_space.leaf_slot[big >> 21] != 0);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, big) == ADRENO8_PTE_EXTERNAL);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, big + req) == guard_pte());
+        assert(adreno8_bo_release(big, req) && adreno8_bo_ready() && !closed);
+        for (uint64_t at = ADRENO8_GPU_BO_START; at < old_end; at += stride)
+            *adreno8_space_entry(&adreno8_gpu_space, at) = 0;
+        release_all(); return 0;
+    }
+    if (mode == RELEASE_UNCOMMITTED) {
+        /* Uncommitted reserve+unmap+release (e.g. handle exhaustion in newBuffer()) must clear
+         * bo_mapped_low/bo_mapped_high so a subsequent distant commit across an unallocated 2 MiB
+         * leaf does not fail adreno8_space_publish_range() and permanently kill the GPU. */
+        uint64_t a1 = bo_reserve(4096);
+        assert(a1 == ADRENO8_GPU_BO_START);
+        assert(adreno8_bo_unmap(a1, 4096));
+        unsigned before_rel = clean_count;
+        tlbiva_count = tlb_all_count = 0;
+        uint64_t *g1 = adreno8_space_entry(&adreno8_gpu_space, a1 + 4096);
+        assert(adreno8_bo_release(a1, 4096) && *g1 == 0);
+        bool rel_seen = false;
+        assert(cleaned_since(before_rel, g1, 0, &rel_seen) == sizeof(uint64_t) && rel_seen);
+        assert(tlb_invalidated(a1 + 4096));
+        /* Jump past an unallocated 2 MiB leaf (ADRENO8_GPU_BO_START + 2 MiB has no L2 table). */
+        bo_free_from = ADRENO8_GPU_BO_START + (4u << 20);
+        assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START + (2u << 20)) == NULL);
+        uint64_t a2 = bo_reserve(4096);
+        assert(a2 == ADRENO8_GPU_BO_START + (4u << 20));
+        assert(adreno8_bo_map(a2, 0x50000000, false));
+        assert(adreno8_bo_commit() && adreno8_bo_ready() && !closed);
+        assert(adreno8_bo_unmap(a2, 4096) && adreno8_bo_release(a2, 4096));
+        release_all(); return 0;
+    }
+    if (mode == RECOVERY_DIRTY_RESET) {
+        /* adreno8_bo_reset_for_recovery() must reset bo_mapped_low/bo_mapped_high so an
+         * uncommitted pre-recovery reserve cannot bridge an unallocated leaf on post-recovery commit. */
+        uint64_t a1 = bo_reserve(4096);
+        assert(a1 == ADRENO8_GPU_BO_START);
+        hfi_healthy = false;
+        assert(!adreno8_bo_ready() && closed);
+        hfi_healthy = memory_healthy = true;
+        closed = 0;
+        assert(adreno8_bo_reset_for_recovery());
+        bo_free_from = ADRENO8_GPU_BO_START + (4u << 20);
+        assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START + (2u << 20)) == NULL);
+        uint64_t a2 = bo_reserve(4096);
+        assert(a2 == ADRENO8_GPU_BO_START + (4u << 20));
+        assert(adreno8_bo_map(a2, 0x50000000, false));
+        assert(adreno8_bo_commit() && adreno8_bo_ready() && !closed);
+        assert(adreno8_bo_unmap(a2, 4096) && adreno8_bo_release(a2, 4096));
+        assert(adreno8_bo_release(a1, 4096));
+        release_all(); return 0;
+    }
     if (mode == FIRST_FIT) {
         /* 160 reservations with every third given back: the search that passes a run in use in one
          * walk answers what a page-by-page first fit answers, for each size, alignment and start */
@@ -462,7 +551,18 @@ int main(int argc, char **argv) {
         assert(!adreno8_bo_release(address, size) && *first == ADRENO8_PTE_EXTERNAL);
         stays_closed(address, size); release_all(); return 0;
     }
+    if (mode == RELEASE_SYNC) {
+        sync_ok = false;
+        assert(!adreno8_bo_release(address, size) && *guard == 0);
+        assert(adreno8_gpu_space.is_on);
+        stays_closed(address, size); release_all(); return 0;
+    }
+    old_clean = clean_count;
+    tlbiva_count = tlb_all_count = 0;
     assert(adreno8_bo_release(address, size) && *first == 0 && *guard == 0);
+    /* release cleans *guard = 0 to DRAM and TLB-invalidates the guard page (G43 residual) */
+    assert(cleaned_since(old_clean, guard, 0, &seen) == sizeof(uint64_t) && seen);
+    assert(tlb_invalidated(address + size));
     /* the next search starts after the last reservation, not in the room just given back */
     assert(bo_reserve(4096) == next + 8192);
     assert(*adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START) == startup_pte);
@@ -484,6 +584,21 @@ MUTATIONS = (
      "if (address < bo_mapped_low) bo_mapped_low = address;\n"
      "\tif (address + size > bo_mapped_high) bo_mapped_high = address + size;"),
     ("release keeps the guard", "\t*guard = 0;\n", ""),
+    ("release skips guard TLB invalidation",
+     "\tif (!adreno8_space_publish_range(&adreno8_gpu_space, address + size, SMMU_GRANULE))\n"
+     "\t\treturn bo_fail(\"release TLB synchronization\");\n", ""),
+    ("release leaves uncommitted dirty range",
+     "\tif (bo_mapped_low < bo_mapped_high) {\n"
+     "\t\tif (bo_mapped_low >= address && bo_mapped_high <= end) {\n"
+     "\t\t\tbo_mapped_low = UINT64_MAX;\n"
+     "\t\t\tbo_mapped_high = 0;\n",
+     "\tif (false && bo_mapped_low < bo_mapped_high) {\n"
+     "\t\tif (bo_mapped_low >= address && bo_mapped_high <= end) {\n"
+     "\t\t\tbo_mapped_low = UINT64_MAX;\n"
+     "\t\t\tbo_mapped_high = 0;\n"),
+    ("recovery leaves stale dirty range",
+     "\tbo_mapped_low = UINT64_MAX;\n\tbo_mapped_high = 0;\n\tbo_state = BO_ENABLED;",
+     "\tbo_state = BO_ENABLED;"),
     ("search from the lowest page", "uint64_t address, from = bo_free_from;",
      "uint64_t address, from = ADRENO8_GPU_BO_START;"),
     ("cursor never wraps", "address + span < ADRENO8_GPU_BO_START + BO_WINDOW ?", "true ?"),
@@ -499,6 +614,8 @@ MUTATIONS = (
     ("a run goes on past an entry in use", "\t\t\t\trun = 0;\n\t\t\t\tcontinue;", "\t\t\t\tcontinue;"),
     ("a leaf without a table counted in use", "free_bytes += 512u * SMMU_GRANULE;", "free_bytes += 0;"),
     ("a release keeps its bytes", "bo_held_bytes -= size + SMMU_GRANULE;", "bo_held_bytes -= size;"),
+    ("a span crosses a 4 GiB line", "\t\tuint64_t end = (at | (BO_BLOCK - 1)) + 1;\n",
+     "\t\tuint64_t end = ADRENO8_GPU_BO_END;\n"),
 )
 # adreno8_smmu.c's search and invalidation, which the fixture compiles from the production source
 SMMU_MUTATIONS = (
@@ -518,7 +635,7 @@ SMMU_MUTATIONS = (
 
 def build(target, page_size, label):
     binary = target / f"check-{label}-{page_size}"
-    compiled = subprocess.run(["cc", "-std=c11", f"-DPAGE_SIZE={page_size}",
+    compiled = subprocess.run(["cc", "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-I", str(target), f"-DPAGE_SIZE={page_size}",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", str(target / "check.c"), "-o", str(binary)],
         capture_output=True, text=True)
     if compiled.returncode:
@@ -535,6 +652,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="adreno8-bo-") as directory:
         target = Path(directory)
         (target / "adreno8_private.h").write_text(stub)
+        # The fixture supplies proc_selfpid; do not depend on a Darwin-only
+        # kernel header or on unrelated host declarations of that same API.
+        (target / "sys").mkdir()
+        (target / "sys/proc.h").write_text("/* proc_selfpid is defined in FENCES. */\n")
         for name in ("adreno8_smmu_private.h", "adreno8_memory_private.h", "adreno8_context_private.h",
                 "adreno8_hwsched_private.h", "adreno8_bo_private.h"):
             (target / name).write_text((DEV / name).read_text())

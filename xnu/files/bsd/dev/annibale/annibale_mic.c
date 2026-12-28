@@ -41,6 +41,7 @@ extern bool annibale_adsp_gpr_send(const void *pkt, uint32_t len, uint32_t wait_
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 extern bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
+extern bool annibale_audio_reach_init_pending(void);
 extern bool annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char *descr,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 
@@ -95,6 +96,12 @@ bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcod
 #define Q6PRM_LPASS_CLK_ROOT_DEF    0u
 #define VA_MACRO_MCLK_HZ            19200000u
 
+#define MIC_PRM_LPASS_CORE          (1u << 0)
+#define MIC_PRM_DCODEC_CORE         (1u << 1)
+#define MIC_PRM_VA_MCLK             (1u << 2)
+#define MIC_PRM_VA_2XMCLK           (1u << 3)
+#define MIC_PRM_TX_MCLK             (1u << 4)
+
 #define PARAM_ID_HW_EP_POWER_MODE_CFG 0x08001176u
 #define PARAM_ID_HW_EP_DMA_DATA_ALIGN 0x08001233u
 #define HW_EP_POWER_MODE_KEEPCLOCKS   2u   /* XO shutdown not allowed while capturing */
@@ -131,6 +138,10 @@ static LCK_MTX_DECLARE(amic_lock, &amic_lck_grp);
 static lck_spin_t *amic_ring_lock;
 
 static vm_offset_t tlmm_base;
+static vm_offset_t lpi_tlmm_base;
+static vm_offset_t va_swrm_base;
+static vm_offset_t va_macro_base;
+static vm_offset_t tx_macro_base;
 static int16_t *mic_ring;
 static uint32_t mic_ring_head;
 static uint32_t mic_ring_tail;
@@ -140,6 +151,7 @@ static uint32_t mic_graphs_opened; /* bit 0 SG_MIC, bit 1 SG_CAPTURE */
 static bool mic_graphs_started;
 static int mic_capture_error;
 static bool mic_hw_prepared;
+static uint32_t mic_prm_held;
 static uint32_t mic_token = 500;
 static uint32_t mic_intf_index = 4;   /* codec-DMA RXTX TX_CDC_DMA_TX_3; mic_intf= overrides */
 static uint32_t mic_lpaif_type = 1;   /* LPAIF block: 1 RXTX, 2 WSA, 3 VA; mic_lpaif= overrides */
@@ -215,8 +227,7 @@ static int32_t mic_win_min, mic_win_max;  /* min/max sample seen since the curre
 static uint32_t mic_win_seen;             /* samples harvested under the current combo */
 static uint32_t mic_win_sig;              /* samples strictly inside the rail values */
 static uint64_t last_blocking_read_ns;
-/* Last read() on any mic entry point: audiomxd polls /dev/annibale-audio when the
- * dedicated node refused it, and that fd never counts in mic_open_clients. */
+/* Only /dev/annibale-audio needs a read timestamp. The mic node has a last close. */
 static volatile uint64_t mic_last_read_ns;
 static volatile uint32_t mic_inflight_mask;
 static uint32_t mic_slot_map_handle;
@@ -448,7 +459,7 @@ stop_capture_graphs(void)
 		mic_peak = 0;
 		(void)mic_graph_cmd(OP_GRAPH_STOP, SG_CAPTURE, "STOP SG_CAPTURE");
 		(void)mic_graph_cmd(OP_GRAPH_STOP, SG_MIC, "STOP SG_MIC");
-		mic_graphs_started = false;
+		__atomic_store_n(&mic_graphs_started, false, __ATOMIC_RELEASE);
 	}
 	mic_hw_release();
 	annibale_busy(ANNIBALE_BUSY_MICROPHONE, false);
@@ -458,6 +469,7 @@ stop_capture_graphs(void)
 	mic_ring_tail = 0;
 	lck_spin_unlock(amic_ring_lock);
 	__atomic_store_n(&mic_async_failed, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&mic_last_read_ns, 0, __ATOMIC_RELEASE);
 	last_blocking_read_ns = 0;
 	thread_wakeup((event_t)__DEVOLATILE(void *, &mic_inflight_mask));
 }
@@ -632,7 +644,7 @@ mic_capture_active(void)
 {
 	uint64_t last, now_ns = 0;
 
-	if (mic_open_clients > 0 || annibale_audio_recording_mic()) {
+	if (__atomic_load_n(&mic_open_clients, __ATOMIC_ACQUIRE) != 0 || annibale_audio_recording_mic()) {
 		return true;
 	}
 	last = __atomic_load_n(&mic_last_read_ns, __ATOMIC_ACQUIRE);
@@ -640,7 +652,23 @@ mic_capture_active(void)
 		return false;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	return now_ns > last && now_ns - last < 3u * NSEC_PER_SEC;
+	return now_ns >= last && now_ns - last < 3u * NSEC_PER_SEC;
+}
+
+/* True while AudioReach is still bringing up ADSP GPR and OP_MEM_MAP_DONE. */
+static bool
+mic_reach_waiting(void)
+{
+	volatile uint8_t *dma_va = NULL;
+	uint64_t dma_pa = 0, dsp_addr = 0;
+	uint32_t handle = 0;
+
+	if (!annibale_audio_reach_init_pending()) {
+		return false;
+	}
+	return !annibale_adsp_is_hw_up() ||
+	    !annibale_audio_reach_dma_info(&dma_va, &dma_pa, &dsp_addr, &handle) ||
+	    handle == 0;
 }
 
 __dead2
@@ -651,10 +679,14 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 
 	say("capture feeder thread running\n");
 	for (;;) {
-		/* Serialize the lifetime decision with the last close. A snapshot
-		 * taken before this lock can otherwise outlive the input session. */
+		/* A last close must not race the decision to start the graphs. */
 		lck_mtx_lock(&amic_lock);
 		if (mic_capture_active()) {
+			if (mic_capture_error == 0 && !mic_graphs_started && mic_reach_waiting()) {
+				lck_mtx_unlock(&amic_lock);
+				delay_for_interval(20, NSEC_PER_MSEC);
+				continue;
+			}
 			if (mic_capture_error != 0 || (!mic_graphs_started && !start_capture_graphs())) {
 				/* A combo the DSP refuses to start gets three attempts
 				 * before the sweep moves on. */
@@ -672,6 +704,10 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 					close_capture_graphs();
 					lck_mtx_unlock(&amic_lock);
 					continue;
+				}
+				if (!mic_sweep && mic_capture_error == 0 && !mic_graphs_started) {
+					mic_capture_error = EIO;
+					say("deferred mic capture start failed; capture stopped\n");
 				}
 				lck_mtx_unlock(&amic_lock);
 				delay_for_interval(20, NSEC_PER_MSEC);
@@ -807,8 +843,9 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 			lck_mtx_unlock(&amic_lock);
 			last_done = 0;
 			stall_ticks = 0;
-			assert_wait_deadline((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE, annibale_rest_deadline(250, 1000));
-			if (mic_capture_active()) {
+			/* At rest, park strictly on open/read wakeups with no periodic polling timer. */
+			assert_wait((event_t)&mic_open_clients, THREAD_INTERRUPTIBLE);
+			if (mic_capture_active() || __atomic_load_n(&mic_graphs_started, __ATOMIC_ACQUIRE)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -822,8 +859,8 @@ mic_capture_thread(void *arg __unused, wait_result_t w __unused)
 int annibale_mic_read(struct uio *uio, int ioflag);
 void annibale_mic_init(void);
 
-int
-annibale_mic_read(struct uio *uio, int ioflag)
+static int
+mic_read_samples(struct uio *uio, int ioflag, bool via_audio)
 {
 	int16_t chunk[1024];
 	int error = 0;
@@ -834,16 +871,22 @@ annibale_mic_read(struct uio *uio, int ioflag)
 		return ENXIO;
 	}
 
-	uint64_t read_at_ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &read_at_ns);
-	__atomic_store_n(&mic_last_read_ns, read_at_ns, __ATOMIC_RELEASE);
-
 	lck_mtx_lock(&amic_lock);
-	if (mic_capture_error != 0 || (!mic_graphs_started && !start_capture_graphs())) {
+	bool starting = !mic_graphs_started;
+	bool waiting = starting && mic_capture_error == 0 && mic_reach_waiting();
+	if (mic_capture_error != 0 || (starting && !waiting && !start_capture_graphs())) {
 		lck_mtx_unlock(&amic_lock);
 		return EIO;
 	}
+	if (via_audio) {
+		uint64_t read_at_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &read_at_ns);
+		__atomic_store_n(&mic_last_read_ns, read_at_ns, __ATOMIC_RELEASE);
+	}
 	lck_mtx_unlock(&amic_lock);
+	if (starting) {
+		thread_wakeup((event_t)&mic_open_clients);
+	}
 
 	/*
 	 * For blocking callers (not O_NONBLOCK), pace reads at 48 kHz wall-clock rate so
@@ -917,6 +960,12 @@ annibale_mic_read(struct uio *uio, int ioflag)
 	return error;
 }
 
+int
+annibale_mic_read(struct uio *uio, int ioflag)
+{
+	return mic_read_samples(uio, ioflag, true);
+}
+
 static int
 mic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
 {
@@ -935,7 +984,8 @@ mic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, stru
 		stop_capture_graphs();
 		mic_capture_error = 0;
 	}
-	if (mic_capture_error != 0 || (!mic_graphs_started && !start_capture_graphs())) {
+	bool deferred = false;
+	if (mic_capture_error != 0) {
 		if (open_logged < 12) {
 			open_logged++;
 			say("mic open refused: pid %d (%s) err %d\n",
@@ -944,10 +994,24 @@ mic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, stru
 		lck_mtx_unlock(&amic_lock);
 		return EIO;
 	}
-	mic_open_clients++;
+	if (!mic_graphs_started) {
+		if (mic_reach_waiting()) {
+			deferred = true;
+		} else if (!start_capture_graphs()) {
+			if (open_logged < 12) {
+				open_logged++;
+				say("mic open refused: pid %d (%s) err %d\n",
+				    proc_selfpid(), who, mic_capture_error);
+			}
+			lck_mtx_unlock(&amic_lock);
+			return EIO;
+		}
+	}
+	__atomic_add_fetch(&mic_open_clients, 1u, __ATOMIC_RELEASE);
 	if (open_logged < 12) {
 		open_logged++;
-		say("mic open: pid %d (%s) clients %u\n",
+		say("mic open%s: pid %d (%s) clients %u\n",
+		    deferred ? " deferred (AudioReach init pending)" : "",
 		    proc_selfpid(), who, mic_open_clients);
 	}
 	lck_mtx_unlock(&amic_lock);
@@ -965,16 +1029,14 @@ mic_cdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __u
 		proc_name(proc_selfpid(), who, sizeof(who));
 	}
 	lck_mtx_lock(&amic_lock);
-	mic_open_clients = 0;           /* (every open counts, and only the last close comes here) */
-	/* A closed input must not remain active on account of its last read. */
-	__atomic_store_n(&mic_last_read_ns, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&mic_open_clients, 0u, __ATOMIC_RELEASE);  /* Only the last close comes here. */
 	if (close_logged < 12) {
 		close_logged++;
 		say("mic close: pid %d (%s) clients %u rec %d\n",
 		    proc_selfpid(), who,
 		    mic_open_clients, annibale_audio_recording_mic() ? 1 : 0);
 	}
-	if (mic_open_clients == 0 && !annibale_audio_recording_mic()) {
+	if (!mic_capture_active()) {
 		stop_capture_graphs();
 		mic_capture_error = 0;
 	}
@@ -986,7 +1048,7 @@ mic_cdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __u
 static int
 mic_cdev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 {
-	return annibale_mic_read(uio, ioflag);
+	return mic_read_samples(uio, ioflag, false);
 }
 
 static const struct cdevsw mic_cdevsw = {

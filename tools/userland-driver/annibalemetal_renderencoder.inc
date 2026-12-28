@@ -35,10 +35,17 @@ rw_texture_has_iosurface(id texture)
 	float _clearColor[8][4];
 	BOOL _clears;
 	unsigned _discards;   /* MTLLoadActionDontCare (bit i), MTLLoadActionClear (bit 8 + i) */
+	unsigned _dontCareInitialMask;   /* initial MTLLoadActionDontCare color bits for fbfetch promotion */
+	unsigned _passFbfetchMask;       /* union of pipeline fbfetch target masks across this pass */
+	unsigned _colorStoreSuppressedResolveMask;
 	unsigned _storeDiscards;   /* attachments that end the pass with MTLStoreActionDontCare; RW_UNSTORED_* */
+	AnnibaleMetalWork *_firstPassWork; /* first clear or draw of the pass, retained */
 	AnnibaleMetalWork *_lastDraw;   /* the pass's last so far, retained */
 	id _depth;
 	id _stencil;
+	uint8_t _stencilLoadAction;
+	uint8_t _stencilStoreAction;
+	BOOL _separateStencil, _separateStencilLoaded, _stencilPassTouched;
 	id _depthStencilState;
 	float _clearDepth;
 	unsigned _clearStencil;
@@ -161,8 +168,15 @@ rw_texture_has_iosurface(id texture)
 					 (_directResolveMask >> i) & 1u, _resolveTo[i] != nil, _resolve[i] != nil);
 		}
 		if (store == MTLStoreActionDontCare && [self storeMayBeDropped:i]) _storeDiscards |= RW_UNSTORED_COLOR(i);
+		if (resolveTexture == nil &&
+		    (store == MTLStoreActionDontCare || store == MTLStoreActionStore)) {
+			_colorStoreSuppressedResolveMask |= 1u << i;
+		}
 		_loadAction[i] = (uint8_t)[attachment loadAction];
-		if ([attachment loadAction] == MTLLoadActionDontCare) _discards |= 1u << i;
+		if ([attachment loadAction] == MTLLoadActionDontCare) {
+			_discards |= 1u << i;
+			_dontCareInitialMask |= 1u << i;
+		}
 		if ([attachment loadAction] == MTLLoadActionClear) {
 			_discards |= 1u << (8 + i);
 			MTLClearColor c = [attachment clearColor];
@@ -193,7 +207,7 @@ rw_texture_has_iosurface(id texture)
 	id ztex = [za texture];
 	id stex = [sa texture];
 
-	if (ztex != nil && stex != nil && ztex != stex) {
+	if (ztex != nil && stex != nil && !rw_same_texture(ztex, stex)) {
 		/*
 		 * Metal's two textures over one pass. This GPU keeps stencil nowhere but
 		 * beside a depth channel, so the library renders the pass into the depth
@@ -206,29 +220,32 @@ rw_texture_has_iosurface(id texture)
 		 */
 		_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
 		_stencil = [rw_attachment_view(stex, [sa level], [sa slice]) retain];
-		unsigned long long sig =
-		    (unsigned long long)[ztex width] * 1315423911u ^ (unsigned long long)[ztex height] << 13 ^
-		    (unsigned long long)[stex width] << 26 ^ (unsigned long long)[stex height] << 39 ^
-		    (unsigned long long)([za loadAction] + 3 * [za storeAction] +
-		                         9 * [sa loadAction] + 27 * [sa storeAction]) << 52 ^
-		    (unsigned long long)[ztex sampleCount];
-		static unsigned long long seen[32];
-		static unsigned seenCount;
-		bool known = false;
-		for (unsigned i = 0; i < seenCount && i < 32; i++)
-			known |= seen[i] == sig;
-		if (!known) {
-			if (seenCount < 32) seen[seenCount++] = sig;
-			rw_print("separate depth/stencil pass: depth %lux%lu fmt %lu %lu samples "
-			         "load %lu store %lu, stencil %lux%lu fmt %lu load %lu store %lu; "
-			         "the depth texture is the zsbuf and the stencil texture's own "
-			         "bytes take no part yet\n",
-			         (unsigned long)[ztex width], (unsigned long)[ztex height],
-			         (unsigned long)[ztex pixelFormat], (unsigned long)[ztex sampleCount],
-			         (unsigned long)[za loadAction], (unsigned long)[za storeAction],
-			         (unsigned long)[stex width], (unsigned long)[stex height],
-			         (unsigned long)[stex pixelFormat],
-			         (unsigned long)[sa loadAction], (unsigned long)[sa storeAction]);
+		_separateStencil = YES;
+		_stencilLoadAction = (uint8_t)[sa loadAction];
+		_stencilStoreAction = (uint8_t)[sa storeAction];
+		if (rw_log_verbose) {
+			unsigned long long sig =
+			    (unsigned long long)[ztex width] * 1315423911u ^ (unsigned long long)[ztex height] << 13 ^
+			    (unsigned long long)[stex width] << 26 ^ (unsigned long long)[stex height] << 39 ^
+			    (unsigned long long)([za loadAction] + 3 * [za storeAction] +
+			                         9 * [sa loadAction] + 27 * [sa storeAction]) << 52 ^
+			    (unsigned long long)[ztex sampleCount];
+			static unsigned long long seen[32];
+			static unsigned seenCount;
+			bool known = false;
+			for (unsigned i = 0; i < seenCount && i < 32; i++)
+				known |= seen[i] == sig;
+			if (!known) {
+				if (seenCount < 32) seen[seenCount++] = sig;
+				rw_print("separate depth/stencil pass: depth %lux%lu fmt %lu %lu samples "
+				         "load %lu store %lu, stencil %lux%lu fmt %lu load %lu store %lu\n",
+				         (unsigned long)[ztex width], (unsigned long)[ztex height],
+				         (unsigned long)[ztex pixelFormat], (unsigned long)[ztex sampleCount],
+				         (unsigned long)[za loadAction], (unsigned long)[za storeAction],
+				         (unsigned long)[stex width], (unsigned long)[stex height],
+				         (unsigned long)[stex pixelFormat],
+				         (unsigned long)[sa loadAction], (unsigned long)[sa storeAction]);
+			}
 		}
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];
@@ -466,6 +483,37 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	_importedColorPassBegun = begin;
 }
 
+- (void)recordSeparateStencilLoadIfNeeded
+{
+	if (!_separateStencil || _separateStencilLoaded || _depth == nil || _stencil == nil)
+		return;
+	_separateStencilLoaded = YES;
+	if (_stencilLoadAction == MTLLoadActionLoad) {
+		AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+		work->copyKind = RW_COPY_STENCIL_LOAD;
+		work->textureCount = 2;
+		work->textures[0] = _stencil;
+		work->textures[1] = _depth;
+		[_commandBuffer recordWork:work];
+		[work release];
+	}
+}
+
+- (void)recordSeparateStencilStoreIfNeeded
+{
+	if (!_separateStencil || !_stencilPassTouched || _depth == nil || _stencil == nil)
+		return;
+	if (_stencilStoreAction == MTLStoreActionDontCare)
+		return;
+	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+	work->copyKind = RW_COPY_STENCIL_STORE;
+	work->textureCount = 2;
+	work->textures[0] = _depth;
+	work->textures[1] = _stencil;
+	[_commandBuffer recordWork:work];
+	[work release];
+}
+
 - (void)recordPassClearBeforeEnding:(BOOL)ending
 {
 	if (_ended) return;
@@ -473,12 +521,15 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	if (ending && !_importedColorPassBegun) {
 		/* A pass without a draw still resolves a distinct attachment. */
 		for (unsigned i = 0; i < _colorCount; i++) {
-			if (_color[i] != nil && _resolve[i] != nil &&
+			if ((_colorStoreSuppressedResolveMask & (1u << i)) == 0 &&
+			    _color[i] != nil && _resolve[i] != nil &&
 			    !rw_same_texture(_color[i], _resolve[i]))
 				resolveMask |= 1u << i;
 		}
 	}
 	if (!_clears && !_clearsDepth && !_clearsStencil && !resolveMask) return;
+	[self recordSeparateStencilLoadIfNeeded];
+	if (_clearsStencil) _stencilPassTouched = YES;
 	[self recordImportedColorPass:YES];
 	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
 	work->copyKind = RW_COPY_CLEAR;
@@ -504,6 +555,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	_clears = _clearsDepth = _clearsStencil = NO;
 	_discards = 0;
 	[_commandBuffer recordWork:work];
+	if (_firstPassWork == nil) _firstPassWork = [work retain];
 	[work release];
 }
 
@@ -543,8 +595,11 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		[work release];
 		return;
 	}
+	[self recordSeparateStencilLoadIfNeeded];
 	[self recordPassClearBeforeEnding:NO];
 	[self recordImportedColorPass:YES];
+	_stencilPassTouched = YES;
+	_passFbfetchMask |= [_pipeline fbfetchTargets];
 	/* Said at the draw and not at the pass, because it is the pipeline that knows:
 	 * Metal drops a [[depth]] write when there is no depth attachment, and so does
 	 * this -- but a caller measuring such a shader would otherwise be left reading a
@@ -560,9 +615,6 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
-		if (_resolve[i] != nil && !rw_same_texture(_color[i], _resolve[i])) {
-			work->resolve[i] = _resolve[i];
-		}
 	}
 	work->depth = _depth;
 	work->stencil = _stencil;
@@ -587,7 +639,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->provokingVertexMode = _provokingVertexMode;
 	work->viewportTransformEnabled = _viewportTransformEnabled;
 	work->primitiveRestartMode = _primitiveRestartMode;
-	work->resolveYInvertMask = _resolveYInvertMask;
+	work->resolveYInvertMask = 0;
 	work->outputYInvertMask = _outputYInvertMask;
 	work->passOpenGLModeEnabled = _passOpenGLModeEnabled;
 	work->pointCoordYFlipEnabled = _pointCoordYFlipEnabled;
@@ -646,6 +698,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		rw_g32_probe_draw(_pipeline, work);
 	}
 	[_commandBuffer recordWork:work];
+	if (_firstPassWork == nil) _firstPassWork = [work retain];
 	[_lastDraw release];
 	_lastDraw = work;
 }

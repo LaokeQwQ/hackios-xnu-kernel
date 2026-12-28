@@ -144,6 +144,10 @@ struct apfs_wtx {
 	struct apfs_vol  saved_vol;
 	uint64_t         saved_nx_omap_root;
 	uint64_t         saved_next_oid;
+	uint64_t         saved_vol_omap_obj;
+	uint64_t         saved_nx_omap_obj;
+	uint64_t         saved_vsb_addr;
+	uint64_t         saved_free_count;
 	uint8_t         *saved_vsb;
 
 	/* counters */
@@ -157,7 +161,6 @@ struct apfs_wtx {
 /* apfs_wtx.inc */
 static const uint8_t *wtx_find(struct apfs_wtx *w, uint64_t addr);
 static int  wtx_begin(struct apfs_wtx *w);
-static void wtx_poison(struct apfs_wtx *w, int error);
 static int  wtx_new_block(struct apfs_wtx *w, bool vol_owned, uint64_t *addr, uint8_t **data);
 static int  wtx_writable(struct apfs_wtx *w, uint64_t addr, bool vol_owned, uint64_t *new_addr, uint8_t **data);
 static void wtx_release(struct apfs_wtx *w, uint64_t addr, bool vol_owned);

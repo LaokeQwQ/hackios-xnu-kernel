@@ -98,7 +98,8 @@ wfs_cmp(const struct wtree *t, const uint8_t *a, uint16_t al, const uint8_t *b, 
 		if (al >= 10 && bl >= 10) {
 			return wk_strcmp(a + 10, al - 10u, b + 10, bl - 10u);
 		}
-		return 0;
+		/* The eight-byte probe sorts before the first name, including at a leaf split. */
+		return al < bl ? -1 : al > bl ? 1 : 0;
 	case APFS_TYPE_FILE_EXTENT:
 	case APFS_TYPE_SIBLING_LINK:
 		if (al >= 16 && bl >= 16) {
@@ -114,7 +115,8 @@ wfs_cmp(const struct wtree *t, const uint8_t *a, uint16_t al, const uint8_t *b, 
 		if (al >= 10 && bl >= 10) {
 			return wk_strcmp(a + 10, al - 10u, b + 10, bl - 10u);
 		}
-		return 0;
+		/* The eight-byte probe sorts before the first name, including at a leaf split. */
+		return al < bl ? -1 : al > bl ? 1 : 0;
 	default:
 		return 0;
 	}
@@ -680,44 +682,7 @@ we_find(struct apfs_wtx *w, uint64_t stream, uint64_t off, struct wext *e)
 	return off < e->logical + e->len ? 0 : ENOENT;
 }
 
-/* The extent-reference record of a run of physical blocks the stream owns. */
-static int
-wpe_put(struct apfs_wtx *w, uint64_t phys, uint64_t blocks, uint64_t owner)
-{
-	uint8_t k[8], v[20];
-
-	w_put_le64(v, blocks | (WKIND_NEW << APFS_PEXT_KIND_SHIFT));
-	w_put_le64(v + 8, owner);
-	w_put_le32(v + 16, 1);
-	return wbt_put(w, &w->eref, k, wk_simple(k, phys, APFS_TYPE_EXTENT), v, 20);
-}
-
-static int
-wpe_del(struct apfs_wtx *w, uint64_t phys)
-{
-	uint8_t k[8];
-
-	return wbt_del(w, &w->eref, k, wk_simple(k, phys, APFS_TYPE_EXTENT));
-}
-
-/* Data blocks no longer in the stream: their reference record, and the blocks at commit. */
-static int
-we_release(struct apfs_wtx *w, uint64_t phys, uint64_t blocks, bool whole_record)
-{
-	int error = 0;
-
-	if (whole_record) {
-		error = wpe_del(w, phys);
-	}
-	if (error == 0) {
-		error = wsp_free_later(w, phys, blocks, true);
-	}
-	if (error == 0) {
-		w->vol->alloc_count -= blocks;
-		wvsb_add(w, VSB_FREED, (int64_t)blocks);
-	}
-	return error;
-}
+#include "apfs_wref.inc"
 
 /*
  * Cut the stream at byte `from` (a multiple of the block size): every extent after it goes,
@@ -739,10 +704,7 @@ we_cut(struct apfs_wtx *w, uint64_t stream, uint64_t from, uint64_t *holes)
 		if (e.phys != 0) {
 			uint64_t kb = keep / w->bs;
 
-			error = we_release(w, e.phys + kb, (e.len - keep) / w->bs, false);
-			if (error == 0) {
-				error = wpe_put(w, e.phys, kb, stream);
-			}
+			error = wpe_change(w, e.phys + kb, (e.len - keep) / w->bs, false);
 		} else {
 			*holes += e.len - keep;
 		}
@@ -766,7 +728,7 @@ we_cut(struct apfs_wtx *w, uint64_t stream, uint64_t from, uint64_t *holes)
 			error = we_get(w, k, v, vl, &e);
 		}
 		if (error == 0 && e.phys != 0) {
-			error = we_release(w, e.phys, e.len / w->bs, true);
+			error = wpe_change(w, e.phys, e.len / w->bs, false);
 		} else if (error == 0) {
 			*holes += e.len;
 		}
@@ -827,7 +789,7 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks, 
 		struct wext pre = e, mid = { L, nb * w->bs, p }, post = { L + nb * w->bs, e.logical + e.len - L - nb * w->bs, 0 };
 
 		pre.len = L - e.logical;
-		join = join && prev.phys + prev.len / w->bs == p;
+		join = join && prev.phys + prev.len / w->bs == p && wpe_extendable(w, &prev, stream);
 		if (join) {
 			prev.len += nb * w->bs;
 			error = we_put(w, stream, &prev);
@@ -835,7 +797,7 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks, 
 				error = we_del(w, stream, e.logical);
 			}
 			if (error == 0) {
-				error = wpe_put(w, prev.phys, prev.len / w->bs, stream);
+				error = wpe_put(w, prev.phys, prev.len / w->bs, stream, 1);
 			}
 		} else {
 			error = pre.len != 0 ? we_put(w, stream, &pre) : 0;     /* (else mid takes its key) */
@@ -843,7 +805,7 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks, 
 				error = we_put(w, stream, &mid);
 			}
 			if (error == 0) {
-				error = wpe_put(w, p, nb, stream);
+				error = wpe_put(w, p, nb, stream, 1);
 			}
 		}
 		if (error == 0 && post.len > 0) {
@@ -881,20 +843,20 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks, 
 			return error;
 		}
 		/* right after the last data extent, on the disk too: that extent just grows */
-		if (tail && e.phys + e.len / w->bs == p) {
+		if (tail && e.phys + e.len / w->bs == p && wpe_extendable(w, &e, stream)) {
 			uint64_t start = e.phys;
 
 			e.len += nb * w->bs;
 			error = we_put(w, stream, &e);
 			if (error == 0) {
-				error = wpe_put(w, start, e.len / w->bs, stream);
+				error = wpe_put(w, start, e.len / w->bs, stream, 1);
 			}
 		} else {
 			struct wext ne = { L, nb * w->bs, p };
 
 			error = we_put(w, stream, &ne);
 			if (error == 0) {
-				error = wpe_put(w, p, nb, stream);
+				error = wpe_put(w, p, nb, stream, 1);
 			}
 		}
 		if (error) {

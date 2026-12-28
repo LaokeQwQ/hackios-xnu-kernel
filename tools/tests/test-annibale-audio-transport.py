@@ -51,6 +51,8 @@ HEADER = r'''
 #define OP_READ_BUF_DONE 0x05001005u
 #define PRM_CMD_REQUEST_HW_RSC 0x0100100fu
 #define PRM_CMD_RSP_REQUEST_HW_RSC 0x02001002u
+#define PRM_CMD_RELEASE_HW_RSC 0x01001010u
+#define PRM_CMD_RSP_RELEASE_HW_RSC 0x02001003u
 static bool adsp_hw_up = true, waited_done;
 static uint32_t glink_our_q = 16, glink_our_q_size = 1024, glink_our_read_at = 4;
 static uint32_t glink_our_write_at = 8, glink_tx_write_pos, glink_gpr_our_cid = 2, glink_gpr_their_cid = 3;
@@ -94,6 +96,12 @@ static void glink_poll_rx(void) {
         waited_words[0]=response_mode==11 ? 0 : PRM_CMD_REQUEST_HW_RSC;
         waited_words[1]=response_mode==9 ? 1 : 0;
     }
+    if(response_mode>=12) {
+        waited_opcode=response_mode==15 ? PRM_CMD_RSP_REQUEST_HW_RSC : PRM_CMD_RSP_RELEASE_HW_RSC;
+        waited_word_count=response_mode==14 ? 1 : 2;
+        waited_words[0]=response_mode==16 ? 0x08001032u : 0x0800102cu;
+        waited_words[1]=response_mode==13 ? 1 : 0;
+    }
 }
 '''
 TRANSPORT_MAIN = r'''
@@ -119,6 +127,16 @@ int main(void) {
         glink_tx_write_pos=0;
         assert(annibale_adsp_gpr_send(pkt,sizeof(pkt),1,&op,words,2)!=(response_mode==9));
     }
+    /* Clock and core releases echo the resource parameter followed by the DSP status. */
+    uint32_t rel[16]={[4]=8, [5]=PRM_CMD_RELEASE_HW_RSC, [11]=0x0800102cu};
+    for (response_mode=12;response_mode<=16;response_mode++) {
+        glink_tx_write_pos=0;
+        assert(annibale_adsp_gpr_send(rel,sizeof(rel),1,&op,words,2)==(response_mode==12));
+    }
+    response_mode=16;
+    rel[11]=0x08001032u;
+    assert(annibale_adsp_gpr_send(rel,60,1,&op,words,2));
+    assert(op==PRM_CMD_RSP_RELEASE_HW_RSC && words[0]==rel[11] && words[1]==0);
     adsp_hw_up=false; int prior=writes;
     assert(!annibale_adsp_gpr_send(pkt,sizeof(pkt),0,0,0,0)); assert(writes==prior);
     adsp_hw_up=true; intents=0;
@@ -207,6 +225,7 @@ struct gpr_pkt { uint8_t buf[1024]; uint32_t len; };
 struct reach_module { uint32_t module, iid, inputs, outputs; };
 struct reach_link { uint32_t from, to; };
 static uint32_t gpr_token, map_handle;
+static volatile bool reach_init_pending;
 static uint64_t dsp_address=0x1cf66f000ULL;
 static unsigned commands, fail_at, input_formats, output_formats;
 static bool bad_map, bad_state, bad_opcode;
@@ -267,9 +286,11 @@ GRAPH_MAIN = r'''
 int main(void) {
     for(fail_at=0;fail_at<=11;fail_at++) {
         commands=input_formats=output_formats=map_handle=0;
+        reach_init_pending=true;
         assert(build_audioreach_graphs()==(fail_at==0));
         assert(commands==(fail_at ? fail_at : 11));
-        if(fail_at==1 || fail_at==2) assert(map_handle==0);
+        if(fail_at==1 || fail_at==2) assert(map_handle==0 && reach_init_pending);
+        else assert(!reach_init_pending);
     }
     fail_at=0; commands=0;bad_map=true;map_handle=0;
     assert(!build_audioreach_graphs() && commands==2 && map_handle==0);

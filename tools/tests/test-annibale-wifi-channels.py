@@ -12,6 +12,8 @@ bsd = root / "xnu/files/bsd"
 api = (bsd / "dev/annibale/annibale_apple80211.c").read_text()
 sta = (bsd / "dev/annibale/annibale_sta.c").read_text()
 join = (root / "wifi/lx/src/lx_join.c").read_text()
+header = (root / "wifi/lx/src/lx_80211.h").read_text()
+band = next(line for line in header.splitlines() if line.startswith("static inline bool lx_band_supported("))
 
 
 def section(source, begin, end):
@@ -75,9 +77,9 @@ static void lx_os_unlock(void) {
     has_lx--;
     assert(!pthread_mutex_unlock(&lx));
 }
-""" + section(join, "static unsigned\nboundary_channels(", "static int\nboundary_powersave(") + \
+""" + band + "\n" + section(join, "static unsigned\nboundary_channels(", "bool\nlx_country_applied(") + \
     section(api, "#define CHANNEL_20MHZ", "/* SCAN_REQ (10)") + \
-    section(api, "static unsigned\nchannel_number(", "/* ---- what the caller") + r"""
+    section(api, "static bool\nchannel_supported_freq(", "/* ---- what the caller") + r"""
 static const struct annibale_sta_ops ops = { .channels = boundary_channels };
 static const struct annibale_sta_ops *sta_ops = &ops;
 """ + section(sta, "unsigned\nannibale_sta_channels(", "bool\nannibale_sta_address(") + r"""

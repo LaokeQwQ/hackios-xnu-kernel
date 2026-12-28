@@ -26,6 +26,7 @@ def function(source, name):
 
 fb = FB.read_text()
 flip = FLIP.read_text()
+still = FLIP.with_name("MiniFramebufferStill.inc").read_text()
 routines = "\n\n".join([
     function(fb, "micros"),
     function(flip, "flip_note_taken"),
@@ -34,8 +35,12 @@ routines = "\n\n".join([
     function(flip, "flip_latch"),
     function(flip, "flip_program").replace("__builtin_arm_dsb(0xf)", "__atomic_thread_fence(__ATOMIC_SEQ_CST)"),
     function(flip, "flip_restore_autorefresh"),
+    function(still, "flip_pause_refresh"),
+    function(still, "still_step"),
     function(flip, "flip_resume_probe_locked"),
     function(flip, "flip_target"),
+    function(flip, "flip_probe_autorefresh").replace(" = false)", ")").replace(
+        "flip_refresh_sample{}", "(struct flip_refresh_sample){0}"),
     function(flip, "MiniIOMobileFramebufferQuiesce").replace('extern "C"', "static"),
 ])
 
@@ -44,11 +49,12 @@ limits = "".join(line + "\n" for line in flip.splitlines() if line.startswith(
 
 test = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#define IOLog(...) ((void)0)
+static inline void IOLog(const char *format, ...) { (void)format; }
 #define NSEC_PER_USEC 1000ull
 #define NSEC_PER_MSEC 1000000ull
 
@@ -74,6 +80,8 @@ static struct {
     uint8_t *va[2];
     uint32_t probe_auto, probe_te;
     uint64_t probe_deadline;
+    uintptr_t dispcc;
+    void *probe_timer;
 } flip;
 static uint64_t now_ticks;
 static uint32_t hardware_flush, hardware_frame;
@@ -83,10 +91,15 @@ static bool frame_running, restore_rejected, address_rejected, scanout_reset;
 
 #define DSI_STATUS 0x8u
 #define DSI_STATUS_DMA_BUSY 2u
+#define DSI_STATUS_MDP_BUSY 4u
+#define FLIP_EXTERNAL_TE (1u << 20)
 #define DSI_TPG_CTRL 0x15cu
 enum { DCS_OFF, DCS_READY };
-static struct { uint64_t dsi; int state; uint32_t sent; int call; } dcs;
+static struct { uint64_t dsi; int state; uint32_t sent; int call, lock; } dcs;
+static void IOLockLock(int lock) { (void)lock; }
+static void IOLockUnlock(int lock) { (void)lock; }
 static uint32_t dma, tpg, brightness_wanted, brightness_retries;
+static bool busy_on_pause;
 static uint32_t dcs_rd(uint32_t off) { return off == DSI_STATUS ? dma : tpg; }
 static uint32_t MiniIOMobileFramebufferDCSWanted(void) { return brightness_wanted; }
 static void thread_call_enter(int call) { assert(call == dcs.call); brightness_retries++; }
@@ -114,6 +127,10 @@ static uint32_t flip_rd(uint32_t off)
         return hardware_te;
     if (off == SSPP_ADDRESS)
         return hardware_address;
+    if (off == FLIP_MDP)
+        return 0xc0000000u;
+    if (off == FLIP_INTF(flip.intf))
+        return 0;
     assert(off == FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH);
     if (clear_after > 0 && --clear_after == 0) {
         hardware_flush = 0;
@@ -135,6 +152,8 @@ static void flip_wr(uint32_t off, uint32_t value)
     }
     else {
         assert(off == FLIP_INTF(flip.intf) + FLIP_INTF_AUTOREFRESH);
+        if (busy_on_pause && value == 1)
+            dma |= DSI_STATUS_MDP_BUSY;
         if (!restore_rejected)
             hardware_auto = value;
     }
@@ -142,7 +161,8 @@ static void flip_wr(uint32_t off, uint32_t value)
 
 static bool flip_resume_probe_locked(const char *reason, bool retry_brightness, bool at_once);
 static bool flip_resume_probe(const char *reason) { return flip_resume_probe_locked(reason, true, false); }
-static struct { bool paused; } still;
+static struct { bool paused, slow; unsigned pauses; uint64_t since; void *touched; } still;
+static void still_touched(void) {}
 static struct { bool routed; } fbs;
 static bool direct, handed_back;
 static unsigned panel_wakes, panel_rates;
@@ -151,7 +171,44 @@ static void panel_rate(bool slow) { assert(!slow); panel_rates++; }
 static bool fbd_active(void) { return direct; }
 static bool fbd_quiesce(bool poweroff) { assert(!poweroff); handed_back = true; return true; }
 static void annibale_tl(const char *format, ...) { (void)format; }
+
+#define DCS_PANEL_MIN 5u
+#define NSEC_PER_SEC 1000000000ull
+#define FLIP_AUTOREFRESH_ENABLE 0x80000000u
+#define FLIP_DISP_GDSCR 0u
+#define FLIP_DISP_AHB_CBCR 4u
+#define FLIP_DISP_MDP_CBCR 8u
+struct flip_refresh_sample { uint32_t frames, mdp_frames, busy; };
+static struct { bool ready; } dim;
+static struct { bool active; } dpuScale;
+static uint32_t panel_values[4];
+static unsigned panel_writes, panel_sleeps;
+static bool dcs_write(uint32_t value, bool log)
+{
+    (void)log;
+    panel_values[panel_writes++] = dcs.sent = value;
+    return true;
+}
+static void panel_sleep(void) { panel_sleeps++; }
+static void *thread_call_allocate(void (*call)(void), void *arg) { (void)arg; return (void *)call; }
+static void flip_probe_timeout(void) {}
+static void thread_call_enter_delayed(void *call, uint64_t at) { (void)call; (void)at; }
+static void clock_interval_to_deadline(uint32_t n, uint64_t scale, uint64_t *at) { *at = now_ticks + n * scale; }
+static struct flip_refresh_sample flip_sample_refresh(uint32_t base)
+{
+    (void)base;
+    return (struct flip_refresh_sample){1, 1, 0};
+}
 static bool dim_quiesce(void) { return true; }
+static unsigned dcs_quiesce_calls;
+static void dcs_quiesce(void) { dcs_quiesce_calls++; }
+static uint32_t pcc_flush_bits;
+static uint32_t hud_flush_bits;
+static bool pcc_quiesce_ok;
+static unsigned pcc_quiesce_calls;
+static uint32_t fbd_hud_take_pending_flush(void) { uint32_t v = hud_flush_bits; hud_flush_bits = 0; return v; }
+static uint32_t fb_pcc_flip_prepare(void) { return pcc_flush_bits; }
+static bool fb_pcc_quiesce_hw(bool wait_latch) { assert(wait_latch); pcc_quiesce_calls++; return pcc_quiesce_ok; }
 static bool flip_dpu_scale_restore(bool poweroff) { (void)poweroff; return false; }
 static void loader_set_scanout_pa(uint64_t pa) { assert(pa == 0); scanout_reset = true; }
 ''' + limits + routines + r'''
@@ -159,6 +216,8 @@ static void loader_set_scanout_pa(uint64_t pa) { assert(pa == 0); scanout_reset 
 static void reset(void)
 {
     flip = (typeof(flip)){ .flush = 1, .intf = 1 };
+    still = (typeof(still)){0};
+    busy_on_pause = false;
     now_ticks = 0;
     hardware_flush = 1;
     hardware_frame = 42;
@@ -168,6 +227,11 @@ static void reset(void)
     dcs = (typeof(dcs)){ .dsi = 1, .state = DCS_READY };
     dma = tpg = 0;
     brightness_wanted = brightness_retries = 0;
+    pcc_flush_bits = 0;
+    hud_flush_bits = 0;
+    pcc_quiesce_ok = true;
+    pcc_quiesce_calls = 0;
+    dcs_quiesce_calls = 0;
 }
 
 int main(void)
@@ -264,8 +328,80 @@ int main(void)
     brightness_wanted = 573;
     clear_after = 1;
     assert(MiniIOMobileFramebufferQuiesce());
+    assert(pcc_quiesce_calls == 1 && dcs_quiesce_calls == 1);
     assert(!still.paused && hardware_auto == 0x80000001u && brightness_retries == 0 && handed_back && !flip.ready && scanout_reset);
     direct = false;
+
+    /* Hardware PCC & DMA0 HUD: flip_program merges both flush bits into CTL_FLUSH and consumes hud_flush once. */
+    reset();
+    flip.ready = true;
+    flip.pipes = 1;
+    flip.pa[0] = 0x1000;
+    pcc_flush_bits = 1u << 29;
+    hud_flush_bits = (1u << 11) | (1u << 17);
+    flip_program(0);
+    assert(hardware_flush == (flip.flush | (1u << 29) | (1u << 11) | (1u << 17)));
+    assert(hud_flush_bits == 0);
+    reset();
+    flip.ready = true;
+    pcc_quiesce_ok = false;
+    assert(!MiniIOMobileFramebufferQuiesce());
+    assert(pcc_quiesce_calls == 1 && flip.ready && !scanout_reset);
+
+    /* A latched frame can still be in flight, including just as external TE is gated. */
+    reset();
+    now_ticks = 25 * 19200;
+    hardware_te = FLIP_EXTERNAL_TE | 7;
+    hardware_auto = FLIP_AUTOREFRESH_ENABLE | 1;
+    hardware_flush = 0;
+    busy_on_pause = true;
+    still_step();
+    assert(!still.paused && still.pauses == 0 && still.since == now_ticks);
+    assert(hardware_auto == (FLIP_AUTOREFRESH_ENABLE | 1) && flip.probe_auto == 0);
+    busy_on_pause = false;
+    dma = 0;
+    still_step();
+    assert(still.paused && still.pauses == 1 && hardware_auto == 1);
+    assert(flip_resume_probe("swap") && !still.paused && hardware_auto == (FLIP_AUTOREFRESH_ENABLE | 1));
+
+    /* The screen goes off: iOS's fade can end above the panel's least, and only from there does the panel sleep. */
+    static const uint32_t display_clock[3] = {0x80000000u, 0, 0};
+    reset();
+    flip.ready = true;
+    flip.dispcc = (uintptr_t)display_clock;
+    hardware_te = FLIP_EXTERNAL_TE | 7;
+    hardware_auto = FLIP_AUTOREFRESH_ENABLE | 1;
+    hardware_flush = 0;
+    dcs.sent = DCS_PANEL_MIN;
+    dma = DSI_STATUS_MDP_BUSY;
+    assert(flip_probe_autorefresh(0, true) == EBUSY && panel_sleeps == 0);
+    assert(hardware_te == (FLIP_EXTERNAL_TE | 7) && hardware_auto == (FLIP_AUTOREFRESH_ENABLE | 1));
+    assert(flip.probe_auto == 0);
+    dma = 0;
+    assert(flip_probe_autorefresh(0, true) == 0 && panel_sleeps == 1 && hardware_auto == 1);
+    assert(flip_resume_probe("wake") && hardware_auto == (FLIP_AUTOREFRESH_ENABLE | 1));
+    assert(hardware_te == (FLIP_EXTERNAL_TE | 7));
+
+    for (unsigned last = 5; last <= 51; last += 46) {
+        reset();
+        flip.ready = true;
+        flip.dispcc = (uintptr_t)display_clock;
+        hardware_auto = 0x80000001u;
+        hardware_flush = 0;
+        dcs.sent = last;
+        panel_writes = panel_sleeps = 0;
+        assert(flip_probe_autorefresh(0, true) == 0);
+        assert(panel_sleeps == 1 && hardware_auto == 1 && dcs.sent == DCS_PANEL_MIN && panel_writes == (last != 5));
+    }
+    /* With a brightness still asked for, nothing is written over it and the refresh goes on. */
+    reset();
+    flip.ready = true;
+    flip.dispcc = (uintptr_t)display_clock;
+    hardware_auto = 0x80000001u;
+    hardware_flush = 0;
+    dcs.sent = brightness_wanted = 573;
+    panel_writes = panel_sleeps = 0;
+    assert(flip_probe_autorefresh(0, true) == EBUSY && panel_writes == 0 && panel_sleeps == 0 && dcs.sent == 573);
 
     reset();
     flip.pending_swap = 77;

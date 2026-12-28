@@ -417,7 +417,9 @@
 
 @end
 
-@implementation AnnibaleMetalRenderPipeline
+@implementation AnnibaleMetalRenderPipeline {
+	unsigned _fbfetchTargets;
+}
 
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device
 			       render:(struct rwa_render *)render
@@ -434,6 +436,8 @@
 	_owner = [device retain];
 	_render = render;
 	_info = *info;
+	_fbfetchTargets = (mesa.render_fbfetch_targets != NULL && render != NULL)
+	    ? mesa.render_fbfetch_targets(render) : 0u;
 	id vert = descriptor != nil ? [descriptor vertexFunction] : nil;
 	_vertexName = vert != nil ? [[vert name] copy] : nil;
 	id frag = descriptor != nil ? [descriptor fragmentFunction] : nil;
@@ -528,6 +532,7 @@
 }
 
 - (struct rwa_render *)render { return _render; }
+- (unsigned)fbfetchTargets    { return _fbfetchTargets; }
 - (const struct rwa_color_blend *)colorBlendAtIndex:(unsigned)index
 {
 	return index < 8 ? &_colorBlend[index] : NULL;

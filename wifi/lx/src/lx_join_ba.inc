@@ -1,6 +1,6 @@
-/* ---- the station: block ack -------------------------------------------------------------------------- */
-
 /*
+ * Block Ack (A-MPDU) session handling for wifi/lx/src/lx_join.c.
+ *
  * The access point's requests to send us frames in aggregates (A-MPDU) for a traffic class, and to
  * stop doing so, as mac80211 handles them (net/mac80211/agg-rx.c): the driver told (its
  * ampdu_action, which sets up the firmware's reorder queue for the class), then the answer, ADDBA

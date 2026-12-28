@@ -224,7 +224,13 @@ void iris_sleep_us(uint32_t us)
 }
 
 static void iris_rcgr_enable_xo(vm_offset_t base, uint32_t cmd_off, uint32_t cfg_off);
+bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
+{
+    (void)client; (void)name; (void)min_level;
+    return true;
+}
 #include "annibale_iris_poweroff.inc"
+#include "annibale_iris_opp.inc"
 
 __HW_FUNCTIONS__
 
@@ -244,10 +250,14 @@ static void loader_panic_sync_ufs(const char *reason, unsigned flags)
 }
 static unsigned ufs_calls;
 static bool annibale_ufs_quiesce(void) { ufs_calls++; return !named("ufs_unquiesced"); }
+static bool annibale_usb_return_quiesce(bool cpus_stopped) { (void)cpus_stopped; return true; }
 static void adreno8_return_quiesce(void) { }
 static void annibale_wifi_quiesce(void) { }
 static void annibale_haptic_quiesce(void) { }
 static void annibale_torch_quiesce(void) { }
+static void annibale_ir_quiesce(void) { }
+static void annibale_nfc_quiesce(void) { }
+static void annibale_fp_quiesce(void) { }
 static bool annibale_camera_return_quiesce(void) { return !named("camera_unquiesced"); }
 static bool annibale_modem_return_quiesce(void) { return true; }
 static void MiniIOMobileFramebufferPowerOff(void) { display_calls++; }

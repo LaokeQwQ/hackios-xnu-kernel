@@ -49,15 +49,16 @@ ibs_in(uint32_t ms)
 static void
 ibs_note(void)
 {
+	bool resting = __atomic_load_n(&ibs_resting, __ATOMIC_ACQUIRE);
 	bool rest = !annibale_bt_chip_sends && ibs_host == IBS_ASLEEP && ibs_pin.pin != 0;
 
-	if (ibs_resting && !rest) {
+	if (resting && !rest) {
 		annibale_busy(ANNIBALE_BUSY_BLUETOOTH, true);
-		ibs_resting = false;
+		__atomic_store_n(&ibs_resting, false, __ATOMIC_RELEASE);
 		annibale_wake_pin_disarm(&ibs_pin);
 		annibale_bt_uart_resume();
-	} else if (!ibs_resting && rest && annibale_bt_uart_rest(&ibs_pin)) {
-		ibs_resting = true;
+	} else if (!resting && rest && annibale_bt_uart_rest(&ibs_pin)) {
+		__atomic_store_n(&ibs_resting, true, __ATOMIC_RELEASE);
 		annibale_busy(ANNIBALE_BUSY_BLUETOOTH, false);
 	}
 }
@@ -73,6 +74,16 @@ ibs_answer(void)
 	(void)annibale_bt_uart_write(&ack, 1);
 }
 
+static void
+ibs_handle_pin_call_locked(void)
+{
+	if (__atomic_exchange_n(&ibs_called, 0, __ATOMIC_ACQ_REL) != 0 && !annibale_bt_chip_sends) {
+		ibs_said.calls++;
+		ibs_called_until = ibs_in(IBS_ANSWER_MS);
+		ibs_answer();
+	}
+}
+
 /* A byte between two packets: true if it was one of these three. *asked: answer once the buffer is read. */
 static bool
 ibs_byte(uint8_t b, bool *asked)
@@ -80,10 +91,12 @@ ibs_byte(uint8_t b, bool *asked)
 	switch (b) {
 	case IBS_WAKE_IND:
 		ibs_said.chip_wakes++;
+		__atomic_store_n(&ibs_called, 0, __ATOMIC_RELEASE);
 		annibale_bt_chip_sends = *asked = true;
 		break;
 	case IBS_SLEEP_IND:
 		ibs_said.chip_sleeps++;
+		__atomic_store_n(&ibs_called, 0, __ATOMIC_RELEASE);
 		annibale_bt_chip_sends = *asked = false;
 		break;
 	case IBS_WAKE_ACK:
@@ -102,7 +115,7 @@ static void
 ibs_wait(uint32_t seen, uint64_t deadline, bool arm_uart)
 {
 	assert_wait_deadline((event_t)&bt_irq_event, THREAD_UNINT, deadline);
-	if (arm_uart) {
+	if (arm_uart && !__atomic_load_n(&ibs_resting, __ATOMIC_ACQUIRE)) {
 		annibale_bt_uart_unmask_irq();
 	}
 	if (__atomic_load_n(&bt_irq_event, __ATOMIC_ACQUIRE) != seen) {
@@ -128,6 +141,7 @@ bt_wake_locked(void)
 	const uint8_t wake = IBS_WAKE_IND;
 	uint64_t began = mach_absolute_time(), us;
 
+	ibs_handle_pin_call_locked();
 	if (ibs_host == IBS_ASLEEP) {
 		ibs_host = IBS_WAKING;
 		ibs_note();
@@ -141,7 +155,7 @@ bt_wake_locked(void)
 
 				bt_ring_fill();
 				if (ibs_host == IBS_WAKING) {
-					ibs_wait(seen, until, !ibs_resting);
+					ibs_wait(seen, until, true);
 				}
 			}
 		}
@@ -169,11 +183,7 @@ ibs_tend(void)
 	const uint8_t sleep = IBS_SLEEP_IND;
 	uint64_t now = mach_absolute_time(), next = 0;
 
-	if (__atomic_exchange_n(&ibs_called, 0, __ATOMIC_ACQ_REL) != 0 && !annibale_bt_chip_sends) {
-		ibs_said.calls++;
-		ibs_called_until = ibs_in(IBS_ANSWER_MS);
-		ibs_answer();
-	}
+	ibs_handle_pin_call_locked();
 	if (ibs_called_until != 0 && now >= ibs_called_until) {
 		ibs_said.false_calls++;
 		ibs_called_until = 0;
@@ -193,7 +203,7 @@ ibs_tend(void)
 	}
 	if (ibs_called_until != 0) {
 		next = next == 0 ? ibs_called_until : MIN(next, ibs_called_until);
-	} else if (!ibs_resting) {
+	} else if (!__atomic_load_n(&ibs_resting, __ATOMIC_ACQUIRE)) {
 		uint64_t look = ibs_in(IBS_LOOK_MS);
 
 		next = next == 0 ? look : MIN(next, look);

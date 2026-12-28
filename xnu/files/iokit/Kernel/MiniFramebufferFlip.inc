@@ -339,6 +339,9 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
  */
 static uint64_t fbd_scanout_base(uint64_t splash);
 static bool fbd_active(void);
+static uint32_t fbd_hud_take_pending_flush(void);
+static uint32_t fb_pcc_flip_prepare(void);
+static bool fb_pcc_quiesce_hw(bool wait_latch);
 
 static void
 flip_program(int which)
@@ -351,7 +354,9 @@ flip_program(int which)
 			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (base + flip.offset[p]));
 		}
 	}
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
+	uint32_t pcc_flush = fb_pcc_flip_prepare();
+	uint32_t hud_flush = fbd_hud_take_pending_flush();
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | pcc_flush | hud_flush);
 	if (flip.needStart) {
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
 	}
@@ -380,6 +385,7 @@ static bool still_paused(void);
 #include "MiniFramebufferDisplaySmmu.inc"
 #include "MiniFramebufferDirect.inc"
 #include "MiniFramebufferStill.inc"
+#include "MiniFramebufferPCC.inc"
 
 /*
  * A stuck flip pointed again, in two writes: the flip itself first (a SRC write that never
@@ -406,6 +412,10 @@ static void
 flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 {
 	uint64_t b;
+	const bool safe_graphics = annibale_safe_graphics_boot();
+	if (safe_graphics) {
+		gStill = 0;
+	}
 
 	if ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||
 	    (flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
@@ -487,8 +497,11 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.stale1 = (int32_t) rows;
 	flip.band0 = INT32_MAX;
 	flip.band1 = INT32_MIN;
-	PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
+	if (!safe_graphics) {
+		PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
+	}
 	flip.ready = true;
+	fb_pcc_attach(flip.ctl);
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
 	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
 }
@@ -546,6 +559,7 @@ flip_present(uint32_t swap)
 	if (!flip.ready || !flip.drew) {
 		return;
 	}
+	fbd_leave();
 	flip_point(flip.shown ^ 1);
 	flip.pending = true;
 	flip.pending_swap = swap;
@@ -676,6 +690,10 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 		return ENOTSUP;
 	}
 	bool timed = pause_seconds != 0;
+	if (until_wake && dcs.sent != DCS_PANEL_MIN && MiniIOMobileFramebufferDCSWanted() == 0) {
+		/* (the fade before the brightness of 0 need not have come down to the panel's least) */
+		(void) dcs_write(DCS_PANEL_MIN, false);
+	}
 	if (timed || until_wake) {
 		if (flip.pending || dcs.sent != DCS_PANEL_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_PANEL_MIN ||
 		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0 ||
@@ -693,13 +711,12 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	}
 	struct flip_refresh_sample before = (timed || until_wake) ? flip_refresh_sample{} : flip_sample_refresh(base);
 	panel_rate(false);
-	flip_pause_refresh(refresh);
+	int error = flip_pause_refresh(refresh);
+	if (error != 0) {
+		return error;
+	}
 	uint32_t paused = flip_rd(base + FLIP_INTF_AUTOREFRESH);
 	if (timed || until_wake) {
-		if (paused != (refresh & ~FLIP_AUTOREFRESH_ENABLE)) {
-			flip_restore_autorefresh();
-			return EIO;
-		}
 		if (timed) {
 			clock_interval_to_deadline(pause_seconds, NSEC_PER_SEC, &flip.probe_deadline);
 			thread_call_enter_delayed(flip.probe_timer, flip.probe_deadline);
@@ -746,8 +763,9 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false, true);
-	if (!flip_restore_autorefresh() || !dim_quiesce()) {
-		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
+	dcs_quiesce();
+	if (!flip_restore_autorefresh() || !dim_quiesce() || !fb_pcc_quiesce_hw(true)) {
+		annibale_tl("fb return: refresh, mixer or pcc restore unconfirmed\n");
 		return false;
 	}
 	if (!flip.ready) {
@@ -804,8 +822,10 @@ extern "C" void
 MiniIOMobileFramebufferPowerOff(void)
 {
 	flip_resume_probe_locked("poweroff", false, true);
+	dcs_quiesce();
 	flip_restore_autorefresh();
 	dim_poweroff();
+	(void)fb_pcc_quiesce_hw(false);
 	if (fbd_active() || fbs.routed) {
 		fbd_quiesce(true);
 	}

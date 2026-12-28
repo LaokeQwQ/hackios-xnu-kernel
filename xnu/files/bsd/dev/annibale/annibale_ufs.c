@@ -388,11 +388,15 @@ ufs_check(void *arg, __unused wait_result_t wr)
 	for (uint32_t part = 0; chunk != NULL && part < ufs_parts; part++) {
 		for (unsigned r = 0; r < sizeof(ufs_references) / sizeof(ufs_references[0]); r++) {
 			uint64_t h = 0xcbf29ce484222325ULL, done = 0, started = mach_absolute_time(), ns;
+			uint64_t part_bytes = ufs_part_bytes(part);
 			uint64_t bytes = ufs_references[r].bytes;
 			int error = 0;
 
 			if (!ufs_is_reference((const char *)ufs_page->part[part].name, ufs_references[r].name)) {
 				continue;
+			}
+			if (part_bytes != 0 && bytes > part_bytes) {
+				bytes = part_bytes;
 			}
 			while (done < bytes && error == 0) {
 				uint64_t n = bytes - done < (1 << 20) ? bytes - done : (1 << 20);

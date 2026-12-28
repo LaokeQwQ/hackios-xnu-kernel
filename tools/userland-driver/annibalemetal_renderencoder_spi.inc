@@ -10,6 +10,11 @@
 	if (action == MTLStoreActionDontCare && [self storeMayBeDropped:index]) {
 		_storeDiscards |= RW_UNSTORED_COLOR(index);
 	}
+	if (action == MTLStoreActionDontCare || action == MTLStoreActionStore) {
+		_colorStoreSuppressedResolveMask |= 1u << index;
+	} else {
+		_colorStoreSuppressedResolveMask &= ~(1u << index);
+	}
 }
 - (void)setDepthStoreAction:(NSUInteger)action
 {
@@ -17,6 +22,7 @@
 }
 - (void)setStencilStoreAction:(NSUInteger)action
 {
+	_stencilStoreAction = (uint8_t)action;
 	if (action != MTLStoreActionDontCare) _storeDiscards &= ~RW_UNSTORED_DEPTH_STENCIL;
 }
 - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
@@ -208,6 +214,7 @@ rw_resolve_view(id texture, NSUInteger slice, NSUInteger depthPlane, NSUInteger 
 		_resolveYInvertMask &= ~bit;
 		return;
 	}
+	_colorStoreSuppressedResolveMask &= ~bit;
 	id attachment = _attachment[index];
 	NSUInteger samples = attachment != nil ? [(id<MTLTexture>)attachment sampleCount] : 0;
 	if (rw_one_sample() && samples > 1) {
@@ -773,14 +780,42 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 {
 	if (_ended) return;
 	[self recordPassClearBeforeEnding:YES];
+	unsigned promote = _dontCareInitialMask & _passFbfetchMask;
+	if (promote != 0 && _firstPassWork != nil) {
+		for (unsigned i = 0; i < _colorCount && i < 8; i++) {
+			unsigned bit = 1u << i;
+			if (!(promote & bit)) continue;
+			for (unsigned c = 0; c < 4; c++) _firstPassWork->clearColor[i][c] = 0.0f;
+			_firstPassWork->clears = YES;
+			_firstPassWork->discards &= ~bit;
+			_firstPassWork->discards |= 1u << (8 + i);
+		}
+	}
+	[_firstPassWork release];
+	_firstPassWork = nil;
 	/* (a resolve texture may have been set since) */
 	for (unsigned i = 0; i < _colorCount; i++) {
 		if (![self storeMayBeDropped:i]) _storeDiscards &= ~RW_UNSTORED_COLOR(i);
 	}
-	if (_lastDraw != nil) _lastDraw->discards |= _storeDiscards;
+	if (_lastDraw != nil) {
+		for (unsigned i = 0; i < _colorCount; i++) {
+			unsigned bit = 1u << i;
+			BOOL suppressed = (_colorStoreSuppressedResolveMask & bit) != 0;
+			id target = (!suppressed && _resolve[i] != nil &&
+				     !rw_same_texture(_color[i], _resolve[i])) ? _resolve[i] : nil;
+			[_lastDraw setResolveTexture:target atIndex:i];
+			if (target != nil && (_resolveYInvertMask & bit) != 0) {
+				_lastDraw->resolveYInvertMask |= bit;
+			} else if (target == nil) {
+				_lastDraw->resolveYInvertMask &= ~bit;
+			}
+		}
+		_lastDraw->discards |= _storeDiscards;
+	}
 	[_lastDraw release];
 	_lastDraw = nil;
 	[self recordImportedColorPass:NO];
+	[self recordSeparateStencilStoreIfNeeded];
 	rw_record_resolve_blits(_commandBuffer, _colorCount, _color, _resolveTo, _colorLevel, _colorSlice, _resolveLevel, _resolveSlice);
 	for (unsigned i = 0; i < _colorCount; i++) {
 		id target = _resolveTo[i] != nil ? _resolveTo[i] : _resolve[i];
@@ -807,6 +842,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_resolveTo[i] release];
 	}
 	[_depth release];
+	[_stencil release];
+	[_firstPassWork release];
 	[_lastDraw release];
 	[super dealloc];
 }

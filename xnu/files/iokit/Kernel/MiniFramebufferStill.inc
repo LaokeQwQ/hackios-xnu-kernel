@@ -59,17 +59,34 @@ panel_rate(bool slow)
 
 /* Autorefresh off, REFRESH being its register as it is; dcs.lock held. MiCode's SM8750 command encoder takes the
  * external TE away meanwhile. */
-static bool
+static int
 flip_pause_refresh(uint32_t refresh)
 {
 	uint32_t base = FLIP_INTF(flip.intf);
+	uint32_t paused = refresh & ~FLIP_AUTOREFRESH_ENABLE;
 
 	flip.probe_te = flip_rd(base + FLIP_INTF_TEAR_VSYNC);
 	__atomic_store_n(&flip.probe_auto, refresh, __ATOMIC_RELEASE);
 	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te & ~FLIP_EXTERNAL_TE);
-	flip_wr(base + FLIP_INTF_AUTOREFRESH, refresh & ~FLIP_AUTOREFRESH_ENABLE);
+	/* CTL_FLUSH can clear while the DSI host is still sending pixels. */
+	if (dcs_rd(DSI_STATUS) & (DSI_STATUS_DMA_BUSY | DSI_STATUS_MDP_BUSY)) {
+		flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
+		if (flip_rd(base + FLIP_INTF_TEAR_VSYNC) != flip.probe_te) {
+			return EIO;
+		}
+		__atomic_store_n(&flip.probe_auto, 0, __ATOMIC_RELEASE);
+		return EBUSY;
+	}
+	flip_wr(base + FLIP_INTF_AUTOREFRESH, paused);
 	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
-	return flip_rd(base + FLIP_INTF_AUTOREFRESH) == (refresh & ~FLIP_AUTOREFRESH_ENABLE);
+	if (flip_rd(base + FLIP_INTF_AUTOREFRESH) != paused || flip_rd(base + FLIP_INTF_TEAR_VSYNC) != flip.probe_te) {
+		(void)flip_restore_autorefresh();
+		return EIO;
+	}
+	if (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) {
+		return flip_restore_autorefresh() ? EBUSY : EIO;
+	}
+	return 0;
 }
 
 /* When the presenter, with no swap queued and the last one (LAST_FRAME) taken, has a step to do here; 0: none. */
@@ -113,7 +130,7 @@ still_step(void)
 		if ((refresh & FLIP_AUTOREFRESH_ENABLE) && !flip.pending &&
 		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0 &&
 		    (dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) == 0) {
-			still.paused = flip_pause_refresh(refresh) || !flip_restore_autorefresh();
+			still.paused = flip_pause_refresh(refresh) == 0;
 			still.pauses += still.paused;
 			done = still.paused;
 		}

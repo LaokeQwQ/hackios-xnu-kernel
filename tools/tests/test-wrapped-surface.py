@@ -37,15 +37,23 @@ struct pipe_transfer { int unused; };
 struct rwa_buffer_texture;
 struct rwa_device { struct pipe_context *pipe; struct rwa_buffer_texture *buffer_textures; unsigned written_buffer_textures, buffer_textures_count; };
 struct pipe_resource { unsigned height0,width0,format; };
-static int64_t rw_textures_alive;
-static inline unsigned util_format_get_nblocksy(unsigned format, unsigned height) {
-    assert(format == 65); /* This fixture wraps uncompressed RG16Float only. */
-    return height;
+static inline unsigned util_format_get_nblocksy(unsigned bpp, unsigned h) {
+ /* This harness models uncompressed surfaces and uses format as bytes per pixel. */
+ assert(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16);
+ return h;
 }
-struct rwa_buffer { unsigned references; struct rwa_device *device; struct pipe_resource *res; void *map,*mirror; size_t size; uint64_t mirror_hash; bool mirror_hashed; };
+static int64_t rw_textures_alive;
+struct rwa_buffer { unsigned references; struct rwa_device *device; struct pipe_resource *res; struct pipe_transfer *xfer; void *map,*mirror; size_t size; uint64_t mirror_hash; bool mirror_hashed; };
 static inline void *pipe_buffer_map_range(struct pipe_context *p, struct pipe_resource *r, size_t off, size_t len, unsigned usage, struct pipe_transfer **t) { (void)p;(void)r;(void)off;(void)len;(void)usage;(void)t; return NULL; }
 static inline void pipe_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t) { (void)p;(void)t; }
-struct rwa_texture { unsigned references; struct rwa_device *device; struct pipe_resource *res; struct rwa_buffer_texture *backing; char *pixels; const char *format_name; bool copy_retry,alias_pending; };
+#define RW_ONCE(...) do {} while (0)
+struct rwa_texture {
+ unsigned references; struct rwa_device *device; struct pipe_resource *res;
+ struct rwa_texture *storage_owner; struct rwa_buffer_texture *backing;
+ char *pixels; const char *format_name;
+ bool copy_retry, alias_pending;
+ unsigned view_format; bool swizzled; uint8_t sw_r, sw_g, sw_b, sw_a;
+};
 struct rwa_buffer_texture { struct rwa_texture *texture; struct rwa_buffer *source; size_t offset; unsigned row_bytes; uint64_t hash; bool hashed,written,unlinked; unsigned refs; struct rwa_buffer_texture *next; };
 static inline void buffer_texture_clear_written(struct rwa_device *device, struct rwa_buffer_texture *backing) {
  if (backing && backing->written) { backing->written = false; __atomic_fetch_sub(&device->written_buffer_textures, 1u, __ATOMIC_RELEASE); }
@@ -72,11 +80,13 @@ static void rw_print(const char *fmt,...) { (void)fmt; }
 static struct { unsigned refreshes,uploads,unchanged; } upload_count;
 static int rwa_texture_write(struct rwa_texture *t,unsigned a,unsigned b,const void *c,const void *d,const void *p,unsigned row,char *why,size_t n) {
  (void)a;(void)b;(void)c;(void)d;(void)why;(void)n;
- for(unsigned y=0;y<t->res->height0;y++) memcpy(t->pixels+y*t->res->width0*4,(const char *)p+y*row,t->res->width0*4);return 0;
+ unsigned bpp = t->res->format ? t->res->format : 4u;
+ for(unsigned y=0;y<t->res->height0;y++) memcpy(t->pixels+y*t->res->width0*bpp,(const char *)p+y*row,t->res->width0*bpp);return 0;
 }
 static int rwa_texture_read(struct rwa_texture *t,unsigned a,unsigned b,const void *c,const void *d,void *p,unsigned row,char *why,size_t n) {
  (void)a;(void)b;(void)c;(void)d;(void)why;(void)n;
- for(unsigned y=0;y<t->res->height0;y++) memcpy((char *)p+y*row,t->pixels+y*t->res->width0*4,t->res->width0*4);return 0;
+ unsigned bpp = t->res->format ? t->res->format : 4u;
+ for(unsigned y=0;y<t->res->height0;y++) memcpy((char *)p+y*row,t->pixels+y*t->res->width0*bpp,t->res->width0*bpp);return 0;
 }
 static kern_return_t fake_call(io_connect_t c,uint32_t sel,const void *in,size_t ins,void *out,size_t *size) {
  (void)c;(void)sel;(void)in;(void)ins;
@@ -99,8 +109,15 @@ static ann_import_call ann_import(void) { return no_import?NULL:test_import; }
 
 CLASSES = r'''
 static void texture_destroy(struct rwa_texture *t) {
- if(t==&direct_texture)return;
- if(t->backing) {
+ if (!t || t == &direct_texture) return;
+ if (t->references > 1) { t->references--; return; }
+ if (t->storage_owner) {
+  struct rwa_texture *owner = t->storage_owner;
+  free(t);
+  texture_destroy(owner);
+  return;
+ }
+ if (t->backing) {
   struct rwa_buffer_texture **p=&t->backing->source->device->buffer_textures;
   while(*p && *p!=t->backing)p=&(*p)->next;
   if(*p)*p=(*p)->next;
@@ -110,11 +127,41 @@ static void texture_destroy(struct rwa_texture *t) {
  }
  free(t->res);free(t->pixels);free(t);released_textures++;
 }
+static struct rwa_texture *mock_texture_view(struct rwa_texture *t, unsigned fmt,
+ unsigned first_level, unsigned num_levels, char *why, size_t n) {
+ (void)first_level; (void)num_levels; (void)why; (void)n;
+ if (!t) return NULL;
+ struct rwa_texture *v = calloc(1, sizeof(*v));
+ v->references = 1;
+ v->device = t->device;
+ v->res = t->res;
+ v->storage_owner = t->storage_owner ? t->storage_owner : t;
+ v->storage_owner->references++;
+ v->pixels = t->pixels;
+ v->format_name = t->format_name;
+ v->view_format = fmt;
+ return v;
+}
+static void mock_texture_set_swizzle(struct rwa_texture *t, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+ if (!t) return;
+ t->swizzled = true; t->sw_r = r; t->sw_g = g; t->sw_b = b; t->sw_a = a;
+}
+static void mock_texture_set_view_slices(struct rwa_texture *t, unsigned type, unsigned first, unsigned count) {
+ (void)t; (void)type; (void)first; (void)count;
+}
 static struct {
  void (*texture_destroy)(struct rwa_texture *);
+ struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, unsigned, unsigned, char *, size_t);
+ void (*texture_set_swizzle)(struct rwa_texture *, uint8_t, uint8_t, uint8_t, uint8_t);
+ void (*texture_set_view_slices)(struct rwa_texture *, unsigned, unsigned, unsigned);
  void (*texture_rotate)(void);
  void (*texture_create)(void);
-} mesa={.texture_destroy=texture_destroy};
+} mesa={
+ .texture_destroy=texture_destroy,
+ .texture_view=mock_texture_view,
+ .texture_set_swizzle=mock_texture_set_swizzle,
+ .texture_set_view_slices=mock_texture_set_view_slices,
+};
 static unsigned rw_g32_probe_limit(void) { return 0; }
 static void rw_g32_probe_tex_create(const struct rwa_texture_shape *shape, int surface) {
     (void)shape;
@@ -125,33 +172,56 @@ static void rw_g32_probe_tex_create(const struct rwa_texture_shape *shape, int s
 #define rw_combined_rgb2p(...) nil
 @interface AnnibaleMetalDevice:NSObject { @public struct rwa_device *_mesa; }
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)n options:(NSUInteger)o deallocator:(void(^)(void *,NSUInteger))block;
+- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)s iosurface:(void *)f;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p;
 @end
 @interface AnnibaleMetalBuffer:NSObject { @public struct rwa_buffer storage; id owner; void(^deallocator)(void *,NSUInteger); }
 - (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
 @end
-@interface AnnibaleMetalTexture:NSObject { @public id _owner,_parentTexture,_buffer; struct rwa_texture *_texture, *_rotationStorage; struct rwa_texture_shape _shape; CFTypeRef _iosurface; NSUInteger _iosurfacePlane,_bufferOffset,_bufferBytesPerRow; }
+@interface AnnibaleMetalTexture:NSObject {
+@public
+ id _owner,_parentTexture,_buffer;
+ struct rwa_texture *_texture, *_rotationStorage;
+ struct rwa_texture_shape _shape;
+ CFTypeRef _iosurface;
+ NSUInteger _iosurfacePlane,_bufferOffset,_bufferBytesPerRow;
+ NSUInteger _parentRelativeLevel,_parentRelativeSlice;
+ MTLTextureSwizzleChannels _swizzle;
+ BOOL _hasSwizzle,_memoryless;
+}
 - (id)initWithAnnibaleDevice:(id)d texture:(struct rwa_texture *)t shape:(const struct rwa_texture_shape *)s iosurface:(CFTypeRef)surface plane:(NSUInteger)p;
 - (void)annibaleSetBuffer:(id)b offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
 - (void)annibaleSetSurface:(CFTypeRef)s plane:(NSUInteger)p;
+- (void)annibaleApplyDescriptorSwizzle:(id)descriptor;
+- (void)annibaleSetRotationStorage:(struct rwa_texture *)storage;
+- (id)annibaleViewWithPixelFormat:(NSUInteger)format levels:(NSRange)levels slices:(NSRange)slices type:(NSUInteger)type swizzle:(MTLTextureSwizzleChannels)swizzle;
+- (id)buffer;
+- (NSUInteger)bufferOffset;
+- (NSUInteger)bufferBytesPerRow;
+- (NSUInteger)pixelFormat;
 - (NSUInteger)usage;
+- (MTLTextureSwizzleChannels)swizzle;
 @end
 @implementation AnnibaleMetalBuffer
 - (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)r {
  if(reject_texture)return nil;
  struct rwa_texture *t=calloc(1,sizeof(*t)); t->res=calloc(1,sizeof(*t->res));
  t->references=1;
- t->res->height0=[d height];t->res->width0=[d width];t->format_name="RG16Float";
- t->res->format=(unsigned)[d pixelFormat];
- t->pixels=calloc(t->res->width0*t->res->height0,4);
+ unsigned bpp = [d pixelFormat] == MTLPixelFormatRGBA32Float ? 16u :
+                [d pixelFormat] == MTLPixelFormatRGBA16Float ? 8u :
+                [d pixelFormat] == MTLPixelFormatA8Unorm ? 1u : 4u;
+ t->res->height0=[d height];t->res->width0=[d width];t->res->format=bpp;t->format_name="copy";
+ t->pixels=calloc(t->res->width0*t->res->height0,bpp);
  struct rwa_buffer_texture *b=calloc(1,sizeof(*b));
  *b=(struct rwa_buffer_texture){.refs=1,.texture=t,.source=&storage,.offset=o,.row_bytes=r,.next=storage.device->buffer_textures};
  storage.device->buffer_textures=b;t->backing=b;t->device=storage.device;
  storage.device->buffer_textures_count++;
  char why[256];if(buffer_texture_upload(b,why,sizeof(why))) {texture_destroy(t);return nil;}
- struct rwa_texture_shape s={.pixel_format=[d pixelFormat],.width=[d width],.height=[d height],.usage=[d usage]};
+ struct rwa_texture_shape s={.pixel_format=[d pixelFormat],.type=MTLTextureType2D,.width=[d width],.height=[d height],.depth=1,.array_length=1,.mip_levels=1,.sample_count=1,.usage=[d usage]};
  AnnibaleMetalTexture *tex=[[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:owner texture:t shape:&s iosurface:NULL plane:0];
- [tex annibaleSetBuffer:self offset:o bytesPerRow:r];return tex;
+ [tex annibaleSetBuffer:self offset:o bytesPerRow:r];
+ [tex annibaleApplyDescriptorSwizzle:d];
+ return tex;
 }
 - (void)dealloc {
  rwa_buffer_set_mirror(&storage,NULL);buffer_textures_forget(&storage);
@@ -202,8 +272,16 @@ int main(void) { @autoreleasepool {
  check("second wrapper sees writes",((AnnibaleMetalTexture *)b)->_texture->pixels[0]==0x26);
  d.usage=MTLTextureUsageShaderWrite;
  id c=[dev newTextureWithDescriptor:d iosurface:s plane:0];
- check("wider usage creates a supported wrapper",c!=nil && ([c usage]&MTLTextureUsageShaderWrite));
- struct rwa_texture *other=((AnnibaleMetalTexture *)c)->_texture;
+ check("wider usage reuses canonical writable wrapper",c==a && ([c usage]&MTLTextureUsageShaderWrite) && buffers==old+1);
+ /* Wider usage now reuses a. Make a genuinely distinct peer over the
+  * same buffer range before testing alias invalidation and release. */
+ AnnibaleMetalBuffer *sharedBuffer = [t buffer];
+ AnnibaleMetalTexture *peer = [sharedBuffer newTextureWithDescriptor:d
+     offset:[t bufferOffset] bytesPerRow:[t bufferBytesPerRow]];
+ check("independent writer aliases the same storage", peer && peer != t &&
+       peer->_texture != t->_texture && peer->_texture->backing->source == back->source);
+ if (!peer) return 1;
+ struct rwa_texture *other=peer->_texture;
  memset(other->pixels,0x39,340);other->backing->written=true;gpu.written_buffer_textures++;
  rwa_buffer_textures_writeback(&gpu);
  check("pending update targets stale wrapper",t->_texture->alias_pending && t->_texture->copy_retry);
@@ -212,13 +290,16 @@ int main(void) { @autoreleasepool {
  check("snapshot references released", back->refs == 1 && back->source->references == 1 &&
        back->texture->references == 1 && other->backing->refs == 1 &&
        other->backing->source->references == 1 && other->references == 1);
- check("different usage wrapper observes completed writes",t->_texture->pixels[0]==0x39 && t->_texture->pixels[339]==0x39);
+ check("canonical wrapper observes completed writes",t->_texture->pixels[0]==0x39 && t->_texture->pixels[339]==0x39);
+ [peer release];
+ check("releasing the peer leaves the canonical buffer live",
+       released_textures==1 && released_buffers==0 && gpu.buffer_textures_count==1);
  [c release];d.usage=MTLTextureUsageShaderRead;
  size_t off=back->offset;back->offset=n;
  check("past-end rows reject",buffer_texture_upload(back,why,sizeof(why))==-1);back->offset=off;
  check("surface retained by live texture",CFGetRetainCount(s)>1);
  [a release];[b release];sweep(dev,d);
- check("unused cache releases buffer once",released_buffers==2 && released_textures==2);
+ check("unused cache releases buffer once",released_buffers==1 && released_textures==2);
  check("surface retains returned after cache sweep",CFGetRetainCount(s)==1);
  kernel_result=0;imports=0;old=buffers;
  a=[dev newTextureWithDescriptor:d iosurface:s plane:0];
@@ -240,6 +321,137 @@ int main(void) { @autoreleasepool {
  reject_buffer=true;check("buffer allocation failure rejects",[dev newTextureWithDescriptor:d iosurface:s plane:0]==nil);reject_buffer=false;
  reject_texture=true;check("texture allocation failure rejects",[dev newTextureWithDescriptor:d iosurface:s plane:0]==nil);reject_texture=false;
  CFRelease(s);
+
+ /* #65: RGBA16Float (8 B/texel) and RGBA32Float (16 B/texel) ShaderWrite IOSurfaces whose
+  * 64-byte-aligned rowBytes miss freedreno's 128 B / 256 B image-import pitch alignment must
+  * route through rw_surface_through_copy, write back active pixels, and share backing with
+  * follow-up narrower-usage reads while leaving RenderTarget-only imports on the direct path. */
+ {
+  kernel_result = 0; imports = 0;
+  IOSurfaceRef f16_38 = IOSurfaceCreate((CFDictionaryRef)@{
+   (id)kIOSurfaceWidth:@38, (id)kIOSurfaceHeight:@4, (id)kIOSurfaceBytesPerElement:@8,
+   (id)kIOSurfaceBytesPerRow:@320, (id)kIOSurfacePixelFormat:@((uint32_t)'RGhA'),
+   (id)kIOSurfaceAllocSize:@(320*4)});
+  if (!f16_38) abort();
+  described = (struct ann_surface){ .surface=IOSurfaceGetID(f16_38), .size=IOSurfaceGetAllocSize(f16_38),
+   .pixelFormat=IOSurfaceGetPixelFormat(f16_38), .planes=IOSurfaceGetPlaneCount(f16_38) };
+  MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+   width:38 height:4 mipmapped:NO];
+  fd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+  unsigned b0 = buffers;
+  id wtex = [dev newTextureWithDescriptor:fd iosurface:f16_38 plane:0];
+  check("#65 38x4 RGBA16Float bpr=320 ShaderWrite routes to copy", wtex != nil && buffers == b0 + 1 && imports == 0);
+  /* Follow-up ShaderRead on the same active surface reuses the same copy-backed texture. */
+  fd.usage = MTLTextureUsageShaderRead;
+  id rtex = [dev newTextureWithDescriptor:fd iosurface:f16_38 plane:0];
+  check("#65 active copy reused by follow-up ShaderRead", rtex == wtex && imports == 0);
+  /* #71 Contract 2: Follow-up ShaderRead with swapped R/B swizzle shares the SAME backing
+   * resource as an rwa_texture_view instead of falling through to unwritten direct import. */
+  fd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen,
+                                             MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
+  id swtex = [dev newTextureWithDescriptor:fd iosurface:f16_38 plane:0];
+  AnnibaleMetalTexture *wt = wtex, *swt = swtex;
+  check("#71 swapped-swizzle ShaderRead shares canonical backing without direct import",
+        swtex != nil && swtex != wtex && imports == 0 && buffers == b0 + 1 &&
+        swt->_parentTexture == wtex && swt->_texture->storage_owner == wt->_texture &&
+        swt->_texture->res == wt->_texture->res && swt->_texture->pixels == wt->_texture->pixels &&
+        swt->_texture->swizzled && swt->_texture->sw_r == MTLTextureSwizzleBlue &&
+        swt->_texture->sw_b == MTLTextureSwizzleRed);
+  /* Intra-commit write into wtex is immediately visible through swtex before writeback. */
+  memset(wt->_texture->pixels, 0x42, 38 * 4 * 8);
+  check("#71 intra-commit write visible through swizzled view before writeback",
+        swt->_texture->pixels[0] == 0x42 && swt->_texture->pixels[38 * 4 * 8 - 1] == 0x42);
+  /* Second IOSurfaceRef wrapper from IOSurfaceLookup(id) also shares canonical backing. */
+  IOSurfaceRef f16_dup = IOSurfaceLookup(IOSurfaceGetID(f16_38));
+  if (f16_dup != NULL) {
+   id duptex = [dev newTextureWithDescriptor:fd iosurface:f16_dup plane:0];
+   AnnibaleMetalTexture *dt = duptex;
+   check("#71 IOSurfaceLookup handle shares canonical backing",
+         duptex != nil && imports == 0 && buffers == b0 + 1 &&
+         dt->_texture->storage_owner == wt->_texture && dt->_texture->pixels == wt->_texture->pixels);
+   [duptex release];
+   CFRelease(f16_dup);
+  }
+  fd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                             MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+  /* Writeback reaches IOSurface memory cleanly. */
+  wt->_texture->backing->written = true; gpu.written_buffer_textures++;
+  rwa_buffer_textures_writeback(&gpu);
+  uint8_t *p16 = (uint8_t *)IOSurfaceGetBaseAddress(f16_38);
+  check("#65 RGBA16Float writeback updates IOSurface memory", p16[0] == 0x42 && p16[320 * 3 + 37 * 8 + 7] == 0x42);
+  [swtex release]; [rtex release]; [wtex release];
+
+  /* #71 BGRA8Unorm / BGRA8Unorm_sRGB + unaligned pitch (bpr=160 % 64 != 0): linear write and
+   * sRGB + RGB1 swizzle read share one canonical BGRA8Unorm backing texture. */
+  {
+   IOSurfaceRef bgra34 = IOSurfaceCreate((CFDictionaryRef)@{
+    (id)kIOSurfaceWidth:@34, (id)kIOSurfaceHeight:@4, (id)kIOSurfaceBytesPerElement:@4,
+    (id)kIOSurfaceBytesPerRow:@160, (id)kIOSurfacePixelFormat:@((uint32_t)'BGRA'),
+    (id)kIOSurfaceAllocSize:@(160*4)});
+   if (!bgra34) abort();
+   described = (struct ann_surface){ .surface=IOSurfaceGetID(bgra34), .size=IOSurfaceGetAllocSize(bgra34),
+    .pixelFormat=IOSurfaceGetPixelFormat(bgra34), .planes=IOSurfaceGetPlaneCount(bgra34) };
+   MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+    width:34 height:4 mipmapped:NO];
+   bd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+   unsigned bb0 = buffers;
+   imports = 0;
+   id linTex = [dev newTextureWithDescriptor:bd iosurface:bgra34 plane:0];
+   bd.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+   bd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                              MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
+   id srgbTex = [dev newTextureWithDescriptor:bd iosurface:bgra34 plane:0];
+   AnnibaleMetalTexture *lt = linTex, *st = srgbTex;
+   check("#71 BGRA8 linear and sRGB+RGB1 view share canonical backing",
+         linTex != nil && srgbTex != nil && buffers == bb0 + 1 && imports == 0 &&
+         st->_parentTexture == linTex && st->_texture->storage_owner == lt->_texture &&
+         st->_texture->res == lt->_texture->res && st->_texture->view_format == MTLPixelFormatBGRA8Unorm_sRGB &&
+         st->_texture->sw_a == MTLTextureSwizzleOne);
+   [srgbTex release]; [linTex release];
+   CFRelease(bgra34);
+  }
+  /* Re-bind f16_38 described metadata before follow-up direct import check. */
+  described = (struct ann_surface){ .surface=IOSurfaceGetID(f16_38), .size=IOSurfaceGetAllocSize(f16_38),
+   .pixelFormat=IOSurfaceGetPixelFormat(f16_38), .planes=IOSurfaceGetPlaneCount(f16_38) };
+  /* After releasing copy-backed wrappers, RenderTarget-only (usage=5) still imports directly. */
+  fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+  imports = 0; b0 = buffers;
+  id rt = [dev newTextureWithDescriptor:fd iosurface:f16_38 plane:0];
+  check("#65 RenderTarget-only RGBA16Float bpr=320 stays direct import", rt != nil && imports == 1 && buffers == b0);
+  [rt release]; CFRelease(f16_38);
+
+  /* 16x4 RGBA16Float bpr=128 (% 128 == 0) with ShaderWrite stays direct import. */
+  IOSurfaceRef f16_16 = IOSurfaceCreate((CFDictionaryRef)@{
+   (id)kIOSurfaceWidth:@16, (id)kIOSurfaceHeight:@4, (id)kIOSurfaceBytesPerElement:@8,
+   (id)kIOSurfaceBytesPerRow:@128, (id)kIOSurfacePixelFormat:@((uint32_t)'RGhA'),
+   (id)kIOSurfaceAllocSize:@(128*4)});
+  if (!f16_16) abort();
+  described = (struct ann_surface){ .surface=IOSurfaceGetID(f16_16), .size=IOSurfaceGetAllocSize(f16_16),
+   .pixelFormat=IOSurfaceGetPixelFormat(f16_16), .planes=IOSurfaceGetPlaneCount(f16_16) };
+  MTLTextureDescriptor *fd16 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+   width:16 height:4 mipmapped:NO];
+  fd16.usage = MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+  imports = 0; b0 = buffers;
+  id d16 = [dev newTextureWithDescriptor:fd16 iosurface:f16_16 plane:0];
+  check("#65 16x4 RGBA16Float bpr=128 ShaderWrite stays direct import", d16 != nil && imports == 1 && buffers == b0);
+  [d16 release]; CFRelease(f16_16);
+
+  /* 20x2 RGBA32Float bpr=320 (% 256 != 0) with ShaderWrite routes to copy. */
+  IOSurfaceRef f32_20 = IOSurfaceCreate((CFDictionaryRef)@{
+   (id)kIOSurfaceWidth:@20, (id)kIOSurfaceHeight:@2, (id)kIOSurfaceBytesPerElement:@16,
+   (id)kIOSurfaceBytesPerRow:@320, (id)kIOSurfacePixelFormat:@((uint32_t)'RGfA'),
+   (id)kIOSurfaceAllocSize:@(320*2)});
+  if (!f32_20) abort();
+  described = (struct ann_surface){ .surface=IOSurfaceGetID(f32_20), .size=IOSurfaceGetAllocSize(f32_20),
+   .pixelFormat=IOSurfaceGetPixelFormat(f32_20), .planes=IOSurfaceGetPlaneCount(f32_20) };
+  MTLTextureDescriptor *fd32 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+   width:20 height:2 mipmapped:NO];
+  fd32.usage = MTLTextureUsageShaderWrite;
+  imports = 0; b0 = buffers;
+  id w32 = [dev newTextureWithDescriptor:fd32 iosurface:f32_20 plane:0];
+  check("#65 20x2 RGBA32Float bpr=320 ShaderWrite routes to copy", w32 != nil && buffers == b0 + 1 && imports == 0);
+  [w32 release]; CFRelease(f32_20);
+ }
  printf("RESULT checks=%u failures=%u\n",checks,failures);return failures?1:0;
 } }
 '''
@@ -253,7 +465,8 @@ def source(driver, air):
     code = PREFIX + body(metal, 'struct rwa_texture_shape {') + ';\n'
     code += '\nstatic const char *\n' + body(texture, 'rw_shape_text(') + '\n'
     # Use definitions, not the forward declarations above the mirror code.
-    for kind, name in [('size_t', 'buffer_texture_span'), ('bool', 'buffer_textures_alias'),
+    for kind, name in [('size_t', 'buffer_texture_span'), ('uintptr_t', 'buffer_host_memory'),
+                       ('bool', 'buffer_textures_alias'),
                        ('void', 'buffer_texture_invalidate_peers')]:
         code += '\n' + body(mir, 'static ' + kind + '\n' + name + '(') + '\n'
     if 'struct rwa_btex_pin {' in mir:
@@ -277,6 +490,7 @@ def source(driver, air):
         code += '\n' + ret + '\n' + body(drawable,marker) + '\n'
     code += '\nstatic id\n' + body(texture,'rw_surface_through_copy(') + '\n'
     code += '@implementation AnnibaleMetalDevice\n'
+    code += '- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)s iosurface:(void *)f { (void)s; (void)f; abort(); }\n'
     code += r'''
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)n options:(NSUInteger)o deallocator:(void(^)(void *,NSUInteger))block {
  (void)o;if(reject_buffer)return nil;buffers++;
@@ -288,7 +502,10 @@ def source(driver, air):
     code += body(texture,'- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:') + '\n@end\n'
     code += '@implementation AnnibaleMetalTexture\n'
     for marker in ['- (instancetype)initWithAnnibaleDevice:', '- (void)dealloc', '- (void)annibaleSetBuffer:',
-        '- (void)annibaleSetSurface:', '- (NSUInteger)usage']:
+        '- (void)annibaleApplyDescriptorSwizzle:', '- (void)annibaleSetSurface:',
+        '- (void)annibaleSetRotationStorage:', '- (id)annibaleViewWithPixelFormat:',
+        '- (id)buffer', '- (NSUInteger)bufferOffset', '- (NSUInteger)bufferBytesPerRow',
+        '- (NSUInteger)pixelFormat', '- (NSUInteger)usage', '- (MTLTextureSwizzleChannels)swizzle']:
         code += body(texture,marker) + '\n'
     return code + '@end\n' + MAIN
 

@@ -421,6 +421,7 @@ static void IOLog(const char *format, ...) {
     logged += line;
 }
 static uint32_t bb_exec_stage;
+#include "annibale-bb-startup.inc"
 /* The clock: nanoseconds the test moves on by hand. */
 constexpr uint32_t kSecondScale = 1000000000u;
 static uint64_t now_abs = 1000000000u;     /* never 0, as on the device */
@@ -430,18 +431,18 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 
 /* The router: ports of node 1; the test hands the modem's messages to a port's receive callback. */
 struct annibale_qrtr_port { annibale_qrtr_receive_t receive; void *context; bool open; };
-static annibale_qrtr_port ports[64];
+static annibale_qrtr_port ports[128];
 static unsigned opens, closes, sends;
 static int send_error;
 struct sent_t { annibale_qrtr_port *port; uint32_t node, to, len; uint8_t data[96]; };
-static sent_t sent[256];
+static sent_t sent[512];
 static annibale_qrtr_port *fake_open(annibale_qrtr_receive_t receive, annibale_qrtr_server_t, void *context) {
-    assert(!locked && opens < 64);
+    assert(!locked && opens < 128);
     ports[opens] = { receive, context, true };
     return &ports[opens++];
 }
 static int fake_send(annibale_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length) {
-    assert(!locked && port->open && length <= sizeof(sent[0].data) && sends < 256);
+    assert(!locked && port->open && length <= sizeof(sent[0].data) && sends < 512);
     if (send_error != 0) return send_error;
     sent[sends].port = port; sent[sends].node = node; sent[sends].to = to; sent[sends].len = (uint32_t)length;
     memcpy(sent[sends++].data, data, length);
@@ -450,10 +451,14 @@ static int fake_send(annibale_qrtr_port *port, uint32_t node, uint32_t to, const
 static int fake_lookup(annibale_qrtr_port *, uint32_t, uint32_t, uint32_t) { return 0; }
 static void fake_close(annibale_qrtr_port *port) { assert(!locked && port->open); port->open = false; ++closes; }
 extern "C" const struct annibale_qrtr_ops annibale_qrtr = { fake_open, fake_send, fake_lookup, fake_close };
-/* WDS, NAS and UIM of the MPSS */
+/* WDS, DMS, NAS and UIM of the MPSS */
 static uint64_t mpss_generation = 1;
+static unsigned missing_service;
 extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port) {
+    if (missing_service) assert(!locked);
+    if (service == missing_service) return 0;
     switch (service) {
+    case 0x02: *node = 0; *port = 46; return mpss_generation;
     case 0x01: *node = 0; *port = 40; return mpss_generation;
     case 0x03: *node = 0; *port = 41; return mpss_generation;
     case 0x0b: *node = 0; *port = 42; return mpss_generation;
@@ -555,7 +560,7 @@ static void deliver(annibale_qrtr_port *port, uint32_t from, uint8_t type, uint3
     port->receive(port->context, 0, from, s, n);
 }
 static std::string status() {
-    char text[512];
+    char text[768];
     int n = annibale_bb_sahara_status(text, sizeof(text));
     assert(n > 0 && (size_t)n < sizeof(text));
     return text;
@@ -592,8 +597,10 @@ static void radio_diagnostics() {
     IOLockUnlock(bb_lock);
 }
 
-int main() {
+#include "annibale-bb-startup-cases.inc"
+int main(int argc, char **argv) {
     got_t got[128];
+    if (argc == 2) return check_startup(argv[1]);
     bb_lock = &lock_object;
     bb_published = 1;
     bbq_init(&bb_qmux, bb_find_server, NULL);
@@ -759,24 +766,7 @@ int main() {
     bb_usage_arg = 0;
 
 
-    /* the MPSS restarts: Sync on both channels, nothing in flight; a client that registers again gets a new port */
-    annibale_bb_modem_reset();
-    /* the messages before the stop, oldest first, the last request sent (UIM's 14, 30 s ago) among them */
-    assert(lines("annibale-bb: before the stop: -") == 80 && lines("before the stop: -30000 ms t svc 0xb cid 1 type 0 msg 0x4d txn 14 ") == 1);
-    n = drain(got);
-    assert(n == 2 && got[0].message == BBQ_CTL_SYNC && got[1].message == BBQ_CTL_SYNC && got[0].channel != got[1].channel);
-    assert(bb_qmux.mux[0].waiting == 0 && bb_qmux.mux[0].reopen == 1);
-    client after = open_client(0, 0x03);
-    request(after, 12);
-    annibale_bb_poll();
-    assert(!second->open && !sent[19].port->open && !sent[20].port->open && !ports[4].open && closes == 5);
-    assert(opens == 6 && sends == 29 && sent[28].port != second && sent[28].port->open && bb_qmux.mux[0].reopen == 0);
-    assert(bbq_rd16(sent[28].data + 1) != before_restart);
-    deliver(sent[28].port, 41, BBQ_RESPONSE, before_restart);
-    assert(drain(got) == 0 && bb_qmux.mux[0].dropped == 2);
-    deliver(sent[28].port, 41, BBQ_RESPONSE, bbq_rd16(sent[28].data + 1));
-    n = drain(got);
-    assert(n == 1 && got[0].cid == after.cid && got[0].channel == 0 && got[0].txn == 12);
+    #include "annibale-bb-restart.inc"
 
     /* Apple's COEX extensions are answered here with success; COEX's own messages go to the modem */
     client coex = open_client(0, 0x22);
@@ -841,11 +831,11 @@ int main() {
     bb_usage_arg = 0;
 
     /* preferences with Apple's TLVs only are answered here on both sub 0 and sub 1; mixed 0x33 strips Apple TLVs */
-    auto prefs = [&](const client &c, uint16_t txn, uint8_t type) {
+    auto prefs = [&](const client &c, uint16_t txn, uint8_t type, uint8_t nr = 1) {
         uint8_t q[BBQ_HDR + BBQ_SDU_HDR + 8];
         q[0] = 1; bbq_wr16(q + 1, sizeof(q) - 1); q[3] = 0; q[4] = 0x03; q[5] = c.cid;
         q[6] = BBQ_REQUEST; bbq_wr16(q + 7, txn); bbq_wr16(q + 9, 0x33); bbq_wr16(q + 11, 8);
-        q[13] = 0xa5; q[14] = 1; q[15] = 0; q[16] = 1;
+        q[13] = 0xa5; q[14] = 1; q[15] = 0; q[16] = nr;
         q[17] = type; q[18] = 1; q[19] = 0; q[20] = 0;
         host(c.channel, q, sizeof(q));
         annibale_bb_poll();
@@ -862,6 +852,37 @@ int main() {
     assert(prefs(second_sub, 49, 0x31) == 0 && sends == before_prefs + 2 && sent[before_prefs + 1].port == sub1_port);
     assert(sent[before_prefs + 1].len == BBQ_SDU_HDR + 4 && sent[before_prefs + 1].data[BBQ_SDU_HDR] == 0x31);
     assert(lines("stripped 1 Apple TLV(s)") == 2);
+
+    /* GH #7 Apple 5G switch (0xa5 -> per-sub 0x11+0x17=0 [4G omits 0x2e; 5G sends 0x2e=0] + TLV 0x11 bit-6 mask) */
+    {
+        unsigned sb = sends;
+        send_error = EAGAIN;
+        assert(prefs(after, 50, 0xa4, 0) == 1 && got[0].txn == 50 && sends == sb && lines("NAS mode preference sub 0") == 0);
+        send_error = 0;
+        annibale_bb_poll();
+        assert(sends == sb + 1 && sent[sb].len == BBQ_SDU_HDR + 9 && sent[sb].port != sent[28].port &&
+               bbq_rd16(sent[sb].data + 3) == 0x33 && bbq_rd16(sent[sb].data + 5) == 9u &&
+               sent[sb].data[7] == 0x11 && bbq_rd16(sent[sb].data + 10) == 0x001cu && sent[sb].data[12] == 0x17 &&
+               sent[sb].data[15] == 0u && lines("NAS mode preference sub 0 without 5G") == 1 && prefs(after, 51, 0xa4, 0) == 1 && sends == sb + 1);
+        uint8_t std_mode[BBQ_HDR + BBQ_SDU_HDR + 5] = { 1, BBQ_HDR + BBQ_SDU_HDR + 4, 0, 0, 0x03, after.cid,
+            BBQ_REQUEST, 52, 0, 0x33, 0, 5, 0, 0x11, 2, 0, 0x7f, 0x00 };
+        host(after.channel, std_mode, sizeof(std_mode)); annibale_bb_poll();
+        assert(drain(got) == 0 && sends == sb + 2 && sent[sb + 1].port == sent[28].port && bbq_rd16(sent[sb + 1].data + 10) == 0x003fu);
+        std_mode[5] = second_sub.cid; std_mode[7] = 53;
+        host(second_sub.channel, std_mode, sizeof(std_mode)); annibale_bb_poll();
+        assert(drain(got) == 0 && sends == sb + 3 && sent[sb + 2].port == sub1_port && bbq_rd16(sent[sb + 2].data + 10) == 0x007fu);
+        assert(prefs(second_sub, 54, 0xa4, 0) == 1 && sends == sb + 4 && sent[sb + 3].len == BBQ_SDU_HDR + 9 &&
+               bbq_rd16(sent[sb + 3].data + 10) == 0x001cu && lines("NAS mode preference sub 1 without 5G") == 1);
+        assert(prefs(after, 55, 0xa4, 1) == 1 && sends == sb + 5 && sent[sb + 4].len == BBQ_SDU_HDR + 16 &&
+               bbq_rd16(sent[sb + 4].data + 10) == 0x005cu && bbq_rd32(sent[sb + 4].data + 19) == 0u &&
+               lines("NAS mode preference sub 0 with 5G") == 1);
+        std_mode[5] = after.cid; std_mode[7] = 56;
+        host(after.channel, std_mode, sizeof(std_mode)); annibale_bb_poll();
+        assert(drain(got) == 0 && sends == sb + 6 && bbq_rd16(sent[sb + 5].data + 10) == 0x007fu);
+        uint8_t rat_rsp[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 3, 0, 0x33, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
+        sent[sb].port->receive(sent[sb].port->context, 0, 41, rat_rsp, sizeof(rat_rsp));
+        assert(lines("NAS mode preference sub 0 answer: error 0") == 1 && prefs(second_sub, 57, 0xa4, 1) == 1 && sends == sb + 7);
+    }
 
     /* Dual-slot BSP 0xb00c activation + UIM slot-isolated ICCID reads + 0x0032 card removal */
     {
@@ -948,8 +969,8 @@ int main() {
     assert(sends == before + 5 && sent[before+4].to == 40 && bb_tx_count == 0);
     assert(sent[before+4].len == BBQ_SDU_HDR + 15 && bbq_rd16(sent[before+4].data + 1) == 51);
     annibale_bb_modem_reset();
-    drain(got);
     annibale_bb_poll();
+    drain(got);
     before = sends;
     queue_bind();
     answer(before, false, true);
@@ -1016,8 +1037,8 @@ int main() {
     /* WDS IPA readiness gate: Bind waits while IPA is not ready; Start is rejected locally if IPA is not ready */
     {
         annibale_bb_modem_reset();
-        drain(got);
         annibale_bb_poll();
+        drain(got);
         client data2 = open_client(0, BBQ_SERVICE_WDS);
         ipa_ready_stub = false;
         before = sends;
@@ -1062,6 +1083,7 @@ int main() {
         assert(drain(got) == 1 && got[0].service == 0xe1 && got[0].txn == 78 &&
                got[0].message == 0x0099u && got[0].err == BBQ_ERR_NOT_SUPPORTED);
     }
+    #include "annibale-bb-dms.inc"
     puts("bb shared port worker path: PASS");
     return 0;
 }
@@ -1097,12 +1119,22 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "\t\tif (v[0] < BBQ_NAS_SUBS) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
     ("AnnibaleBaseband.cpp", "if (new_len != 0) {", "if (false && new_len != 0) {"),
+    ("AnnibaleBaseband.cpp", "(v[0] == 0) != bb_rat[sub].off", "true"),
+    ("AnnibaleBaseband.cpp", "uint32_t mlen = rat_off ? (BBQ_SDU_HDR + 9u) : (BBQ_SDU_HDR + 16u);", "uint32_t mlen = BBQ_SDU_HDR + 16u;"),
+    ("AnnibaleBaseband.cpp", "bbq_wr16(tlvs + off + 3, mode & ~BB_MODE_NR5G_BIT);", "(void)mode;"),
     ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
+    ("AnnibaleBaseband.cpp", "if (bb_dms_mode_tlv(sdu, n, 0x14u) != 1) {", "if (false) {"),
+    ("AnnibaleBaseband.cpp", "\tbb_dms_cancel_locked(true);\n\tuint32_t size = 0;", "\tuint32_t size = 0;"),
+    ("AnnibaleBaseband.cpp", "bb_dms_restore.mode = (uint8_t)bb_dms.previous;", "bb_dms_restore.mode = 0u;"),
+    ("AnnibaleBaseband.cpp", "bb_dms_restore.armed && !bb_dms_restore.in_flight && now >= bb_dms_restore.ready_at", "bb_dms_restore.armed && !bb_dms_restore.in_flight"),
+    ("AnnibaleBaseband.cpp", "if (result == 0 && error == 0 && bb_dms.server == bb_dms_restore.server) {", "if (bb_dms.server == bb_dms_restore.server) {"),
+    ("AnnibaleBaseband.cpp", "if (bb_dms_restore.in_flight && now >= bb_dms_restore.timeout_at) {", "if (false) {"),
 )
 
 
 def build(tmp, dev, bridge, quiet=False):
     """Compile and run both programs against the headers in `dev` and the bridge source text; True if all pass."""
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     kernel = "\n".join((
         KERNEL_STUBS,
         excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
@@ -1113,6 +1145,7 @@ def build(tmp, dev, bridge, quiet=False):
         excerpt(bridge, "/* ------------------------------------------------------------------ the modem side",
                 "/* ------------------------------------------------------------------ asynchronous completions"),
         bridge[bridge.index("int\nannibale_bb_sahara_status"):],
+        clients[clients.index("void\nannibale_bb_start(void)"):],
         KERNEL_CASES))
     src, exe = Path(tmp) / "core.c", Path(tmp) / "core"
     src.write_text(CORE)
@@ -1121,7 +1154,7 @@ def build(tmp, dev, bridge, quiet=False):
     wsrc, wexe = Path(tmp) / "worker.cpp", Path(tmp) / "worker"
     wsrc.write_text(kernel)
     runs.append((["c++", "-std=c++17", *FLAGS, "-Wno-unused-variable", "-Wno-unused-const-variable",
-                  "-I", str(dev), "-I", str(SYS), str(wsrc), "-o", str(wexe)], wexe))
+                  "-I", str(dev), "-I", str(SYS), "-I", str(Path(__file__).parent), str(wsrc), "-o", str(wexe)], wexe))
     for cmd, binary in runs:
         subprocess.run(cmd, check=True)
         result = subprocess.run([str(binary)], capture_output=True, text=True)
@@ -1130,6 +1163,8 @@ def build(tmp, dev, bridge, quiet=False):
             sys.stderr.write(result.stderr)
         if result.returncode != 0:
             return False
+    for scenario in ("late", "early", "reset", "disabled"):
+        subprocess.run([str(wexe), scenario], check=True)
     return True
 
 

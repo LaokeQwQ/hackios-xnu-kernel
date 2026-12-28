@@ -45,11 +45,14 @@
 #define DCS_DEFAULT             4u              /* fb_dcs without the boot-arg */
 
 static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
+/* Opt-in DDIC hardware dimming (53 28, DD=1); default 0 keeps UEFI 53 20 (DD=0) to avoid fighting software fades. */
+static TUNABLE(uint32_t, gFBDimDcs, "fb_dim_dcs", 0);
 
 /* MiniAppleARMBacklight.cpp's: bl_trace=1 traces every request there and every write the panel gets here. */
 extern "C" {
 extern uint32_t annibale_bl_trace;
 void annibale_tl(const char * format, ...) __printflike(1, 2);
+bool annibale_backlight_hbm_enabled(void);
 }
 
 #define DCS_DSI0_PHYS           0x0ae94000UL
@@ -95,7 +98,8 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 #define DSI_INTF_FRAME_COUNT    0xac
 
 #define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
-#define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
+#define DCS_PANEL_MAX           0x1a5eu         /* mi,max-brightness-normal (776.64 nits) */
+#define DCS_PANEL_HBM_MAX       0x34bcu         /* K90 OTA RemapThreshold (13500 -> 1999.71 nits) */
 #define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
 #define DCS_TEST_OTHER          0x200u
 #define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
@@ -104,6 +108,8 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 #define DCS_DONE_MS             50u
 #define DCS_SETTLE_MS           300u
 #define DCS_CHECKS              8u
+#define DCS_HBM_CHECKS          8u              /* first 8 writes > 0x1a5e verify 0x52 readback */
+#define DCS_HBM_TOLERANCE       16u             /* max DBV delta before falling back to 0x1a5e */
 #define DCS_LOGGED_WRITES       16u
 
 enum { DCS_OFF, DCS_START, DCS_READY, DCS_FAILED };      /* OFF also once the tests of fb_dcs 1 to 3 are done */
@@ -116,11 +122,21 @@ static struct {
 	uint64_t        period;
 	int             state;
 	bool            canRead;
+	bool            hbm_fallback;   /* true after panel rejects > 0x1a5e DBV (atomic) */
+	bool            dim_active;     /* true when fb_dim_dcs=1 enabled DD=1 (53 28) */
 	uint32_t        sent;           /* the last value written, 0 none */
 	uint32_t        want;           /* the last value asked for, 0 none (atomic) */
 	uint64_t        sentAt;         /* (atomic) */
-	uint32_t        writes, checks;
+	uint32_t        writes, checks, hbm_checks, hbm_rejected;
+	int32_t         ctrl_display;   /* last DCS 0x54 (Get CTRL Display) readback, -1 if unread (atomic) */
 } dcs;
+
+static uint32_t
+dcs_max(void)
+{
+	return annibale_backlight_hbm_enabled() && !__atomic_load_n(&dcs.hbm_fallback, __ATOMIC_ACQUIRE) ?
+	    DCS_PANEL_HBM_MAX : DCS_PANEL_MAX;
+}
 
 struct dcs_regs {
 	uint32_t ctrl, status, fifo, dma, trig, ints, timeout, ack, tpg;
@@ -307,7 +323,7 @@ dcs_read(uint8_t cmd)
 	return value;
 }
 
-/* 51 hi lo (qcom,mdss-dsi-bl-inverted-dbv: high byte first), VALUE clamped to the panel's range. */
+/* 51 hi lo (qcom,mdss-dsi-bl-inverted-dbv: high byte first), VALUE clamped to the active panel range. */
 static bool
 dcs_write(uint32_t value, bool log)
 {
@@ -315,8 +331,9 @@ dcs_write(uint32_t value, bool log)
 	struct dcs_regs b, a;
 	uint64_t began, us;
 	const char * why;
+	uint32_t hi_max = dcs_max();
 
-	value = value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > DCS_PANEL_MAX ? DCS_PANEL_MAX : value;
+	value = value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > hi_max ? hi_max : value;
 	words[0] = 0xc0390003u;                         /* last, long packet; 0x39; 3 bytes */
 	words[1] = 0xff000000u | (value & 0xff) << 16 | (value >> 8 & 0xff) << 8 | 0x51u;
 	dcs_snap(&b);
@@ -411,6 +428,51 @@ dcs_look(void)
 
 extern "C" bool annibale_backlight_load(uint32_t *panel_v_out, uint32_t *millinits_out);
 
+/* Program DCS 0x53 (Write CTRL Display): 53 28 (BCTRL=1, DD=1) or 53 20 (BCTRL=1, DD=0), with dcs.lock held. */
+static bool
+dcs_set_ctrl_dimming(bool enable, bool verify_readback)
+{
+	uint32_t pkt = enable ? 0x80152853u : 0x80152053u;
+	struct dcs_regs b, a;
+	const char * why;
+
+	dcs_snap(&b);
+	why = dcs_send(&pkt, 1, 4);
+	dcs_snap(&a);
+	if (why == NULL) {
+		why = dcs_problem(&b, &a);
+	}
+	if (why != NULL) {
+		dcs_fail(why);
+		return false;
+	}
+	dcs.dim_active = enable;
+	if (verify_readback && dcs.canRead) {
+		int32_t ctrl = dcs_read(0x54);
+		if (ctrl >= 0) {
+			__atomic_store_n(&dcs.ctrl_display, ctrl, __ATOMIC_RELEASE);
+			uint32_t dd = ((uint32_t) ctrl >> 3) & 1u;
+			IOLog("MiniIOMobileFramebuffer: dcs: after 53 %02x: ctrl display (0x54) %#x (DD=%u)\n",
+			    enable ? 0x28u : 0x20u, ctrl, dd);
+			if (enable && dd == 0u) {
+				dcs.dim_active = false;
+				return false;
+			}
+		}
+	}
+	return dcs.state != DCS_FAILED;
+}
+
+/* Restore UEFI's 53 20 (DD=0) before returning to loader or powering off; other CPUs are stopped. */
+static void
+dcs_quiesce(void)
+{
+	if (dcs.dsi == 0 || !dcs.dim_active || dcs.state != DCS_READY) {
+		return;
+	}
+	(void) dcs_set_ctrl_dimming(false, false);
+}
+
 /* The start's checks, with dcs.lock held. */
 static void
 dcs_test(void)
@@ -432,6 +494,14 @@ dcs_test(void)
 	(void) dcs_read(0x0a);
 	level = dcs.state != DCS_FAILED && dcs.canRead ? dcs_read(0x52) : -1;
 	boot = level > 0 ? (uint32_t) level : 0;
+	if (dcs.state != DCS_FAILED && dcs.canRead) {
+		int32_t ctrl = dcs_read(0x54);
+		__atomic_store_n(&dcs.ctrl_display, ctrl, __ATOMIC_RELEASE);
+		if (ctrl >= 0) {
+			IOLog("MiniIOMobileFramebuffer: dcs: ctrl display (0x54) %#x (BCTRL=%u DD=%u BL=%u)\n",
+			    ctrl, (ctrl >> 5) & 1, (ctrl >> 3) & 1, (ctrl >> 2) & 1);
+		}
+	}
 	if (dcs.state == DCS_FAILED) {
 		return;
 	}
@@ -444,12 +514,16 @@ dcs_test(void)
 	if (dcs.state == DCS_FAILED) {
 		return;
 	}
+	if (gFBDimDcs != 0 && gDcs >= 4) {
+		(void) dcs_set_ctrl_dimming(true, true);
+		if (dcs.state == DCS_FAILED) {
+			return;
+		}
+	}
 	dcs.state = gDcs >= 4 ? DCS_READY : DCS_OFF;
 	if (gDcs >= 4) {
 		uint32_t saved_v = DCS_PANEL_MAX;
-		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
-			saved_v = DCS_PANEL_MAX;
-		}
+		(void) annibale_backlight_load(&saved_v, NULL);
 		dcs_write(saved_v, true);
 	}
 	IOLog("MiniIOMobileFramebuffer: dcs: %s\n", gDcs >= 4 ? "brightness goes to the panel" : "tests done, nothing more sent");
@@ -472,8 +546,11 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (still_paused() || flip_resume_probe_locked("dcs-write", false)) {
+			bool need_check = dcs.checks < DCS_CHECKS ||
+			    (want > DCS_PANEL_MAX && dcs.hbm_checks < DCS_HBM_CHECKS &&
+			     !__atomic_load_n(&dcs.hbm_fallback, __ATOMIC_ACQUIRE));
 			if (dcs_write(want, dcs.writes < DCS_LOGGED_WRITES || dcs.writes % 256 == 0) && dcs.canRead &&
-			    dcs.checks < DCS_CHECKS) {
+			    need_check) {
 				clock_interval_to_deadline(DCS_SETTLE_MS, kMillisecondScale, &settle);
 				thread_call_enter_delayed(dcs.check, settle);
 			}
@@ -490,13 +567,57 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 
 	IOLockLock(dcs.lock);
 	/* (not with the refresh paused for a screen that is off: a read would wake it for nothing) */
-	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
+	bool hbm_check = dcs.sent > DCS_PANEL_MAX && dcs.hbm_checks < DCS_HBM_CHECKS &&
+	    !__atomic_load_n(&dcs.hbm_fallback, __ATOMIC_ACQUIRE);
+	if (dcs.state == DCS_READY && dcs.canRead && (dcs.checks < DCS_CHECKS || hbm_check) &&
 	    (still_paused() || __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0 ||
 	    (gFBIdleProbe == 2 && flip_resume_probe_locked("dcs-read", true)))) {
-		dcs.checks++;
+		if (hbm_check) {
+			dcs.hbm_checks++;
+		}
+		if (dcs.checks < DCS_CHECKS) {
+			dcs.checks++;
+		}
 		read = dcs_read(0x52);
 		IOLog("MiniIOMobileFramebuffer: dcs: check %u of %u: panel reads %d, %#x written last (%s)\n", dcs.checks, DCS_CHECKS,
 		    read, dcs.sent, read < 0 ? "no read-back" : (uint32_t) read == dcs.sent ? "same" : "DIFFERENT");
+		if (hbm_check && read >= 0) {
+			uint32_t got = (uint32_t) read;
+			uint32_t diff = got > dcs.sent ? got - dcs.sent : dcs.sent - got;
+			if (got <= DCS_PANEL_MAX || diff > DCS_HBM_TOLERANCE) {
+				__atomic_fetch_add(&dcs.hbm_rejected, 1u, __ATOMIC_RELAXED);
+				__atomic_store_n(&dcs.hbm_fallback, true, __ATOMIC_RELEASE);
+				IOLog("MiniIOMobileFramebuffer: dcs: HBM readback mismatch (wrote %#x, panel read %#x): "
+				    "clamping back to %#x\n", dcs.sent, got, DCS_PANEL_MAX);
+				(void) dcs_write(DCS_PANEL_MAX, true);
+			}
+		}
+	}
+	IOLockUnlock(dcs.lock);
+}
+
+/*
+ * For boot-arg log_keep (osfmk/arm64/loader_log_keep.inc): what the panel says of itself, so that a screen that is
+ * dark can be told from a picture that is black. Mode 0x9c is a panel that is awake and on. Nothing with the screen off.
+ */
+extern "C" void MiniIOMobileFramebufferPanelNote(void);
+void
+MiniIOMobileFramebufferPanelNote(void)
+{
+	int32_t mode, level = -1;
+
+	if (dcs.lock == NULL) {
+		return;
+	}
+	IOLockLock(dcs.lock);
+	if (dcs.state == DCS_READY && dcs.canRead &&
+	    (still_paused() || __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0)) {
+		mode = dcs_read(0x0a);
+		if (dcs.state == DCS_READY && dcs.canRead) {
+			level = dcs_read(0x52);
+		}
+		IOLog("MiniIOMobileFramebuffer: dcs: note: mode %#x, brightness %d, %#x written last; frame %u, flip %llu%s\n", mode,
+		    level, dcs.sent, dcs_frames(), flip.flips, still_paused() ? ", still" : "");
 	}
 	IOLockUnlock(dcs.lock);
 }
@@ -528,10 +649,30 @@ MiniIOMobileFramebufferDCSWanted(void)
 	return __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 }
 
+/* Last DCS 0x54 (Get CTRL Display) value read during boot/probe, or -1 if unread. */
+static int32_t
+MiniIOMobileFramebufferDCSCtrlDisplay(void)
+{
+	return __atomic_load_n(&dcs.ctrl_display, __ATOMIC_ACQUIRE);
+}
+
+static uint32_t
+MiniIOMobileFramebufferDCSHbmRejected(void)
+{
+	return __atomic_load_n(&dcs.hbm_rejected, __ATOMIC_RELAXED);
+}
+
+static bool
+MiniIOMobileFramebufferDCSHbmActive(void)
+{
+	return annibale_backlight_hbm_enabled() && !__atomic_load_n(&dcs.hbm_fallback, __ATOMIC_ACQUIRE);
+}
+
 /* From flip_start, MDSS mapped and its register clocks on. The checks run on a thread call: boot goes on. */
 static void
 dcs_start(void)
 {
+	__atomic_store_n(&dcs.ctrl_display, -1, __ATOMIC_RELAXED);
 	if (gDcs == 0) {
 		return;
 	}

@@ -114,13 +114,65 @@ IOMobileFramebuffer::recordScanout(uint8_t * to, uint32_t width, uint32_t height
 	}
 }
 
+/* The resolved swap alone cannot tell whether a UI plane has a window for
+ * video. Sample alpha in display coordinates. Each bit represents a row
+ * of seven samples across the intersection. No image content is logged. */
+static void
+recordPlaneOverlap(const uint8_t *swap, MiniIOSurface **surfaces, unsigned i, unsigned j)
+{
+	MiniIOSurface *s = surfaces[i], *other = surfaces[j];
+	const auto &info = s->info;
+	bool ten = info.pixelFormat == FLIP_FOURCC_L10R;
+	if ((!ten && info.pixelFormat != FLIP_FOURCC_BGRA) || !s->kpixels || info.planeCount ||
+	    info.bytesPerElement != 4 || (uint64_t) info.bytesPerRow < (uint64_t) info.width * 4 ||
+	    (uint64_t) info.offset + (uint64_t) info.bytesPerRow * info.height > info.allocSize) return;
+	int32_t a[4], b[4], src[4], otherSrc[4];
+	memcpy(a, swap + SWAP_DEST(i), sizeof(a));
+	memcpy(b, swap + SWAP_DEST(j), sizeof(b));
+	memcpy(src, swap + SWAP_SOURCE(i), sizeof(src));
+	memcpy(otherSrc, swap + SWAP_SOURCE(j), sizeof(otherSrc));
+	if (src[0] < 0 || src[1] < 0 || src[2] <= 0 || src[3] <= 0 ||
+	    (uint64_t) src[0] + src[2] > info.width || (uint64_t) src[1] + src[3] > info.height) return;
+	int64_t lo[2], span[2];
+	for (unsigned axis = 0; axis < 2; axis++) {
+		int64_t endA = (int64_t) a[axis] + a[axis + 2], endB = (int64_t) b[axis] + b[axis + 2];
+		lo[axis] = a[axis] > b[axis] ? a[axis] : b[axis];
+		span[axis] = (endA < endB ? endA : endB) - lo[axis];
+		if (span[axis] <= 0) return;
+	}
+	uint64_t transparent = 0, opaque = 0;
+	unsigned zero = 0, full = 0;
+	for (unsigned row = 0; row < 64; row++) {
+		int64_t dy = lo[1] - a[1] + (2 * row + 1) * span[1] / 128;
+		size_t y = src[1] + dy * src[3] / a[3];
+		unsigned empty = 0, solid = 0;
+		for (unsigned col = 1; col <= 7; col++) {
+			int64_t dx = lo[0] - a[0] + col * span[0] / 8;
+			size_t x = src[0] + dx * src[2] / a[2];
+			uint8_t alpha = s->pixels()[y * info.bytesPerRow + x * 4 + 3];
+			if (ten) alpha = (alpha >> 6) * 85;
+			empty += alpha == 0;
+			solid += alpha == 255;
+		}
+		zero += empty;
+		full += solid;
+		if (empty >= 4) transparent |= 1ull << row;
+		if (solid >= 4) opaque |= 1ull << row;
+	}
+	annibale_tl("tl: overlap %u slot=%u fmt=%08x src=%d,%d,%d,%d dst=%d,%d,%d,%d other=%u fmt=%08x"
+	    " src=%d,%d,%d,%d dst=%d,%d,%d,%d zero=%u full=%u rows=%llx,%llx\n",
+	    swapWord(swap, SWAP_ID), i, info.pixelFormat, src[0], src[1], src[2], src[3], a[0], a[1], a[2], a[3],
+	    j, other->info.pixelFormat, otherSrc[0], otherSrc[1], otherSrc[2], otherSrc[3], b[0], b[1], b[2], b[3],
+	    zero, full, (unsigned long long) transparent, (unsigned long long) opaque);
+}
+
 /*
  * swap == NULL: recTailMain() asks for the panel as it is, because the last frame shown came too soon
  * after the one before it to be recorded (rec_stream) and no frame has come since.
  */
 void
-IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool clearedBlack,
-    bool drewPanel, uint64_t now)
+IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, MiniIOSurface ** surfaces,
+    bool clearedBlack, bool drewPanel, uint64_t now)
 {
 	bool tail = swap == NULL;
 	struct rec_header * header = (struct rec_header *) fRecBase;
@@ -183,12 +235,18 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 	frame = (struct rec_frame *) (fRecBase + fRecUsed);
 	frame->nanoseconds = since_start;
 	to = (uint8_t *) (frame + 1);
+	bool source = !tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
+	    s->info.width >= header->width && s->info.height >= header->height;
+	/* The DPU scales after fetch. Its copy buffer still has the source layout. */
+	bool scaled = !from_surface && flip.ready && dpuScale.active;
+	uint32_t fmt = source ? s->info.pixelFormat : scaled ? dpuScale.fmt : FLIP_FOURCC_BGRA;
 	if (clearedBlack && !fRecScanout && !tail && !from_surface) {
 		bzero(to, (size_t) header->width * header->height * 3);
-	} else if (!tail && (!fRecScanout || from_surface) && fSingleLayer && s != NULL &&
-	    s->info.width >= header->width && s->info.height >= header->height) {
-		uint32_t sw = s->info.width, sh = s->info.height, bpr = s->info.bytesPerRow;
-		const uint8_t * base = s->pixels();
+	} else if (source || scaled) {
+		uint32_t sw = source ? s->info.width : dpuScale.src_w;
+		uint32_t sh = source ? s->info.height : dpuScale.src_h;
+		uint32_t bpr = source ? s->info.bytesPerRow : dpuScale.stride;
+		const uint8_t * base = source ? s->pixels() : flip.va[flip.shown];
 
 		for (uint32_t y = 0; y < header->height; y++) {
 			uint32_t sy = (uint32_t) (((uint64_t) (y * REC_STEP + 1) * sh) / fPanelHeight);
@@ -197,6 +255,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 			for (uint32_t x = 0; x < header->width; x++) {
 				uint32_t sx = (uint32_t) (((uint64_t) (x * REC_STEP + 1) * sw) / fPanelWidth);
 				uint32_t pixel = from[sx < sw ? sx : sw - 1];
+				if (fmt == FLIP_FOURCC_L10R) pixel = dpu_scale_l10r_to_bgra(pixel);
 
 				*to++ = (uint8_t) (pixel >> 16);
 				*to++ = (uint8_t) (pixel >> 8);
@@ -226,13 +285,36 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 		FlushPoC_DcacheRegion((vm_offset_t) header, sizeof(*header));
 		return;
 	}
-	annibale_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u\n",
+	if (tail || surfaces == NULL) {
+		return;  /* No per-swap layer metadata for a tail sample. */
+	}
+	/* A submitted ID can survive an empty rectangle or fail lookup. Keep these
+	 * observations separate from the wire masks and the decision to draw. */
+	uint32_t resolved = 0, enabled = 0, empty_src = 0, empty_dst = 0;
+	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
+		if (!swapWord(swap, SWAP_SURFACE(i))) continue;
+		uint32_t bit = 1u << i;
+		if (surfaces[i]) resolved |= bit;
+		if (swapWord(swap, SWAP_ENABLED(i))) enabled |= bit;
+		if ((int32_t)swapWord(swap, SWAP_SOURCE(i) + 8) <= 0 ||
+		    (int32_t)swapWord(swap, SWAP_SOURCE(i) + 12) <= 0) empty_src |= bit;
+		if ((int32_t)swapWord(swap, SWAP_DEST(i) + 8) <= 0 ||
+		    (int32_t)swapWord(swap, SWAP_DEST(i) + 12) <= 0) empty_dst |= bit;
+	}
+	annibale_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u"
+	    " resolved=0x%x en=0x%x empty_src=0x%x empty_dst=0x%x direct=%u fmt=0x%08x\n",
 	    rec_idx, swapWord(swap, SWAP_ID), (unsigned long long) micros(now),
 	    flip.ready ? flip.shown : 0, drewPanel ? 1u : 0u,
 	    swapWord(swap, SWAP_LAYERS_SET), swapWord(swap, SWAP_LAYERS_CLEARED),
 	    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 	    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)),
-	    fLastBy0, fLastBy1, fLastBufSeqBefore, fLastBufSeqAfter, fLastAllDirty ? 1u : 0u);
+	    fLastBy0, fLastBy1, fLastBufSeqBefore, fLastBufSeqAfter, fLastAllDirty ? 1u : 0u,
+	    resolved, enabled, empty_src, empty_dst, from_surface ? 1u : 0u, fmt);
+	if (gRecRing && !(rec_idx % 32) && (resolved & (resolved - 1))) {
+		for (unsigned i = 0; i < SWAP_LAYERS; i++)
+			for (unsigned j = 0; j < SWAP_LAYERS; j++)
+				if (i != j && surfaces[i] && surfaces[j]) recordPlaneOverlap(swap, surfaces, i, j);
+	}
 }
 
 extern "C" int
@@ -310,7 +392,7 @@ IOMobileFramebuffer::recTailMain(thread_call_param_t self, thread_call_param_t u
 
 	IOLockLock(fb->fLock);
 	if (fb->fRecHeld && fb->fRecStreamFps != 0) {
-		fb->recordFrame(NULL, NULL, false, true, mach_absolute_time());
+		fb->recordFrame(NULL, NULL, NULL, false, true, mach_absolute_time());
 	}
 	IOLockUnlock(fb->fLock);
 }

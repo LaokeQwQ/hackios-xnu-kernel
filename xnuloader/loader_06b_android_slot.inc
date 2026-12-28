@@ -29,10 +29,15 @@ slot_set_active_other(void)
 	if (EFI_ERROR(ufs->get(ufs, &lun))) return "UFS Boot LUN read failed";
 	if (!slot_apply_active(android_slot)) return "Android slot GPT update failed";
 	if (lun != target) {
-		if (EFI_ERROR(ufs->set(ufs, target))) return "UFS Boot LUN update failed";
+		if (EFI_ERROR(ufs->set(ufs, target))) {
+			slot_snapshot.valid = 0;
+			return "UFS Boot LUN update failed";
+		}
 		lun = 0;
-		if (EFI_ERROR(ufs->get(ufs, &lun)) || lun != target)
+		if (EFI_ERROR(ufs->get(ufs, &lun)) || lun != target) {
+			slot_snapshot.valid = 0;
 			return "UFS Boot LUN verification failed";
+		}
 	}
 	print("slot: Android Boot LUN %d verified\n", (uint64_t)lun);
 	return NULL;

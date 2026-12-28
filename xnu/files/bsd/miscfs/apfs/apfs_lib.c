@@ -1314,7 +1314,9 @@ seek_cmp(const uint8_t *k, uint16_t kl, const struct seek_target *t)
 	if (type != t->type) {
 		return type < t->type ? -1 : 1;
 	}
-	if (t->with_nlh && kl >= 12 && le32(k + 8) < t->nlh) {
+	if (t->with_nlh && kl >= 12 &&
+	    (le32(k + 8) & ~(uint32_t)APFS_J_DREC_LEN_MASK) <
+	    (t->nlh & ~(uint32_t)APFS_J_DREC_LEN_MASK)) {
 		return -1;
 	}
 	if (t->with_off && kl >= 16 && le64(k + 8) < t->off) {
@@ -1594,76 +1596,7 @@ apfs_inode_size(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *si
 
 /* ------------------------------------------------------------------ directories */
 
-int
-apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
-{
-	struct apfs_cursor cur;
-	struct apfs_rec rec;
-	int error;
-
-	error = apfs_seek(&vol->tree, dir_id, APFS_TYPE_DIR_REC, &cur);
-	if (error) {
-		return error;
-	}
-	for (;;) {
-		char name[256];
-		uint32_t name_len;
-		uint64_t file_id;
-		uint8_t d_type;
-
-		error = apfs_cursor_next(&cur, &rec);
-		if (error == ENOENT) {
-			return 0;
-		}
-		if (error) {
-			return error;
-		}
-		if (rec.obj_id != dir_id || rec.type != APFS_TYPE_DIR_REC) {
-			return 0;
-		}
-		/*
-		 * iOS uses the hashed key: a word holding the name's length and a hash of it,
-		 * then the name.  The plain key has a 16-bit length instead; both are handled
-		 * so that a volume made elsewhere still reads.
-		 */
-		if (vol->hashed_names) {
-			if (rec.key_len < 12) {
-				return EIO;
-			}
-			name_len = le32(rec.key + 8) & APFS_J_DREC_LEN_MASK;
-			if (name_len == 0 || 12 + name_len > rec.key_len) {
-				return EIO;
-			}
-			if (name_len > sizeof(name)) {
-				return EIO;
-			}
-			memcpy(name, rec.key + 12, name_len);
-		} else {
-			if (rec.key_len < 10) {
-				return EIO;
-			}
-			name_len = le16(rec.key + 8);
-			if (name_len == 0 || 10 + name_len > rec.key_len) {
-				return EIO;
-			}
-			if (name_len > sizeof(name)) {
-				return EIO;
-			}
-			memcpy(name, rec.key + 10, name_len);
-		}
-		name_len--;                     /* the stored length counts the zero byte */
-		name[name_len] = '\0';
-		if (rec.val == NULL || rec.val_len < 18) {
-			return EIO;
-		}
-		file_id = le64(rec.val);
-		d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
-		error = cb(ctx, name, name_len, file_id, d_type);
-		if (error) {
-			return error;
-		}
-	}
-}
+#include "apfs_lib_readdir.inc"
 
 struct lookup_ctx {
 	const char *name;

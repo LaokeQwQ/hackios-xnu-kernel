@@ -161,9 +161,15 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	_hasSwizzle = YES;
 	BOOL identity = sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen &&
 			sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
-	if (!identity && mesa.texture_set_swizzle != NULL && _texture != NULL) {
-		mesa.texture_set_swizzle(_texture, (uint8_t)sw.red, (uint8_t)sw.green,
-					 (uint8_t)sw.blue, (uint8_t)sw.alpha);
+	if (!identity && mesa.texture_set_swizzle != NULL) {
+		if (_texture != NULL) {
+			mesa.texture_set_swizzle(_texture, (uint8_t)sw.red, (uint8_t)sw.green,
+						 (uint8_t)sw.blue, (uint8_t)sw.alpha);
+		}
+		if (_rotationStorage != NULL) {
+			mesa.texture_set_swizzle(_rotationStorage, (uint8_t)sw.red, (uint8_t)sw.green,
+						 (uint8_t)sw.blue, (uint8_t)sw.alpha);
+		}
 	}
 }
 
@@ -359,6 +365,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	char why[256] = { 0 };
 	struct rwa_texture_shape shape = _shape;
 	struct rwa_texture *view;
+	struct rwa_texture *storageView = NULL;
 	AnnibaleMetalTexture *texture;
 	unsigned first = (unsigned)levels.location;
 	unsigned num_levels = (unsigned)levels.length;
@@ -377,9 +384,26 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 			 rw_shape_text(&_shape, described, sizeof(described)), why);
 		return nil;
 	}
+	if (_rotationStorage != NULL) {
+		storageView = mesa.texture_view(_rotationStorage, (unsigned)format, first, num_levels,
+						why, sizeof(why));
+		if (storageView == NULL) {
+			char described[192];
+
+			mesa.texture_destroy(view);
+			rw_print("rotated texture storage view as format %lu, type %lu, levels %u+%u of %s: %s\n",
+				 (unsigned long)format, (unsigned long)type, first, num_levels,
+				 rw_shape_text(&_shape, described, sizeof(described)), why);
+			return nil;
+		}
+	}
 	if (mesa.texture_set_view_slices != NULL) {
 		mesa.texture_set_view_slices(view, (unsigned)type, (unsigned)slices.location,
 					     (unsigned)slices.length);
+		if (storageView != NULL) {
+			mesa.texture_set_view_slices(storageView, (unsigned)type, (unsigned)slices.location,
+						     (unsigned)slices.length);
+		}
 	}
 	BOOL identity = swizzle.red == MTLTextureSwizzleRed &&
 			swizzle.green == MTLTextureSwizzleGreen &&
@@ -388,6 +412,10 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	if (mesa.texture_set_swizzle != NULL && (!identity || _hasSwizzle)) {
 		mesa.texture_set_swizzle(view, (uint8_t)swizzle.red, (uint8_t)swizzle.green,
 					 (uint8_t)swizzle.blue, (uint8_t)swizzle.alpha);
+		if (storageView != NULL) {
+			mesa.texture_set_swizzle(storageView, (uint8_t)swizzle.red, (uint8_t)swizzle.green,
+						 (uint8_t)swizzle.blue, (uint8_t)swizzle.alpha);
+		}
 	}
 	shape.pixel_format = (unsigned)format;
 	shape.type = (unsigned)type;
@@ -402,13 +430,18 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 				: (type == MTLTextureTypeCubeArray ? MAX((unsigned)slices.length / 6u, 1u) : 1u);
 	texture = [[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:_owner texture:view
 							       shape:&shape iosurface:_iosurface plane:_iosurfacePlane];
-	if (texture != nil) {
-		texture->_parentTexture = [self retain];
-		texture->_parentRelativeLevel = levels.location;
-		texture->_parentRelativeSlice = slices.location;
-		texture->_swizzle = swizzle;
-		texture->_hasSwizzle = YES;
+	if (texture == nil) {
+		if (storageView != NULL)
+			mesa.texture_destroy(storageView);
+		return nil;
 	}
+	if (storageView != NULL)
+		[texture annibaleSetRotationStorage:storageView];
+	texture->_parentTexture = [self retain];
+	texture->_parentRelativeLevel = levels.location;
+	texture->_parentRelativeSlice = slices.location;
+	texture->_swizzle = swizzle;
+	texture->_hasSwizzle = YES;
 	return texture;
 }
 
@@ -686,68 +719,174 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
  *
  * Textures over one surface share its memory in Metal, and copies made per texture would each hold
  * bytes of their own: a draw into one would not reach a draw that samples another (backboardd made
- * three textures over one 240x240 surface in render89). So one texture of a pixel format and size
- * serves every request for that surface, kept in a table that holds it until nobody else does; a
- * request for a usage it was not made with replaces it with one made for both.
+ * three textures over one 240x240 surface in render89). Keep one canonical identity-swizzle linear
+ * backing texture per (device, surface ID or local pointer, plane, canonical format, WxH) and
+ * serve differing swizzles or sRGB views as rwa_texture_view children of that canonical texture so
+ * every view over the same surface shares one underlying Gallium resource inside a command buffer.
  */
 static id
 rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surface,
 			NSUInteger plane, const struct ann_surface *selected, void *allocation_base)
 {
-	static NSMutableDictionary *shared;   /* "surface plane format WxH" -> the retained texture */
+	static NSMutableDictionary *shared;
 	static pthread_mutex_t shared_lock = PTHREAD_MUTEX_INITIALIZER;
 	static unsigned said;
-	AnnibaleMetalTexture *texture, *before;
+	AnnibaleMetalTexture *canonical = nil, *before = nil;
 	NSUInteger usage = [d usage];
+	NSUInteger reqFmt = [d pixelFormat];
+	NSUInteger baseFmt = reqFmt;
+	MTLTextureSwizzleChannels sw = [d swizzle];
+	BOOL isIdentity = sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen &&
+			  sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
+	BOOL canView = mesa.texture_view != NULL;
+	BOOL shaderWriteOk = NO;
+	uint32_t sid = ann_surface_id(surface);
 	NSString *key;
-	id buffer;
+	id buffer = nil;
 	size_t row;
 
-	MTLTextureSwizzleChannels sw = [d swizzle];
-	row = selected->rowBytes;
-	key = [NSString stringWithFormat:@"%p %lu %lu %lux%lu %u,%u,%u,%u", surface, (unsigned long)plane,
-	       (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
-	       sw.red, sw.green, sw.blue, sw.alpha];
+	if (canView) {
+		switch (reqFmt) {
+		case MTLPixelFormatR8Unorm_sRGB:    baseFmt = MTLPixelFormatR8Unorm; break;
+		case MTLPixelFormatRG8Unorm_sRGB:   baseFmt = MTLPixelFormatRG8Unorm; break;
+		case MTLPixelFormatRGBA8Unorm_sRGB: baseFmt = MTLPixelFormatRGBA8Unorm; break;
+		case MTLPixelFormatBGRA8Unorm_sRGB: baseFmt = MTLPixelFormatBGRA8Unorm; break;
+		default: break;
+		}
+	}
+	switch (baseFmt) {
+	case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm:
+	case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
+	case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm:
+	case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float:
+	case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Snorm:
+	case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+	case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
+	case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm:
+	case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float:
+	case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Snorm:
+	case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint:
+	case MTLPixelFormatBGRA8Unorm:
+	case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint:
+	case MTLPixelFormatRG11B10Float: case MTLPixelFormatBGR10A2Unorm:
+	case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+	case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm:
+	case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
+	case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
+		shaderWriteOk = YES;
+		break;
+	default:
+		break;
+	}
+	BOOL needView = canView && (!isIdentity || reqFmt != baseFmt);
+
 	pthread_mutex_lock(&shared_lock);
+	if (selected == NULL && (shared == nil || [shared count] == 0)) {
+		pthread_mutex_unlock(&shared_lock);
+		return nil;
+	}
 	if (shared == nil)
 		shared = [[NSMutableDictionary alloc] init];
 	for (NSString *gone in [shared allKeys])
 		if ([[shared objectForKey:gone] retainCount] == 1)
 			[shared removeObjectForKey:gone];
-	before = [shared objectForKey:key];
-	if (before != nil && ([before usage] & usage) == usage) {
-		[before retain];
-		pthread_mutex_unlock(&shared_lock);
-		return before;
+	if (canView) {
+		if (sid != 0)
+			key = [NSString stringWithFormat:@"%p id:%u %lu %lu %lux%lu", device, sid,
+			       (unsigned long)plane, (unsigned long)baseFmt,
+			       (unsigned long)[d width], (unsigned long)[d height]];
+		else
+			key = [NSString stringWithFormat:@"%p ptr:%p %lu %lu %lux%lu", device, surface,
+			       (unsigned long)plane, (unsigned long)baseFmt,
+			       (unsigned long)[d width], (unsigned long)[d height]];
+	} else {
+		if (sid != 0)
+			key = [NSString stringWithFormat:@"%p id:%u %lu %lu %lux%lu %u,%u,%u,%u", device, sid,
+			       (unsigned long)plane, (unsigned long)reqFmt,
+			       (unsigned long)[d width], (unsigned long)[d height],
+			       sw.red, sw.green, sw.blue, sw.alpha];
+		else
+			key = [NSString stringWithFormat:@"%p ptr:%p %lu %lu %lux%lu %u,%u,%u,%u", device, surface,
+			       (unsigned long)plane, (unsigned long)reqFmt,
+			       (unsigned long)[d width], (unsigned long)[d height],
+			       sw.red, sw.green, sw.blue, sw.alpha];
 	}
-	d = [[d copy] autorelease];
-	[d setUsage:usage | (before != nil ? [before usage] :
-	    (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView))];
-	/* the buffer reads and writes the surface's memory for as long as it lives */
-	CFRetain(surface);
-	buffer = [device newBufferWithBytesNoCopy:allocation_base length:selected->size
-					  options:0 deallocator:^(void *bytes, NSUInteger length) {
-		(void)bytes; (void)length;
-		CFRelease(surface);
-	}];
-	if (buffer == nil) {
-		CFRelease(surface);
+	before = [shared objectForKey:key];
+	if (before != nil &&
+	    ([before usage] == 0 ||
+	     (usage != 0 ? ([before usage] & usage) == usage :
+	      (([before usage] & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+				  MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)) ==
+	       (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView))))) {
+		canonical = [before retain];
+		pthread_mutex_unlock(&shared_lock);
+		if (needView) {
+			id view = [canonical annibaleViewWithPixelFormat:reqFmt
+								  levels:NSMakeRange(0, 1)
+								  slices:NSMakeRange(0, 1)
+								    type:MTLTextureType2D
+								 swizzle:sw];
+			[canonical release];
+			return view;
+		}
+		return canonical;
+	}
+	if (selected == NULL) {
 		pthread_mutex_unlock(&shared_lock);
 		return nil;
 	}
-	texture = [buffer newTextureWithDescriptor:d offset:selected->offset bytesPerRow:row];
+	row = selected->rowBytes;
+	MTLTextureDescriptor *desc = [[d copy] autorelease];
+	if (canView) {
+		[desc setPixelFormat:baseFmt];
+		[desc setSwizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+							       MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha)];
+	}
+	NSUInteger baseUsage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+			       MTLTextureUsagePixelFormatView |
+			       (shaderWriteOk ? MTLTextureUsageShaderWrite : 0);
+	[desc setUsage:usage == 0 ? 0 : (usage | (before != nil ? [before usage] : baseUsage))];
+	if (before != nil && [before buffer] != nil &&
+	    [before bufferOffset] == selected->offset && [before bufferBytesPerRow] == row) {
+		buffer = [[before buffer] retain];
+	} else {
+		/* the buffer reads and writes the surface's memory for as long as it lives */
+		CFRetain(surface);
+		buffer = [device newBufferWithBytesNoCopy:allocation_base length:selected->size
+						  options:0 deallocator:^(void *bytes, NSUInteger length) {
+			(void)bytes; (void)length;
+			CFRelease(surface);
+		}];
+		if (buffer == nil) {
+			CFRelease(surface);
+			pthread_mutex_unlock(&shared_lock);
+			return nil;
+		}
+	}
+	canonical = [buffer newTextureWithDescriptor:desc offset:selected->offset bytesPerRow:row];
 	[buffer release];   /* the texture holds it (annibaleSetBuffer) */
-	if (texture != nil) {
-		[texture annibaleSetSurface:surface plane:plane];
-		[shared setObject:texture forKey:key];
+	if (canonical != nil) {
+		[canonical annibaleSetSurface:surface plane:plane];
+		[shared setObject:canonical forKey:key];
 	}
 	pthread_mutex_unlock(&shared_lock);
-	if (texture != nil && said < 64)
-		rw_print("surface %p of %lux%lu format %lu usage %#lx at %zu bytes a row is sampled "
-			 "through a copy%s (%u)\n", surface, (unsigned long)[d width],
-			 (unsigned long)[d height], (unsigned long)[d pixelFormat], (unsigned long)usage,
-			 row, before != nil ? ", replacing one of a narrower usage" : "", said++);
-	return texture;
+	if (canonical != nil && said < 64)
+		rw_print("surface %p (id %u) of %lux%lu format %lu (base %lu) usage %#lx at %zu bytes a row "
+			 "is sampled through a copy%s (%u)\n", surface, sid, (unsigned long)[d width],
+			 (unsigned long)[d height], (unsigned long)reqFmt, (unsigned long)baseFmt,
+			 (unsigned long)usage, row, before != nil ? ", replacing one of a narrower usage" : "",
+			 said++);
+	if (canonical != nil && needView) {
+		id view = [canonical annibaleViewWithPixelFormat:reqFmt
+							  levels:NSMakeRange(0, 1)
+							  slices:NSMakeRange(0, 1)
+							    type:MTLTextureType2D
+							 swizzle:sw];
+		[canonical release];
+		return view;
+	}
+	return canonical;
 }
 
 #include "annibalemetal_yuv.inc"
@@ -887,7 +1026,11 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 			    (unsigned long)rotation, rw_shape_text(&shape, described, sizeof(described)));
 			return nil;
 		}
-		return [self newRotatedTextureWithShape:&shape iosurface:s];
+		AnnibaleMetalTexture *rotated = [self newRotatedTextureWithShape:&shape iosurface:s];
+		if (rotated != nil && [(id)rotated respondsToSelector:@selector(annibaleApplyDescriptorSwizzle:)]) {
+			[(id)rotated performSelector:@selector(annibaleApplyDescriptorSwizzle:) withObject:d];
+		}
+		return rotated;
 	}
 	if (shape.pixel_format == 500 || shape.pixel_format == 505)
 		return rw_combined_yuv(self, d, s, p, &shape);
@@ -902,12 +1045,38 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 			 rw_shape_text(&shape, described, sizeof(described)), why);
 		return nil;
 	}
-	if (took.rowBytes % 64 != 0 || took.offset % 64 != 0) {
+	/* freedreno's fdl6_layout_image requires max(64, 16 * bpp) bytes a row for explicit
+	 * linear imports bound as shader images (usage == 0 or MTLTextureUsageShaderWrite):
+	 * 128 B for 8-byte texels (RG32*, RGBA16*) and 256 B for 16-byte texels (RGBA32*).
+	 * MiniIOSurface aligns rows to 64 B, so pitches that only satisfy 64 B route through
+	 * rw_surface_through_copy instead of failing direct import. */
+	NSUInteger row_align = 64;
+	if (shape.usage == 0 || (shape.usage & MTLTextureUsageShaderWrite)) {
+		switch (shape.pixel_format) {
+		case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+		case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm:
+		case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
+			row_align = 128;
+			break;
+		case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
+			row_align = 256;
+			break;
+		default:
+			break;
+		}
+	}
+	if (took.rowBytes % row_align != 0 || took.offset % 64 != 0) {
 		copy = rw_surface_through_copy(self, d, s, p, &took, allocation_base);
 		if (copy == nil)
 			rw_print("surface plane %lu copy allocation failed\n", (unsigned long)p);
 		return copy;
 	}
+	/* Reuse an active copy-backed texture over this surface (e.g. an RGBA16Float ShaderWrite
+	 * target routed through rw_surface_through_copy) so follow-up narrower-usage reads in
+	 * the same commit share the same backing before completion writeback. */
+	copy = rw_surface_through_copy(self, d, s, p, NULL, NULL);
+	if (copy != nil)
+		return copy;
 	texture = ann_texture_for_surface(_mesa, &took, p, (const struct ann_texture_shape *)&shape,
 					 &client_memory, why, sizeof(why));
 	if (texture == NULL && client_memory) {

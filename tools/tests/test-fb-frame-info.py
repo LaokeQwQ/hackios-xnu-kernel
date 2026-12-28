@@ -38,6 +38,7 @@ static bool PE_parse_boot_argn(const char *name, void *to, int) {
     if (!bootargs.count(name)) return false;
     memcpy(to, &bootargs[name], 4); return true;
 }
+#include "../../bsd/sys/annibale_graphics_boot.h"
 /* The panel: TE every PERIOD ticks from tick 1000 on; the counter runs at 59 ticks a count from 2510. */
 static const uint64_t PERIOD = 159253, ASLEEP = 777000;
 static uint64_t now_ticks = 1000 + 1200 * PERIOD;    /* ten seconds after the start */
@@ -70,32 +71,61 @@ static uint32_t refreshHz() { return 120; }
 static uint32_t gTouchLat = 1;
 static void annibale_tl(const char *, ...) {}
 #define kFBNotifyFrameInfo 3
+#define kFBNotifyRelbufInfo 7
 #define kFBNotifyTypes 8
+typedef void *fb_host_mach_port_t;
+#define mach_port_t fb_host_mach_port_t
+#undef MACH_PORT_NULL
+#define MACH_PORT_NULL ((mach_port_t)nullptr)
+static int port_refs = 0;
+static mach_port_t dead_port = (mach_port_t)~(uintptr_t)0;
+static mach_port_t non_mqueue_port = (mach_port_t)0xdead0001ul;
+static mach_port_t ipc_port_copy_send_mqueue(mach_port_t p) {
+    if (p == MACH_PORT_NULL || p == non_mqueue_port) return MACH_PORT_NULL;
+    if (p == dead_port) return dead_port;
+    port_refs++;
+    return p;
+}
+static void ipc_port_release_send(mach_port_t p) {
+    assert(p != MACH_PORT_NULL && p != dead_port && port_refs > 0);
+    port_refs--;
+}
 @DEFS@
 @STRUCT@
 class IOMobileFramebuffer { public:
     ~IOMobileFramebuffer() { assert(!fFrameInfoLock || !fFrameInfoLock->held); delete fFrameInfoLock; }
-    bool fFrameInfoOffered = false; IOLock *fFrameInfoLock = nullptr;
+    bool fFrameInfoOffered = false; bool fRelbufOffered = false; IOLock *fFrameInfoLock = nullptr;
     struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS] = {};
     IOMobileFramebufferUserClient *fFrameInfoClients[FRAME_INFO_CLIENTS] = {};
+    IOMobileFramebufferUserClient *fRelbufClients[FRAME_INFO_CLIENTS] = {};
+    std::map<std::string, std::pair<uint64_t, unsigned>> props;
+    void setProperty(const char *k, uint64_t v, unsigned bits) { props[k] = {v, bits}; }
     void frameInfoStart(void); IOReturn frameInfoClient(IOMobileFramebufferUserClient *, bool);
-    void frameInfoRequested(uint32_t, uint64_t); void frameInfoFlushed(uint32_t, uint64_t); void frameInfoDone(uint32_t, uint64_t); void frameInfoHold(uint32_t);
+    IOReturn relbufInfoClient(IOMobileFramebufferUserClient *, bool);
+    void frameInfoRequested(uint32_t, uint64_t); void frameInfoFlushed(uint32_t, uint64_t, uint64_t = 0);
+    void frameInfoDone(uint32_t, uint64_t, uint64_t = 0); void frameInfoHold(uint32_t);
 };
-struct Message { std::vector<uint64_t> args; };
+struct Message { uint64_t cb; std::vector<uint64_t> args; };
 class IOMobileFramebufferUserClient { public:
     ~IOMobileFramebufferUserClient() { assert(fLock && !fLock->held); delete fLock; }
     IOMobileFramebuffer *fOwner; IOLock *fLock = IOLockAlloc(); int fTask = 0; bool fClosed = false;
+    int refs = 1;
+    void retain() { assert(refs > 0); refs++; }
+    void release() { assert(refs > 0); refs--; }
     void *fPorts[kFBNotifyTypes] = {}; uint64_t fCallbacks[kFBNotifyTypes] = {}, fRefcons[kFBNotifyTypes] = {};
     uint32_t fFrameInfoMask = 0; std::vector<Message> got; bool full = false;
     void setAsyncReference64(OSAsyncReference64 ref, void *port, uint64_t cb, uint64_t refcon, int) {
         ref[0] = (uint64_t)port; ref[1] = cb; ref[2] = refcon;
     }
     IOReturn sendAsyncResult64WithOptions(OSAsyncReference64 ref, IOReturn, io_user_reference_t *a, uint32_t n, uint32_t options) {
-        assert(fLock->held == 0 && fOwner->fFrameInfoLock->held == 1 && options == kIOUserNotifyOptionCanDrop && ref[1] == 0x1234 && n <= 16);
+        assert(fLock->held == 0 && fOwner->fFrameInfoLock->held == 0 && refs >= 2 &&
+               options == kIOUserNotifyOptionCanDrop && (ref[1] == 0x1234 || ref[1] == 0x5678) && n <= 16);
+        assert(port_refs > 0);
         if (full) return 1;
-        got.push_back({std::vector<uint64_t>(a, a + n)}); return kIOReturnSuccess;
+        got.push_back({ref[1], std::vector<uint64_t>(a, a + n)}); return kIOReturnSuccess;
     }
     void frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags]);
+    void relbufInfo(uint32_t swap, uint64_t t1, uint64_t t2);
     struct Arguments { const uint64_t *scalarInput; uint32_t scalarInputCount; uint64_t *scalarOutput; uint32_t scalarOutputCount;
         void *structureOutput; uint32_t structureOutputSize; };
     IOReturn dispatch(uint32_t selector, Arguments *args);
@@ -148,10 +178,26 @@ static std::map<std::string, uint64_t> decode(const Message &m, uint32_t *swap) 
     assert(at == m.args.size()); return out;
 }
 
+/* As 23G90's IOMobileFramebuffer 0x229494aec does: strictly 5 scalars, orr x21 = args[1] | (args[2] << 32). */
+static void decode_relbuf(const Message &m, uint32_t *swap, uint64_t *t1, uint64_t *t2) {
+    assert(m.cb == 0x5678 && m.args.size() == 5);
+    assert(m.args[0] <= UINT32_MAX && m.args[1] <= UINT32_MAX && m.args[2] <= UINT32_MAX &&
+           m.args[3] <= UINT32_MAX && m.args[4] <= UINT32_MAX);
+    *swap = (uint32_t)m.args[0];
+    *t1 = m.args[1] | (m.args[2] << 32);
+    *t2 = m.args[3] | (m.args[4] << 32);
+}
+
 static uint64_t next_start(uint64_t t, uint64_t line) { uint64_t e = 1000 + line; return t < e ? e : e + ((t - e) / PERIOD + 1) * PERIOD; }
 
-static unsigned hurries;
+static unsigned hurries, speed_frames;
+static uint64_t sf_since, sf_done, sf_due, sf_period;
+static IOLock *sf_lock_check;
 extern "C" void adreno8_speed_hurry(void) { hurries++; }
+extern "C" void adreno8_speed_frame(uint64_t since, uint64_t done, uint64_t due, uint64_t period) {
+    assert(sf_lock_check == nullptr || sf_lock_check->held == 0);
+    speed_frames++; sf_since = since; sf_done = done; sf_due = due; sf_period = period;
+}
 
 /* near misses: N frames of which every EVERY-th leaves a refresh out, ready AFTER us past the start of that one */
 static unsigned near_misses(unsigned n, unsigned every, int after_us, bool meant) {
@@ -176,17 +222,18 @@ int main() {
     assert(near_misses(200, 20, 1000, false) == 0);         /* now and then */
     assert(near_misses(200, 1, 1000, true) == 0);           /* 60 frames a second, as asked for */
     assert(near_misses(200, 1, 1000, false) >= 40);
-    assert(gFrameInfo == 1 && gFrameInfoLeadUs == 5000);
-    bootargs["fb_frameinfo"] = 0;
+    assert(gFrameInfo == 1 && gFrameInfoLeadUs == 5000 && gFramePhase == 1 && gFBRelbuf == 1);
+    /* Explicit opt-out: fb_frameinfo=0, fb_relbuf=0, fb_framephase=0 disable each feature cleanly. */
+    bootargs["fb_frameinfo"] = 0; bootargs["fb_relbuf"] = 0; bootargs["fb_framephase"] = 0;
     IOMobileFramebuffer off; Client idle; idle.fOwner = &off;
-    off.frameInfoStart(); assert(!off.fFrameInfoOffered);
+    off.frameInfoStart(); assert(!off.fFrameInfoOffered && !off.fRelbufOffered && gFramePhase == 0 && gFBRelbuf == 0);
     unsigned scenarios = selector74(idle, 0);
     assert(off.frameInfoClient(&idle, true) == kIOReturnSuccess && off.fFrameInfoClients[0] == nullptr);
     off.frameInfoRequested(1, 0); off.frameInfoFlushed(1, 0); off.frameInfoDone(1, 0);
 
     bootargs["fb_frameinfo"] = 1; bootargs["fb_frameinfo_lead_us"] = 90000;
     IOMobileFramebuffer fb; Client c; c.fOwner = &fb; fb.frameInfoStart();
-    assert(fb.fFrameInfoOffered && gFrameInfoLeadUs == FRAME_INFO_LEAD_MAX_US);
+    assert(fb.fFrameInfoOffered && !fb.fRelbufOffered && gFramePhase == 0 && gFrameInfoLeadUs == FRAME_INFO_LEAD_MAX_US);
     scenarios += selector74(c, kFBFrameInfoTags);
     c.fPorts[3] = &c; c.fCallbacks[3] = 0x1234;
     assert(fb.frameInfoClient(&c, true) == kIOReturnSuccess && fb.frameInfoClient(&c, true) == kIOReturnSuccess);
@@ -243,6 +290,22 @@ int main() {
     gFrameInfoHold = 0; delayed_until = 0; swap++;
     fb.frameInfoRequested(swap, now_ticks + 4 * PERIOD + ASLEEP); fb.frameInfoHold(swap); fb.frameInfoDone(swap, 0);
     assert(delayed_until == 0); gFrameInfoHold = 1;
+    /* B4 governor frame hook: called outside fFrameInfoLock with requested due or taken fallback minus margin. */
+    sf_lock_check = fb.fFrameInfoLock; speed_frames = 0;
+    gFrameInfoLeadUs = 2500; now_ticks = next_start(now_ticks, 0) + 10000; swap++;
+    uint64_t due_margin = (uint64_t)FRAME_INFO_DUE_MARGIN_US * 1000ull * 12 / 625;
+    uint64_t req_due = now_ticks + PERIOD - 48000 + ASLEEP;
+    fb.frameInfoRequested(swap, req_due);
+    fb.frameInfoFlushed(swap, now_ticks, 0); /* since == 0 -> skipped */
+    assert(speed_frames == 0);
+    fb.frameInfoFlushed(swap, now_ticks, now_ticks - 50000);
+    assert(speed_frames == 1 && sf_since == now_ticks - 50000 && sf_done == now_ticks &&
+           sf_due == now_ticks + PERIOD - due_margin && sf_period == fbPanel.period);
+    swap++; fb.frameInfoRequested(swap, 0);
+    fb.frameInfoFlushed(swap, now_ticks, now_ticks - 40000);
+    assert(speed_frames == 2 && sf_since == now_ticks - 40000 && sf_done == now_ticks &&
+           sf_due == flip.due - due_margin && sf_period == fbPanel.period);
+    fb.frameInfoDone(swap, 0); sf_lock_check = nullptr; gFrameInfoLeadUs = 0;
     /* A flush reported at once, its refresh still to come: the one before is on the panel. */
     gFrameInfoLeadUs = 0; start_line = 2510; now_ticks = next_start(now_ticks, 0) + 1000; swap++;
     fb.frameInfoRequested(swap, 0); fb.frameInfoFlushed(swap, now_ticks); fb.frameInfoDone(swap, 0);
@@ -254,14 +317,165 @@ int main() {
     size_t n = c.got.size(); change[1] = 2; c.dispatch(73, &args); swap++;
     fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); auto one = decode(c.got.back(), &seen);
     assert(one.size() == 1 && one["Requested_presentation"] == 9 && c.got.size() == n + 1);
-    c.full = true; swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(gFrameInfoUnsent == 1); c.full = false;
+    /* Dead / non-mqueue port rejection on Type 3 FrameInfo (matches RelbufInfo send-right safety). */
+    size_t prev_fi = c.got.size();
+    c.fPorts[3] = dead_port;
+    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0);
+    assert(c.got.size() == prev_fi && port_refs == 0 && c.refs == 1);
+    c.fPorts[3] = non_mqueue_port;
+    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0);
+    assert(c.got.size() == prev_fi && port_refs == 0 && c.refs == 1);
+    c.fPorts[3] = &c;
+    /* Early boot underflow & zero-period safety: info->taken < lead and fbPanel.period == 0 never loop or wrap. */
+    uint64_t saved_now = now_ticks, saved_period = fbPanel.period;
+    gFrameInfoLeadUs = 5000; now_ticks = 2000; fbPanel.period = 0;
+    swap++; fb.frameInfoRequested(swap, 0); fb.fFrameInfo[swap % FRAME_INFO_SWAPS].taken = 500;
+    fb.frameInfoDone(swap, 0);
+    assert(c.got.size() == prev_fi + 1 && port_refs == 0 && c.refs == 1);
+    now_ticks = saved_now; fbPanel.period = saved_period; gFrameInfoLeadUs = 0;
+    n = c.got.size();
+    c.full = true; swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(gFrameInfoUnsent == 1 && port_refs == 0); c.full = false;
     gFrameInfo = 0; swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); gFrameInfo = 1;
     assert(fb.frameInfoClient(&c, false) == kIOReturnSuccess && fb.fFrameInfoClients[0] == nullptr);
-    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(c.got.size() == n + 1);
+    swap++; fb.frameInfoRequested(swap, 9); fb.frameInfoDone(swap, 0); assert(c.got.size() == n);
     Client more[FRAME_INFO_CLIENTS + 1];
     for (unsigned i = 0; i <= FRAME_INFO_CLIENTS; i++)
         assert(fb.frameInfoClient(&more[i], true) == (i < FRAME_INFO_CLIENTS ? kIOReturnSuccess : kIOReturnNoResources));
-    printf("frame info: %u selector 74 scenarios, 4000 swaps on a simulated panel passed\n", scenarios);
+
+    /* Type 7 RelbufInfo: explicit fb_relbuf=0 opt-out does not publish SupportRelbufInfoCb or deliver notifications. */
+    assert(!off.fRelbufOffered && off.props.count("SupportRelbufInfoCb") == 0);
+    assert(!fb.fRelbufOffered && fb.props.count("SupportRelbufInfoCb") == 0);
+    assert(fb.relbufInfoClient(&c, true) == kIOReturnSuccess && fb.fRelbufClients[0] == nullptr);
+
+    /* Type 7 RelbufInfo enabled (with high-32-bit timestamps > 2^32 to verify 32-bit half masking). */
+    bootargs["fb_frameinfo"] = 1; bootargs["fb_relbuf"] = 1; bootargs["fb_relbuf_phase"] = 0;
+    IOMobileFramebuffer fb7; Client c7; c7.fOwner = &fb7; fb7.frameInfoStart();
+    assert(fb7.fRelbufOffered && fb7.props.count("SupportRelbufInfoCb") == 1 &&
+           fb7.props["SupportRelbufInfoCb"].first == 1 && fb7.props["SupportRelbufInfoCb"].second == 32);
+    c7.fPorts[7] = &c7; c7.fCallbacks[7] = 0x5678;
+    assert(fb7.relbufInfoClient(&c7, true) == kIOReturnSuccess && fb7.relbufInfoClient(&c7, true) == kIOReturnSuccess);
+    assert(fb7.fRelbufClients[0] == &c7 && fb7.fRelbufClients[1] == nullptr);
+    now_ticks = (1ull << 33) + 500000;
+    uint64_t latched = now_ticks - 12345;
+    swap = 9001; gRelbufSent = gRelbufDropped = 0;
+    fb7.frameInfoRequested(swap, 0);
+    fb7.frameInfoDone(swap, 0, latched);
+    fb7.frameInfoDone(swap, 0, latched);  /* duplicate completion must not fire twice */
+    assert(c7.got.size() == 1 && gRelbufSent == 1 && gRelbufDropped == 0 && port_refs == 0);
+    uint32_t rswap = 0; uint64_t rt1 = 0, rt2 = 0;
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == latched + ASLEEP && rt2 == now_ticks + ASLEEP && rt1 <= rt2);
+
+    /* Clamping when latched > now and fallback when latched == 0; phase=1 uses FrameInfo shown. */
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks + 999);
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == now_ticks + ASLEEP && rt2 == now_ticks + ASLEEP);
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, 0);
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == rt2 && rt2 == now_ticks + ASLEEP);
+    gRelbufPhase = 1; gFrameInfoLeadUs = 2500;
+    now_ticks = next_start(now_ticks, 0) + 1000;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoFlushed(swap, now_ticks);
+    fb7.frameInfoDone(swap, 0, now_ticks);
+    decode_relbuf(c7.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 < rt2 && rt2 == now_ticks + ASLEEP);
+    gRelbufPhase = 0;
+
+    /* Dead port, non-mqueue port, full queue drop, runtime toggle, fb_frameinfo=0 independence, client capacity. */
+    size_t prev_got = c7.got.size();
+    c7.fPorts[7] = dead_port;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(c7.got.size() == prev_got && port_refs == 0);
+    c7.fPorts[7] = non_mqueue_port;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(c7.got.size() == prev_got && port_refs == 0);
+    c7.fPorts[7] = &c7; c7.full = true;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(gRelbufDropped == 1 && port_refs == 0);
+    c7.full = false; gFBRelbuf = 0;
+    swap++; fb7.frameInfoRequested(swap, 0); fb7.frameInfoDone(swap, 0, now_ticks);
+    assert(c7.got.size() == prev_got);
+    gFBRelbuf = 1;
+    assert(fb7.relbufInfoClient(&c7, false) == kIOReturnSuccess && fb7.fRelbufClients[0] == nullptr);
+    Client more7[FRAME_INFO_CLIENTS + 1];
+    for (unsigned i = 0; i <= FRAME_INFO_CLIENTS; i++)
+        assert(fb7.relbufInfoClient(&more7[i], true) == (i < FRAME_INFO_CLIENTS ? kIOReturnSuccess : kIOReturnNoResources));
+
+    /* fb_frameinfo=0 with fb_relbuf=1 still delivers Type 7 independently. */
+    bootargs["fb_frameinfo"] = 0; bootargs["fb_relbuf"] = 1;
+    IOMobileFramebuffer fb7_only; Client c7o; c7o.fOwner = &fb7_only; fb7_only.frameInfoStart();
+    assert(!fb7_only.fFrameInfoOffered && fb7_only.fRelbufOffered);
+    c7o.fPorts[7] = &c7o; c7o.fCallbacks[7] = 0x5678;
+    assert(fb7_only.relbufInfoClient(&c7o, true) == kIOReturnSuccess);
+    swap++; fb7_only.frameInfoRequested(swap, 0); fb7_only.frameInfoDone(swap, 0, now_ticks - 500);
+    assert(c7o.got.size() == 1 && port_refs == 0);
+    decode_relbuf(c7o.got.back(), &rswap, &rt1, &rt2);
+    assert(rswap == swap && rt1 == now_ticks - 500 + ASLEEP && rt2 == now_ticks + ASLEEP);
+
+    /* Adaptive FramePhase & RelbufInfo: default on (with explicit =0 opt-out tested above) and disabled under safe-graphics boot. */
+    assert(gFramePhase == 0);
+    bootargs["fb_frameinfo"] = 1; bootargs["fb_frameinfo_lead_us"] = 5000;
+    bootargs["fb_framephase"] = 1; bootargs["fb_relbuf"] = 1;
+    bootargs["fb_still"] = 1; bootargs["adreno8_governor"] = 1;
+    for (auto [safe, gfx] : {std::pair{1u, 0u}, {0u, 1u}, {1u, 1u}, {2u, 1u}, {1u, 2u}}) {
+        bootargs["annibale_safemode"] = safe;
+        bootargs["annibale_safe_gfx"] = gfx;
+        uint32_t gStill = 2, adreno8_governor = 1;
+        @GRAPHICS_START@
+        IOMobileFramebuffer fb_safe;
+        fb_safe.frameInfoStart();
+        unsigned expected = safe == 1 && gfx == 1 ? 0 : 1;
+        assert(gFramePhase == expected && gFBRelbuf == expected && gStill == expected && adreno8_governor == expected);
+        assert(fb_safe.fRelbufOffered == (expected != 0));
+        assert(gFrameInfoLeadUs == 5000 && fb_safe.fFrameInfoOffered);
+    }
+    bootargs.erase("annibale_safemode");
+    bootargs.erase("annibale_safe_gfx");
+    bootargs.erase("fb_framephase");
+    bootargs.erase("fb_relbuf");
+    gFramePhase = 1; gFBRelbuf = 1;
+    IOMobileFramebuffer fbp; Client cp; cp.fOwner = &fbp; fbp.frameInfoStart();
+    assert(fbp.fFrameInfoOffered && fbp.fRelbufOffered && gFramePhase == 1 && gFBRelbuf == 1 && gFrameInfoLeadUs == 5000);
+    cp.fPorts[3] = &cp; cp.fCallbacks[3] = 0x1234;
+    assert(fbp.frameInfoClient(&cp, true) == kIOReturnSuccess);
+    change[0] = 3; change[1] = 7;
+    assert(cp.dispatch(73, &args) == kIOReturnSuccess);
+    fbPanel.period = PERIOD;
+    uint64_t static_lead = 5000ull * 1000ull * 12 / 625;
+    uint64_t p_swap = 12000;
+    start_line = 2510;
+    /* 64 consecutive light swaps finishing ~2 ms after beat -> lead steps smoothly below static 5 ms ceiling. */
+    for (int i = 0; i < 64; i++) {
+        p_swap++;
+        uint64_t next = next_start(now_ticks, 0);
+        uint64_t cur_l = fb_frame_phase_lead(&fbFramePhase, static_lead);
+        uint64_t work = PERIOD / 5; /* ~1.67 ms work */
+        now_ticks = next > cur_l ? next - cur_l + work : next;
+        fbp.frameInfoRequested((uint32_t)p_swap, next - cur_l + ASLEEP);
+        fbp.frameInfoFlushed((uint32_t)p_swap, now_ticks);
+        now_ticks = next + 500;
+        fbp.frameInfoDone((uint32_t)p_swap, 0);
+    }
+    uint64_t adapted = fb_frame_phase_lead(&fbFramePhase, static_lead);
+    assert(fbFramePhase.active && adapted < static_lead && adapted >= PERIOD / 4);
+    /* Sustained late swaps (wanted refresh missed) restore lead back up toward static ceiling. */
+    for (int i = 0; i < 64; i++) {
+        p_swap++;
+        uint64_t next = next_start(now_ticks, 0);
+        uint64_t cur_l = fb_frame_phase_lead(&fbFramePhase, static_lead);
+        now_ticks = next + 2000;
+        /* Requested the refresh that just passed (next - PERIOD) -> missed by 1 refresh -> negative slack. */
+        fbp.frameInfoRequested((uint32_t)p_swap, next - PERIOD - cur_l + ASLEEP);
+        fbp.frameInfoFlushed((uint32_t)p_swap, now_ticks);
+        now_ticks = next_start(now_ticks, 0) + 500;
+        fbp.frameInfoDone((uint32_t)p_swap, 0);
+    }
+    assert(fb_frame_phase_lead(&fbFramePhase, static_lead) > adapted);
+    assert(fb_frame_phase_lead(&fbFramePhase, static_lead) <= static_lead);
+    assert(c.refs == 1 && c7.refs == 1 && c7o.refs == 1 && cp.refs == 1 && port_refs == 0);
+    gFramePhase = 0;
+
+    printf("frame info: %u selector 74 scenarios, 4000 swaps + type-7 RelbufInfo + FramePhase suite passed\n", scenarios);
 }
 '''
 
@@ -274,15 +488,21 @@ def between(text, start, end):
 def main():
     main_source = (KERNEL / "MiniIOMobileFramebuffer.cpp").read_text()
     client = (KERNEL / "MiniFramebufferUserClient.inc").read_text()
+    flip = (KERNEL / "MiniFramebufferFlip.inc").read_text()
+    gpu = (ROOT / "xnu/files/bsd/dev/adreno8/adreno8.c").read_text()
     prefix = PREFIX.replace("@DEFS@", between(main_source, "enum { kFBFrameInfoPresented", "#define FRAME_TIMES"))
     prefix = prefix.replace("@STRUCT@", between(main_source, "class IOMobileFramebufferUserClient;", "struct RowJob;"))
     suffix = SUFFIX.replace("@BRANCHES@", between(client, "\tcase kFBMethodChangeFrameInfo:", "\tcase kFBMethodRequestPowerChange:") +
                             between(client, "\tcase kFBMethodSupportedFrameInfo:", "\tcase kFBMethodGetBlock:"))
+    suffix = suffix.replace("@GRAPHICS_START@",
+                            between(flip, "const bool safe_graphics =", "if ((gFlip == 0") +
+                            between(flip, "if (!safe_graphics)", "flip.ready = true;") +
+                            between(gpu, 'PE_parse_boot_argn("adreno8_governor"', 'PE_parse_boot_argn("adreno8_target"'))
     with tempfile.TemporaryDirectory(prefix="frame-info-") as directory:
         source, binary = Path(directory) / "frame-info.cc", Path(directory) / "frame-info"
         source.write_text(prefix + (KERNEL / "MiniFramebufferFrameInfo.inc").read_text() + suffix)
         subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O1",
-                        "-fsanitize=address,undefined", str(source), "-o", str(binary)], check=True)
+                        "-fsanitize=address,undefined", f"-I{KERNEL}", str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
 
 

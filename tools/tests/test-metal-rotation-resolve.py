@@ -16,12 +16,18 @@ s = (k / 'annibalemetal_renderencoder_spi.inc').read_text()
 r = (k / 'annibalemetal_renderencoder.inc').read_text()
 t = (k / 'annibalemetal_texture.inc').read_text()
 shader_tex = t[t.index('- (struct rwa_texture *)mesaShaderTexture\n'):].split('\n}', 1)[0] + '\n}\n'
+view_method = t[t.index('- (id)annibaleViewWithPixelFormat:(NSUInteger)format\n'):].split('\n}\n', 1)[0] + '\n}\n'
+rot_getter = t[t.index('- (NSUInteger)rotation {'):].split('\n', 1)[0] + '\n'
+rot_setter = t[t.index('- (void)annibaleSetRotationStorage:'):].split('\n}', 1)[0] + '\n}\n'
+swizzle_apply = t[t.index('- (void)annibaleApplyDescriptorSwizzle:'):].split('\n}', 1)[0] + '\n}\n'
 copy_tex_branch = b[b.index('\tif (work->copyKind == RW_COPY_TEXTURE || work->copyKind == RW_BLIT_TEXTURE) {'):
                     b.index('\tsnprintf(why, why_size, "this compiler library does not implement')]
 blit = b[b.index('static void\nrw_record_resolve_blits('):].split('\n}', 1)[0] + '\n}\n'
 end = s[s.index('- (void)endEncoding\n'):].split('\n}', 1)[0] + '\n}\n'
 rot = r[r.index('- (void)recordRotatedColor:(id)texture load:(BOOL)load\n'):].split('\n}', 1)[0] + '\n}\n'
 imported = r[r.index('- (void)recordImportedColorPass:'):].split('\n}', 1)[0] + '\n}\n'
+stencil_load = r[r.index('- (void)recordSeparateStencilLoadIfNeeded\n'):].split('\n}', 1)[0] + '\n}\n'
+stencil_store = r[r.index('- (void)recordSeparateStencilStoreIfNeeded\n'):].split('\n}', 1)[0] + '\n}\n'
 clear = r[r.index('- (void)recordPassClear'):].split('\n}', 1)[0] + '\n}\n'
 droppable = r[r.index('- (BOOL)storeMayBeDropped:'):].split('\n}', 1)[0] + '\n}\n'
 store_actions = s[s.index('- (void)setColorStoreAction:(NSUInteger)action atIndex:'):
@@ -160,7 +166,7 @@ static unsigned unstored(unsigned action, unsigned late, int resolve, bool surfa
   if (resolve == 2) e->_resolveTo[1] = [to retain];
   AnnibaleMetalWork *first = nil, *last = nil;
   for (int i = 0; i < draws; i++) {
-    AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW;
+    AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW; draw->colorCount = 2;
     [cb recordWork:draw]; [e->_lastDraw release]; e->_lastDraw = draw;
     if (i == 0) first = draw;
     last = draw;
@@ -190,31 +196,132 @@ static void store_contract(void) {
   [e release];
 }
 static void shader_copy_contract(void) {
-  int logical_a = 1, storage_a = 2, logical_b = 3;
+  struct rwa_texture logical_a = { .id = 1 }, storage_a = { .id = 2 }, logical_b = { .id = 3 };
   AnnibaleMetalTexture *rot = [AnnibaleMetalTexture new];
-  rot->_texture = (struct rwa_texture *)&logical_a;
-  rot->_rotationStorage = (struct rwa_texture *)&storage_a;
+  rot->_texture = &logical_a;
+  rot->_rotationStorage = &storage_a;
   AnnibaleMetalTexture *plain = [AnnibaleMetalTexture new];
-  plain->_texture = (struct rwa_texture *)&logical_b;
-  assert([rot mesaTexture] == (struct rwa_texture *)&logical_a);
-  assert([rot mesaShaderTexture] == (struct rwa_texture *)&storage_a);
-  assert([plain mesaShaderTexture] == (struct rwa_texture *)&logical_b);
+  plain->_texture = &logical_b;
+  assert([rot mesaTexture] == &logical_a);
+  assert([rot mesaShaderTexture] == &storage_a);
+  assert([plain mesaShaderTexture] == &logical_b);
   AnnibaleMetalWork *w = [AnnibaleMetalWork new];
   w->textures[0] = rot; w->textures[1] = plain; w->textureCount = 2;
   char why[64] = {0};
   w->copyKind = RW_COPY_TEXTURE;
   last_copy_src = last_copy_dst = NULL;
   assert(fixture_copy_texture(w, why, sizeof(why)) == 0);
-  assert(last_copy_src == (struct rwa_texture *)&storage_a && last_copy_dst == (struct rwa_texture *)&logical_b);
+  assert(last_copy_src == &storage_a && last_copy_dst == &logical_b);
   w->copyKind = RW_BLIT_TEXTURE;
   last_copy_src = last_copy_dst = NULL;
   assert(fixture_copy_texture(w, why, sizeof(why)) == 0);
-  assert(last_copy_src == (struct rwa_texture *)&logical_a && last_copy_dst == (struct rwa_texture *)&logical_b);
+  assert(last_copy_src == &logical_a && last_copy_dst == &logical_b);
   [w release]; [rot release]; [plain release];
+}
+static void rotated_view_contract(void) {
+  struct rwa_texture root_logical = { .id = 100, .live = true };
+  struct rwa_texture root_storage = { .id = 200, .live = true };
+  struct rwa_texture plain_logical = { .id = 300, .live = true };
+  struct rwa_texture_shape rot_shape = {
+    .pixel_format = 80, .type = 2, .width = 2622, .height = 1206, .depth = 1,
+    .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 5,
+  };
+  struct rwa_texture_shape plain_shape = {
+    .pixel_format = 80, .type = 2, .width = 1206, .height = 2622, .depth = 1,
+    .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 5,
+  };
+  AnnibaleMetalTexture *rot = [[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:nil
+      texture:&root_logical shape:&rot_shape iosurface:NULL plane:0];
+  [rot annibaleSetRotationStorage:&root_storage];
+  assert([rot rotation] == 3);
+
+  /* Descriptor swizzle on a rotated texture reaches both logical and physical storage. */
+  FakeDesc *desc = [FakeDesc new];
+  desc->sw = (MTLTextureSwizzleChannels){ 2, 3, 4, 1 };
+  [rot annibaleApplyDescriptorSwizzle:desc];
+  assert(root_logical.swizzle_calls == 1 && root_logical.sw[3] == 1);
+  assert(root_storage.swizzle_calls == 1 && root_storage.sw[3] == 1);
+  [desc release];
+
+  /* 1. QuartzCore reinterpreted-surface view (BGRA8Unorm -> BGRA8Unorm_sRGB 81) over a
+   * rotated display texture preserves both paired views, slices, swizzle, and rotation=3. */
+  live_views = 0; fail_view_target = NULL;
+  MTLTextureSwizzleChannels sw = { 2, 3, 4, 1 };
+  AnnibaleMetalTexture *srgb = [rot annibaleViewWithPixelFormat:81
+      levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) type:2 swizzle:sw];
+  assert(srgb != nil && live_views == 2);
+  assert([srgb rotation] == 3 && [srgb pixelFormat] == 81 && [srgb parentTexture] == rot);
+  struct rwa_texture *lv = [srgb mesaTexture];
+  struct rwa_texture *sv = [srgb mesaShaderTexture];
+  assert(lv != NULL && sv != NULL && lv != sv);
+  assert(lv->base == &root_logical && sv->base == &root_storage);
+  assert(lv->fmt == 81 && sv->fmt == 81);
+  assert(lv->slice_calls == 1 && sv->slice_calls == 1);
+  assert(lv->swizzle_calls == 1 && sv->swizzle_calls == 1 && sv->sw[3] == 1);
+  assert([srgb annibaleRotationStorage] == sv);
+
+  /* Shader/blit copy reads physical storageView; render-pass resolve uses logicalView. */
+  AnnibaleMetalTexture *dst = [[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:nil
+      texture:&plain_logical shape:&plain_shape iosurface:NULL plane:0];
+  AnnibaleMetalWork *w = [AnnibaleMetalWork new];
+  w->textures[0] = srgb; w->textures[1] = dst; w->textureCount = 2;
+  char why[64] = {0};
+  w->copyKind = RW_COPY_TEXTURE;
+  last_copy_src = last_copy_dst = NULL;
+  assert(fixture_copy_texture(w, why, sizeof(why)) == 0);
+  assert(last_copy_src == sv && last_copy_dst == &plain_logical);
+  w->copyKind = RW_BLIT_TEXTURE;
+  last_copy_src = last_copy_dst = NULL;
+  assert(fixture_copy_texture(w, why, sizeof(why)) == 0);
+  assert(last_copy_src == lv && last_copy_dst == &plain_logical);
+  [w release];
+
+  /* Rendering into the sRGB view of a rotated surface records load and store rotations. */
+  AnnibaleMetalCommandBuffer *cb = [AnnibaleMetalCommandBuffer new];
+  cb->accept = true; cb->jobs = [NSMutableArray new];
+  Enc *e = [Enc new]; e->_commandBuffer = cb;
+  e->_color[0] = srgb; e->_colorCount = 1; e->_loadAction[0] = MTLLoadActionLoad;
+  [e recordPassClearBeforeEnding:NO]; [e recordImportedColorPass:YES];
+  AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW;
+  [cb recordWork:draw]; [draw release];
+  [e endEncoding];
+  assert([cb->jobs count] == 3);
+  assert(((AnnibaleMetalWork *)cb->jobs[0])->copyKind == RW_COPY_ROTATION_LOAD);
+  assert(((AnnibaleMetalWork *)cb->jobs[0])->textures[0] == srgb);
+  assert(((AnnibaleMetalWork *)cb->jobs[2])->copyKind == RW_COPY_ROTATION_STORE);
+  assert(((AnnibaleMetalWork *)cb->jobs[2])->textures[0] == srgb);
+  [e release]; [cb release];
+
+  /* 2. Nested view over the sRGB rotated view also keeps paired physical storage. */
+  AnnibaleMetalTexture *nested = [srgb annibaleViewWithPixelFormat:80
+      levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) type:2 swizzle:sw];
+  assert(nested != nil && live_views == 4 && [nested rotation] == 3);
+  assert([nested mesaTexture]->base == lv && [nested mesaShaderTexture]->base == sv);
+  [nested release];
+  assert(live_views == 2);
+
+  /* 3. Physical storage view failure destroys logical view and returns nil (no leak). */
+  fail_view_target = &root_storage;
+  AnnibaleMetalTexture *failed = [rot annibaleViewWithPixelFormat:81
+      levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) type:2 swizzle:sw];
+  assert(failed == nil && live_views == 2);
+  fail_view_target = NULL;
+
+  /* 4. Non-rotated texture view keeps _rotationStorage == NULL and rotation == 0. */
+  AnnibaleMetalTexture *plainView = [dst annibaleViewWithPixelFormat:81
+      levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) type:2
+      swizzle:(MTLTextureSwizzleChannels){ 2, 3, 4, 5 }];
+  assert(plainView != nil && live_views == 3 && [plainView rotation] == 0);
+  assert([plainView annibaleRotationStorage] == NULL);
+  assert([plainView mesaShaderTexture] == [plainView mesaTexture]);
+
+  [plainView release]; [srgb release]; [dst release]; [rot release];
+  assert(live_views == 0);
 }
 int main(void) { @autoreleasepool {
   store_contract();
   shader_copy_contract();
+  rotated_view_contract();
   for (int resolve=0; resolve<2; resolve++) for (int rotate=0; rotate<2; rotate++)
     for (int accept=0; accept<2; accept++) for (int alias=0; alias<2; alias++)
       for (int absent=0; absent<2; absent++) run(resolve, rotate, accept, alias, absent, false);
@@ -234,10 +341,48 @@ pre = r'''
 static bool rw_log_verbose;
 static void rw_print(const char *fmt, ...) { (void)fmt; }
 static bool rw_same_texture(id first, id second) { return first == second; }
-enum { RW_COPY_TEXTURE, RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
-struct rwa_texture;
-static struct rwa_texture *last_copy_src, *last_copy_dst;
+enum { RW_COPY_TEXTURE, RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_STENCIL_LOAD, RW_COPY_STENCIL_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
+enum { MTLTextureSwizzleZero = 0, MTLTextureSwizzleOne = 1, MTLTextureSwizzleRed = 2,
+       MTLTextureSwizzleGreen = 3, MTLTextureSwizzleBlue = 4, MTLTextureSwizzleAlpha = 5 };
+enum { MTLStorageModeMemoryless = 3 };
+typedef struct { uint8_t red, green, blue, alpha; } MTLTextureSwizzleChannels;
+struct rwa_texture_shape {
+  unsigned pixel_format, type, width, height, depth, array_length, mip_levels, sample_count, usage;
+};
+struct rwa_texture {
+  unsigned id, fmt, first_level, num_levels, slice_calls, swizzle_calls;
+  uint8_t sw[4];
+  struct rwa_texture *base;
+  bool live, heap;
+};
+static struct rwa_texture *last_copy_src, *last_copy_dst, *fail_view_target;
+static unsigned live_views, next_view_id = 1000;
 static bool rw_sync_draws(void) { return false; }
+static const char *rw_shape_text(const struct rwa_texture_shape *s, char *b, size_t n) {
+  snprintf(b, n, "%ux%u fmt=%u", s->width, s->height, s->pixel_format); return b;
+}
+static struct rwa_texture *fixture_texture_view(struct rwa_texture *base, unsigned fmt,
+                                                unsigned first, unsigned num, char *why, size_t n) {
+  if (base == fail_view_target) { snprintf(why, n, "injected view failure"); return NULL; }
+  struct rwa_texture *v = calloc(1, sizeof(*v));
+  v->id = next_view_id++; v->fmt = fmt; v->first_level = first; v->num_levels = num;
+  v->base = base; v->live = true; v->heap = true;
+  live_views++;
+  return v;
+}
+static void fixture_texture_destroy(struct rwa_texture *t) {
+  if (!t || !t->heap) return;
+  assert(t->live && live_views > 0);
+  t->live = false; live_views--;
+  free(t);
+}
+static void fixture_set_view_slices(struct rwa_texture *t, unsigned ty, unsigned first, unsigned len) {
+  (void)ty; (void)first; (void)len; if (t) t->slice_calls++;
+}
+static void fixture_set_swizzle(struct rwa_texture *t, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+  if (!t) return;
+  t->swizzle_calls++; t->sw[0] = r; t->sw[1] = g; t->sw[2] = b; t->sw[3] = a;
+}
 static int fixture_texture_copy(struct rwa_texture *src, unsigned sl, unsigned ss, const unsigned so[3],
                                 struct rwa_texture *dst, unsigned dl, unsigned ds, const unsigned d0[3],
                                 const unsigned sz[3], char *why, size_t n) {
@@ -251,11 +396,31 @@ static struct {
   int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
                       struct rwa_texture *, unsigned, unsigned, const unsigned[3],
                       const unsigned[3], char *, size_t);
-} mesa = { .texture_copy_nowait = fixture_texture_copy, .texture_copy = fixture_texture_copy };
+  struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, unsigned, unsigned, char *, size_t);
+  void (*texture_destroy)(struct rwa_texture *);
+  void (*texture_set_view_slices)(struct rwa_texture *, unsigned, unsigned, unsigned);
+  void (*texture_set_swizzle)(struct rwa_texture *, uint8_t, uint8_t, uint8_t, uint8_t);
+} mesa = {
+  .texture_copy_nowait = fixture_texture_copy, .texture_copy = fixture_texture_copy,
+  .texture_view = fixture_texture_view, .texture_destroy = fixture_texture_destroy,
+  .texture_set_view_slices = fixture_set_view_slices, .texture_set_swizzle = fixture_set_swizzle,
+};
 enum { MTLLoadActionDontCare, MTLLoadActionLoad, MTLLoadActionClear };
 enum { MTLStoreActionDontCare, MTLStoreActionStore };
-enum { MTLTextureType3D = 7 };
+enum { MTLTextureType1DArray = 1, MTLTextureType2DArray = 3, MTLTextureTypeCubeArray = 6, MTLTextureType3D = 7 };
 ''' + unstored + r'''
+@interface MTLTextureDescriptor : NSObject
+- (NSUInteger)storageMode;
+- (MTLTextureSwizzleChannels)swizzle;
+@end
+@interface FakeDesc : NSObject { @public MTLTextureSwizzleChannels sw; NSUInteger mode; }
+- (NSUInteger)storageMode;
+- (MTLTextureSwizzleChannels)swizzle;
+@end
+@implementation FakeDesc
+- (NSUInteger)storageMode { return mode; }
+- (MTLTextureSwizzleChannels)swizzle { return sw; }
+@end
 @protocol MTLTexture
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -269,24 +434,49 @@ enum { MTLTextureType3D = 7 };
 static unsigned destroyed;
 @interface AnnibaleMetalTexture : NSObject<MTLTexture> {
   @public bool rotates, surface; unsigned samples;
+  id _owner;
   struct rwa_texture *_texture, *_rotationStorage;
+  struct rwa_texture_shape _shape;
+  void *_iosurface;
+  NSUInteger _iosurfacePlane;
+  id _parentTexture;
+  NSUInteger _parentRelativeLevel, _parentRelativeSlice;
+  MTLTextureSwizzleChannels _swizzle;
+  BOOL _hasSwizzle, _memoryless;
 }
+- (instancetype)initWithAnnibaleDevice:(id)device texture:(struct rwa_texture *)texture
+                                 shape:(const struct rwa_texture_shape *)shape
+                             iosurface:(void *)iosurface plane:(NSUInteger)plane;
 - (struct rwa_texture *)mesaTexture;
+- (void *)annibaleRotationStorage;
 @end
 @implementation AnnibaleMetalTexture
-- (NSUInteger)width { return 80; }
-- (NSUInteger)pixelFormat { return 80; }
-- (NSUInteger)height { return 48; }
+- (instancetype)initWithAnnibaleDevice:(id)device texture:(struct rwa_texture *)texture
+                                 shape:(const struct rwa_texture_shape *)shape
+                             iosurface:(void *)iosurface plane:(NSUInteger)plane {
+  self = [super init];
+  if (self == nil) { mesa.texture_destroy(texture); return nil; }
+  _owner = device; _texture = texture; _shape = *shape; _iosurface = iosurface; _iosurfacePlane = plane;
+  return self;
+}
+- (NSUInteger)width { return _shape.width ? _shape.width : 80; }
+- (NSUInteger)pixelFormat { return _shape.pixel_format ? _shape.pixel_format : 80; }
+- (NSUInteger)height { return _shape.height ? _shape.height : 48; }
 - (NSUInteger)sampleCount { return samples ? samples : 1; }
-- (NSUInteger)textureType { return 2; }
+- (NSUInteger)textureType { return _shape.type ? _shape.type : 2; }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type
                              levels:(NSRange)levels slices:(NSRange)slices {
   (void)format; (void)type; (void)levels; (void)slices; return nil;
 }
-- (id)parentTexture { return nil; }
+- (id)parentTexture { return _parentTexture; }
 - (struct rwa_texture *)mesaTexture { return _texture; }
 - (void *)annibaleRotationStorage { return rotates ? (void *)self : (void *)_rotationStorage; }
-- (void)dealloc { destroyed++; [super dealloc]; }
+- (void)dealloc {
+  if (_texture != NULL && _texture->heap) mesa.texture_destroy(_texture);
+  if (_rotationStorage != NULL && _rotationStorage->heap) mesa.texture_destroy(_rotationStorage);
+  [_parentTexture release];
+  destroyed++; [super dealloc];
+}
 @end
 static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture *)texture)->surface; }
 @interface AnnibaleMetalWork : NSObject { @public
@@ -297,10 +487,26 @@ static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture
   unsigned resolveYInvertMask;
   bool retained;
 }
+- (void)setResolveTexture:(id)texture atIndex:(unsigned)index;
 @end
 @implementation AnnibaleMetalWork
-- (void)retainResources { retained = true; for (unsigned i=0;i<textureCount;i++) [textures[i] retain]; }
-- (void)dealloc { if (retained) for (unsigned i=0;i<textureCount;i++) [textures[i] release]; [super dealloc]; }
+- (void)retainResources {
+  retained = true;
+  for (unsigned i=0;i<textureCount;i++) [textures[i] retain];
+  for (unsigned i=0;i<colorCount;i++) [resolve[i] retain];
+}
+- (void)setResolveTexture:(id)texture atIndex:(unsigned)index {
+  if (index >= 8 || index >= colorCount) return;
+  if (retained) { [texture retain]; [resolve[index] release]; }
+  resolve[index] = texture;
+}
+- (void)dealloc {
+  if (retained) {
+    for (unsigned i=0;i<textureCount;i++) [textures[i] release];
+    for (unsigned i=0;i<colorCount;i++) [resolve[i] release];
+  }
+  [super dealloc];
+}
 @end
 @interface AnnibaleMetalCommandBuffer : NSObject { @public NSMutableArray *jobs; bool accept; }
 - (void)recordWork:(AnnibaleMetalWork *)w;
@@ -321,10 +527,13 @@ static bool rw_one_sample(void) { return rw_one_sample_enabled; }
   AnnibaleMetalCommandBuffer *_commandBuffer;
   unsigned _colorCount, _colorLevel[8], _colorSlice[8], _resolveLevel[8], _resolveSlice[8];
   id _attachment[8], _color[8], _resolve[8], _resolveTo[8], _depth, _stencil, _depthStencilState;
-  unsigned _discards, _clearStencil; float _clearColor[8][4], _clearDepth;
+  unsigned _discards, _dontCareInitialMask, _passFbfetchMask, _colorStoreSuppressedResolveMask;
+  unsigned _clearStencil; float _clearColor[8][4], _clearDepth;
   unsigned _loadAction[8], _directResolveMask, _resolveYInvertMask, _storeDiscards;
-  AnnibaleMetalWork *_lastDraw;
+  uint8_t _stencilLoadAction, _stencilStoreAction;
+  AnnibaleMetalWork *_firstPassWork, *_lastDraw;
   BOOL _ended, _clears, _clearsDepth, _clearsStencil, _importedColorPassBegun;
+  BOOL _separateStencil, _separateStencilLoaded, _stencilPassTouched;
 }
 - (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice
                      depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
@@ -341,10 +550,16 @@ backend = r"""
 #define RWA_LOCKED
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 #define say snprintf
+enum pipe_format {
+    PIPE_FORMAT_B8G8R8A8_UNORM = 1,
+    PIPE_FORMAT_R8G8B8A8_UNORM = 2,
+    PIPE_FORMAT_B8G8R8A8_SRGB = 3,
+    PIPE_FORMAT_R8G8B8A8_SRGB = 4,
+};
 enum { PIPE_BIND_SHADER_IMAGE=1, PIPE_IMAGE_ACCESS_READ=1, PIPE_IMAGE_ACCESS_WRITE=2,
        PIPE_BARRIER_FRAMEBUFFER=1, PIPE_BARRIER_IMAGE=2, PIPE_BARRIER_TEXTURE=4,
        MESA_SHADER_COMPUTE=1, PIPE_SHADER_IR_NIR=1, PIPE_MASK_RGBA=15, PIPE_TEX_FILTER_NEAREST=0,
-       PIPE_FORMAT_B8G8R8A8_UNORM=1, PIPE_TEXTURE_2D=2, PIPE_BIND_RENDER_TARGET=4,
+       PIPE_TEXTURE_2D=2, PIPE_BIND_RENDER_TARGET=4,
        PIPE_BIND_SAMPLER_VIEW=8, PIPE_USAGE_DEFAULT=1 };
 struct pipe_resource {
     unsigned nr_samples, width0, height0, depth0, array_size, format, bind, target,
@@ -396,7 +611,7 @@ static nir_shader *rotation_shader(void *options, bool load) { (void)options; re
 static void finalize_for_gallium(nir_shader *s, void *screen, bool software) {
     (void)s; (void)screen; (void)software;
 }
-static unsigned texture_format(struct rwa_texture *t) { return t->shape.pixel_format; }
+static enum pipe_format texture_format(struct rwa_texture *t) { return (enum pipe_format)t->shape.pixel_format; }
 static bool texture_require_backing(struct rwa_texture *t, const char *kind, char *why, size_t n) {
     (void)kind; (void)why; (void)n; return t->res != NULL;
 }
@@ -517,10 +732,19 @@ def extract(path, marker):
 
 with tempfile.TemporaryDirectory() as d:
     c = Path(d) / 'test.m'
-    c.write_text(pre + '\n@interface AnnibaleMetalTexture (ShaderTex)\n- (struct rwa_texture *)mesaShaderTexture;\n@end\n@implementation AnnibaleMetalTexture (ShaderTex)\n' + shader_tex + '@end\n' +
+    c.write_text(pre + '\n@interface AnnibaleMetalTexture (ShaderTex)\n'
+                 '- (struct rwa_texture *)mesaShaderTexture;\n'
+                 '- (NSUInteger)rotation;\n'
+                 '- (void)annibaleSetRotationStorage:(struct rwa_texture *)storage;\n'
+                 '- (void)annibaleApplyDescriptorSwizzle:(id)descriptor;\n'
+                 '- (id)annibaleViewWithPixelFormat:(NSUInteger)format levels:(NSRange)levels '
+                 'slices:(NSRange)slices type:(NSUInteger)type swizzle:(MTLTextureSwizzleChannels)swizzle;\n'
+                 '@end\n@implementation AnnibaleMetalTexture (ShaderTex)\n' +
+                 shader_tex + rot_getter + rot_setter + swizzle_apply + view_method + '@end\n' +
                  'static int fixture_copy_texture(AnnibaleMetalWork *work, char *why, size_t why_size) {\n' +
                  copy_tex_branch + '\treturn -1;\n}\n' +
                  blit + '\n' + spi_helper + '\n@implementation Enc\n' + rot + imported +
+                 stencil_load + stencil_store +
                  clear + end + spi_methods + '\n' + droppable + store_actions + '\n@end\n' + main)
     exe = c.with_suffix('')
     subprocess.run(['clang', '-fno-objc-arc', '-fsanitize=address,undefined', '-framework', 'Foundation', str(c), '-o', str(exe)], check=True)

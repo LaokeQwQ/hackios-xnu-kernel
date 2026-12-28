@@ -1,23 +1,13 @@
 /*
- * clonefile(2) on a writable volume (included by apfs_write.c after apfs_wxattr.inc): a copy of
- * a file, a symbolic link or a whole directory tree, made in one transaction.
- *
- * The copy has blocks of its own.  APFS shares the source's extents and copies a block only
- * when one side writes it; that needs reference counts on shared extents and copy-on-write in
- * vnop_blockmap, which this engine does not do yet, so the cost here is the copy of the data
- * and the space for it.  What the copy has of its source: the type, mode and owner (unless the
- * caller says otherwise for the top), the BSD flags, the times, the protection class, the
- * extended attributes and the contents.  Hard links inside a tree become separate files.
- *
- * Everything is looked up and the space counted before the first change; after it, a failure
- * poisons the transaction (wtx_poison), as for every other operation.
+ * clonefile(2) builds distinct inodes and streams. Their file extents refer to the
+ * same physical runs until a write. Hard links inside a tree become separate files.
+ * Included by apfs_write.c after apfs_wxattr.inc.
  */
 #pragma once
 
 #define WCL_MAX_ITEMS    262144          /* objects in one tree */
-#define WCL_CHUNK        (1024 * 1024)   /* data copied at a time */
+#define WCL_CHUNK        WVAL_MAX        /* inline attributes and symlink targets */
 #define WCL_NONE         UINT32_MAX
-#define WCL_MIN(a, b)    ((a) < (b) ? (a) : (b))
 
 struct wcl_item {
 	uint64_t src;
@@ -33,7 +23,7 @@ struct wcl {
 	struct wcl_item *items;
 	uint32_t         n, cap;
 	uint32_t         dir;           /* the item readdir is filling in */
-	uint64_t         blocks;        /* data blocks the copy needs */
+	uint64_t         blocks;        /* metadata reserve for the extent records */
 	int              error;
 };
 
@@ -82,23 +72,58 @@ wcl_entry(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype)
 	return c->error;
 }
 
+/* A single long file extent can span many reference records after another
+ * clone is edited. Budget for those records before creating the destination. */
+static int
+wcl_count_stream(struct wcl *c, uint64_t stream, uint64_t alloced)
+{
+	struct apfs_wtx *w = c->w;
+
+	for (uint64_t off = 0; off < alloced;) {
+		struct wext e;
+		int error = we_find(w, stream, off, &e);
+
+		if (error || e.logical != off || e.len > alloced - off) {
+			return EIO;
+		}
+		c->blocks++;
+		if (e.phys != 0) {
+			uint64_t left = e.len / w->bs;
+			for (uint64_t p = e.phys; left != 0;) {
+				struct wpe r;
+
+				error = wpe_find(w, &w->eref, p, &r);
+				if (error || r.refs == INT32_MAX) {
+					return error ? EIO : EOVERFLOW;
+				}
+				if (r.end - p >= left) {
+					break;
+				}
+				c->blocks++;
+				left -= r.end - p;
+				p = r.end;
+			}
+		}
+		off += e.len;
+	}
+	return 0;
+}
+
 static int
 wcl_xattr_count(void *ctx, const char *name, size_t len, const struct apfs_xattr *xa)
 {
 	struct wcl *c = ctx;
 
-	if (len >= 128 || strncmp(name, "com.apple.fs.", 13) == 0) {
-		return 0;
-	}
+	(void)name;
+	(void)len;
+	c->blocks++;
 	if (xa->flags & APFS_XATTR_DATA_STREAM) {
-		c->blocks += (xa->stream_size + c->w->bs - 1) / c->w->bs;
-	} else if (xa->data_len > APFS_XATTR_MAX_EMBEDDED_SIZE) {
-		c->blocks += (xa->data_len + c->w->bs - 1) / c->w->bs;
+		return xa->data_len < 48 ? EIO : wcl_count_stream(c, xa->stream_id, w_le64(xa->data + 16));
 	}
 	return 0;
 }
 
-/* Every object of the tree, parents before children, and the data blocks they hold. */
+/* Every object of the tree, parents before children, and a metadata budget independent of file sizes. */
 static int
 wcl_collect(struct wcl *c)
 {
@@ -121,7 +146,7 @@ wcl_collect(struct wcl *c)
 			uint64_t size, alloced;
 
 			wi_dstream(i, &size, &alloced);
-			c->blocks += (alloced - WCL_MIN(alloced, wi_sparse(i))) / c->w->bs;
+			error = wcl_count_stream(c, w_le64(i->f + WINO_PRIVATE), alloced);
 		}
 		if (error == 0) {
 			error = apfs_xattr_list(c->w->vol, c->items[k].src, wcl_xattr_count, c);
@@ -133,95 +158,123 @@ wcl_collect(struct wcl *c)
 	return error;
 }
 
-/* The source's extents into blocks of the copy's own, `buf` (WCL_CHUNK bytes) at a time. */
 static int
-wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst, uint8_t *buf)
+wcl_stream(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint64_t alloced)
 {
-	uint64_t size, alloced, stream = w_le64(si->f + WINO_PRIVATE), off = 0;
-	struct apfs_nx *nx = w->nx;
-	int error;
+	for (uint64_t off = 0; off < alloced;) {
+		struct wext e;
+		int error = we_find(w, src, off, &e);
 
+		if (error || e.logical != off || e.len > alloced - off) {
+			return EIO;
+		}
+		if (e.phys != 0) {
+			error = wpe_change(w, e.phys, e.len / w->bs, true);
+		}
+		if (!error) {
+			error = we_put(w, dst, &e);
+		}
+		if (error) {
+			return error;
+		}
+		off += e.len;
+	}
+	return 0;
+}
+
+static int
+wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst)
+{
+	uint64_t size, alloced;
 	wi_dstream(si, &size, &alloced);
-	if (size == 0) {
+	if (alloced == 0) {
 		return 0;
 	}
-	error = apfs_w_truncate(w, dst, size);
-	while (error == 0 && off < alloced) {
-		struct wext e;
+	struct winode *di = apfs_alloc(sizeof(*di));
+	int error = di == NULL ? ENOMEM : wi_load(w, dst, di);
 
-		error = we_find(w, stream, off, &e);
-		if (error) {
-			break;
-		}
-		for (uint64_t at = off; error == 0 && e.phys != 0 && at < e.logical + e.len;) {
-			uint64_t n = WCL_MIN((uint64_t)WCL_CHUNK, e.logical + e.len - at), phys, run;
-
-			error = apfs_w_map(w, dst, at, n, true, &phys, &run);
-			if (error == 0 && (phys == 0 || run == 0)) {
-				error = EIO;
-			}
-			if (error == 0) {
-				uint64_t src = (e.phys + (at - e.logical) / w->bs) * w->bs;
-
-				/* Stream whole data runs, not a metadata buffer per block. */
-				n = WCL_MIN(n, run);
-				error = nx->dev.read_data != NULL ?
-				    nx->dev.read_data(nx->dev.ctx, src, buf, n) :
-				    nx->dev.read(nx->dev.ctx, src, buf, n);
-			}
-			if (error == 0) {
-				error = nx->dev.write(nx->dev.ctx, phys * w->bs, buf, n);
-			}
-			at += n;
-		}
-		off = e.logical + e.len;
+	if (!error) {
+		error = wi_stream(w, di, true);
+	}
+	if (!error) {
+		error = wcl_stream(w, w_le64(si->f + WINO_PRIVATE), dst, alloced);
+	}
+	if (!error) {
+		error = wi_set_dstream(di, size, alloced);
+	}
+	if (!error) {
+		error = wi_set_sparse(di, wi_sparse(si));
+	}
+	uint64_t flags = APFS_INODE_WAS_CLONED | APFS_INODE_WAS_EVER_CLONED;
+	if (!error && (wi_flags(si) & flags) != flags) {
+		wi_set_flag(si, flags, true);
+		error = wi_store(w, si);
+	}
+	if (!error) {
+		wi_set_flag(di, flags, true);
+		error = wi_store(w, di);
+	}
+	if (di != NULL) {
+		apfs_free(di, sizeof(*di));
 	}
 	return error;
 }
 
-struct wcl_xattrs {
-	char     (*names)[128];
-	uint32_t n, cap;
-};
-
+/* Inline values fit the scratch block. Out-of-line attributes get separate stream
+ * IDs so replacing or removing a resource fork drops only this inode's references. */
 static int
-wcl_xattr_name(void *ctx, const char *name, size_t len, __unused const struct apfs_xattr *xa)
+wcl_xattrs(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint8_t *v)
 {
-	struct wcl_xattrs *x = ctx;
-
-	if (len >= 128 || strncmp(name, "com.apple.fs.", 13) == 0) {
-		return 0;                       /* the file system's own (a link's target) */
-	}
-	if (x->n == x->cap) {
-		return E2BIG;
-	}
-	memcpy(x->names[x->n], name, len);
-	x->names[x->n][len] = 0;
-	x->n++;
-	return 0;
-}
-
-/* The source's extended attributes onto the copy (`buf` holds WCL_CHUNK bytes). */
-static int
-wcl_xattrs(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint8_t *buf)
-{
-	struct wcl_xattrs x = { .cap = 64 };
+	uint8_t probe[WTX_KEYMAX], key[WTX_KEYMAX];
+	uint16_t pl = wk_simple(probe, src, APFS_TYPE_XATTR), kl, vl;
+	struct winode *di = NULL;
 	int error;
 
-	x.names = apfs_alloc(x.cap * sizeof(*x.names));
-	if (x.names == NULL) {
-		return ENOMEM;
-	}
-	error = apfs_xattr_list(w->vol, src, wcl_xattr_name, &x);
-	for (uint32_t k = 0; error == 0 && k < x.n; k++) {
-		size_t len = 0;
-
-		error = apfs_xattr_read(w->vol, src, x.names[k], buf, WCL_CHUNK, &len);
-		if (error == 0) {
-			error = apfs_w_setxattr(w, dst, x.names[k], buf, len, 0);
+	for (bool after = false;; after = true) {
+		error = wr_next(w, &w->fs, src, APFS_TYPE_XATTR, probe, pl, after, key, &kl, v, &vl, WVAL_MAX);
+		if (error == ENOENT) {
+			error = di == NULL ? 0 : wi_store(w, di);
+			break;
+		}
+		if (error || kl < 12 || w_le16(key + 8) != kl - 10 || key[kl - 1] != 0 || vl < 4) {
+			error = EIO;
+			break;
+		}
+		memcpy(probe, key, kl);
+		pl = kl;
+		const char *name = (const char *)key + 10;
+		if (strncmp(name, "com.apple.fs.", 13) == 0) {
+			continue;
+		}
+		if (di == NULL) {
+			di = apfs_alloc(sizeof(*di));
+			error = di == NULL ? ENOMEM : wi_load(w, dst, di);
+			if (error) {
+				break;
+			}
+		}
+		if (w_le16(v) & APFS_XATTR_DATA_STREAM) {
+			if (vl < 52) {
+				error = EIO;
+				break;
+			}
+			uint64_t stream = w->vol->next_obj_id++;
+			error = wcl_stream(w, w_le64(v + 4), stream, w_le64(v + 20));
+			if (error) {
+				break;
+			}
+			w_put_le64(v + 4, stream);
+		}
+		wx_set_flag(di, name, true);
+		wk_simple(key, dst, APFS_TYPE_XATTR);
+		error = wbt_put(w, &w->fs, key, kl, v, vl);
+		if (error) {
+			break;
 		}
 	}
-	apfs_free(x.names, x.cap * sizeof(*x.names));
+	if (di != NULL) {
+		apfs_free(di, sizeof(*di));
+	}
 	return error;
 }
 
@@ -266,7 +319,7 @@ wcl_make(struct wcl *c, uint32_t k, uint64_t top_dir, const struct apfs_wattr *t
 		error = apfs_w_create(w, dir, it->name, it->namelen, &a, &it->made);
 	}
 	if (error == 0 && (a.mode & APFS_S_IFMT) == APFS_S_IFREG) {
-		error = wcl_data(w, si, it->made, buf);
+		error = wcl_data(w, si, it->made);
 	}
 	if (error == 0) {
 		error = wcl_xattrs(w, it->src, it->made, buf);
@@ -321,7 +374,7 @@ apfs_w_clone(struct apfs_wtx *w, uint64_t src, uint64_t dir, const char *name, s
 	for (uint32_t k = 0; error == 0 && k < c.n; k++) {
 		error = wcl_make(&c, k, dir, top, flags, si, buf);
 		if (error) {
-			wtx_poison(w, error);
+			apfs_wtx_poison(w, error);
 			error = EIO;
 		}
 	}
