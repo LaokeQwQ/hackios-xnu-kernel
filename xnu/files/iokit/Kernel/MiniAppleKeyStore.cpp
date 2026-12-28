@@ -545,13 +545,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		bool bioEnr = MiniAKSV2Plat::bioEnrolled(NULL);
 		uint64_t now = aksNowSec();
 		IOLockLock(gAKSLock);
-		int32_t rc = mini_aks_lock_device(gAKSState, handle, selector == kAKSLockDeviceNow, now, &changed);
-		if (rc == kMiniAKSReturnSuccess && handle == 0 && gAKSV2Runtime != NULL && gAKSV2Runtime->active) {
-			gAKSV2Runtime->vault.bio_enrolled = bioEnr;
-			if (gAKSState->bags[0].locked) {
-				mini_aks_v2_vault_on_lock(&gAKSV2Runtime->vault, mini_aks_can_use_biometry(gAKSState, now));
-			}
-		}
+		int32_t rc = mini_aks_v2_lock_device_locked(gAKSState, gAKSV2Runtime, handle,
+		    selector == kAKSLockDeviceNow, now, bioEnr, &changed);
 		uint32_t state = mini_aks_compute_lock_state(&gAKSState->bags[0], now);
 		IOLockUnlock(gAKSLock);
 		if (rc == kMiniAKSReturnSuccess && handle == 0) {
@@ -1091,24 +1086,12 @@ MiniAppleKeyStoreArmBioUnlock(uint32_t ttl_sec)
 	if (gAKSLock == NULL || gAKSState == NULL) {
 		return false;
 	}
-	bool changed = false;
 	bool bioEnr = MiniAKSV2Plat::bioEnrolled(NULL);
 	uint64_t now = aksNowSec();
 	IOLockLock(gAKSLock);
-	mini_aks_v2_sync_timers_locked(gAKSV2Runtime, &gAKSState->bags[0], now,
-	    mini_aks_can_use_biometry(gAKSState, now));
-	bool armed = mini_aks_arm_bio_unlock(gAKSState, now, ttl_sec, &changed);
-	if (armed && gAKSV2Runtime != NULL && gAKSV2Runtime->active) {
-		gAKSV2Runtime->vault.bio_enrolled = bioEnr;
-		if (!mini_aks_v2_vault_on_bio_match(&gAKSV2Runtime->vault, now, ttl_sec)) {
-			gAKSState->bags[0].bio_unlocked = false;
-			gAKSState->bags[0].bio_unlock_deadline = 0;
-			armed = false;
-			changed = false;
-		}
-	}
+	bool armed = mini_aks_v2_arm_bio_unlock_locked(gAKSState, gAKSV2Runtime, now, ttl_sec, bioEnr);
 	IOLockUnlock(gAKSLock);
-	if (armed && changed) {
+	if (armed) {
 		aksPublishState(gAKSService, false);
 	}
 	return armed;

@@ -640,10 +640,11 @@ mini_aks_v2_vault_on_lock(MiniAKSV2ClassVault *v, bool bio_allowed)
 		return;
 	}
 	v->locked = true;
+	/* A repeated lock cancels the last match and rechecks the current policy. */
 	v->bio_armed = false;
 	v->bio_deadline = 0;
 	if (v->unlocked_since_boot && v->bio_enrolled && bio_allowed &&
-	    v->ak_state == kMiniAKSV2KeysAvailable) {
+	    (v->ak_state == kMiniAKSV2KeysAvailable || v->ak_state == kMiniAKSV2KeysRetained)) {
 		/* §7: retain ak/aku/akpu in RAM for Touch ID, refuse wrap/unwrap with 0xE00002E2. */
 		v->ak_state = kMiniAKSV2KeysRetained;
 	} else {

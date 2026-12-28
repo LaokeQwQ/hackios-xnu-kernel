@@ -273,6 +273,49 @@ mini_aks_v2_sync_timers_locked(MiniAKSV2Runtime *rt, MiniAKSBag *sys_bag,
 	sys_bag->bio_unlock_deadline = rt->vault.bio_deadline;
 }
 
+static inline int32_t
+mini_aks_v2_lock_device_locked(MiniAKSState *st, MiniAKSV2Runtime *rt, int32_t handle,
+    bool immediate, uint64_t now_sec, bool bio_enrolled, bool *out_changed)
+{
+	int32_t rc = mini_aks_lock_device(st, handle, immediate, now_sec, out_changed);
+	if (rc == kMiniAKSReturnSuccess && handle == 0 && rt != NULL && rt->active) {
+		rt->vault.bio_enrolled = bio_enrolled;
+		if (st->bags[0].locked) {
+			mini_aks_v2_vault_on_lock(&rt->vault, mini_aks_can_use_biometry(st, now_sec));
+		}
+	}
+	return rc;
+}
+
+static inline bool
+mini_aks_v2_arm_bio_unlock_locked(MiniAKSState *st, MiniAKSV2Runtime *rt,
+    uint64_t now_sec, uint32_t ttl_sec, bool bio_enrolled)
+{
+	if (rt == NULL || !rt->active) {
+		return mini_aks_arm_bio_unlock(st, now_sec, ttl_sec, NULL);
+	}
+	MiniAKSBag *bag = &st->bags[0];
+	bool allowed = mini_aks_can_use_biometry(st, now_sec);
+	rt->vault.bio_enrolled = bio_enrolled;
+	if (!bio_enrolled || !allowed) {
+		mini_aks_v2_vault_revoke_biometry(&rt->vault);
+	}
+	mini_aks_v2_sync_timers_locked(rt, bag, now_sec, allowed);
+	if (!bio_enrolled || !mini_aks_arm_bio_unlock(st, now_sec, ttl_sec, NULL)) {
+		return false;
+	}
+	/* A match during grace completes the bag lock after the timer check. */
+	if (!rt->vault.locked) {
+		mini_aks_v2_vault_on_lock(&rt->vault, allowed);
+	}
+	if (mini_aks_v2_vault_on_bio_match(&rt->vault, now_sec, ttl_sec)) {
+		return true;
+	}
+	bag->bio_unlocked = false;
+	bag->bio_unlock_deadline = 0;
+	return false;
+}
+
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
  * D6 Explicit Reset (aks_v2_reset=1): Rename v2 Artifacts to *.reset Only
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

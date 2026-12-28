@@ -8,8 +8,7 @@ Covers D1-D7 & §9 scenarios:
      ref_root, creating/keeping/destroying akpu), and keybagd-only temp kAKSSaveBag gating.
   3. All 7 protection classes across boot/unlock/lock/grace-timer/no-passcode + legacy HKwr lock
      enforcement + RAM zeroing verification.
-  4. Touch ID (P15 sls=7) vault lifecycle (Retained -> 0xE00002E2 -> Arm -> Timeout -> Consume ->
-     Available -> Revoke -> Cleared).
+  4. Touch ID (P15 sls=7) through repeated locks, grace, timeout, consumption and revocation.
   5. Pre-verify durable failed_attempts persistence, cross-reboot counter retention, backoff, and
      fail-closed refusal when mirror write fails.
   6. D6 fail-closed dev_key_unavailable (HWKM mismatch / double corruption with marker) + explicit
@@ -504,6 +503,7 @@ test_lock_matrix_zeroing_and_touchid(void)
 
     /* Reboot into BFU (locked, before first unlock). */
     simulate_reboot(&plat, &st, &rt, &ops, NULL, 0);
+    assert(!mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 99, 10, true));
     uint8_t p[32] = { 1, 2, 3 }, w[48];
     size_t wlen = 0;
     /* dk(8), dku(11) accessible before first unlock; all others return 0xE00002E2. */
@@ -521,7 +521,7 @@ test_lock_matrix_zeroing_and_touchid(void)
     }
 
     /* Lock with grace_period=30 (non-immediate), then expire grace timer -> ak/aku/akpu ZEROED! */
-    assert(mini_aks_lock_device(&st, 0, false, 120, &chg) == kMiniAKSReturnSuccess);
+    assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, false, 120, plat.bio_enrolled, &chg) == kMiniAKSReturnSuccess);
     assert(!st.bags[0].locked && st.bags[0].locking_pending);
     assert(rt_wrap(&st, &rt, &ops, 140, 6u, p, w, &wlen) == kMiniAKSReturnSuccess);
     /* At t=155 (>= 120+30), grace timer expires: bio_enrolled=false -> Cleared & zeroed in RAM! */
@@ -536,37 +536,74 @@ test_lock_matrix_zeroing_and_touchid(void)
     /* Cannot arm Touch ID when ak_state == Cleared. */
     assert(!mini_aks_v2_vault_on_bio_match(&rt.vault, 160, 15));
 
-    /* Now enroll biometry, unlock with passcode, lock -> Retained -> sls=7 -> timeout -> consume. */
+    /* Two 0x08 requests with immediate passcode policy report changed=1 then changed=0. */
     plat.bio_enrolled = true;
-    rt.vault.bio_enrolled = true;
     assert(rt_verify_or_unlock(&st, &rt, &ops, 170, "654321", true, &chg) == kMiniAKSReturnSuccess);
-    assert(mini_aks_lock_device(&st, 0, true, 180, &chg) == kMiniAKSReturnSuccess);
-    mini_aks_v2_vault_on_lock(&rt.vault, true);
+    MiniAKSBag *bag = &st.bags[0];
+    bag->grace_period = 0;
+    assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, false, 180, plat.bio_enrolled, &chg) == 0 && chg);
+    assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, false, 181, plat.bio_enrolled, &chg) == 0 && !chg);
     assert(rt.vault.ak_state == kMiniAKSV2KeysRetained);
     assert(rt_wrap(&st, &rt, &ops, 185, 6u, p, w, &wlen) == kMiniAKSReturnNoPermission);
 
-    /* Arm sls=7: STILL refuses wrap/unwrap until nil-passcode 0x09 consumes it! */
-    assert(mini_aks_v2_vault_on_bio_match(&rt.vault, 190, 10));
+    /* The match alone does not make protected classes available. */
+    assert(mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 190, 10, plat.bio_enrolled));
     assert(rt.vault.bio_armed && rt.vault.ak_state == kMiniAKSV2KeysRetained);
+    assert(mini_aks_compute_lock_state(bag, 190) == kMiniAKSLockBioUnlocked);
+    assert(bag->bio_unlock_deadline == 200 && rt.vault.bio_deadline == 200);
     assert(rt_wrap(&st, &rt, &ops, 195, 6u, p, w, &wlen) == kMiniAKSReturnNoPermission);
 
     /* Timeout at t=205: bio_armed clears, keys remain Retained, re-arm works. */
     assert(rt_verify_or_unlock(&st, &rt, &ops, 205, "", true, &chg) == kMiniAKSReturnBadPassword);
     assert(!rt.vault.bio_armed && rt.vault.ak_state == kMiniAKSV2KeysRetained);
 
-    /* Re-arm and consume with nil passcode -> Available! */
-    assert(mini_aks_v2_vault_on_bio_match(&rt.vault, 210, 10));
+    /* A fresh match can be consumed once. */
+    assert(mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 210, 10, plat.bio_enrolled));
     assert(rt_verify_or_unlock(&st, &rt, &ops, 212, "", true, &chg) == kMiniAKSReturnSuccess && chg);
     assert(rt.vault.ak_state == kMiniAKSV2KeysAvailable && !rt.vault.bio_armed);
     assert(rt_wrap(&st, &rt, &ops, 215, 12u, p, w, &wlen) == kMiniAKSReturnSuccess);
 
-    /* Lock again then revoke biometry -> immediately Cleared & zeroed in RAM. */
-    assert(mini_aks_lock_device(&st, 0, true, 220, &chg) == kMiniAKSReturnSuccess);
-    mini_aks_v2_vault_on_lock(&rt.vault, true);
+    /* The first match can finish a pending lock, or arrive right at its deadline. */
+    bag->grace_period = 30;
+    uint64_t start = 220;
+    for (uint64_t delay : (uint64_t[]){ 5, 30 }) {
+        uint64_t match = start + delay;
+        assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, false, start, plat.bio_enrolled, &chg) == 0 && chg);
+        assert(bag->locking_pending && !bag->locked && !rt.vault.locked);
+        assert(rt.vault.ak_state == kMiniAKSV2KeysAvailable);
+        assert(mini_aks_v2_arm_bio_unlock_locked(&st, &rt, match, 10, plat.bio_enrolled));
+        assert(bag->locked && !bag->locking_pending && !bag->lock_deadline && rt.vault.locked);
+        assert(bag->bio_unlocked && rt.vault.bio_armed && rt.vault.ak_state == kMiniAKSV2KeysRetained);
+        assert(bag->bio_unlock_deadline == match + 10 && rt.vault.bio_deadline == match + 10);
+        assert(rt_wrap(&st, &rt, &ops, match, 6u, p, w, &wlen) == kMiniAKSReturnNoPermission);
+        assert(rt_verify_or_unlock(&st, &rt, &ops, match + 1, "", true, &chg) == 0 && chg);
+        assert(!bag->locked && !bag->bio_unlocked && !rt.vault.locked && !rt.vault.bio_armed);
+        assert(rt.vault.ak_state == kMiniAKSV2KeysAvailable);
+        start += 40;
+    }
+
+    /* An explicit re-lock cancels an unused grant even if the vault is already locked. */
+    assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, true, 300, plat.bio_enrolled, &chg) == 0 && chg);
+    assert(mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 301, 10, plat.bio_enrolled));
+    assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, true, 302, plat.bio_enrolled, &chg) == 0 && chg);
+    assert(!bag->bio_unlocked && !rt.vault.bio_armed && !bag->bio_unlock_deadline && !rt.vault.bio_deadline);
     assert(rt.vault.ak_state == kMiniAKSV2KeysRetained);
+    assert(rt_verify_or_unlock(&st, &rt, &ops, 303, "", true, &chg) == kMiniAKSReturnBadPassword);
+
     mini_aks_v2_vault_revoke_biometry(&rt.vault);
     assert(rt.vault.ak_state == kMiniAKSV2KeysCleared);
     assert(mini_aks_v2_is_all_zero(rt.vault.class_keys[mini_aks_v2_class_index(6u)], 32u));
+    assert(!mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 304, 10, plat.bio_enrolled));
+    assert(!bag->bio_unlocked && !rt.vault.bio_armed);
+
+    /* A fresh enrollment check can also withdraw an outstanding match. */
+    assert(rt_verify_or_unlock(&st, &rt, &ops, 310, "654321", true, &chg) == 0 && chg);
+    assert(mini_aks_v2_lock_device_locked(&st, &rt, 0, true, 311, plat.bio_enrolled, &chg) == 0 && chg);
+    assert(mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 312, 10, plat.bio_enrolled));
+    plat.bio_enrolled = false;
+    assert(!mini_aks_v2_arm_bio_unlock_locked(&st, &rt, 313, 10, plat.bio_enrolled));
+    assert(!bag->bio_unlocked && !rt.vault.bio_armed && rt.vault.ak_state == kMiniAKSV2KeysCleared);
+    assert(rt_verify_or_unlock(&st, &rt, &ops, 314, "", true, &chg) == kMiniAKSReturnBadPassword);
 }
 
 /* ---- Test 4: Pre-verify attempt persistence, fail-closed write error, backoff ---- */

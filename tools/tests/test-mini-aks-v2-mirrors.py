@@ -411,6 +411,8 @@ test_touchid_vault_state_table(void)
     /* 3. Lock WITH Touch ID enrolled -> ak/aku/akpu Retained (refused 0xE00002E2), ck/cku remain available */
     mini_aks_v2_vault_on_lock(&v, true);
     assert(v.ak_state == kMiniAKSV2KeysRetained);
+    mini_aks_v2_vault_on_lock(&v, true);
+    assert(v.ak_state == kMiniAKSV2KeysRetained);
     assert(mini_aks_v2_vault_get_class_key(&v, 6u, &kp) == kMiniAKSReturnNoPermission);
     assert(mini_aks_v2_vault_get_class_key(&v, 9u, &kp) == kMiniAKSReturnNoPermission);
     assert(mini_aks_v2_vault_get_class_key(&v, 12u, &kp) == kMiniAKSReturnNoPermission);
@@ -443,9 +445,25 @@ test_touchid_vault_state_table(void)
     assert(mini_aks_v2_is_all_zero(v.class_keys[6], 32u));
     assert(!mini_aks_v2_vault_on_bio_match(&v, 300, 30));
 
-    /* 8. Lock WITHOUT biometry enrolled -> immediately Cleared & zeroized */
+    /* Repeating a lock must recheck policy and cannot restore revoked keys. */
+    mini_aks_v2_vault_on_lock(&v, true);
+    assert(v.ak_state == kMiniAKSV2KeysCleared);
     mini_aks_v2_vault_on_passcode_unlock(&v, ckeys, true, true, ref_root);
+    mini_aks_v2_vault_on_lock(&v, true);
+    assert(mini_aks_v2_vault_on_bio_match(&v, 310, 30));
+    mini_aks_v2_vault_on_lock(&v, false);
+    assert(v.ak_state == kMiniAKSV2KeysCleared && !v.bio_armed && v.bio_deadline == 0);
+    assert(mini_aks_v2_is_all_zero(v.class_keys[0], 32u));
+
+    /* Losing enrollment on a repeated lock also clears the retained keys. */
+    mini_aks_v2_vault_on_passcode_unlock(&v, ckeys, true, true, ref_root);
+    mini_aks_v2_vault_on_lock(&v, true);
+    assert(v.ak_state == kMiniAKSV2KeysRetained);
     v.bio_enrolled = false;
+    mini_aks_v2_vault_on_lock(&v, true);
+    assert(v.ak_state == kMiniAKSV2KeysCleared && mini_aks_v2_is_all_zero(v.class_keys[0], 32u));
+
+    mini_aks_v2_vault_on_passcode_unlock(&v, ckeys, true, true, ref_root);
     mini_aks_v2_vault_on_lock(&v, true);
     assert(v.ak_state == kMiniAKSV2KeysCleared && mini_aks_v2_is_all_zero(v.class_keys[0], 32u));
 
