@@ -799,12 +799,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kAKSGetExtendedState: {
 		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
 		uint64_t now = aksNowSec();
-		size_t dlen = 0;
 		IOLockLock(gAKSLock);
-		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
-		if (bag != NULL) {
-			dlen = mini_aks_encode_device_state(bag, now, der, sizeof(der));
-		}
+		size_t dlen = mini_aks_encode_device_state(gAKSState, handle, now, der, sizeof(der));
 		IOLockUnlock(gAKSLock);
 		if (dlen == 0) {
 			return (IOReturn)kMiniAKSReturnNotFound;
