@@ -258,7 +258,7 @@ int main(void) {
 	assert(mini_acm_rd32(resp + 8) == kACMReqStateSatisfied);
 	assert(mini_acm_rd32(resp + 16) == 4);
 
-	/* Biometry-only must remain unsatisfied on K90 */
+	/* Biometry is unavailable without a device passcode. */
 	ver_len = build_verify_policy(ver_buf, h1, "DeviceOwnerAuthenticationWithBiometrics", 1, 0);
 	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
 	olen = sizeof(resp);
@@ -286,7 +286,8 @@ int main(void) {
 	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
 	olen = sizeof(resp);
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
-	assert(rc == 0 && mini_acm_rd32(resp + 0) == 1);
+	assert(rc == 0 && olen == 24 && mini_acm_rd32(resp + 0) == 1);
+	assert(mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
 
 	uint8_t looked[32];
 	size_t lsz = sizeof(looked);
@@ -448,6 +449,11 @@ int main(void) {
 
 		/* Grant rejected when no passcode or bio_allowed == false (BFU / backoff) */
 		assert(!mini_acm_grant_biometry(&bst, &kCB, &benv, bh, 16));
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", 1, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 24 && mini_acm_rd32(resp) == 0 && mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
 		benv.has_passcode = true;
 		benv.bio_allowed = false;
 		assert(!mini_acm_grant_biometry(&bst, &kCB, &benv, bh, 16));
@@ -493,7 +499,7 @@ int main(void) {
 		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0 && mini_acm_rd32(resp) == 0);
 		benv.bio_allowed = true;
 
-		/* 11b. Passcode-only policy rejects biometry; unsatisfied DeviceOwnerAuthentication emits Or(Passcode, Biometry) */
+		/* 11b. A biometric match cannot satisfy a passcode-only policy. */
 		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithPassword", 0, 0);
 		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
 		olen = sizeof(resp);
@@ -519,16 +525,24 @@ int main(void) {
 		MiniACMCallbacks bioCB = kCB;
 		bioCB.get_bio_hash = cb_hash;
 
-		/* Unsatisfied DeviceOwnerAuthentication with bio_allowed emits Or(PasscodeValidated, BiometryMatched) with pbioh at +0x34 */
-		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", 0, 0);
-		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
-		olen = sizeof(resp);
-		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
-		assert(olen == 4 + 20 + 20 + 16 + 221 && mini_acm_rd32(resp + 0) == 0);
-		assert(mini_acm_rd32(resp + 4) == kACMReqOr && mini_acm_rd32(resp + 20) == 2);
-		assert(mini_acm_rd32(resp + 24) == kACMReqPasscodeValidated);
-		assert(mini_acm_rd32(resp + 44) == kACMReqBiometryMatched);
-		assert(memcmp(resp + 44 + 0x34, kBioHash, 32) == 0);
+		/* 23G90 ModuleACM builds the policy 2 prompt from a one-of-two KofN. */
+		for (uint8_t preflight = 0; preflight <= 1; preflight++) {
+			ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", preflight, 0);
+			rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+			olen = 285;
+			assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+			assert(olen == 285 && mini_acm_rd32(resp) == 0);
+			assert(mini_acm_rd32(resp + 4) == 7 && mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+			assert(mini_acm_rd32(resp + 12) == 1 && mini_acm_rd32(resp + 16) == 0x58);
+			assert(mini_acm_rd32(resp + 20) == 1 && mini_acm_rd32(resp + 24) == 2);
+			assert(mini_acm_rd32(resp + 28) == kACMReqPasscodeValidated);
+			assert(mini_acm_rd32(resp + 32) == kACMReqStateUnsatisfied && mini_acm_rd32(resp + 40) == 4);
+			assert(mini_acm_rd32(resp + 48) == kACMReqBiometryMatched);
+			assert(mini_acm_rd32(resp + 52) == kACMReqStateUnsatisfied && mini_acm_rd32(resp + 60) == 221);
+			assert(memcmp(resp + 48 + 0x34, kBioHash, 32) == 0);
+		}
+		olen = 284;
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == kACMStatusBufferTooSmall);
 
 		/* Unsatisfied DeviceOwnerAuthentication when bio_allowed=false falls back to single PasscodeValidated */
 		benv.bio_allowed = false;

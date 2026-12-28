@@ -68,8 +68,6 @@ enum {
 	kACMReqPasscodeValidated        = 1,
 	kACMReqPassphraseEntered        = 2,
 	kACMReqBiometryMatched          = 3,
-	kACMReqAnd                      = 4,
-	kACMReqOr                       = 5,
 	kACMReqKofN                     = 7,
 	kACMReqStateUnsatisfied         = 1,
 	kACMReqStateSatisfied           = 2,

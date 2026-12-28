@@ -8,8 +8,7 @@
  *     ock, oa, okd, prp, cbio (pbioc, pbioh), cup, cpo, cwtch, pkofn, ckon, cag.
  *   - ModuleACM _DeserializeRequirement (0x1a6ac) and ACMRequirementGetPropertyData
  *     (0x208ac): type 1 (PasscodeValidated, 4 B), type 3 (BiometryMatched,
- *     0xdd = 221 B, pbioc at +0x14, pbioh at +0x34), type 4 (And), type 5 (Or),
- *     type 7 (KofN, max 10 children).
+ *     0xdd = 221 B, pbioc at +0x14, pbioh at +0x34), type 7 (KofN, max 10 children).
  *   - ModuleACM DRCS commands: cmd 12 (ProcessAcl), cmd 17 (ParseAcl),
  *     cmd 30 (ProcessAclAndCopyAuthMethod), cmd 31 (GetAclAuthMethod),
  *     cmd 11 / cmd 32 (VerifyAclConstraint / VerifyAclConstraintForOperation).
@@ -34,8 +33,6 @@ enum {
 };
 
 enum {
-	kACMBioReqPayloadSize              = 221u, /* 0xdd: +0x14 pbioc(16), +0x34 pbioh(32), +0xac pub(65) */
-	kACMPasscodeReqPayloadSize         = 4u,
 	kACMMaxAclAuthMethodBytes          = 256u,
 	kACMMaxCompoundChildren            = 10u,  /* ModuleACM _Util_AllocRequirement fixed 10-slot array */
 	kACMMaxAclDepth                    = 4u,
@@ -305,70 +302,6 @@ mini_acm_acl_is_valid_key_op(const uint8_t * op, size_t op_len)
 }
 
 static inline bool
-mini_acm_acl_write_passcode_req(uint8_t * dst, size_t cap, size_t * io_off, bool satisfied)
-{
-	size_t need = 16u + kACMPasscodeReqPayloadSize;
-	if (dst == NULL || *io_off > cap || need > cap - *io_off) {
-		return false;
-	}
-	uint8_t * p = dst + *io_off;
-	memset(p, 0, need);
-	mini_acm_wr32(p + 0, kACMReqPasscodeValidated);
-	mini_acm_wr32(p + 4, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
-	mini_acm_wr32(p + 8, 1u);
-	mini_acm_wr32(p + 12, kACMPasscodeReqPayloadSize);
-	*io_off += need;
-	return true;
-}
-
-static inline bool
-mini_acm_acl_write_bio_req(uint8_t * dst, size_t cap, size_t * io_off, bool satisfied,
-    const uint8_t * pbioc, size_t pbioc_len, const uint8_t * pbioh, size_t pbioh_len)
-{
-	size_t need = 16u + kACMBioReqPayloadSize;
-	if (dst == NULL || *io_off > cap || need > cap - *io_off) {
-		return false;
-	}
-	uint8_t * p = dst + *io_off;
-	memset(p, 0, need);
-	mini_acm_wr32(p + 0, kACMReqBiometryMatched);
-	mini_acm_wr32(p + 4, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
-	mini_acm_wr32(p + 8, 1u);
-	mini_acm_wr32(p + 12, kACMBioReqPayloadSize);
-	if (pbioc != NULL && pbioc_len == 16u) {
-		memcpy(p + 0x14u, pbioc, 16u);
-	}
-	if (pbioh != NULL && pbioh_len == 32u) {
-		memcpy(p + 0x34u, pbioh, 32u);
-	}
-	*io_off += need;
-	return true;
-}
-
-static inline bool
-mini_acm_acl_write_compound_hdr(uint8_t * dst, size_t cap, size_t * io_off,
-    uint32_t req_type, bool satisfied, uint32_t a, bool has_b, uint32_t b, size_t * out_hdr_off)
-{
-	size_t need = has_b ? 24u : 20u;
-	if (dst == NULL || *io_off > cap || need > cap - *io_off) {
-		return false;
-	}
-	*out_hdr_off = *io_off;
-	uint8_t * p = dst + *io_off;
-	memset(p, 0, need);
-	mini_acm_wr32(p + 0, req_type);
-	mini_acm_wr32(p + 4, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
-	mini_acm_wr32(p + 8, 1u);
-	mini_acm_wr32(p + 12, has_b ? 0x58u : 0x54u);
-	mini_acm_wr32(p + 16, a);
-	if (has_b) {
-		mini_acm_wr32(p + 20, b);
-	}
-	*io_off += need;
-	return true;
-}
-
-static inline bool
 mini_acm_acl_eval_node(MiniACMAclDerSlice node, const MiniACMAclEvalContext * ectx,
     uint32_t depth, uint8_t * req_buf, size_t req_cap, size_t * io_req_off,
     MiniACMAclEvalResult * out_res);
@@ -439,7 +372,7 @@ mini_acm_acl_eval_cbio(MiniACMAclDerSlice val, const MiniACMAclEvalContext * ect
 	    ((ectx->bio_state != NULL && ectx->bio_state->has_db_hash) ? ectx->bio_state->db_hash : NULL);
 	size_t emit_hash_len = emit_hash != NULL ? 32u : 0u;
 	if (req_buf != NULL) {
-		if (!mini_acm_acl_write_bio_req(req_buf, req_cap, io_req_off,
+		if (!mini_acm_write_bio_req(req_buf, req_cap, io_req_off,
 		    out_res->satisfied, emit_cat, emit_cat_len, emit_hash, emit_hash_len)) {
 			out_res->buf_too_small = true;
 			return false;
@@ -471,7 +404,7 @@ mini_acm_acl_eval_cpo(MiniACMAclDerSlice val, const MiniACMAclEvalContext * ectx
 		out_res->satisfied = ectx->bio_allowed && ectx->bio_matched;
 		out_res->used_biometry = out_res->satisfied;
 		if (req_buf != NULL) {
-			if (!mini_acm_acl_write_bio_req(req_buf, req_cap, io_req_off,
+			if (!mini_acm_write_bio_req(req_buf, req_cap, io_req_off,
 			    out_res->satisfied, cpo_cat, cpo_cat_len, cpo_hash, cpo_hash_len)) {
 				out_res->buf_too_small = true;
 				return false;
@@ -485,7 +418,7 @@ mini_acm_acl_eval_cpo(MiniACMAclDerSlice val, const MiniACMAclEvalContext * ectx
 		out_res->satisfied = ectx->passcode_verified;
 		out_res->used_passcode = out_res->satisfied;
 		if (req_buf != NULL) {
-			if (!mini_acm_acl_write_passcode_req(req_buf, req_cap, io_req_off, out_res->satisfied)) {
+			if (!mini_acm_write_passcode_req(req_buf, req_cap, io_req_off, out_res->satisfied)) {
 				out_res->buf_too_small = true;
 				return false;
 			}
@@ -511,7 +444,7 @@ mini_acm_acl_eval_cpo(MiniACMAclDerSlice val, const MiniACMAclEvalContext * ectx
 
 	if (req_buf != NULL) {
 		if (out_res->satisfied && out_res->used_biometry) {
-			if (!mini_acm_acl_write_bio_req(req_buf, req_cap, io_req_off,
+			if (!mini_acm_write_bio_req(req_buf, req_cap, io_req_off,
 			    true, cpo_cat, cpo_cat_len, cpo_hash, cpo_hash_len)) {
 				out_res->buf_too_small = true;
 				return false;
@@ -519,18 +452,13 @@ mini_acm_acl_eval_cpo(MiniACMAclDerSlice val, const MiniACMAclEvalContext * ectx
 			return true;
 		}
 		if (out_res->satisfied || !ectx->bio_allowed) {
-			if (!mini_acm_acl_write_passcode_req(req_buf, req_cap, io_req_off, out_res->satisfied)) {
+			if (!mini_acm_write_passcode_req(req_buf, req_cap, io_req_off, out_res->satisfied)) {
 				out_res->buf_too_small = true;
 				return false;
 			}
 			return true;
 		}
-		size_t hdr_off = 0u;
-		if (!mini_acm_acl_write_compound_hdr(req_buf, req_cap, io_req_off,
-		    kACMReqOr, false, 2u, false, 0u, &hdr_off) ||
-		    !mini_acm_acl_write_passcode_req(req_buf, req_cap, io_req_off, false) ||
-		    !mini_acm_acl_write_bio_req(req_buf, req_cap, io_req_off,
-		        false, cpo_cat, cpo_cat_len, cpo_hash, cpo_hash_len)) {
+		if (!mini_acm_write_user_presence_req(req_buf, req_cap, io_req_off, cpo_cat, cpo_hash)) {
 			out_res->buf_too_small = true;
 			return false;
 		}
@@ -567,7 +495,7 @@ mini_acm_acl_eval_dict_entry(const MiniACMAclDerEntry & entry, const MiniACMAclE
 			out_res->used_passcode = out_res->satisfied;
 		}
 		if (req_buf != NULL) {
-			if (!mini_acm_acl_write_passcode_req(req_buf, req_cap, io_req_off, out_res->satisfied)) {
+			if (!mini_acm_write_passcode_req(req_buf, req_cap, io_req_off, out_res->satisfied)) {
 				out_res->buf_too_small = true;
 				return false;
 			}
@@ -585,7 +513,7 @@ mini_acm_acl_eval_dict_entry(const MiniACMAclDerEntry & entry, const MiniACMAclE
 		out_res->valid = true;
 		out_res->satisfied = false;
 		if (req_buf != NULL) {
-			if (!mini_acm_acl_write_passcode_req(req_buf, req_cap, io_req_off, false)) {
+			if (!mini_acm_write_passcode_req(req_buf, req_cap, io_req_off, false)) {
 				out_res->buf_too_small = true;
 				return false;
 			}
@@ -618,7 +546,7 @@ mini_acm_acl_eval_node(MiniACMAclDerSlice node, const MiniACMAclEvalContext * ec
 			out_res->characteristics |= kACMAclCharUnconditional;
 		}
 		if (req_buf != NULL) {
-			if (!mini_acm_acl_write_passcode_req(req_buf, req_cap, io_req_off, bval)) {
+			if (!mini_acm_write_passcode_req(req_buf, req_cap, io_req_off, bval)) {
 				out_res->buf_too_small = true;
 				return false;
 			}
@@ -675,15 +603,10 @@ mini_acm_acl_eval_node(MiniACMAclDerSlice node, const MiniACMAclEvalContext * ec
 	}
 
 	uint32_t required_k = has_pkofn ? k_needed : child_count;
-	uint32_t req_type = (required_k == 1u) ? kACMReqOr :
-	    (required_k == child_count ? kACMReqAnd : kACMReqKofN);
-	bool has_two_ints = (req_type == kACMReqKofN);
-
 	size_t hdr_off = 0u;
 	if (req_buf != NULL) {
-		if (!mini_acm_acl_write_compound_hdr(req_buf, req_cap, io_req_off,
-		    req_type, false, has_two_ints ? required_k : child_count,
-		    has_two_ints, child_count, &hdr_off)) {
+		hdr_off = *io_req_off;
+		if (!mini_acm_write_kofn_header(req_buf, req_cap, io_req_off, required_k, child_count)) {
 			out_res->buf_too_small = true;
 			return false;
 		}
@@ -894,7 +817,7 @@ mini_acm_acl_handle_verify(MiniACMState * st, const MiniACMCallbacks * cb, void 
 		bool ok = ectx.passcode_verified || (ectx.bio_allowed && ectx.bio_matched) ||
 		    (!ectx.has_passcode && !ectx.has_any_passcode_cred);
 		req_off = 4u;
-		if (!mini_acm_acl_write_passcode_req(out_buf, *io_out_len, &req_off, ok)) {
+		if (!mini_acm_write_passcode_req(out_buf, *io_out_len, &req_off, ok)) {
 			return kACMStatusBufferTooSmall;
 		}
 		mini_acm_wr32(out_buf, ok ? 1u : 0u);

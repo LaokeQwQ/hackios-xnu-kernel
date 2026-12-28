@@ -5,7 +5,7 @@ Exercises the end-to-end 23G90 Alipay / WeChat Touch ID payment Keychain + ACM c
   - SecAccessControlCreateWithFlags DER ACLs (dacl, oe, od, odel, osgn, ock, cbio/pbioc/pbioh,
     cup, cpo, cwtch, pkofn OR/AND/KofN, prp).
   - ModuleACM ACMRequirement serialization (type 1 Passcode 4B, type 3 Biometry 221B with
-    pbioc at +0x14 and pbioh at +0x34, type 4 And, type 5 Or, type 7 KofN).
+    pbioc at +0x14 and pbioh at +0x34, type 7 KofN for all compound requirements).
   - ModuleACM DRCS commands: cmd 12 (ProcessAcl), cmd 17 (ParseAcl),
     cmd 30 (ProcessAclAndCopyAuthMethod), cmd 31 (GetAclAuthMethod),
     cmd 11 / cmd 32 (VerifyAclConstraint / VerifyAclConstraintForOperation).
@@ -123,14 +123,16 @@ static MiniACMAclKeychainDecision kc_verify_cb(void * ctx, const uint8_t * acmh,
 	return mini_acm_acl_check_keychain_op(e->acm, &kACMCB, e, e->bio_state, acmh, acmh_len, c_der, c_len);
 }
 
-static Buffer build_verify_acl32(const uint8_t handle[16], const Buffer & constraint, const char * op) {
-	Buffer p(16 + 4 + constraint.size() + 4 + strlen(op) + 1 + 4 + 4, 0);
+static Buffer build_verify_acl(const uint8_t handle[16], const Buffer & constraint, const char * op) {
+	Buffer p(16 + 4 + constraint.size() + (op ? 4 + strlen(op) : 0) + 1 + 4 + 4, 0);
 	size_t off = 0;
 	memcpy(p.data() + off, handle, 16); off += 16;
 	mini_acm_wr32(p.data() + off, (uint32_t)constraint.size()); off += 4;
 	memcpy(p.data() + off, constraint.data(), constraint.size()); off += constraint.size();
-	mini_acm_wr32(p.data() + off, (uint32_t)strlen(op)); off += 4;
-	memcpy(p.data() + off, op, strlen(op)); off += strlen(op);
+	if (op) {
+		mini_acm_wr32(p.data() + off, (uint32_t)strlen(op)); off += 4;
+		memcpy(p.data() + off, op, strlen(op)); off += strlen(op);
+	}
 	p[off++] = 0; /* preflight */
 	mini_acm_wr32(p.data() + off, 0); off += 4; /* purpose */
 	mini_acm_wr32(p.data() + off, 0); off += 4; /* 0 params */
@@ -215,7 +217,7 @@ static void test_end_to_end_alipay_wechat_biometry_current_set(void) {
 	assert(aks_call(decrypt_req, &plain) == MiniAKSRefAcl::kReturnPolicyError);
 
 	/* 3. ModuleACM calls cmd 32 VerifyAclConstraintForOp -> unsatisfied kACMReqBiometryMatched (221B)! */
-	Buffer v32 = build_verify_acl32(ctx->handle, cbio_cur, "od");
+	Buffer v32 = build_verify_acl(ctx->handle, cbio_cur, "od");
 	uint8_t acm_resp[1024];
 	size_t acm_olen = sizeof(acm_resp);
 	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, &bio_state, &auth_store, true,
@@ -284,26 +286,37 @@ static void test_compound_requirements_and_acm_commands(void) {
 	uint8_t resp[1024];
 	size_t olen;
 
-	/* userPresence: {"cpo": "DeviceOwnerAuthentication"} -> Or[Passcode(1), Biometry(3)] when unsatisfied */
+	/* User presence and policy 2 use the same one-of-two prompt. */
 	Buffer c_up = der_dict({{"cpo", der_str("DeviceOwnerAuthentication")}});
-	Buffer v_up = build_verify_acl32(ctx->handle, c_up, "od");
+	Buffer v_up = build_verify_acl(ctx->handle, c_up, "od");
 	olen = sizeof(resp);
 	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, nullptr, &auth_store, true,
 	    v_up.data(), v_up.size(), resp, &olen) == kACMStatusSuccess);
 	assert(mini_acm_rd32(resp + 0) == 0u);
-	assert(mini_acm_rd32(resp + 4) == kACMReqOr);
-	assert(mini_acm_rd32(resp + 20) == 2u); /* 2 children */
-	assert(mini_acm_rd32(resp + 24) == kACMReqPasscodeValidated);
-	assert(mini_acm_rd32(resp + 44) == kACMReqBiometryMatched);
-	assert(olen == 4u + 20u + 20u + (16u + kACMBioReqPayloadSize));
+	assert(olen == 285 && mini_acm_rd32(resp + 4) == kACMReqKofN);
+	assert(mini_acm_rd32(resp + 16) == 0x58 && mini_acm_rd32(resp + 20) == 1u && mini_acm_rd32(resp + 24) == 2u);
+	assert(mini_acm_rd32(resp + 28) == kACMReqPasscodeValidated);
+	assert(mini_acm_rd32(resp + 48) == kACMReqBiometryMatched);
+
+	/* Command 11 has no operation field. Its implicit AND must retain the nested one-of-two choice. */
+	Buffer nested = der_dict({{"ckon", c_up}, {"cup", der_bool(true)}});
+	Buffer v11 = build_verify_acl(ctx->handle, nested, nullptr);
+	olen = sizeof(resp);
+	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, nullptr, &auth_store, false,
+	    v11.data(), v11.size(), resp, &olen) == kACMStatusSuccess);
+	assert(olen == 4 + 24 + 281 + 20 && mini_acm_rd32(resp) == 0u);
+	assert(mini_acm_rd32(resp + 4) == kACMReqKofN && mini_acm_rd32(resp + 20) == 2u && mini_acm_rd32(resp + 24) == 2u);
+	assert(mini_acm_rd32(resp + 28) == kACMReqKofN && mini_acm_rd32(resp + 44) == 1u && mini_acm_rd32(resp + 48) == 2u);
+	assert(mini_acm_rd32(resp + 28 + 281) == kACMReqPasscodeValidated);
 
 	/* Biometry OR DevicePasscode: {"pkofn": 1, "cbio": {"pbioc": b""}, "cup": true} */
 	Buffer c_or = der_dict({{"pkofn", der_u8(1)}, {"cbio", der_dict({{"pbioc", tlv(0x04, {})}})}, {"cup", der_bool(true)}});
-	Buffer v_or = build_verify_acl32(ctx->handle, c_or, "od");
+	Buffer v_or = build_verify_acl(ctx->handle, c_or, "od");
 	olen = sizeof(resp);
 	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, nullptr, &auth_store, true,
 	    v_or.data(), v_or.size(), resp, &olen) == kACMStatusSuccess);
-	assert(mini_acm_rd32(resp + 0) == 0u && mini_acm_rd32(resp + 4) == kACMReqOr);
+	assert(mini_acm_rd32(resp) == 0u && mini_acm_rd32(resp + 4) == kACMReqKofN);
+	assert(mini_acm_rd32(resp + 20) == 1u && mini_acm_rd32(resp + 24) == 2u);
 
 	/* Biometry AND DevicePasscode: {"pkofn": 2, "cbio": ..., "cup": true} -> requires BOTH! */
 	Buffer c_and = der_dict({{"pkofn", der_u8(2)}, {"cbio", der_dict({{"pbioc", tlv(0x04, {})}})}, {"cup", der_bool(true)}});
@@ -312,11 +325,14 @@ static void test_compound_requirements_and_acm_commands(void) {
 	olen = sizeof(resp);
 	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, nullptr, &auth_store, true,
 	    v_or.data(), v_or.size(), resp, &olen) == kACMStatusSuccess && mini_acm_rd32(resp) == 1u);
-	Buffer v_and = build_verify_acl32(ctx->handle, c_and, "od");
+	Buffer v_and = build_verify_acl(ctx->handle, c_and, "od");
 	olen = sizeof(resp);
 	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, nullptr, &auth_store, true,
 	    v_and.data(), v_and.size(), resp, &olen) == kACMStatusSuccess);
-	assert(mini_acm_rd32(resp + 0) == 0u && mini_acm_rd32(resp + 4) == kACMReqAnd);
+	assert(mini_acm_rd32(resp) == 0u && mini_acm_rd32(resp + 4) == kACMReqKofN);
+	assert(mini_acm_rd32(resp + 20) == 2u && mini_acm_rd32(resp + 24) == 2u);
+	assert(mini_acm_rd32(resp + 28) == kACMReqBiometryMatched && mini_acm_rd32(resp + 32) == kACMReqStateSatisfied);
+	assert(mini_acm_rd32(resp + 265) == kACMReqPasscodeValidated && mini_acm_rd32(resp + 269) == kACMReqStateUnsatisfied);
 
 	/* Add verified passcode -> AND now succeeds! */
 	assert(mini_acm_store_cred(ctx->creds, kACMMaxCredsPerCtx, kACMCredTypePassphrase, 0,
@@ -332,7 +348,7 @@ static void test_compound_requirements_and_acm_commands(void) {
 		{"cup", der_bool(true)},
 		{"cwtch", der_bool(true)},
 	});
-	Buffer v_kofn = build_verify_acl32(ctx->handle, c_kofn, "od");
+	Buffer v_kofn = build_verify_acl(ctx->handle, c_kofn, "od");
 	olen = sizeof(resp);
 	assert(mini_acm_acl_handle_verify(&acm, &kACMCB, &env, nullptr, &auth_store, true,
 	    v_kofn.data(), v_kofn.size(), resp, &olen) == kACMStatusSuccess);
@@ -445,7 +461,7 @@ static void test_key_classes_and_legacy_compatibility(void) {
 
 		/* Verify BiometryAny (cbio: true without pbioh) populates pbioh (+0x34) from bio_state.db_hash. */
 		MiniACMAclAuthMethodStore wauth = {};
-		Buffer v32 = build_verify_acl32(wctx->handle, cbio_any, "od");
+		Buffer v32 = build_verify_acl(wctx->handle, cbio_any, "od");
 		uint8_t vresp[512] = {};
 		size_t volen = sizeof(vresp);
 		assert(mini_acm_acl_handle_verify(&wacm, &kACMCB, &wenv, &wbio, &wauth, true,
