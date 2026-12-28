@@ -1,6 +1,8 @@
 #ifndef _ANNIBALE_ADSP_FASTRPC_RPC_INC_
 #define _ANNIBALE_ADSP_FASTRPC_RPC_INC_
 
+#include "annibale_lowdma.h"
+
 /*
  * FastRPC wire ABI, sessions, adsp_mem_heap (12 MiB <4 GiB) and the reverse-RPC dispatcher.
  *
@@ -224,14 +226,14 @@ static bool
 adsp_fastrpc_lowdma_pick(uint64_t low, uint64_t mb,
     uint64_t *heap_pa_out, uint64_t *buf_pa_out)
 {
-	if (low == 0 || mb < 96 || mb > 1024) {
+	if (annibale_wifi_dma_bytes(low, mb) != ANNIBALE_WIFI_DMA_BYTES) {
 		return false;
 	}
 	uint64_t low_end = low + (mb << 20);
 	if (low_end > 0x100000000ULL || low_end < low + 0x06d00000ULL) {
 		return false;
 	}
-	uint64_t wifi_ceiling = (low + 0x06000000ULL + 0xfffffULL) & ~0xfffffULL;
+	uint64_t wifi_ceiling = (low + ANNIBALE_WIFI_DMA_BYTES + 0xfffffULL) & ~0xfffffULL;
 	uint64_t top_limit = (low_end - 0x0012c000ULL) & ~0xfffffULL;
 	uint64_t modem_safe = (low + 0x070c0000ULL + 0xfffffULL) & ~0xfffffULL;
 	uint64_t modem_min = top_limit > 0x00e00000ULL ? (top_limit - 0x00e00000ULL) : 0ULL;

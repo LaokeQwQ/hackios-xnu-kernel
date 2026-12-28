@@ -46,6 +46,7 @@
 #include <vm/memory_types.h>
 #include "mhi_boot.h"
 #include "mhi_pcie_private.h"
+#include "mhi_pcie_dma.h"
 #include "../annibale/annibale_apps_smmu_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -142,10 +143,7 @@ card_wr(uint32_t off, uint32_t value)
 
 /* ---- DMA memory: the loader's below 4 GB, write-combined (Normal non-cacheable, pmap.c) ------------------- */
 
-static struct {
-	vm_offset_t va;
-	uint64_t pa, size, used;
-} dma;
+static struct mhi_dma_arena dma;
 
 /* the loader's memory, mapped once */
 static bool
@@ -157,12 +155,12 @@ dma_open(void)
 		return true;
 	}
 	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || !PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) ||
-	    mb < 32 || low == 0 || low + (mb << 20) > 0x100000000ULL) {
+	    annibale_wifi_dma_bytes(low, mb) == 0) {
 		printf("pcie: no memory below 4 GB from the loader (lowdma=, lowdma_mb=): loader v14 or later\n");
 		return false;
 	}
 	dma.pa = low;
-	dma.size = mb << 20;
+	dma.size = annibale_wifi_dma_bytes(low, mb);
 	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
 	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
 	return dma.va != 0;
@@ -171,31 +169,19 @@ dma_open(void)
 static void *
 dma_alloc_aligned(uint64_t bytes, uint64_t align, uint64_t *pa)
 {
-	uint64_t at;
-
-	if (!dma_open()) {
+	if (!dma_open() || !mhi_dma_take(&dma, bytes, align, pa)) {
 		return NULL;
 	}
-	bytes = (bytes + 4095) & ~4095ull;
-	at = ((dma.pa + dma.used + align - 1) & ~(align - 1)) - dma.pa;
-	if (at + bytes > dma.size) {
-		return NULL;
-	}
-	dma.used = at + bytes;
-	*pa = dma.pa + at;
-	bzero((void *)(dma.va + at), (size_t)bytes);
-	return (void *)(dma.va + at);
+	uint64_t at = *pa - dma.pa;
+	void *buffer = (void *)(dma.va + at);
+	bzero(buffer, (size_t)mhi_dma_page_bytes(bytes));
+	return buffer;
 }
 
-/* aligned to its own size rounded up to a power of two, as the boot loader wants its image (UniXNU arenaAlloc) */
 static void *
 dma_alloc(uint64_t bytes, uint64_t *pa)
 {
-	uint64_t align;
-
-	for (align = 4096; align < bytes; align <<= 1) {
-	}
-	return dma_alloc_aligned(bytes, align, pa);
+	return dma_alloc_aligned(bytes, 0, pa);
 }
 
 /* for step 9 (mhi_pcie_wlfw.c): what the firmware asks for, and the M3 image */
@@ -419,7 +405,6 @@ card_link_setup(uint64_t sink)
 #define CTX                     44u
 #define CHANNELS                128u
 #define EVENT_RINGS             2u
-#define ELEMENT                 16u
 #define CMD_ELEMENTS            8u
 static const uint32_t ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT };
 static uint8_t *ctx_va;
@@ -581,7 +566,6 @@ stage_image(uint64_t *seg_pa, uint32_t *size, uint32_t *segments)
 #define BHIE_RXVECSIZE          0x68
 #define BHIE_RXVECDB            0x70
 #define BHIE_RXVECSTATUS        0x78
-#define RDDM_SIZE               0x780000u
 
 static struct {
 	uint32_t bhie, seq, entries;
@@ -609,8 +593,12 @@ rddm_prepare(uint32_t bhie)
 	if (!PE_parse_boot_argn("pcie_rddm", &on, sizeof(on)) || on == 0) {
 		return;
 	}
+	if (!mhi_dma_can_arm_rddm(dma)) {
+		printf("pcie: rddm: skipped optional dump to reserve IPCR within Wi-Fi DMA\n");
+		return;
+	}
 	rddm.va = dma_alloc(RDDM_SIZE, &rddm.pa);
-	table = dma_alloc(4096, &rddm.table_pa);
+	table = dma_alloc(RDDM_TABLE_BYTES, &rddm.table_pa);
 	if (rddm.va == NULL || table == NULL) {
 		printf("pcie: rddm: no DMA memory for the card's RAM dump\n");
 		rddm.va = NULL;
@@ -619,7 +607,7 @@ rddm_prepare(uint32_t bhie)
 	for (uint32_t i = 0; i < RDDM_SIZE / SEGMENT; i++) {
 		seg_pa[i] = rddm.pa + (uint64_t)i * SEGMENT;
 	}
-	rddm.entries = mhi_bhie_table(table, 4096 / sizeof(MhiBhieEntry), seg_pa, RDDM_SIZE, SEGMENT);
+	rddm.entries = mhi_bhie_table(table, RDDM_TABLE_BYTES / sizeof(MhiBhieEntry), seg_pa, RDDM_SIZE, SEGMENT);
 	rddm.bhie = bhie;
 	__builtin_arm_dsb(0xf);
 	rddm_arm(0x2dd3);
@@ -777,8 +765,6 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 #define MHI_ERDB(n)             (rd(bar + 0x20) + 8 * (n))
 #define IPCR_UL                 20u
 #define IPCR_DL                 21u
-#define IPCR_ELEMENTS           16u
-#define IPCR_BUFFER             0x8000u
 #define PKT_TRANSFER            0x02u
 #define PKT_START_CHAN          0x12u
 #define EV_CMD_COMPLETION       0x21u
