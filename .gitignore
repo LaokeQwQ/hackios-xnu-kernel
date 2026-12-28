@@ -41,6 +41,9 @@ __pycache__/
 
 /xnuloader/*
 !/xnuloader/build.sh
+!/xnuloader/k90_art.h
+!/xnuloader/k90_menu.inc
+!/xnuloader/k90_motion.h
 !/xnuloader/device_identity.h
 !/xnuloader/efi.h
 !/xnuloader/identity.h

@@ -35,6 +35,7 @@
 #include <os/atomic_private.h>
 #include "annibale_bt_private.h"
 
+extern kern_return_t thread_terminate(thread_t thread);
 extern void AnnibaleBTStart(const char *bsdname, const uint8_t *address);
 extern void AnnibaleBTSetAddress(const uint8_t *address);
 extern void AnnibaleBTSetTransportSpeed(uint32_t baud);

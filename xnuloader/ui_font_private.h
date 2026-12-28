@@ -707,10 +707,20 @@ ui_draw_boot_console(const char *src, uint32_t slen)
 	}
 }
 
+#ifdef K90_M3E_MENU
+#include "k90_motion.h"
+#endif
+
 static void
 ui_boot_progress(int pct, const char *stage, const char *klog, uint32_t klog_len)
 {
 	if (SCREEN.base == 0 || UI_BOOT.done) return;
+#ifdef K90_M3E_MENU
+	if (k90_watch) {
+		if (k90_supported()) k90_progress(pct, stage, klog, klog_len);
+		return;
+	}
+#endif
 
 	int card_x = 70;
 	int card_w = (int)SCREEN.width - 140;

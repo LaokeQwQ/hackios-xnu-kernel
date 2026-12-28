@@ -315,7 +315,10 @@ int main(void) {
     def test_slot_flash_boot_image_validation(self):
         """Exercise real slot_flash_boot_image() header, gzip, bounds, and K90 os_version checks."""
         ui = (HERE / "loader_06a_screen_ui.inc").read_text()
-        flash_fn = ui[ui.index("static const char *\nslot_flash_boot_image("):ui.index("\nstatic void\nui_draw_fault_banner(")]
+        # Stop at the function's closing brace, not the next banner helper:
+        # unrelated UI state must not enter the in-memory image fixture.
+        start = ui.index("static const char *\nslot_flash_boot_image(")
+        flash_fn = ui[start:ui.index("\n}\n", start) + 3]
         harness = r"""
 #include "efi.h"
 #include <assert.h>
@@ -549,7 +552,26 @@ static efi_block_io *find_partition_named(const char16 *n, uint64_t l) {
 static const char *loader_version(void) { return "v9.8.7"; }
 
 #include "loader_06a_screen_ui.inc"
+#ifdef K90_M3E_MENU
+static void usb_poll_command(void) { fake_cntvct += 600ULL; }
+static const char *test_keys = "";
+static efi_status idle_console(efi_simple_text_input *in, efi_input_key *key) {
+    (void)in;
+    if (!*test_keys) return 1;
+    key->scan_code = 0;
+    key->unicode_char = *test_keys++;
+    return 0;
+}
+static int note_pixels(const uint32_t *fb, int top) {
+    int count = 0;
+    for (int y = top; y < top + 36; ++y)
+        for (int x = 0; x < 1156; ++x)
+            if ((fb[y * 1156 + x] & 0xffffff) != MY_BG) ++count;
+    return count;
+}
+#else
 static void usb_poll_command(void) { fake_cntvct += 1920000ULL; }
+#endif
 
 static int count_nonzero_in_band(const uint32_t *fb, int y0, int y1) {
     int nz = 0;
@@ -664,6 +686,41 @@ int main(void) {
     if (!str_eq(ui_fallback_title("returned-held 120 0"), "BACK FROM IOS - STATUS AND KERNEL LOG")) return 29;
     kernel_resources_held = boot_fallback_stay = 0;
 
+#ifdef K90_M3E_MENU
+    if (!k90_supported()) return 34;
+    SCREEN.stride = 1156 * 4 - 4;
+    if (k90_supported()) return 35;
+    SCREEN.stride = 1156 * 4;
+    k90_heading();
+    k90_footer();
+    if (!note_pixels(fb, 2290) || !note_pixels(fb, 2334) || !note_pixels(fb, 2378)) return 36;
+    android_slot = 'a';
+    loader_slot = 'b';
+    if (!k90_slots_known()) return 37;
+    if (k90_pick(MENU_CHOICE_ANDROID, 1) != MENU_CHOICE_IOS) return 38;
+    if (k90_pick(MENU_CHOICE_IOS, 1) != MENU_CHOICE_FASTBOOT) return 39;
+    /* Known A/B layout and an idle console: selection is HyperOS after 5s
+     * with or without a passive USB connection. No slot/firmware I/O here. */
+    static efi_simple_text_input input = {NULL, idle_console, NULL};
+    ST->con_in = &input;
+    for (int cable = 0; cable < 2; cable++) {
+        usb_connected = cable;
+        uint64_t t0 = fake_cntvct;
+        if (ui_boot_menu() != MENU_CHOICE_ANDROID) return 7;
+        uint64_t ms = (fake_cntvct - t0) / 19200ULL;
+        if (ms < 5000 || ms > 5010) return 8;
+        if (k90_watch || boot_menu_active) return 9;
+    }
+    test_keys = "-\r";
+    if (ui_boot_menu() != MENU_CHOICE_IOS || !k90_watch || boot_menu_active) return 40;
+    ui_init();
+    if (k90_watch) return 41;
+    test_keys = "3\r";
+    if (ui_boot_menu() != MENU_CHOICE_FASTBOOT || k90_watch || boot_menu_active) return 42;
+    android_slot = 'b';
+    if (k90_slots_known()) return 43;
+    ST->con_in = NULL;
+#else
     /* Unplugged menu expires in ~5 s (including 1.5 s pre-poll); USB-connected menu waits ~15 s. */
     usb_connected = 0;
     uint64_t t0 = fake_cntvct;
@@ -676,6 +733,7 @@ int main(void) {
     if (ui_boot_menu() != MENU_CHOICE_IOS) return 9;
     uint64_t plugged_secs = (fake_cntvct - t0) / 19200000ULL;
     if (plugged_secs < 15 || plugged_secs > 17) return 10;
+#endif
 
     /* Host silence restarts the fallback after 120 s, except after the five-finger gesture,
      * where a person is there and the loader waits with no time limit. */
@@ -704,10 +762,14 @@ int main(void) {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "harness.c").write_text(harness)
-            binary = root / "harness"
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
-                            "-I", str(HERE), "-o", str(binary), str(root / "harness.c")], check=True)
-            subprocess.run([str(binary)], check=True)
+            variants = {"stock": [], "m3e": ["-DK90_M3E_MENU", "-DK90_REQUIRE_POWER=0", "-DK90_USE_AITO=1"]}
+            for name, options in variants.items():
+                with self.subTest(menu=name):
+                    binary = root / name
+                    subprocess.run(["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Wno-unused-function",
+                                    "-Werror", *options, "-I", str(HERE), "-o", str(binary),
+                                    str(root / "harness.c")], check=True)
+                    subprocess.run([str(binary)], check=True, timeout=60)
 
 
 class TestStandalonePackager(unittest.TestCase):

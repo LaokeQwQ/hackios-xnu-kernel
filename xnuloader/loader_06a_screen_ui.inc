@@ -286,6 +286,9 @@ ui_init(void)
 	const char *prev_stage = UI.stage;
 	memset(&UI, 0, sizeof(UI));
 	memset(&UI_BOOT, 0, sizeof(UI_BOOT));
+#ifdef K90_M3E_MENU
+	k90_watch = 0;
+#endif
 	UI.pct = -1;
 	UI.ready = 1;
 	UI.spin_at = ui_now();
@@ -869,6 +872,10 @@ spmi_btn_edge(struct spmi_btn *b, int pressed)
 	return pressed ? 1 : 0;
 }
 
+#ifdef K90_M3E_MENU
+#include "k90_menu.inc"
+#endif
+
 static void
 ui_menu_select(int *choice, int next_choice, int countdown, int *user_interacted)
 {
@@ -888,6 +895,12 @@ ui_menu_select(int *choice, int next_choice, int countdown, int *user_interacted
 static int
 ui_boot_menu(void)
 {
+#ifdef K90_M3E_MENU
+	if (k90_supported()) return k90_menu();
+#ifdef DIRECT_PHONE_PLAT
+	return MENU_CHOICE_FASTBOOT; /* No blind countdown on an unknown display. */
+#endif
+#endif
 	efi_simple_text_input *cin = (efi_simple_text_input *)ST->con_in;
 	int choice = MENU_CHOICE_IOS, countdown = 5, last_pct = 100, user_interacted = 0;
 	uint64_t start_time, last_spmi_poll, freq, poll_ticks;
