@@ -392,6 +392,48 @@ loader_log_copy_tail(char *to, uint32_t want)
 	return want;
 }
 
+uint32_t loader_live_log_copy(char *to, uint32_t want);
+
+uint32_t
+loader_live_log_copy(char *to, uint32_t want)
+{
+	if (to == NULL || want == 0u) {
+		return 0u;
+	}
+	uint64_t daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	bool locked = loader_log_acquire();
+	bool turned = loader_log_wrapped && !loader_log_linear;
+	uint32_t at = loader_log_ring_at;
+	uint32_t have = turned ? LOADER_LOG_RING : loader_log_len;
+	if (locked) {
+		os_atomic_store(&loader_log_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+
+	if (at > LOADER_LOG_RING) {
+		at = LOADER_LOG_RING;
+	}
+	if (have > (turned ? LOADER_LOG_RING : LOADER_LOG_SIZE)) {
+		have = turned ? LOADER_LOG_RING : LOADER_LOG_SIZE;
+	}
+	want = MIN(want, have);
+	if (want == 0u) {
+		return 0u;
+	}
+	const char *ring = loader_log + LOADER_LOG_HEAD;
+	if (!turned) {
+		memcpy(to, loader_log + have - want, want);
+	} else if (want <= at) {
+		memcpy(to, ring + at - want, want);
+	} else {
+		uint32_t first = want - at;
+		memcpy(to, ring + LOADER_LOG_RING - first, first);
+		memcpy(to + first, ring, at);
+	}
+	return want;
+}
+
 /* A log for darwin_nvram in BUF (LOADER_PANIC_BUF_SIZE): the report of a panic if there is one, and the log's tail. */
 static uint64_t
 loader_log_compose(char *buf, const char *reason, uint32_t flags, uint32_t seq)

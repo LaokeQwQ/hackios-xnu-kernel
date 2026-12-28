@@ -192,3 +192,71 @@ sysctl_var_panic_log SYSCTL_HANDLER_ARGS
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_PROC(_kern_annibale, OID_AUTO, panic_log, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_var_panic_log, "", "the panic log of the run before (darwin_nvram); write: kept");
+
+/*
+ * One-shot Fastboot latch at darwin_nvram + 0x4000 ("ANNFAST1", block 4).
+ * Disjoint from CHRP NVRAM banks [0x0000, 0x4000), so user's annibale_usb=1
+ * preference stays untouched. Consumed and cleared by xnuloader before
+ * ui_boot_menu() / run_kernel() (loader_04_fault_payload_nvram.inc).
+ */
+#define NVRAM_FASTBOOT_AT       0x4000ULL
+#define NVRAM_FASTBOOT_BLOCK    4096u
+#define NVRAM_FASTBOOT_MAGIC    0x31545341464e4e41ULL /* "ANNFAST1" LE */
+
+static int
+sysctl_var_fastboot_next SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (annibale_nvram_bytes() < NVRAM_FASTBOOT_AT + NVRAM_FASTBOOT_BLOCK) {
+		return ENXIO;
+	}
+	uint8_t *blk = kalloc_data(NVRAM_FASTBOOT_BLOCK, Z_WAITOK);
+	if (blk == NULL) {
+		return ENOMEM;
+	}
+
+	uint64_t magic = 0;
+	int error = annibale_nvram_io(false, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
+	if (error == 0) {
+		memcpy(&magic, blk, sizeof(magic));
+	}
+	int cur = (error == 0 && magic == NVRAM_FASTBOOT_MAGIC) ? 1 : 0;
+	int val = cur;
+	int changed = 0;
+	if (error == 0) {
+		error = sysctl_io_number(req, cur, sizeof(cur), &val, &changed);
+	}
+	if (error == 0 && changed) {
+		if (val != 0 && val != 1) {
+			error = EINVAL;
+		} else {
+			memset(blk, 0, NVRAM_FASTBOOT_BLOCK);
+			uint64_t want = (val == 1) ? NVRAM_FASTBOOT_MAGIC : 0ULL;
+			memcpy(blk, &want, sizeof(want));
+			error = annibale_nvram_io(true, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
+			if (error == 0) {
+				error = annibale_nvram_flush();
+			}
+			if (error == 0) {
+				memset(blk, 0, NVRAM_FASTBOOT_BLOCK);
+				error = annibale_nvram_io(false, NVRAM_FASTBOOT_AT, blk, NVRAM_FASTBOOT_BLOCK);
+				if (error == 0) {
+					uint64_t rb = 0;
+					memcpy(&rb, blk, sizeof(rb));
+					if (rb != want) {
+						error = EIO;
+					}
+				}
+			}
+		}
+	}
+	kfree_data(blk, NVRAM_FASTBOOT_BLOCK);
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fastboot_next, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_var_fastboot_next, "I",
+    "One-shot darwin_nvram ANNFAST1 latch for next-boot xnuloader Fastboot idle");

@@ -973,3 +973,35 @@ task_io_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, task_io, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, task_io_sysctl, "A", "Storage traffic of each process since its start");
+
+/* kern.annibale.live_log: root-only linearized tail read of loader_log for usbmux LOG. */
+extern uint32_t loader_live_log_copy(char *to, uint32_t want);
+#define ANNIBALE_LIVE_LOG_MAX (256u * 1024u)
+
+static int
+live_log_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, ANNIBALE_LIVE_LOG_MAX);
+	}
+	uint32_t want = req->oldlen > ANNIBALE_LIVE_LOG_MAX
+	    ? ANNIBALE_LIVE_LOG_MAX : (uint32_t)req->oldlen;
+	if (want == 0u) {
+		return 0;
+	}
+	char *buf = kalloc_data(want, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	uint32_t got = loader_live_log_copy(buf, want);
+	int error = (got > 0u) ? SYSCTL_OUT(req, buf, got) : 0;
+	kfree_data(buf, want);
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, live_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, live_log_sysctl, "", "Root-only tail read of live kernel loader_log ring");

@@ -583,3 +583,5 @@ fb_island_rect_control SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_island_rect, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, fb_island_rect_control, "A", "Dynamic Island black mask geometry x,y,w,h,r in display pixels or 'default'");
+
+#include "MiniFramebufferSnapshot.inc"

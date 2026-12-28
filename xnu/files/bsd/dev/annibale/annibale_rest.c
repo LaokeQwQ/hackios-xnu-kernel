@@ -214,3 +214,5 @@ chip_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_PROC(_kern_annibale, OID_AUTO, chip_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, chip_sleep_sysctl, "A",
     "How often the last processor to sleep took the chip along, who was in the way (* is now), and interrupts that ended it");
+
+#include "annibale_usbmux_guard.inc"
