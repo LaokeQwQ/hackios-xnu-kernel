@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Host tests for S8 K1 usb_inject.py, usb-bind-23G90.json, and assemble.py USB injection hook.
 
-When the local 23G90 kernelcache and a built K90 kernel are present, builds a temporary copy of
-the K90 Mach-O with the four 16 KiB-aligned 544 KiB file-backed reserved sections spliced in, runs
+When the local 23G90 kernelcache and a built K90 kernel are present, uses the kernel's USB
+sections or supplies the four 16 KiB-aligned sections for a pre-reservation fixture, runs
 full end-to-end inject + independent reverse-decode verify, cross-checks the stamped bytes with the
 real C AnnibaleUsbStamp.h validator, and verifies 10+ negative mutations (double-inject, tampered
 pointer/branch/ADRP, residual 0xfffffe00 at 4-byte & 8-byte alignment, bad KC SHA-256, ABI vtable
@@ -46,6 +46,9 @@ def find_k90_kernel() -> Path | None:
     out_dir = KERNEL_ROOT / "out"
     if not out_dir.is_dir():
         return None
+    release = out_dir / "xnu12377-local.bin"
+    if release.is_file():
+        return release
     for cand in sorted(out_dir.glob("xnu12377-*.bin")):
         if cand.stat().st_size > 10_000_000:
             return cand
@@ -53,7 +56,7 @@ def find_k90_kernel() -> Path | None:
 
 
 def splice_reserved_sections(k90_bytes: bytes, *, section_flags_override=None, size_override=None, align_bad=False) -> bytes:
-    """Create a valid 64-bit Mach-O copy of k90_bytes with the 4 reserved sections spliced in.
+    """Mutate real reservation headers in place on a copy, or add them when absent.
 
     Adds one 80-byte section_64 entry to each of __TEXT, __TEXT_EXEC, __DATA_CONST, __DATA (320 B
     total, fitting comfortably inside the 4 KiB header pad before __TEXT,__const at offset 5792)
@@ -62,9 +65,11 @@ def splice_reserved_sections(k90_bytes: bytes, *, section_flags_override=None, s
     m = bytearray(k90_bytes)
     magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, resv = struct.unpack_from("<8I", m, 0)
     assert magic == MH_MAGIC_64
+    assert 0 <= ncmds <= 65536
 
     # Parse all existing load commands and find the minimum first section file offset in __TEXT
     cmds = []
+    reserved = set()
     p = 32
     first_sect_off = len(m)
     max_va_end = 0
@@ -74,16 +79,30 @@ def splice_reserved_sections(k90_bytes: bytes, *, section_flags_override=None, s
         if cmd == LC_SEGMENT_64:
             segname = blob[8:24].split(b"\0", 1)[0].decode("ascii", errors="replace")
             va, vs, fo, fs, maxp, initp, nsects, sflags = struct.unpack_from("<4Q4I", blob, 24)
+            assert 0 <= nsects <= 65536 and 72 + 80 * nsects <= len(blob)
             if segname != "__LINKEDIT":
                 max_va_end = max(max_va_end, va + vs)
             for k in range(nsects):
                 q = 72 + 80 * k
+                if segname in RESERVED_SECTIONS and blob[q:q + 16].rstrip(b"\0") == RESERVED_SECTIONS[segname][1].encode():
+                    assert segname not in reserved
+                    reserved.add(segname)
+                    if segname in (section_flags_override or {}):
+                        struct.pack_into("<I", m, p + q + 64, section_flags_override[segname])
+                    if segname in (size_override or {}):
+                        struct.pack_into("<Q", m, p + q + 40, size_override[segname])
+                    if align_bad and segname == "__TEXT":
+                        addr = struct.unpack_from("<Q", blob, q + 32)[0]
+                        struct.pack_into("<Q", m, p + q + 32, addr + 0x1000)
                 soff = struct.unpack_from("<I", blob, q + 48)[0]
                 if soff > 0:
                     first_sect_off = min(first_sect_off, soff)
         cmds.append((cmd, blob))
         p += cmdsize
 
+    if reserved:
+        assert reserved == RESERVED_SECTIONS.keys()
+        return bytes(m)
     assert 32 + sizeofcmds + 4 * 80 <= first_sect_off, "not enough Mach-O header slack for 4 test sections"
 
     # Append 544 KiB file-backed zero storage at 16 KiB-aligned file offset & VA (within +-128 MiB of __TEXT_EXEC!)
