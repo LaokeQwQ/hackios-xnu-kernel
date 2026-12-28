@@ -456,15 +456,16 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			bb_qmux.client[r.slot].pds_service = 1;
 		}
 		if (data[4] == 0) {
-			if (r.slot < 0) {
+			if (r.ctl_error != 0) {
 				if (bb_ctl_fail_logged < BB_CTL_FAIL_LOG_BUDGET && bb_trace_lines < BB_TRACE_BUDGET) {
 					bb_ctl_fail_logged++;
 					bb_trace_lines++;
-					IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
+					IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d err 0x%x\n",
+					    qmux + 1u, r.message, r.service, r.cid, r.slot, r.ctl_error);
 				} else {
 					bb_ctl_fail_suppressed++;
 				}
-			} else if (bb_trace_lines < BB_TRACE_BUDGET) {
+			} else if (r.slot >= 0 && bb_trace_lines < BB_TRACE_BUDGET) {
 				bb_trace_lines++;
 				IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
 			}
@@ -679,7 +680,9 @@ annibale_bb_pending(void)
 	return pending;
 }
 
-/* The modem worker alone owns this indication. ABM requests new clients on receipt. */
+/* After annibale_bb_start(), only the modem worker owns publication and CTL Sync. */
+static IOService *bb_held_qmux[BBQ_CHANNELS];
+static void bb_qmux_poll(void);
 static uint8_t bb_sync_frame[BBQ_HDR + BBQ_CTL_HDR];
 static uint32_t bb_sync_len;
 
@@ -876,12 +879,7 @@ annibale_bb_poll(void)
 	IOLockUnlock(bb_lock);
 	bb_wds_format_step();
 	bb_pds_reconcile_modem();
-	/* Old ports are closed. Wait for radio control, registration and card services on MPSS. */
-	uint32_t node, port;
-	if (bb_sync_len && bb_find_server(NULL, BBQ_SERVICE_DMS, &node, &port) &&
-	    bb_find_server(NULL, BBQ_SERVICE_NAS, &node, &port) && bb_find_server(NULL, BBQ_SERVICE_UIM, &node, &port)) {
-		annibale_bb_modem_sync();
-	}
+	bb_qmux_poll();
 }
 
 /* Invalidate the previous generation immediately, before MPSS can reuse its port numbers. */
@@ -907,10 +905,14 @@ annibale_bb_modem_reset(void)
 	bb_dms_reset();
 	bb_ctl_fail_logged = 0;
 	bb_recent_dump();
-	bb_sync_len = bbq_restart(&bb_qmux, bb_sync_frame, sizeof(bb_sync_frame));
+	if (bb_held_qmux[0] == NULL && bb_held_qmux[1] == NULL) {
+		bb_sync_len = bbq_restart(&bb_qmux, bb_sync_frame, sizeof(bb_sync_frame));
+	}
 	IOLockUnlock(bb_lock);
 	bb_wds_modem_reset();
-	IOLog("annibale-bb: QMUX clients released, CTL Sync pending\n");
+	if (bb_sync_len) {
+		IOLog("annibale-bb: QMUX clients released, CTL Sync pending\n");
+	}
 }
 
 void

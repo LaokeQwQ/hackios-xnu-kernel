@@ -421,6 +421,7 @@ static void IOLog(const char *format, ...) {
     logged += line;
 }
 static uint32_t bb_exec_stage;
+#include "annibale-bb-startup.inc"
 /* The clock: nanoseconds the test moves on by hand. */
 constexpr uint32_t kSecondScale = 1000000000u;
 static uint64_t now_abs = 1000000000u;     /* never 0, as on the device */
@@ -596,8 +597,10 @@ static void radio_diagnostics() {
     IOLockUnlock(bb_lock);
 }
 
-int main() {
+#include "annibale-bb-startup-cases.inc"
+int main(int argc, char **argv) {
     got_t got[128];
+    if (argc == 2) return check_startup(argv[1]);
     bb_lock = &lock_object;
     bb_published = 1;
     bbq_init(&bb_qmux, bb_find_server, NULL);
@@ -1131,6 +1134,7 @@ MUTATIONS = (
 
 def build(tmp, dev, bridge, quiet=False):
     """Compile and run both programs against the headers in `dev` and the bridge source text; True if all pass."""
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     kernel = "\n".join((
         KERNEL_STUBS,
         excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
@@ -1141,6 +1145,7 @@ def build(tmp, dev, bridge, quiet=False):
         excerpt(bridge, "/* ------------------------------------------------------------------ the modem side",
                 "/* ------------------------------------------------------------------ asynchronous completions"),
         bridge[bridge.index("int\nannibale_bb_sahara_status"):],
+        clients[clients.index("void\nannibale_bb_start(void)"):],
         KERNEL_CASES))
     src, exe = Path(tmp) / "core.c", Path(tmp) / "core"
     src.write_text(CORE)
@@ -1158,6 +1163,8 @@ def build(tmp, dev, bridge, quiet=False):
             sys.stderr.write(result.stderr)
         if result.returncode != 0:
             return False
+    for scenario in ("late", "early", "reset", "disabled"):
+        subprocess.run([str(wexe), scenario], check=True)
     return True
 
 

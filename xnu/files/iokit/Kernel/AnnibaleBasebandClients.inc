@@ -868,7 +868,7 @@ bb_enter_sbl(void)
 	}
 }
 
-/* Image transfer completed: advance SBL->AMSS (the qmux interfaces are already published). */
+/* The image transfer advances SBL to AMSS independently of MPSS service discovery. */
 static void
 bb_sahara_stage_complete(void)
 {
@@ -967,7 +967,7 @@ void
 annibale_bb_start(void)
 {
 	IOService *provider = IOService::getPlatform();
-	uint32_t enabled = 0, no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+	uint32_t enabled = 0, modem = 0, no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
 
 	if (!PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) || enabled == 0 || bb_published || provider == NULL) {
 		return;
@@ -980,6 +980,7 @@ annibale_bb_start(void)
 	}
 	bbq_init(&bb_qmux, bb_find_server, NULL);
 	bb_qmux.find_loc = bb_find_loc;
+	PE_parse_boot_argn("modem", &modem, sizeof(modem));
 	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
 	bb_qmux.no_wds = no_wds == 1;
 	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
@@ -1000,6 +1001,9 @@ annibale_bb_start(void)
 				if (c == BBB_SAHARA) {
 					bb_sahara_if = interface;   /* hold unregistered until SBL; counted so the node is made at boot */
 					interface = NULL;
+				} else if (modem == 3 && (c == BBB_QMUX1 || c == BBB_QMUX2)) {
+					bb_held_qmux[c == BBB_QMUX1 ? 0 : 1] = interface;
+					interface = NULL;
 				} else {
 					interface->registerService();
 				}
@@ -1013,7 +1017,7 @@ annibale_bb_start(void)
 	made += bb_publish(OSTypeAlloc(AppleBasebandPCIMAVPDPManager), provider, NULL);
 	made += bb_publish(OSTypeAlloc(AppleIPAppender), provider, "AppleIPAppenderUserClient");
 	bb_published = 1;
-	IOLog("annibale-bb: %u of %u services published (AppleBaseband, AppleBasebandPCIControl, %u channels, PDP manager, "
+	IOLog("annibale-bb: %u of %u services created (AppleBaseband, AppleBasebandPCIControl, %u channels, PDP manager, "
 	    "AppleIPAppender)\n", made, wanted, (unsigned)BBB_CHANNEL_COUNT);
 	/* the node sends CommCenter down the cellular path, which needs every one of these services */
 	if (made == wanted) {
@@ -1021,4 +1025,34 @@ annibale_bb_start(void)
 	} else {
 		IOLog("annibale-bb: services missing; no device tree node /" BBB_DT_NODE "\n");
 	}
+}
+
+/* CommCenter can exhaust Get Client ID retries before QRTR announces node 0.
+ * Publish both interfaces at the same readiness point used for post-SSR Sync.
+ * Matching may reenter the bridge, so register without bb_lock or a QRTR lock. */
+static void
+bb_qmux_poll(void)
+{
+	if (bb_held_qmux[0] == NULL && bb_held_qmux[1] == NULL && !bb_sync_len) {
+		return;
+	}
+	uint32_t node, port;
+	if (!bb_find_server(NULL, BBQ_SERVICE_DMS, &node, &port) ||
+	    !bb_find_server(NULL, BBQ_SERVICE_NAS, &node, &port) ||
+	    !bb_find_server(NULL, BBQ_SERVICE_UIM, &node, &port)) {
+		return;
+	}
+	if (bb_sync_len) {
+		annibale_bb_modem_sync();
+		return;
+	}
+	for (unsigned i = 0; i < BBQ_CHANNELS; i++) {
+		IOService *interface = bb_held_qmux[i];
+		if (interface != NULL) {
+			bb_held_qmux[i] = NULL;
+			interface->registerService();
+			interface->release();
+		}
+	}
+	IOLog("annibale-bb: QMUX published after MPSS DMS, NAS and UIM ready\n");
 }

@@ -302,8 +302,10 @@ def excerpt(source, start, end):
 
 
 def run_build(tmp, bridge, quiet=False):
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     kernel = "\n".join((
         STUBS,
+        Path(__file__).with_name("annibale-bb-startup.inc").read_text(),
         excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
         excerpt(bridge, "namespace {", "static IOLock *bb_lock;"),
         excerpt(bridge, "static IOLock *bb_lock;", "#define BB_TRACE_BUDGET"),
@@ -311,6 +313,7 @@ def run_build(tmp, bridge, quiet=False):
         (IOKIT / "AnnibaleBasebandWds.inc").read_text(),
         excerpt(bridge, "/* ------------------------------------------------------------------ the modem side",
                 "/* ------------------------------------------------------------------ asynchronous completions"),
+        clients[clients.index("static void\nbb_qmux_poll(void)"):],
         CASES,
     ))
     src, exe = Path(tmp) / "rat.cpp", Path(tmp) / "rat"
