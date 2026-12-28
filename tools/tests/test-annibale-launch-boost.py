@@ -178,7 +178,9 @@ main(void)
 """
 
 
-def build_clang_args(o_json: pathlib.Path, orig_suffix: str, extra: list[str], src: pathlib.Path) -> tuple[list[str], str]:
+def build_clang_args(
+    o_json: pathlib.Path, orig_suffix: str, extra: list[str], src: pathlib.Path, out_obj: pathlib.Path
+) -> tuple[list[str], str]:
     entry = json.loads(o_json.read_text().strip().rstrip(","))
     out, skip = [], False
     for a in entry["arguments"]:
@@ -192,8 +194,196 @@ def build_clang_args(o_json: pathlib.Path, orig_suffix: str, extra: list[str], s
             continue
         out.append(a)
     out[1:1] = extra
-    out.extend(["-fsyntax-only", str(src)])
+    out.extend(["-Wshadow", "-Wframe-larger-than=2048", "-Wno-missing-include-dirs", "-c", str(src), "-o", str(out_obj)])
     return out, entry["directory"]
+
+
+PLACE_TEST_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int boolean_t;
+typedef int spl_t;
+#define TRUE 1
+#define FALSE 0
+#define MAX_CPUS 8
+#define BASEPRI_RTQUEUES 96
+#define TH_MODE_TIMESHARE 0
+#define TH_MODE_REALTIME  1
+#define TH_WAIT        0x01
+#define TH_SUSP        0x02
+#define TH_RUN         0x04
+#define TH_UNINT       0x08
+#define TH_TERMINATE2  0x10
+#define TH_TERMINATE   0x20
+#define TH_IDLE        0x80
+#define TH_WAKING      0x100
+#define SCHED_TAILQ    0x1
+#define SCHED_PREEMPT  0x2
+
+struct processor {
+	int  cpu_id;
+	bool processor_online;
+	bool is_recommended;
+};
+typedef struct processor *processor_t;
+#define PROCESSOR_NULL ((processor_t)0)
+
+struct thread {
+	bool        active;
+	int         sched_mode;
+	int         sched_pri;
+	int         state;
+	processor_t bound_processor;
+};
+typedef struct thread *thread_t;
+#define THREAD_NULL ((thread_t)0)
+
+static processor_t processor_array[MAX_CPUS];
+static struct thread g_self_thread;
+static int g_spl_depth, g_lock_depth;
+static boolean_t g_remove_ret;
+static int g_remove_calls, g_reinsert_calls, g_reinsert_opts;
+static processor_t g_bound_at_reinsert;
+
+static spl_t splsched(void) { g_spl_depth++; return g_spl_depth; }
+static void splx(spl_t s) { assert(s == g_spl_depth && g_spl_depth > 0); g_spl_depth--; }
+static void thread_lock(thread_t t) { assert(t != THREAD_NULL && g_spl_depth > 0); g_lock_depth++; }
+static void thread_unlock(thread_t t) { assert(t != THREAD_NULL && g_lock_depth > 0); g_lock_depth--; }
+static thread_t current_thread(void) { return &g_self_thread; }
+
+static boolean_t thread_run_queue_remove(thread_t t)
+{
+	assert(t != THREAD_NULL && g_lock_depth == 1 && g_spl_depth == 1);
+	g_remove_calls++;
+	return g_remove_ret;
+}
+
+static void thread_run_queue_reinsert(thread_t t, int opts)
+{
+	assert(t != THREAD_NULL && g_lock_depth == 1 && g_spl_depth == 1);
+	g_reinsert_calls++;
+	g_reinsert_opts = opts;
+	g_bound_at_reinsert = t->bound_processor;
+}
+
+/* Production annibale_thread_launch_place() extracted verbatim from 57-osfmk%kern%thread.c.patch. */
+__PRODUCTION_PLACE_FN__
+
+static void
+reset_harness(struct thread *th, int state, boolean_t remove_ret)
+{
+	memset(th, 0, sizeof(*th));
+	th->active = true;
+	th->sched_mode = TH_MODE_TIMESHARE;
+	th->sched_pri = 37;
+	th->state = state;
+	th->bound_processor = PROCESSOR_NULL;
+	g_remove_ret = remove_ret;
+	g_remove_calls = 0;
+	g_reinsert_calls = 0;
+	g_reinsert_opts = 0;
+	g_bound_at_reinsert = PROCESSOR_NULL;
+}
+
+int
+main(void)
+{
+	struct processor cpu4 = { .cpu_id = 4, .processor_online = true, .is_recommended = true };
+	struct processor cpu5 = { .cpu_id = 5, .processor_online = true, .is_recommended = false };
+	struct thread th;
+
+	memset(processor_array, 0, sizeof(processor_array));
+	processor_array[4] = &cpu4;
+	processor_array[5] = &cpu5;
+
+	/* 1. Exact sched_prim.c:3053 race: !removed && TH_RUN (remote thread_select->thread_invoke or running). */
+	reset_harness(&th, TH_RUN, FALSE);
+	assert(!annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL && g_remove_calls == 1 && g_reinsert_calls == 0);
+
+	/* 2. Running thread in assert_wait (TH_RUN | TH_WAIT) must also defer binding. */
+	reset_harness(&th, TH_RUN | TH_WAIT, FALSE);
+	assert(!annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL && g_reinsert_calls == 0);
+
+	/* 3. Mid-wakeup / handoff (TH_WAIT | TH_WAKING) must defer binding. */
+	reset_harness(&th, TH_WAIT | TH_WAKING, FALSE);
+	assert(!annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL && g_reinsert_calls == 0);
+
+	/* 4. Terminating or idle thread must never be bound. */
+	reset_harness(&th, TH_WAIT | TH_TERMINATE, FALSE);
+	assert(!annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL && g_remove_calls == 0);
+	reset_harness(&th, TH_IDLE | TH_RUN, TRUE);
+	assert(!annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL && g_remove_calls == 0);
+
+	/* 5. Quiescent TH_WAIT (even with TH_UNINT) binds safely without reinsert. */
+	reset_harness(&th, TH_WAIT | TH_UNINT, FALSE);
+	assert(annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == &cpu4 && g_remove_calls == 1 && g_reinsert_calls == 0);
+
+	/* 6. Queued TH_RUN cleanly removed from runq binds and reinserts with SCHED_PREEMPT | SCHED_TAILQ. */
+	reset_harness(&th, TH_RUN, TRUE);
+	assert(annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == &cpu4 && g_remove_calls == 1 && g_reinsert_calls == 1);
+	assert(g_reinsert_opts == (SCHED_PREEMPT | SCHED_TAILQ) && g_bound_at_reinsert == &cpu4);
+
+	/* 7. Realtime, parked target, self thread, or already-bound thread rejected cleanly. */
+	reset_harness(&th, TH_WAIT, FALSE);
+	th.sched_mode = TH_MODE_REALTIME;
+	assert(!annibale_thread_launch_place(&th, 4, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL);
+
+	reset_harness(&th, TH_WAIT, FALSE);
+	assert(!annibale_thread_launch_place(&th, 5, -1, true));
+	assert(th.bound_processor == PROCESSOR_NULL);
+
+	reset_harness(&g_self_thread, TH_WAIT, FALSE);
+	assert(!annibale_thread_launch_place(&g_self_thread, 4, -1, true));
+	assert(g_self_thread.bound_processor == PROCESSOR_NULL);
+
+	/* 8. Unbind while !removed && TH_RUN (mid-flight) clears bound_processor safely without reinsert. */
+	reset_harness(&th, TH_RUN, FALSE);
+	th.bound_processor = &cpu4;
+	assert(annibale_thread_launch_place(&th, -1, 4, false));
+	assert(th.bound_processor == PROCESSOR_NULL && g_remove_calls == 1 && g_reinsert_calls == 0);
+
+	/* 9. Unbind while queued clears bound_processor and reinserts; mismatched expected_cpu is a no-op. */
+	reset_harness(&th, TH_RUN, TRUE);
+	th.bound_processor = &cpu4;
+	assert(!annibale_thread_launch_place(&th, -1, 5, false));
+	assert(th.bound_processor == &cpu4 && g_remove_calls == 0);
+	assert(annibale_thread_launch_place(&th, -1, 4, false));
+	assert(th.bound_processor == PROCESSOR_NULL && g_reinsert_calls == 1 && g_reinsert_opts == SCHED_TAILQ);
+	assert(g_bound_at_reinsert == PROCESSOR_NULL);
+
+	assert(g_spl_depth == 0 && g_lock_depth == 0);
+	puts("annibale_thread_launch_place (!__AMP__): PASS");
+	return 0;
+}
+"""
+
+
+def check_place_helper_asan(common_flags: list[str]) -> None:
+    patch_text = (KERNEL_ROOT / "xnu26/patches/57-osfmk%kern%thread.c.patch").read_text()
+    added_lines = [line[1:] for line in patch_text.splitlines() if line.startswith("+") and not line.startswith("+++")]
+    added = "\n".join(added_lines)
+    start = added.index("bool\nannibale_thread_launch_place(")
+    end = added.index("\n#endif /* !__AMP__ */\n}", start) + len("\n#endif /* !__AMP__ */\n}")
+    fn_src = added[start:end]
+    with tempfile.TemporaryDirectory(prefix="annibale-launch-place-") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        src = tmp_dir / "place_test.c"
+        exe = tmp_dir / "place_test"
+        src.write_text(PLACE_TEST_HARNESS.replace("__PRODUCTION_PLACE_FN__", fn_src))
+        subprocess.run(["clang", "-std=c11", *common_flags, str(src), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True, timeout=30)
 
 
 def check_patches_and_xnu_compile() -> None:
@@ -224,17 +414,26 @@ def check_patches_and_xnu_compile() -> None:
                 ("single", [f"-I{XNU_SRC / 'pexpert'}"]),
                 ("dual", ["-DANNIBALE_DUAL_CLUSTER=1", f"-I{XNU_SRC / 'pexpert'}"]),
             ):
-                cmd, cwd = build_clang_args(thread_json, "osfmk/kern/thread.c", extra, tmp_dir / "osfmk/kern/thread.c")
+                cmd, cwd = build_clang_args(
+                    thread_json,
+                    "osfmk/kern/thread.c",
+                    extra,
+                    tmp_dir / "osfmk/kern/thread.c",
+                    tmp_dir / f"thread-{label}.o",
+                )
                 res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
                 if res.returncode != 0:
                     raise RuntimeError(f"patched thread.c ({label}) failed:\n{res.stderr}")
+                for line in res.stderr.splitlines():
+                    if "annibale_thread_launch_" in line:
+                        raise RuntimeError(f"unexpected warning in patched thread.c ({label}): {line}")
 
         # Compile patched bsd/kern/kern_exec.c.
         exec_json = BSD_BUILD / "kern_exec.o.json"
         if exec_json.is_file():
             cmd, cwd = build_clang_args(
                 exec_json, "bsd/kern/kern_exec.c", [f"-iquote{XNU_SRC / 'bsd/kern'}"],
-                tmp_dir / "bsd/kern/kern_exec.c",
+                tmp_dir / "bsd/kern/kern_exec.c", tmp_dir / "kern_exec.o",
             )
             res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
             if res.returncode != 0:
@@ -248,6 +447,7 @@ def check_patches_and_xnu_compile() -> None:
                 "annibale_cpufreq.c",
                 [f"-iquote{ANNIBALE}", f"-I{KERNEL_ROOT / 'xnu/files/bsd'}"],
                 ANNIBALE / "annibale_cpufreq.c",
+                tmp_dir / "annibale_cpufreq.o",
             )
             res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
             if res.returncode != 0:
@@ -271,6 +471,7 @@ def main() -> None:
             src.write_text(TEST_SRC)
             subprocess.run([compiler, std, *common_flags, str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=30)
+    check_place_helper_asan(common_flags)
     check_patches_and_xnu_compile()
 
 
