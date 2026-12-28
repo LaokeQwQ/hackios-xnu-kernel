@@ -27,7 +27,6 @@ extern "C" {
 void read_random(void * buffer, unsigned int numBytes);
 extern const struct ccmode_ecb mc_aes_ecb_encrypt;
 extern const struct ccmode_ecb mc_aes_ecb_decrypt;
-#include "../../osfmk/minicrypto/mc_ce_arm64.h"
 }
 
 #include "MiniAKSRefKey.h"

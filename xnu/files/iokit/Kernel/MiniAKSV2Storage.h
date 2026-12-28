@@ -25,28 +25,14 @@ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
 static bool
 aksAes256Block(bool encrypt, const uint8_t key[32], const uint8_t in[16], uint8_t out[16])
 {
-	alignas(16) struct mc_aes_key sched;
-	ccecb_ctx * ctx = (ccecb_ctx *)(void *)&sched;
+	alignas(16) uint8_t storage[512];
+	ccecb_ctx * ctx = (ccecb_ctx *)(void *)storage;
 	const struct ccmode_ecb * mode = encrypt ? &mc_aes_ecb_encrypt : &mc_aes_ecb_decrypt;
-	if (mode->init(mode, ctx, 32u, key) != 0) {
-		mini_aks_zero(&sched, sizeof(sched));
-		return false;
-	}
-	if (mc_ce_has_aes() && !ml_at_interrupt_context()) {
-		struct mc_fpu_state fpu;
-		kernel_fpu_begin(&fpu);
-		if (encrypt) {
-			mc_ce_aes_encrypt_block(&sched, in, out);
-		} else {
-			mc_ce_aes_decrypt_block(&sched, in, out);
-		}
-		kernel_fpu_end(&fpu);
-		mini_aks_zero(&fpu, sizeof(fpu));
-	} else {
-		mode->ecb(ctx, 1u, in, out);
-	}
-	mini_aks_zero(&sched, sizeof(sched));
-	return true;
+	bool ok = (mode->size <= sizeof(storage)) &&
+	    (mode->init(mode, ctx, 32u, key) == 0) &&
+	    (mode->ecb(ctx, 1u, in, out) == 0);
+	mini_aks_zero(storage, sizeof(storage));
+	return ok;
 }
 
 static bool
