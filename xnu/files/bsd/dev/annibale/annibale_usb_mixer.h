@@ -219,18 +219,18 @@ annibale_uac1_mixer_demand(const struct annibale_uac1_mixer *m, uint64_t slot,
 static inline bool
 annibale_uac1_submit_mixer(struct annibale_uac1_mixer *m, uint64_t slot,
     const int16_t *pcm, uint32_t available, uint8_t *buf, size_t capacity,
-    annibale_uac1_iso_fn enqueue, void *ctx, uint32_t *consumed)
+    annibale_uac1_iso_fn submit_iso, void *ctx, uint32_t *consumed)
 {
 	if (!consumed) {
 		return false;
 	}
 	*consumed = 0;
-	if (!m || !m->stream.ready || !enqueue || !buf || (!pcm && available) || m->stream.clock.slot != slot) {
+	if (!m || !m->stream.ready || !submit_iso || !buf || (!pcm && available) || m->stream.clock.slot != slot) {
 		return false;
 	}
 	struct annibale_uac1_stream *s = &m->stream;
 	if (s->plan.rate_hz == 48000 && !m->follow_feedback) {
-		return annibale_uac1_submit(s, slot, 48000, pcm, available, buf, capacity, enqueue, ctx, consumed);
+		return annibale_uac1_submit(s, slot, 48000, pcm, available, buf, capacity, submit_iso, ctx, consumed);
 	}
 	struct annibale_uac1_demand demand;
 	if (!annibale_uac1_mixer_demand(m, slot, &demand) || demand.bytes > capacity) {
@@ -245,7 +245,7 @@ annibale_uac1_submit_mixer(struct annibale_uac1_mixer *m, uint64_t slot,
 	    uac1_convert_feedback(&next, &s->clock, pcm, available, converted, count) :
 	    uac1_convert_44100(&next, pcm, available, converted, count);
 	uint32_t queued;
-	if (!annibale_uac1_submit(s, slot, s->plan.rate_hz, converted, count, buf, capacity, enqueue, ctx, &queued)) {
+	if (!annibale_uac1_submit(s, slot, s->plan.rate_hz, converted, count, buf, capacity, submit_iso, ctx, &queued)) {
 		return false;
 	}
 	/* Only the accepted submission owns these source frames. */

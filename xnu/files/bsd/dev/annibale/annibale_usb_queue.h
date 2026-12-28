@@ -99,7 +99,7 @@ annibale_uac1_queue_feedback(struct annibale_uac1_queue *q, uint64_t epoch,
 
 struct uac1_queue_offer {
 	struct annibale_uac1_ticket ticket;
-	annibale_uac1_out_fn enqueue;
+	annibale_uac1_out_fn submit_iso;
 	void *ctx;
 };
 
@@ -107,7 +107,7 @@ static inline bool
 uac1_queue_enqueue(void *opaque, uint8_t ep, uint64_t slot, uint8_t *data, uint16_t bytes)
 {
 	struct uac1_queue_offer *o = (struct uac1_queue_offer *)opaque;
-	return slot == o->ticket.slot && o->enqueue(o->ctx, o->ticket, ep, data, bytes);
+	return slot == o->ticket.slot && o->submit_iso(o->ctx, o->ticket, ep, data, bytes);
 }
 
 /* Supply consecutive stream-relative millisecond slots. Backpressure,
@@ -115,13 +115,13 @@ uac1_queue_enqueue(void *opaque, uint8_t ep, uint64_t slot, uint8_t *data, uint1
  * During FLUSHING call with no source until the state becomes DRAINING. */
 static inline bool
 annibale_uac1_queue_submit(struct annibale_uac1_queue *q, uint64_t slot,
-    const int16_t *pcm, uint32_t available, annibale_uac1_out_fn enqueue, void *ctx, uint32_t *consumed)
+    const int16_t *pcm, uint32_t available, annibale_uac1_out_fn submit_iso, void *ctx, uint32_t *consumed)
 {
 	if (!consumed) {
 		return false;
 	}
 	*consumed = 0;
-	if (!q || !enqueue || q->pending >= q->depth ||
+	if (!q || !submit_iso || q->pending >= q->depth ||
 	    (q->state != UAC1_PLAYING && q->state != UAC1_FLUSHING) ||
 	    (q->state == UAC1_FLUSHING && available)) {
 		return false;
@@ -138,7 +138,7 @@ annibale_uac1_queue_submit(struct annibale_uac1_queue *q, uint64_t slot,
 		return false;
 	}
 	struct annibale_uac1_entry *entry = &q->entries[index];
-	struct uac1_queue_offer offer = { { q->epoch, slot, index }, enqueue, ctx };
+	struct uac1_queue_offer offer = { { q->epoch, slot, index }, submit_iso, ctx };
 	if (!annibale_uac1_submit_mixer(&q->mixer, slot, pcm, available, entry->buffer.data,
 	    entry->buffer.capacity, uac1_queue_enqueue, &offer, consumed)) {
 		return false;

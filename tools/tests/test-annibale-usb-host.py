@@ -21,6 +21,18 @@ SOURCE = r"""
 #include <string.h>
 #include "annibale_usb_host.h"
 
+#ifndef enqueue
+#error "USB headers must preserve the kernel queue macro"
+#endif
+
+/* Kernel clients must still see the queue API after including USB. */
+static void check_kernel_queue(void) {
+    struct test_kern_queue queue = { 0 };
+    int element;
+    enqueue(&queue, &element);
+    assert(queue.tail == &element);
+}
+
 /* The board's existing computer-link probe is separate from the host port. */
 bool annibale_usb_host_attached(uint32_t *link) { *link = 0; return false; }
 
@@ -147,6 +159,7 @@ static void submit(unsigned slot, bool expected) {
 }
 
 int main(void) {
+    check_kernel_queue();
     struct annibale_usb_host_controller c = {
         .start = start, .stop = stop, .now_ms = clock_ms, .port_status = status,
         .bus_bps = rate, .control = control, .reserve = reserve, .release = release,
@@ -271,6 +284,10 @@ with tempfile.TemporaryDirectory(prefix="annibale-usb-host-") as temp:
     binary = directory / "host-test"
     source.write_text(SOURCE, encoding="utf-8")
     compiler = shlex.split(os.environ.get("CC", "gcc"))
-    subprocess.run(compiler + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(INCLUDE),
-                               str(source), str(HOST), "-o", str(binary)], check=True)
+    flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(INCLUDE)]
+    fixture = Path(__file__).with_name("annibale-usb-queue-kern.fixture.h")
+    # Keep the ordinary include path buildable even without the XNU macros.
+    subprocess.run(compiler + flags + ["-fsyntax-only", str(HOST)], check=True)
+    subprocess.run(compiler + flags + ["-include", str(fixture), str(source),
+                                       str(HOST), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

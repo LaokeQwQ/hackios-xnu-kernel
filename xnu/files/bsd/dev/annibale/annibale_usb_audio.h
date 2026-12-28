@@ -497,19 +497,19 @@ typedef bool (*annibale_uac1_iso_fn)(void *ctx, uint8_t endpoint, uint64_t slot,
 static inline bool
 annibale_uac1_submit(struct annibale_uac1_stream *stream, uint64_t slot, uint32_t source_hz,
     const int16_t *frames, uint32_t available, uint8_t *buf, size_t capacity,
-    annibale_uac1_iso_fn enqueue, void *ctx, uint32_t *consumed)
+    annibale_uac1_iso_fn submit_iso, void *ctx, uint32_t *consumed)
 {
 	if (!consumed) {
 		return false;
 	}
 	*consumed = 0;
-	if (!stream || !stream->ready || !enqueue || stream->clock.slot != slot) {
+	if (!stream || !stream->ready || !submit_iso || stream->clock.slot != slot) {
 		return false;
 	}
 	struct annibale_uac1_clock next = stream->clock;
 	uint32_t count;
 	uint16_t n = annibale_uac1_fill(&stream->plan, &next, source_hz, frames, available, buf, capacity, &count);
-	if (!n || !enqueue(ctx, stream->plan.endpoint, slot, buf, n)) {
+	if (!n || !submit_iso(ctx, stream->plan.endpoint, slot, buf, n)) {
 		return false;
 	}
 	stream->clock = next;
