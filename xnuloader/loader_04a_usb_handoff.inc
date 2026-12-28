@@ -164,14 +164,76 @@ usb_handoff_cmdline_enabled(const char *cmdline)
 	return val == 1 && !safemode && !has_budget;
 }
 
+#define USB_STAMP_MAGIC   0x31425355424e4e41ULL /* "ANNBUSB1" (AnnibaleUsbStamp.h) */
+#define USB_STAMP_VERSION 1u
+#define USB_STAMP_SIZE    512u
+#define USB_STAMP_CRC_OFF 280u
+
+static uint32_t
+usb_handoff_crc32(const uint8_t *buf, size_t len)
+{
+	uint32_t crc = 0xffffffffu;
+
+	for (size_t i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (int b = 0; b < 8; b++) {
+			crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+		}
+	}
+	return ~crc;
+}
+
+/*
+ * Verify the loaded kernel carries a CRC-valid ANNBUSB1 stamp before latching
+ * persistent Native USB. An uninjected kernel cannot start Apple's USB stack, so
+ * refusing here keeps Fastboot active instead of leaving DWC3 unused until reboot.
+ */
+static int
+usb_handoff_kernel_has_stamp(uint64_t kern_lo, uint64_t kern_hi)
+{
+	if (kern_lo == 0 || kern_hi <= kern_lo || (kern_hi - kern_lo) < USB_STAMP_SIZE) {
+		return 0;
+	}
+	uint64_t start = (kern_lo + 7ULL) & ~7ULL;
+	if (start < kern_lo || start > kern_hi - USB_STAMP_SIZE) {
+		return 0;
+	}
+	uint64_t limit = kern_hi - USB_STAMP_SIZE;
+	for (uint64_t addr = start; addr <= limit; addr += 8ULL) {
+		const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+		uint64_t magic;
+		uint32_t ver, sz, crc;
+
+		memcpy(&magic, p, sizeof(magic));
+		if (magic != USB_STAMP_MAGIC) {
+			continue;
+		}
+		memcpy(&ver, p + 8, sizeof(ver));
+		memcpy(&sz, p + 12, sizeof(sz));
+		if (ver != USB_STAMP_VERSION || sz != USB_STAMP_SIZE) {
+			continue;
+		}
+		if (p[16] == '\0' || p[31] != '\0') {
+			continue;
+		}
+		memcpy(&crc, p + USB_STAMP_CRC_OFF, sizeof(crc));
+		if (usb_handoff_crc32(p, USB_STAMP_CRC_OFF) == crc) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /*
  * Stage D3 safe opt-in persistent Native USB handoff for standalone flash boots
  * (!usb_run_requested) when the merged cmdline (payload + NVRAM annibale-boot-args)
- * explicitly enables annibale_usb=1. Default remains annibale_usb=0 (Fastboot).
+ * explicitly enables annibale_usb=1 and the kernel carries a valid ANNBUSB1 stamp.
+ * Default remains annibale_usb=0 (Fastboot).
  */
 static int
 usb_handoff_maybe_begin_persistent(const struct payload_info *pi, const char *cmdline,
-    uint64_t checkpoint, uint64_t kernel_mpidr, uint64_t this_mpidr)
+    uint64_t kern_lo, uint64_t kern_hi, uint64_t checkpoint, uint64_t kernel_mpidr,
+    uint64_t this_mpidr)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), now = READ_SYSREG(CNTVCT_EL0);
 
@@ -180,6 +242,10 @@ usb_handoff_maybe_begin_persistent(const struct payload_info *pi, const char *cm
 		return 0;
 	}
 	if (!usb_handoff_cmdline_enabled(cmdline)) {
+		return 0;
+	}
+	if (!usb_handoff_kernel_has_stamp(kern_lo, kern_hi)) {
+		print("usb-handoff: persistent opt-in skipped (kernel lacks valid ANNBUSB1 stamp; keeping Fastboot)\n");
 		return 0;
 	}
 	if (usb_handed_off || usb_resting || kernel_resources_held || firmware_fault) {

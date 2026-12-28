@@ -71,6 +71,38 @@ struct MiniAKSV2Selection {
 };
 
 /*
+ * Caller-supplied scratch workspace so kernel callers keep stack frames well
+ * below XNU's 2048-byte limit (-Wframe-larger-than=2048).
+ */
+struct MiniAKSV2IoScratch {
+	uint8_t               buf_a[kMiniAKSV2MirrorSize];
+	uint8_t               buf_b[kMiniAKSV2MirrorSize];
+	uint8_t               v2_wire[kMiniAKSV2BagBlobSize];
+	MiniAKSV2MirrorRecord rec_a;
+	MiniAKSV2MirrorRecord rec_b;
+	MiniAKSV2BagBlob      bag_tmp;
+	MiniAKSV2Selection    sel;
+	uint8_t               lt_blob[100];
+	uint8_t               sw1[32];
+	uint8_t               sw2[32];
+	uint8_t               k_dev[32];
+	uint8_t               k_mac[32];
+	uint8_t               kek_d[32];
+	uint8_t               kek_p[32];
+	uint8_t               class_keys[kMiniAKSV2ClassCount][32];
+	uint8_t               ver_keys[kMiniAKSV2ClassCount][32];
+	uint8_t               ver_ref[32];
+};
+
+static inline void
+mini_aks_v2_scratch_zero(MiniAKSV2IoScratch *sc)
+{
+	if (sc != NULL) {
+		mini_aks_zero(sc, sizeof(*sc));
+	}
+}
+
+/*
  * Abstract durable file callbacks enabling both kernel VFS wiring and
  * exhaustive host power-loss fault injection (§6.2, §6.3, §9).
  */
@@ -215,33 +247,32 @@ mini_aks_v2_sysbag_is_v2_candidate(const uint8_t *buf, size_t len)
 }
 
 static inline void
-mini_aks_v2_select_replica(const MiniAKSV2ReplicaInputs *in, const uint8_t *k_mac,
-    MiniAKSV2Selection *out)
+mini_aks_v2_select_replica_with_scratch(const MiniAKSV2ReplicaInputs *in, const uint8_t *k_mac,
+    MiniAKSV2Selection *out, MiniAKSV2MirrorRecord *rec_a, MiniAKSV2MirrorRecord *rec_b,
+    MiniAKSV2BagBlob *sys_v2)
 {
 	if (out == NULL) {
 		return;
 	}
 	memset(out, 0, sizeof(*out));
-	if (in == NULL) {
+	if (in == NULL || rec_a == NULL || rec_b == NULL || sys_v2 == NULL) {
 		out->action = kMiniAKSV2SelectUseV1OrMigrate;
 		return;
 	}
 
-	MiniAKSV2MirrorRecord rec_a, rec_b;
-	MiniAKSV2BagBlob sys_v2;
-	memset(&rec_a, 0, sizeof(rec_a));
-	memset(&rec_b, 0, sizeof(rec_b));
-	memset(&sys_v2, 0, sizeof(sys_v2));
+	memset(rec_a, 0, sizeof(*rec_a));
+	memset(rec_b, 0, sizeof(*rec_b));
+	memset(sys_v2, 0, sizeof(*sys_v2));
 
 	MiniAKSV2ParseStatus st_a = (in->mirror_a != NULL && in->mirror_a_len > 0)
-	    ? mini_aks_v2_mirror_decode(in->mirror_a, in->mirror_a_len, k_mac, &rec_a)
+	    ? mini_aks_v2_mirror_decode(in->mirror_a, in->mirror_a_len, k_mac, rec_a)
 	    : kMiniAKSV2ParseBadFormat;
 	MiniAKSV2ParseStatus st_b = (in->mirror_b != NULL && in->mirror_b_len > 0)
-	    ? mini_aks_v2_mirror_decode(in->mirror_b, in->mirror_b_len, k_mac, &rec_b)
+	    ? mini_aks_v2_mirror_decode(in->mirror_b, in->mirror_b_len, k_mac, rec_b)
 	    : kMiniAKSV2ParseBadFormat;
 	bool sys_is_v2 = mini_aks_v2_sysbag_is_v2_candidate(in->sysbag, in->sysbag_len);
 	MiniAKSV2ParseStatus st_s = sys_is_v2
-	    ? mini_aks_v2_decode_bag(in->sysbag, in->sysbag_len, k_mac, &sys_v2)
+	    ? mini_aks_v2_decode_bag(in->sysbag, in->sysbag_len, k_mac, sys_v2)
 	    : kMiniAKSV2ParseBadFormat;
 
 	bool a_ok = (st_a == kMiniAKSV2ParseOk);
@@ -255,36 +286,36 @@ mini_aks_v2_select_replica(const MiniAKSV2ReplicaInputs *in, const uint8_t *k_ma
 		MiniAKSV2ReplicaSlot best_slot = kMiniAKSV2SlotNone;
 
 		if (a_ok) {
-			best_gen = rec_a.bag.generation;
-			best_seq = rec_a.seq;
+			best_gen = rec_a->bag.generation;
+			best_seq = rec_a->seq;
 			best_slot = kMiniAKSV2SlotMirrorA;
-			out->bag = rec_a.bag;
-			out->failed_attempts = rec_a.failed_attempts;
+			out->bag = rec_a->bag;
+			out->failed_attempts = rec_a->failed_attempts;
 		}
-		if (b_ok && (!a_ok || rec_b.bag.generation > best_gen ||
-		    (rec_b.bag.generation == best_gen && rec_b.seq > best_seq))) {
-			best_gen = rec_b.bag.generation;
-			best_seq = rec_b.seq;
+		if (b_ok && (!a_ok || rec_b->bag.generation > best_gen ||
+		    (rec_b->bag.generation == best_gen && rec_b->seq > best_seq))) {
+			best_gen = rec_b->bag.generation;
+			best_seq = rec_b->seq;
 			best_slot = kMiniAKSV2SlotMirrorB;
-			out->bag = rec_b.bag;
-			out->failed_attempts = rec_b.failed_attempts;
+			out->bag = rec_b->bag;
+			out->failed_attempts = rec_b->failed_attempts;
 		}
-		if (s_ok && (best_slot == kMiniAKSV2SlotNone || sys_v2.generation > best_gen)) {
-			best_gen = sys_v2.generation;
+		if (s_ok && (best_slot == kMiniAKSV2SlotNone || sys_v2->generation > best_gen)) {
+			best_gen = sys_v2->generation;
 			best_slot = kMiniAKSV2SlotSystemBagV2;
-			out->bag = sys_v2;
+			out->bag = *sys_v2;
 			out->failed_attempts = 0;
 		}
 
 		out->chosen_slot = best_slot;
-		out->highest_seq = (a_ok ? rec_a.seq : 0);
-		if (b_ok && rec_b.seq > out->highest_seq) {
-			out->highest_seq = rec_b.seq;
+		out->highest_seq = (a_ok ? rec_a->seq : 0);
+		if (b_ok && rec_b->seq > out->highest_seq) {
+			out->highest_seq = rec_b->seq;
 		}
-		out->needs_mirror_a_repair = (!a_ok || rec_a.bag.generation < best_gen);
-		out->needs_mirror_b_repair = (!b_ok || rec_b.bag.generation < best_gen);
+		out->needs_mirror_a_repair = (!a_ok || rec_a->bag.generation < best_gen);
+		out->needs_mirror_b_repair = (!b_ok || rec_b->bag.generation < best_gen);
 		out->needs_marker_write = !in->active_marker_present;
-		out->needs_sysbag_save = (!s_ok || sys_v2.generation < best_gen);
+		out->needs_sysbag_save = (!s_ok || sys_v2->generation < best_gen);
 		return;
 	}
 
@@ -296,6 +327,15 @@ mini_aks_v2_select_replica(const MiniAKSV2ReplicaInputs *in, const uint8_t *k_ma
 		return;
 	}
 	out->action = kMiniAKSV2SelectUseV1OrMigrate;
+}
+
+static inline void
+mini_aks_v2_select_replica(const MiniAKSV2ReplicaInputs *in, const uint8_t *k_mac,
+    MiniAKSV2Selection *out)
+{
+	MiniAKSV2MirrorRecord rec_a, rec_b;
+	MiniAKSV2BagBlob sys_v2;
+	mini_aks_v2_select_replica_with_scratch(in, k_mac, out, &rec_a, &rec_b, &sys_v2);
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
@@ -328,133 +368,117 @@ mini_aks_v2_write_mirror_atomic(const MiniAKSV2StorageOps *io,
  * Returns true only when both mirrors are durable, verified, and marked active.
  */
 static inline bool
-mini_aks_v2_migrate_first(const MiniAKSV2StorageOps *io, const MiniAKSV2HwkmOps *hwkm,
+mini_aks_v2_migrate_first_with_scratch(MiniAKSV2IoScratch *sc,
+    const MiniAKSV2StorageOps *io, const MiniAKSV2HwkmOps *hwkm,
     const MiniAKSAes256BlockOps *aes, const MiniAKSCallbacks *rng, void *rng_ctx,
     const uint8_t bag_uuid[16], bool has_passcode,
     const uint8_t *passcode, size_t passcode_len, uint32_t iterations,
     bool has_ref_root, const uint8_t *plain_ref_root,
+    uint32_t max_unlock_attempts, uint32_t grace_period, uint32_t backoff_delay,
     const char *mirror_a_path, const char *mirror_b_path, const char *marker_path,
     const char *tmp_path,
-    MiniAKSV2BagBlob *out_bag, uint64_t *out_seq)
+    MiniAKSV2BagBlob *out_bag, uint64_t *out_seq,
+    uint8_t *out_k_dev, uint8_t *out_k_mac, uint8_t *out_kek_d,
+    uint8_t (*out_class_keys)[32])
 {
-	if (io == NULL || hwkm == NULL || aes == NULL || rng == NULL || rng->fill_random == NULL ||
-	    hwkm->generate_lt == NULL || hwkm->prepare_and_derive == NULL ||
-	    io->read_file == NULL || bag_uuid == NULL ||
+	if (sc == NULL || io == NULL || hwkm == NULL || aes == NULL || rng == NULL ||
+	    rng->fill_random == NULL || hwkm->generate_lt == NULL ||
+	    hwkm->prepare_and_derive == NULL || io->read_file == NULL || bag_uuid == NULL ||
 	    mirror_a_path == NULL || mirror_b_path == NULL || marker_path == NULL || tmp_path == NULL) {
 		return false;
 	}
 
-	uint8_t lt_blob[100], sw1[32], sw2[32], k_dev[32], k_mac[32], kek_d[32], kek_p[32];
-	uint8_t class_keys[kMiniAKSV2ClassCount][32];
-	uint8_t v2_wire[kMiniAKSV2BagBlobSize];
-	uint8_t rb_a[kMiniAKSV2MirrorSize], rb_b[kMiniAKSV2MirrorSize];
-	uint8_t ver_keys[kMiniAKSV2ClassCount][32], ver_ref[32];
 	size_t lt_len = 0, len_a = 0, len_b = 0;
-	MiniAKSV2BagBlob bag;
-	MiniAKSV2MirrorRecord ma, mb;
 	bool ok = false;
-
-	memset(&bag, 0, sizeof(bag));
-	memset(&ma, 0, sizeof(ma));
-	memset(&mb, 0, sizeof(mb));
-
-	memset(lt_blob, 0, sizeof(lt_blob));
-	memset(sw1, 0, sizeof(sw1));
-	memset(sw2, 0, sizeof(sw2));
-	memset(k_dev, 0, sizeof(k_dev));
-	memset(k_mac, 0, sizeof(k_mac));
-	memset(kek_d, 0, sizeof(kek_d));
-	memset(kek_p, 0, sizeof(kek_p));
-	memset(class_keys, 0, sizeof(class_keys));
-	memset(v2_wire, 0, sizeof(v2_wire));
-	memset(rb_a, 0, sizeof(rb_a));
-	memset(rb_b, 0, sizeof(rb_b));
-	memset(ver_keys, 0, sizeof(ver_keys));
-	memset(ver_ref, 0, sizeof(ver_ref));
+	mini_aks_v2_scratch_zero(sc);
 
 	/* Step 2: Generate HWKM blob and verify two independent prepare+derive calls match. */
-	if (!hwkm->generate_lt(hwkm->ctx, lt_blob, &lt_len) || lt_len == 0 || lt_len > sizeof(lt_blob) ||
-	    mini_aks_v2_is_all_zero(lt_blob, lt_len)) {
+	if (!hwkm->generate_lt(hwkm->ctx, sc->lt_blob, &lt_len) || lt_len == 0 ||
+	    lt_len > sizeof(sc->lt_blob) || mini_aks_v2_is_all_zero(sc->lt_blob, lt_len)) {
 		goto out;
 	}
-	if (!hwkm->prepare_and_derive(hwkm->ctx, lt_blob, lt_len, sw1) ||
-	    !hwkm->prepare_and_derive(hwkm->ctx, lt_blob, lt_len, sw2) ||
-	    mini_aks_v2_is_all_zero(sw1, sizeof(sw1)) ||
-	    !mini_aks_ct_eq(sw1, sw2, sizeof(sw1))) {
+	if (!hwkm->prepare_and_derive(hwkm->ctx, sc->lt_blob, lt_len, sc->sw1) ||
+	    !hwkm->prepare_and_derive(hwkm->ctx, sc->lt_blob, lt_len, sc->sw2) ||
+	    mini_aks_v2_is_all_zero(sc->sw1, sizeof(sc->sw1)) ||
+	    !mini_aks_ct_eq(sc->sw1, sc->sw2, sizeof(sc->sw1))) {
 		goto out;
 	}
-	if (!mini_aks_v2_derive_device_keys(sw1, bag_uuid, k_dev, k_mac, kek_d)) {
+	if (!mini_aks_v2_derive_device_keys(sc->sw1, bag_uuid, sc->k_dev, sc->k_mac, sc->kek_d)) {
 		goto out;
 	}
 
 	/* Step 3: Generate 7 random class keys + 32 B salt and compose v2 bag in RAM. */
-	bag.flags = has_passcode ? kMiniAKSV2FlagHasPasscode : 0u;
-	bag.generation = 1u;
-	memcpy(bag.uuid, bag_uuid, 16u);
-	bag.kdf_alg = kMiniAKSV2KdfPbkdf2Sha256;
-	bag.iterations = iterations;
-	rng->fill_random(rng_ctx, bag.salt, sizeof(bag.salt));
-	if (mini_aks_v2_is_all_zero(bag.salt, sizeof(bag.salt))) {
+	sc->bag_tmp.flags = has_passcode ? kMiniAKSV2FlagHasPasscode : 0u;
+	sc->bag_tmp.generation = 1u;
+	memcpy(sc->bag_tmp.uuid, bag_uuid, 16u);
+	sc->bag_tmp.kdf_alg = kMiniAKSV2KdfPbkdf2Sha256;
+	sc->bag_tmp.iterations = iterations;
+	sc->bag_tmp.max_unlock_attempts = max_unlock_attempts;
+	sc->bag_tmp.grace_period = grace_period;
+	sc->bag_tmp.backoff_delay = backoff_delay;
+	rng->fill_random(rng_ctx, sc->bag_tmp.salt, sizeof(sc->bag_tmp.salt));
+	if (mini_aks_v2_is_all_zero(sc->bag_tmp.salt, sizeof(sc->bag_tmp.salt))) {
 		goto out;
 	}
-	bag.dev_key_type = kMiniAKSV2DevKeyHwkmV2;
-	bag.dev_key_blob_len = (uint32_t)lt_len;
-	memcpy(bag.dev_key_blob, lt_blob, lt_len);
+	sc->bag_tmp.dev_key_type = kMiniAKSV2DevKeyHwkmV2;
+	sc->bag_tmp.dev_key_blob_len = (uint32_t)lt_len;
+	memcpy(sc->bag_tmp.dev_key_blob, sc->lt_blob, lt_len);
 	for (size_t c = 0; c < kMiniAKSV2ClassCount; c++) {
-		rng->fill_random(rng_ctx, class_keys[c], 32u);
-		if (mini_aks_v2_is_all_zero(class_keys[c], 32u)) {
+		rng->fill_random(rng_ctx, sc->class_keys[c], 32u);
+		if (mini_aks_v2_is_all_zero(sc->class_keys[c], 32u)) {
 			goto out;
 		}
 	}
 	if (has_passcode) {
-		if (!mini_aks_v2_derive_passcode_kek(passcode, passcode_len, bag.salt, iterations, k_dev, kek_p)) {
+		if (!mini_aks_v2_derive_passcode_kek(passcode, passcode_len, sc->bag_tmp.salt,
+		    iterations, sc->k_dev, sc->kek_p)) {
 			goto out;
 		}
 	}
-	if (!mini_aks_v2_wrap_bag_keys(aes, &bag, kek_d, has_passcode ? kek_p : NULL,
-	    class_keys, has_ref_root, plain_ref_root)) {
+	if (!mini_aks_v2_wrap_bag_keys(aes, &sc->bag_tmp, sc->kek_d, has_passcode ? sc->kek_p : NULL,
+	    sc->class_keys, has_ref_root, plain_ref_root)) {
 		goto out;
 	}
-	if (!mini_aks_v2_encode_bag(&bag, k_mac, v2_wire)) {
+	if (!mini_aks_v2_encode_bag(&sc->bag_tmp, sc->k_mac, sc->v2_wire)) {
 		goto out;
 	}
 
 	/* Steps 4 & 5: Write mirror A (seq=1) and mirror B (seq=2). */
-	if (!mini_aks_v2_write_mirror_atomic(io, tmp_path, mirror_a_path, 1u, 0u, v2_wire, k_mac)) {
+	if (!mini_aks_v2_write_mirror_atomic(io, tmp_path, mirror_a_path, 1u, 0u, sc->v2_wire, sc->k_mac)) {
 		goto out;
 	}
-	if (!mini_aks_v2_write_mirror_atomic(io, tmp_path, mirror_b_path, 2u, 0u, v2_wire, k_mac)) {
+	if (!mini_aks_v2_write_mirror_atomic(io, tmp_path, mirror_b_path, 2u, 0u, sc->v2_wire, sc->k_mac)) {
 		goto out;
 	}
 
 	/* Step 6: Read back both mirrors and re-verify full class-key unwrapping. */
-	if (!io->read_file(io->ctx, mirror_a_path, rb_a, sizeof(rb_a), &len_a) ||
-	    !io->read_file(io->ctx, mirror_b_path, rb_b, sizeof(rb_b), &len_b) ||
-	    mini_aks_v2_mirror_decode(rb_a, len_a, k_mac, &ma) != kMiniAKSV2ParseOk ||
-	    mini_aks_v2_mirror_decode(rb_b, len_b, k_mac, &mb) != kMiniAKSV2ParseOk) {
+	if (!io->read_file(io->ctx, mirror_a_path, sc->buf_a, sizeof(sc->buf_a), &len_a) ||
+	    !io->read_file(io->ctx, mirror_b_path, sc->buf_b, sizeof(sc->buf_b), &len_b) ||
+	    mini_aks_v2_mirror_decode(sc->buf_a, len_a, sc->k_mac, &sc->rec_a) != kMiniAKSV2ParseOk ||
+	    mini_aks_v2_mirror_decode(sc->buf_b, len_b, sc->k_mac, &sc->rec_b) != kMiniAKSV2ParseOk) {
 		goto out;
 	}
 	for (int copy = 0; copy < 2; copy++) {
-		const MiniAKSV2BagBlob *b = (copy == 0) ? &ma.bag : &mb.bag;
+		const MiniAKSV2BagBlob *b = (copy == 0) ? &sc->rec_a.bag : &sc->rec_b.bag;
 		uint32_t dmask = 0, pmask = 0;
 		bool href = false;
-		memset(ver_keys, 0, sizeof(ver_keys));
-		memset(ver_ref, 0, sizeof(ver_ref));
-		if (!mini_aks_v2_unwrap_device_classes(aes, b, kek_d, ver_keys, &dmask, ver_ref, &href)) {
+		memset(sc->ver_keys, 0, sizeof(sc->ver_keys));
+		memset(sc->ver_ref, 0, sizeof(sc->ver_ref));
+		if (!mini_aks_v2_unwrap_device_classes(aes, b, sc->kek_d, sc->ver_keys, &dmask, sc->ver_ref, &href)) {
 			goto out;
 		}
 		if (has_passcode) {
-			if (!mini_aks_v2_unwrap_passcode_classes(aes, b, kek_p, ver_keys, &pmask, ver_ref, &href)) {
+			if (!mini_aks_v2_unwrap_passcode_classes(aes, b, sc->kek_p, sc->ver_keys, &pmask, sc->ver_ref, &href)) {
 				goto out;
 			}
 		}
 		size_t check_cnt = has_passcode ? kMiniAKSV2ClassCount : (kMiniAKSV2ClassCount - 1u);
 		for (size_t c = 0; c < check_cnt; c++) {
-			if (!mini_aks_ct_eq(ver_keys[c], class_keys[c], 32u)) {
+			if (!mini_aks_ct_eq(sc->ver_keys[c], sc->class_keys[c], 32u)) {
 				goto out;
 			}
 		}
-		if (has_ref_root && (!href || !mini_aks_ct_eq(ver_ref, plain_ref_root, 32u))) {
+		if (has_ref_root && (!href || !mini_aks_ct_eq(sc->ver_ref, plain_ref_root, 32u))) {
 			goto out;
 		}
 	}
@@ -467,28 +491,45 @@ mini_aks_v2_migrate_first(const MiniAKSV2StorageOps *io, const MiniAKSV2HwkmOps 
 	}
 
 	if (out_bag != NULL) {
-		*out_bag = bag;
+		*out_bag = sc->bag_tmp;
 	}
 	if (out_seq != NULL) {
 		*out_seq = 2u;
 	}
+	if (out_k_dev != NULL) {
+		memcpy(out_k_dev, sc->k_dev, 32u);
+	}
+	if (out_k_mac != NULL) {
+		memcpy(out_k_mac, sc->k_mac, 32u);
+	}
+	if (out_kek_d != NULL) {
+		memcpy(out_kek_d, sc->kek_d, 32u);
+	}
+	if (out_class_keys != NULL) {
+		memcpy(out_class_keys, sc->class_keys, sizeof(sc->class_keys));
+	}
 	ok = true;
 
 out:
-	mini_aks_zero(lt_blob, sizeof(lt_blob));
-	mini_aks_zero(sw1, sizeof(sw1));
-	mini_aks_zero(sw2, sizeof(sw2));
-	mini_aks_zero(k_dev, sizeof(k_dev));
-	mini_aks_zero(k_mac, sizeof(k_mac));
-	mini_aks_zero(kek_d, sizeof(kek_d));
-	mini_aks_zero(kek_p, sizeof(kek_p));
-	mini_aks_zero(class_keys, sizeof(class_keys));
-	mini_aks_zero(v2_wire, sizeof(v2_wire));
-	mini_aks_zero(rb_a, sizeof(rb_a));
-	mini_aks_zero(rb_b, sizeof(rb_b));
-	mini_aks_zero(ver_keys, sizeof(ver_keys));
-	mini_aks_zero(ver_ref, sizeof(ver_ref));
+	mini_aks_v2_scratch_zero(sc);
 	return ok;
+}
+
+static inline bool
+mini_aks_v2_migrate_first(const MiniAKSV2StorageOps *io, const MiniAKSV2HwkmOps *hwkm,
+    const MiniAKSAes256BlockOps *aes, const MiniAKSCallbacks *rng, void *rng_ctx,
+    const uint8_t bag_uuid[16], bool has_passcode,
+    const uint8_t *passcode, size_t passcode_len, uint32_t iterations,
+    bool has_ref_root, const uint8_t *plain_ref_root,
+    const char *mirror_a_path, const char *mirror_b_path, const char *marker_path,
+    const char *tmp_path,
+    MiniAKSV2BagBlob *out_bag, uint64_t *out_seq)
+{
+	MiniAKSV2IoScratch sc;
+	return mini_aks_v2_migrate_first_with_scratch(&sc, io, hwkm, aes, rng, rng_ctx,
+	    bag_uuid, has_passcode, passcode, passcode_len, iterations, has_ref_root,
+	    plain_ref_root, 10u, 0u, 0u, mirror_a_path, mirror_b_path, marker_path,
+	    tmp_path, out_bag, out_seq, NULL, NULL, NULL, NULL);
 }
 
 /*

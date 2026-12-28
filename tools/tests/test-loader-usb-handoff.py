@@ -66,6 +66,7 @@ def test_c_harness():
 #include <stdlib.h>
 #include <string.h>
 #include "efi.h"
+#include "AnnibaleUsbStamp.h"
 
 #define FREQ 19200000ULL
 #define CHECKPOINT_SELFTEST 999
@@ -165,6 +166,10 @@ static efi_boot_services *BS = &services;
 @HANDOFF_DEFS@
 @WDT_CODE@
 @UH_CODE@
+_Static_assert(USB_STAMP_MAGIC == ANNIBALE_USB_STAMP_MAGIC, "stamp magic parity");
+_Static_assert(USB_STAMP_VERSION == ANNIBALE_USB_STAMP_VERSION, "stamp version parity");
+_Static_assert(USB_STAMP_SIZE == sizeof(struct annibale_usb_stamp), "stamp size parity");
+_Static_assert(USB_STAMP_CRC_OFF == offsetof(struct annibale_usb_stamp, header_crc32), "stamp CRC offset parity");
 @USB_START_CODE@
 @UR_DEFS@
 @UR_STATE@
@@ -356,20 +361,55 @@ int main(void) {
     assert(usb_handoff_cmdline_enabled("annibale_usb=1 loader_return_after=0"));
     assert(!usb_handoff_cmdline_enabled("xannibale_usb=1 annibale_usb=10"));
 
-    /* 9. Stage D3 persistent opt-in latch (flash boot only, zero forced ANNFAST1, no deadline). */
+    /* 9. Stage D3 persistent opt-in latch (flash boot only, valid ANNBUSB1 stamp required, no deadline). */
+    _Alignas(8) uint8_t fake_kern[1024];
+    memset(fake_kern, 0, sizeof(fake_kern));
+    uint64_t k_lo = (uint64_t)(uintptr_t)fake_kern;
+    uint64_t k_hi = k_lo + sizeof(fake_kern);
+
+    struct annibale_usb_stamp good_stamp;
+    memset(&good_stamp, 0, sizeof(good_stamp));
+    good_stamp.magic = ANNIBALE_USB_STAMP_MAGIC;
+    good_stamp.version = ANNIBALE_USB_STAMP_VERSION;
+    good_stamp.stamp_size = sizeof(good_stamp);
+    memcpy(good_stamp.ios_build, "23G90", 6);
+    good_stamp.header_crc32 = annibale_usb_crc32(&good_stamp, offsetof(struct annibale_usb_stamp, header_crc32));
+
     reset_state();
     pi.usb_handoff = 0;
     pi.usb_mode = 0;
-    /* Must refuse USB-downloaded diagnostic runs even if cmdline has annibale_usb=1. */
+    /* Uninjected zeroed kernel must refuse persistent latch and preserve Fastboot. */
+    usb_run_requested = 0;
+    assert(!usb_handoff_kernel_has_stamp(0, 0));
+    assert(!usb_handoff_kernel_has_stamp(k_lo, k_lo + 64));
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
+    /* Bare magic literal (e.g. compiler constant pool) must also refuse. */
+    memcpy(fake_kern + 64, &good_stamp.magic, sizeof(good_stamp.magic));
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
+    /* Corrupt header CRC must refuse. */
+    struct annibale_usb_stamp bad_stamp = good_stamp;
+    bad_stamp.header_crc32 ^= 1u;
+    memcpy(fake_kern + 128, &bad_stamp, sizeof(bad_stamp));
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
+    /* Empty ios_build with valid CRC must refuse. */
+    bad_stamp = good_stamp;
+    bad_stamp.ios_build[0] = '\0';
+    bad_stamp.header_crc32 = annibale_usb_crc32(&bad_stamp, offsetof(struct annibale_usb_stamp, header_crc32));
+    memcpy(fake_kern + 128, &bad_stamp, sizeof(bad_stamp));
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
+    /* Install CRC-valid stamp inside the simulated kernel image. */
+    memcpy(fake_kern + 128, &good_stamp, sizeof(good_stamp));
+    assert(usb_handoff_kernel_has_stamp(k_lo, k_hi) == 1);
+    /* Must still refuse USB-downloaded diagnostic runs even with a stamped kernel and annibale_usb=1. */
     usb_run_requested = 1;
-    assert(!usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1", 0, 7, 0) && !usb_handed_off);
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
     /* Flash boot (!usb_run_requested) with default annibale_usb=0 stays Fastboot. */
     usb_run_requested = 0;
-    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0", 0, 7, 0) && !usb_handed_off);
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "rd=md0", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
     /* Flash boot with Safe Mode refuses persistent native USB. */
-    assert(!usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1 annibale_safemode=1", 0, 7, 0) && !usb_handed_off);
-    /* Flash boot with annibale_usb=1 latches cleanly without touching ANNFAST1. */
-    assert(usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", 0, 7, 0) == 1);
+    assert(!usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1 annibale_safemode=1", k_lo, k_hi, 0, 7, 0) && !usb_handed_off);
+    /* Flash boot with annibale_usb=1 and valid stamp latches cleanly without touching ANNFAST1. */
+    assert(usb_handoff_maybe_begin_persistent(&pi, "rd=md0 annibale_usb=1", k_lo, k_hi, 0, 7, 0) == 1);
     assert(usb_handed_off == 1 && usb_handoff_persistent == 1 && usb_resting == 1);
     assert(usb_handoff_deadline == 0 && nvram_calls == 0);
     usb_handoff_fill_dt(&dt);
@@ -429,7 +469,7 @@ int main(void) {
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
              "-Wno-unused-parameter", "-Wno-unused-variable", "-fsanitize=address,undefined",
-             "-I", str(LOADER), str(cfile), "-o", str(binary)],
+             "-I", str(LOADER), "-I", str(ROOT / "xnu/files/iokit/Kernel"), str(cfile), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary)], check=True)
@@ -449,7 +489,7 @@ def test_wiring_and_mkpayload():
     assert rk.index("usb_handoff_keep_irqs_masked()") < rk.index("lc_after_return(")
     assert rk.count("usb_handoff_finish_reset()") >= 3
     assert '"annibale-usb-handoff"' in rk
-    assert "usb_handoff_maybe_begin_persistent(" in rk
+    assert "usb_handoff_maybe_begin_persistent(&pi, line, kern_lo, kern_hi," in rk
     assert rk.index("nvram_append_annibale_bootargs(") < rk.index("usb_handoff_maybe_begin_persistent(")
     assert "usb_handoff_persistent && kernel_return_intent == LOADER_INTENT_POWEROFF" in rk
 

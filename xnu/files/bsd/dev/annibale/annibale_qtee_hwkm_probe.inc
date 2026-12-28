@@ -64,6 +64,7 @@
 #define QTEE_HWKM_P0C_BLOB_PATH         "/private/var/db/.annibale-s23-hwkm-p0c.bin"
 
 #ifndef ANNIBALE_QTEE_HWKM_HOST_TEST
+#include "../../sys/annibale_hwkm.h"
 extern void read_random(void *buffer, unsigned int numBytes);
 extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
 #endif
@@ -895,6 +896,108 @@ qtee_hwkm_format_selftest(const struct qtee_hwkm_selftest_snapshot *s, char *buf
 		return cap - 1u;
 	}
 	return (size_t)n;
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+ * S23 Stage 3 Kernel HWKM Key-Generation & Derivation Entrypoints
+ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+int
+annibale_qtee_hwkm_generate(uint8_t lt_out[QTEE_HWKM_KEY_SIZE], size_t *len_out)
+{
+	if (len_out != NULL) {
+		*len_out = 0u;
+	}
+	if (lt_out == NULL) {
+		return EINVAL;
+	}
+	memset(lt_out, 0, QTEE_HWKM_KEY_SIZE);
+
+	lck_mtx_lock(&qtee_lock);
+	int err = qtee_hwkm_ensure_shm_locked();
+	if (err == 0) {
+		uint8_t *lt_va = qtee_hwkm_shm.va + QTEE_HWKM_SHM_LT_OFF;
+		uint64_t lt_pa = qtee_hwkm_shm.pa + QTEE_HWKM_SHM_LT_OFF;
+		uint64_t r1 = 0u;
+
+		qtee_hwkm_zero(qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+		FlushPoC_DcacheRegion((vm_offset_t)qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+		int64_t sr = qtee_hwkm_smc_call(QTEE_SMC_ES_GENERATE_ICE_KEY, QTEE_ARGINFO_ES_GENERATE,
+		    lt_pa, QTEE_HWKM_KEY_SIZE, 0u, 0u, &r1);
+		FlushPoC_DcacheRegion((vm_offset_t)lt_va, QTEE_HWKM_KEY_SIZE);
+		if (sr != 0 || qtee_hwkm_is_nonzero(lt_va, QTEE_HWKM_KEY_SIZE) == 0u) {
+			err = EIO;
+		} else {
+			memcpy(lt_out, lt_va, QTEE_HWKM_KEY_SIZE);
+			if (len_out != NULL) {
+				*len_out = QTEE_HWKM_KEY_SIZE;
+			}
+		}
+		qtee_hwkm_zero(qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+		FlushPoC_DcacheRegion((vm_offset_t)qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+	}
+	lck_mtx_unlock(&qtee_lock);
+
+	if (err != 0) {
+		qtee_hwkm_zero(lt_out, QTEE_HWKM_KEY_SIZE);
+	}
+	return err;
+}
+
+int
+annibale_qtee_hwkm_prepare_and_derive(const uint8_t *lt, size_t lt_len,
+    uint8_t sw_out[QTEE_HWKM_SECRET_SIZE])
+{
+	if (sw_out == NULL) {
+		return EINVAL;
+	}
+	memset(sw_out, 0, QTEE_HWKM_SECRET_SIZE);
+	if (lt == NULL || lt_len != QTEE_HWKM_KEY_SIZE ||
+	    qtee_hwkm_is_nonzero(lt, lt_len) == 0u) {
+		return EINVAL;
+	}
+
+	lck_mtx_lock(&qtee_lock);
+	int err = qtee_hwkm_ensure_shm_locked();
+	if (err == 0) {
+		uint8_t *lt_va = qtee_hwkm_shm.va + QTEE_HWKM_SHM_LT_OFF;
+		uint8_t *eph_va = qtee_hwkm_shm.va + QTEE_HWKM_SHM_EPH_OFF;
+		uint8_t *sw_va = qtee_hwkm_shm.va + QTEE_HWKM_SHM_SW_OFF;
+		uint64_t lt_pa = qtee_hwkm_shm.pa + QTEE_HWKM_SHM_LT_OFF;
+		uint64_t eph_pa = qtee_hwkm_shm.pa + QTEE_HWKM_SHM_EPH_OFF;
+		uint64_t sw_pa = qtee_hwkm_shm.pa + QTEE_HWKM_SHM_SW_OFF;
+		uint64_t r1 = 0u;
+
+		qtee_hwkm_zero(qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+		memcpy(lt_va, lt, QTEE_HWKM_KEY_SIZE);
+		FlushPoC_DcacheRegion((vm_offset_t)qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+
+		int64_t sr = qtee_hwkm_smc_call(QTEE_SMC_ES_PREPARE_ICE_KEY, QTEE_ARGINFO_ES_PREPARE,
+		    lt_pa, QTEE_HWKM_KEY_SIZE, eph_pa, QTEE_HWKM_KEY_SIZE, &r1);
+		FlushPoC_DcacheRegion((vm_offset_t)eph_va, QTEE_HWKM_KEY_SIZE);
+		if (sr != 0 || qtee_hwkm_is_nonzero(eph_va, QTEE_HWKM_KEY_SIZE) == 0u) {
+			err = EIO;
+		} else {
+			qtee_hwkm_zero(sw_va, QTEE_HWKM_SECRET_SIZE);
+			FlushPoC_DcacheRegion((vm_offset_t)qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+			sr = qtee_hwkm_smc_call(QTEE_SMC_ES_DERIVE_SW_SECRET, QTEE_ARGINFO_ES_DERIVE,
+			    eph_pa, QTEE_HWKM_KEY_SIZE, sw_pa, QTEE_HWKM_SECRET_SIZE, &r1);
+			FlushPoC_DcacheRegion((vm_offset_t)sw_va, QTEE_HWKM_SECRET_SIZE);
+			if (sr != 0 || qtee_hwkm_is_nonzero(sw_va, QTEE_HWKM_SECRET_SIZE) == 0u) {
+				err = EIO;
+			} else {
+				memcpy(sw_out, sw_va, QTEE_HWKM_SECRET_SIZE);
+			}
+		}
+		qtee_hwkm_zero(qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+		FlushPoC_DcacheRegion((vm_offset_t)qtee_hwkm_shm.va, QTEE_HWKM_SHM_SCRATCH_LEN);
+	}
+	lck_mtx_unlock(&qtee_lock);
+
+	if (err != 0) {
+		qtee_hwkm_zero(sw_out, QTEE_HWKM_SECRET_SIZE);
+	}
+	return err;
 }
 
 #ifndef ANNIBALE_QTEE_HWKM_HOST_TEST

@@ -636,13 +636,67 @@ test_phase0c_cross_reboot(void)
     assert(strstr(out1, "sw_tag=none lt_tag=none") != NULL);
 }
 
+static void
+test_stage3_kernel_api(void)
+{
+    uint8_t lt[QTEE_HWKM_KEY_SIZE];
+    uint8_t sw1[QTEE_HWKM_SECRET_SIZE];
+    uint8_t sw2[QTEE_HWKM_SECRET_SIZE];
+    uint8_t zeros[QTEE_HWKM_KEY_SIZE];
+    size_t lt_len = 0;
+
+    memset(zeros, 0, sizeof(zeros));
+    reset_state(0);
+
+    /* Generate + repeatable prepare_and_derive across different ephemeral wrappers. */
+    assert(annibale_qtee_hwkm_generate(lt, &lt_len) == 0);
+    assert(lt_len == QTEE_HWKM_KEY_SIZE);
+    assert(qtee_hwkm_is_nonzero(lt, lt_len) == 1u);
+    assert(qtee_lock_depth == 0);
+    assert_shm_scratch_zeroed();
+
+    assert(annibale_qtee_hwkm_prepare_and_derive(lt, lt_len, sw1) == 0);
+    mock_prep_seq = 77u;
+    assert(annibale_qtee_hwkm_prepare_and_derive(lt, lt_len, sw2) == 0);
+    assert(memcmp(sw1, sw2, sizeof(sw1)) == 0);
+    assert(qtee_hwkm_is_nonzero(sw1, sizeof(sw1)) == 1u);
+    assert(qtee_lock_depth == 0);
+    assert_shm_scratch_zeroed();
+
+    /* Invalid inputs fail closed and zero output. */
+    memset(sw1, 0xaa, sizeof(sw1));
+    assert(annibale_qtee_hwkm_prepare_and_derive(zeros, QTEE_HWKM_KEY_SIZE, sw1) == EINVAL);
+    assert(memcmp(sw1, zeros, sizeof(sw1)) == 0);
+    assert(annibale_qtee_hwkm_prepare_and_derive(lt, 99u, sw1) == EINVAL);
+    assert(annibale_qtee_hwkm_generate(NULL, &lt_len) == EINVAL);
+
+    /* SMC failures return EIO, zero output & ShmBridge, and release qtee_lock. */
+    reset_state(0);
+    mock_fail_mode = 1; /* generate */
+    memset(lt, 0xbb, sizeof(lt));
+    assert(annibale_qtee_hwkm_generate(lt, &lt_len) == EIO);
+    assert(lt_len == 0u && memcmp(lt, zeros, sizeof(lt)) == 0);
+    assert(qtee_lock_depth == 0);
+    assert_shm_scratch_zeroed();
+
+    reset_state(0);
+    assert(annibale_qtee_hwkm_generate(lt, &lt_len) == 0);
+    mock_fail_mode = 5; /* derive */
+    memset(sw1, 0xcc, sizeof(sw1));
+    assert(annibale_qtee_hwkm_prepare_and_derive(lt, lt_len, sw1) == EIO);
+    assert(memcmp(sw1, zeros, sizeof(sw1)) == 0);
+    assert(qtee_lock_depth == 0);
+    assert_shm_scratch_zeroed();
+}
+
 int
 main(void)
 {
     test_phase0a();
     test_phase0b();
     test_phase0c_cross_reboot();
-    puts("S23 Phase 0A+0B+0C QTEE HWKM probe & cross-reboot selftest ASan+UBSan checks passed");
+    test_stage3_kernel_api();
+    puts("S23 Phase 0A+0B+0C + Stage 3 HWKM API ASan+UBSan checks passed");
     return 0;
 }
 """
