@@ -160,12 +160,188 @@ static void check_gauge_case(int which)
         assert(dict_properties["AdapterDetails"].numbers["FamilyCode"] == 0);
 #endif
     } else if (which == 53) {
-        /* QBG fallback can publish a valid temperature but cannot extend
+        /* A partial BQ sample can publish a valid temperature but cannot extend
            a measured discharge window through a partial gauge sample. */
         check_sample(2495, 25);
         qbg_ok = true; completed = 4; check_sample(2495, 25);
         completed = 8; check_sample(2495, 25);
         assert(usage_complete == 2 && usage_gaps == 1);
+    } else if (which == 54) {
+        /* Optional BQ word failures cannot alternate the primary source between gauges. */
+        qbg_ok = true;
+        for (completed = 4; completed <= 7; completed++) {
+            for (unsigned alternate : {0u, 100u}) {
+                qbg_soc = alternate; check_sample(2495, 25);
+                assert(properties.at("CurrentCapacity") == 62 && battery_soc_percent == 62);
+                assert(published.voltage_uv == 3900000 && published.current_ua == -200000);
+                assert(battery_voltage_mv == 3900 && battery_current_ma == -200);
+                assert(flags.at("BatteryInstalled") && battery_present);
+            }
+        }
+        assert(!soh_reads && !usage_complete && usage_gaps == 8);
+        completed = 4; readings[0] = 101; check_failure();
+        readings[0] = 60; readings[1] = 2000; check_failure();
+        readings[1] = 3900; qbg_soc = 101; check_failure();
+        assert(battery_soc_percent == 62);
+    } else if (which == 55) {
+        /* A torn RM/FCC pair used to publish 0% then 100% on a 60% battery. */
+        gauge(60, -200, 0, 6000); check_failure();
+        gauge(60, -200, 3600, 1); check_failure();
+        gauge(0, -200, 3600, 6000); check_failure();
+        assert(!soh_reads && !battery_present && battery_soc_percent == -1);
+        assert(!flags.count("BatteryInstalled") && !properties.count("CurrentCapacity"));
+        gauge(60, -200, 3600, 6000); check_sample(2495, 25);
+        assert(soh_reads == 1 && battery_soc_percent == 62 && properties.at("CurrentCapacity") == 62);
+        gauge(60, -200, 6000, 6000); check_failure();
+        assert(properties.at("CurrentCapacity") == 62 && battery_charge_uah == 3600000);
+        assert(usage_complete == 1);
+    } else if (which == 56) {
+        /* Genuine endpoints and adjacent rounding cases, including a first real zero. */
+        gauge(0, -200, 0, 6000); check_sample(2495, 25);
+        assert(flags.at("BatteryInstalled") && battery_present && battery_soc_percent == 0);
+        assert(properties.at("CurrentCapacity") == 0 && properties.at("MaxCapacity") == 100);
+        assert(properties.at("AppleRawCurrentCapacity") == 0 && battery_charge_uah == 0);
+        gauge(0, -200, 1, 6000); check_sample(2495, 25);
+        assert(properties.at("CurrentCapacity") == 1);
+        gauge(96, 0, 5820, 6000); check_sample(2495, 25);
+        assert(properties.at("CurrentCapacity") == 100);
+        gauge(100, 0, 6000, 6000); check_sample(2495, 25);
+        assert(battery_soc_percent == 100 && properties.at("AppleRawCurrentCapacity") == 6000);
+    } else if (which == 57) {
+#ifdef SAMPLE_BOOT_RETRIES
+        unsigned retries = SAMPLE_BOOT_RETRIES;
+        for (int i = 0; i < 3; i++) assert(sample_interval(false, false, &retries) == 1000);
+        assert(!retries && sample_interval(false, true, &retries) == 5000);
+        retries = SAMPLE_BOOT_RETRIES;
+        assert(sample_interval(true, false, &retries) == 5000 && !retries);
+        assert(sample_interval(false, false, &retries) == 5000);
+        assert(sample_interval(true, true, &retries) == 1000);
+#else
+        assert(false && "missing bounded startup retry");
+#endif
+    } else if (which == 58) {
+        annibale_battery_state b = {}; b.size = sizeof(b); b.present = 1;
+        b.percent_hundredths = -1; annibale_battery_report(&b);
+        assert(!reports && !battery_present && battery_soc_percent == -1);
+        check_sample(2495, 25);
+        b.percent_hundredths = 10001; annibale_battery_report(&b);
+        assert(reports == 1 && battery_soc_percent == 62 && properties.at("CurrentCapacity") == 62);
+    } else if (which == 59) {
+#ifdef HAS_CHLS_STAGE4
+        /* Whichever gauge reports a higher voltage still protects the pack.
+           Keep CHLS conservative when the raw RM/FCC pair is unavailable. */
+        qbg_ok = true; completed = 4; qbg_mv = 4560;
+        check_sample(2495, 25);
+        assert(!last_limits.enable && battery_voltage_mv == 3900);
+        qbg_mv = 3900; readings[1] = 4560;
+        check_sample(2495, 25);
+        assert(!last_limits.enable && battery_voltage_mv == 4560);
+        readings[1] = 3900; check_sample(2495, 25);
+        assert(last_limits.enable);
+        fake_chls = {80u, ANNIBALE_SMC_CHLS_FLAG_NO_CHARGE_TO_FULL, 1u, 0u, 1u};
+        qbg_soc = 100; check_sample(2495, 25);
+        assert(!last_limits.enable && battery_soc_percent == 62);
+        qbg_soc = 0; readings[0] = 85; check_sample(2495, 25);
+        assert(!last_limits.enable && battery_soc_percent == 88);
+        readings[0] = 60; check_sample(2495, 25);
+        assert(last_limits.enable && battery_soc_percent == 62);
+#endif
+    } else if (which == 60) {
+        /* No torn empty/full pair or impossibly small FCC may reach the UI. */
+        gauge(0, -200, 6000, 0); check_failure();
+        gauge(100, -200, 1, 6000); check_failure();
+        gauge(100, -200, 3600, 1); check_failure();
+        assert(!battery_present && !properties.count("MaximumCapacityPercent"));
+        gauge(100, -200, 6000, 6000); check_sample(2495, 25);
+        assert(battery_soc_percent == 100 && properties.at("MaximumCapacityPercent") == 100);
+        gauge(100, -200, 1, 1); check_failure();
+        assert(properties.at("AppleRawMaxCapacity") == 6000);
+        assert(properties.at("MaximumCapacityPercent") == 100); // not clamped to fake 1%
+        qbg_ok = true; qbg_soc = 0; completed = 4; check_failure();
+        readings[0] = 0; qbg_soc = 100; check_failure();
+        assert(battery_soc_percent == 100);
+#ifdef HAS_W62
+    } else if (which == 61) {
+        /* Full sampling path: neither a table-only SDP current nor an unconfirmed
+           PD contract grants a high-power budget, even under continuous GPU load. */
+        for (int type : {XM_SDP, XM_PD}) {
+            replies = {{MCA_PROP_VBUS_UV, 5000000}, {MCA_PROP_CHG_STATUS, CHGR_FULLON},
+                       {MCA_PROP_USB_REAL_TYPE, type}};
+            for (int i = 0; i < 4; i++) {
+                fake_now += NSEC_PER_SEC;
+                gpu_busy_us += 550000;
+                check_sample(2495, 25);
+                assert(last_limits.enable && flags.at("IsCharging") && !flags.at("BypassCharging"));
+            }
+            assert(w62_last_gpu_pct == 55 && w62_policy.bypass_reason == ANN_CHG_BYPASS_RSN_LOW_PWR);
+        }
+        /* A confirmed higher-power contract may stop charging, but an old
+           PDO must not count as today's confirmation if this poll missed it. */
+        replies = {{MCA_PROP_VBUS_UV, 9000000}, {MCA_PROP_CHG_STATUS, CHGR_DISABLE},
+                   {MCA_PROP_USB_REAL_TYPE, XM_PD}, {MCA_PROP_PDOS, 90002000}};
+        stop_reply = StopReply::Applied;
+        for (int i = 0; i < 3; i++) {
+            fake_now += NSEC_PER_SEC; gpu_busy_us += 550000;
+            check_sample(2495, 25);
+        }
+        assert(!last_limits.enable && flags.at("BypassCharging"));
+        replies.pop_back();
+        fake_now += NSEC_PER_SEC; gpu_busy_us += 550000;
+        check_sample(2495, 25);
+        assert(!flags.at("BypassCharging"));
+    } else if (which == 62) {
+        /* Requested, refused, reconnect, confirmed, then unplug during a partial read. */
+        w62_chg_bypass = ANN_CHG_BYPASS_MODE_MANUAL;
+        replies = {{MCA_PROP_VBUS_UV, 5000000}, {MCA_PROP_CHG_STATUS, CHGR_FULLON},
+                   {MCA_PROP_USB_REAL_TYPE, XM_DCP}};
+        check_sample(2495, 25);
+        fake_now += NSEC_PER_SEC;
+        stop_reply = StopReply::Refused; check_sample(2495, 25);
+        assert(!last_limits.enable && w62_policy.bypass_active && flags.at("IsCharging"));
+        assert(!flags.at("BypassCharging") && !dict_properties.at("ChargerData").numbers.at("BypassCharging"));
+        fake_now += NSEC_PER_SEC;
+        replies[1].second = CHGR_DISABLE;
+        stop_reply = StopReply::Reconnect; check_sample(2495, 25);
+        assert(!flags.at("BypassCharging"));
+        fake_now += NSEC_PER_SEC;
+        stop_reply = StopReply::Applied; check_sample(2495, 25);
+        assert(flags.at("BypassCharging") && dict_properties.at("ChargerData").numbers.at("BypassCharging"));
+        assert(!flags.at("IsCharging"));
+        fake_now += NSEC_PER_SEC;
+        qbg_ok = true; completed = 4;
+        replies[0].second = 0; replies[2].second = XM_UNKNOWN;
+        check_sample(2495, 25);
+        assert(!published.external && !flags.at("BypassCharging"));
+        assert(!dict_properties.at("ChargerData").numbers.at("BypassCharging"));
+        assert(dict_properties.at("BatteryData").numbers.at("CycleCount") == 10);
+    } else if (which == 63) {
+        /* A write before the waiter sleeps must still interrupt the original deadline. */
+        sysctl_req req = {80, {}};
+        assert(w62_chg_limit_soc_sysctl(nullptr, nullptr, 0, &req) == 0);
+        assert(pmic_glink_state.policy_changed && wakeups == 1);
+        const uint64_t before = fake_now;
+        assert(battery_wait(SAMPLE_MS));
+        assert(!pmic_glink_state.policy_changed && fake_now - before == SAMPLE_GAP_MS * NSEC_PER_MSEC);
+        assert(!battery_wait(SAMPLE_MS));
+        assert(w62_chg_ctrl_stats_sysctl(nullptr, nullptr, 0, &req) == 0);
+        assert(req.out.find("active=0 requested=0") != std::string::npos);
+    } else if (which == 64) {
+        charger_contract c = {true, CHG_CONTRACT_PDO_FIXED, 9000, 2000};
+        for (int i = 0; i < 4; i++) {
+            charge_limits l = {true, 1500, 2000, 4480, 374};
+            fake_now += NSEC_PER_SEC; gpu_busy_us += 550000;
+            bool stop = w62_evaluate_step(2500, 65, true, &c, &l);
+            assert(stop == (i >= 2) && l.enable == !stop);
+            assert(l.icl_ma == 1500 && l.ichg_ma == 2000 && l.fv_mv == 4480);
+        }
+        charge_limits low = {true, 500, 500, 4480, 374};
+        assert(!w62_evaluate_step(2500, 65, true, &c, &low) && low.enable);
+        w62_chg_bypass = ANN_CHG_BYPASS_MODE_MANUAL;
+        charge_limits isolated = {false, 500, 500, 4480, 374};
+        isolated.input_suspend = true;
+        assert(!w62_evaluate_step(2500, 65, true, &c, &isolated));
+        assert(!isolated.enable && isolated.input_suspend);
+#endif
     } else {
         assert(false);
     }

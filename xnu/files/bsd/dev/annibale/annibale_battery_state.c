@@ -76,7 +76,11 @@ extern void AnnibaleBatteryReport(const void *state, unsigned size);     /* ioki
 void
 annibale_battery_report(const struct annibale_battery_state *b)
 {
-	int percent = (b->percent_hundredths + 50) / 100;
+	/* An unavailable or malformed reading must not become a real 0% or
+	 * 100% in either the sysctls or the IOPMPowerSource notification. */
+	if (b->percent_hundredths < 0 || b->percent_hundredths > 10000) {
+		return;
+	}
 	struct annibale_battery_state unplugged;
 
 	if (battery_unplugged != 0) {
@@ -86,7 +90,7 @@ annibale_battery_report(const struct annibale_battery_state *b)
 		b = &unplugged;
 	}
 
-	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	battery_soc_percent = (b->percent_hundredths + 50) / 100;
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
 	battery_temperature_c = (b->temperature_hundredths + (b->temperature_hundredths < 0 ? -50 : 50)) / 100;

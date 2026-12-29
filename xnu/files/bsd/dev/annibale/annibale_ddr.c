@@ -173,10 +173,10 @@ soc_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 	}
 	for (unsigned i = 0; rpmh_stats != 0 && i < SOC_SLEEP_RECORDS; i++) {
 		uint32_t at = SOC_SLEEP_AT + i * SOC_SLEEP_RECORD, name = stats_word(at);
-		uint64_t total = stats_word(at + 24u) | (uint64_t) stats_word(at + 28u) << 32;
+		uint64_t sleep_ticks = stats_word(at + 24u) | (uint64_t) stats_word(at + 28u) << 32;
 
 		length += (size_t) scnprintf(text + length, sizeof(text) - length, "%s%c%c%c%c=%u/%llums", i != 0 ? " " : "",
-		    name & 0x7fu, name >> 8 & 0x7fu, name >> 16 & 0x7fu, name >> 24 & 0x7fu, stats_word(at + 4u), total / 19200u);
+		    name & 0x7fu, name >> 8 & 0x7fu, name >> 16 & 0x7fu, name >> 24 & 0x7fu, stats_word(at + 4u), sleep_ticks / 19200u);
 	}
 	lck_mtx_unlock(&ddr_lock);
 	return SYSCTL_OUT(req, text, length + 1);

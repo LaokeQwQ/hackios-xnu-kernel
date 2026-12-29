@@ -688,8 +688,9 @@ int main(void) {
             assert(!gMockDpuActive);
 
             gRealMtx.lock();
+            // Shutdown is not a new job. A worker re-entering after the last
+            // draw must hit IOLockSleep's stop check, not reuse its stack job.
             gStopHelpers.store(true);
-            fb.fHelperGeneration++;
             gRealCv.notify_all();
             gRealMtx.unlock();
             t0.join();

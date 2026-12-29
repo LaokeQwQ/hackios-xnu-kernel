@@ -349,7 +349,7 @@ def main() -> int:
         assert call_pos < ext_pos < dt_pos, "nvram_append must run before extended_cmdline copy and DT emit"
         lld = shutil.which("lld-link")
         linked = 0
-        for label, extra in (("generic", []), ("phone", ["-DDIRECT_PHONE_PLAT", "-Wno-unused-function"])):
+        for label, extra in (("generic", []), ("phone", ["-DDIRECT_PHONE_PLAT"])):
             obj = tmpdir / f"loader-{label}.obj"
             efi = tmpdir / f"loader-{label}.efi"
             subprocess.run(

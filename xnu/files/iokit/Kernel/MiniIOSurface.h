@@ -138,7 +138,9 @@ void            MiniIOSurfaceProbe(MiniIOSurface * surface, uint32_t event, uint
  */
 void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t * freeing, uint32_t * again);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
-void            MiniIOSurfaceClearKept(void);
+void            MiniIOSurfaceClearKept(const unsigned * waiting, uint64_t latch_due);
+/* Drain kept surface memory immediately; try_lock=true never blocks (safe under Jetsam mutex). */
+uint64_t        MiniIOSurfaceDrainKept(bool try_lock);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (AnnibaleGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 /*

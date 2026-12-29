@@ -13,6 +13,10 @@ typedef struct qcom_ufs_boot_lun {
 static const char *
 slot_set_active_other(void)
 {
+	/* NULL tells both callers to reset. Unknown K90 images must remain in
+	 * diagnostics, not report a successful hand-off back to this loader. */
+	if (PLAT == &platform_annibale && !((loader_slot == 'a' && android_slot == 'b') ||
+	    (loader_slot == 'b' && android_slot == 'a'))) return "Android slot pair unknown";
 	if (!android_slot) return NULL;
 	if (PLAT != &platform_annibale)
 		return slot_apply_active(android_slot) ? NULL : "Android slot GPT update failed";
@@ -28,6 +32,12 @@ slot_set_active_other(void)
 	uint32_t target = android_slot == 'a' ? 1 : 2;
 	if (EFI_ERROR(ufs->get(ufs, &lun))) return "UFS Boot LUN read failed";
 	if (!slot_apply_active(android_slot)) return "Android slot GPT update failed";
+	/* Check actual media, not just the in-memory copy of the proposed GPT. */
+	slot_snapshot_start();
+	if (!slot_snapshot.valid || slot_active_from_attrs(slot_snapshot.attr[0], slot_snapshot.attr[1]) != android_slot) {
+		slot_snapshot.valid = 0;
+		return "Android slot GPT readback failed";
+	}
 	if (lun != target) {
 		if (EFI_ERROR(ufs->set(ufs, target))) {
 			slot_snapshot.valid = 0;

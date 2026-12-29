@@ -780,7 +780,7 @@ MiniIOSurfaceStart(IOService * provider)
 	IOCoreSurfaceRoot * root;
 
 	gSurfaceLock = IOLockAlloc();
-	gSurfaceKeptLock = IOLockAlloc();
+	__atomic_store_n(&gSurfaceKeptLock, IOLockAlloc(), __ATOMIC_RELEASE);
 	gSurfaceProbeLock = IOLockAlloc();
 	minisurfSharedEventInit();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {

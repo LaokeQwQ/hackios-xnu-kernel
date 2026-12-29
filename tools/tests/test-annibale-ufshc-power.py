@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for the APPS DRV2 request aggregation (annibale_rpmh.c) and the UFS host's own RPMh votes
 (annibale_ufshc_power.inc)."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -46,6 +47,14 @@ harness = rf'''
 #include <stdio.h>
 #include <string.h>
 
+/* Darwin uses unsigned long long for uint64_t, including in sysctl formats. */
+#if defined(__linux__)
+#define uint64_t unsigned long long
+#endif
+#if !defined(__aarch64__)
+#define __builtin_arm_dsb(scope) __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define __builtin_arm_yield() ((void)0)
+#endif
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 {defines}
@@ -59,6 +68,7 @@ typedef size_t vm_size_t;
 #define os_atomic_or(p, v, m) (*(p) |= (v))
 #define os_atomic_inc(p, m) (++(*(p)))
 #define os_atomic_inc_orig(p, m) ((*(p))++)
+#define os_atomic_dec(p, m) (--(*(p)))
 #define os_atomic_dec_orig(p, m) ((*(p))--)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -142,12 +152,12 @@ static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t sz) {{
     assert(pa == 0x174000u && sz == 0x4000u); maps++; return (vm_offset_t)gcc_page;
 }}
 static int hc_lock;
-static uint32_t hc_in_flight, hc_free = 3;
+static uint32_t hc_in_flight, hc_free = 3, hc_nslots = 1, hc_write_in_flight;
 static uint64_t hc_lock_ticks, hc_slot_waits, hc_slot_wait_ticks, hc_most_in_flight, hc_flight_hist[6];
 static bool hc_in = true, hc_closed, hc_dead, hc_usable, hc_link_held, hc_auto_h8_active;
 static uint32_t take_back;
 static struct {{ uint32_t *take_back; }} hc_loader = {{ &take_back }};
-static struct hc_slot {{ bool done, is_async; void *bp; uint64_t start_time; }} hc_slots[2];
+static struct hc_slot {{ bool done, is_async, is_write; void *bp; uint64_t start_time; }} hc_slots[2];
 static void wakeup(void *event) {{ assert(event == &hc_free && hc_lock); }}
 #define msleep(...) assert(!"slot wait not expected in this test")
 typedef void *thread_call_t;
@@ -197,7 +207,7 @@ typedef unsigned wait_result_t;
 #define TIMEOUT_MS 10000
 static unsigned hc_watchdog_event, hc_completion_event, watchdog_wakes;
 static volatile uint32_t hc_watchdog_parked;
-static uint32_t hc_active_slots, hc_pending_slots, doorbell, completion, hc_nslots = 1;
+static uint32_t hc_active_slots, hc_pending_slots, doorbell, completion, task_doorbell;
 static void *current_thread(void) {{ return NULL; }}
 static void assert_wait(event_t event, int mode) {{ assert(event == &hc_watchdog_event && mode == THREAD_UNINT); }}
 static void clear_wait(void *t, int r) {{ (void)t; (void)r; }}
@@ -213,14 +223,15 @@ static void thread_block(int cont) {{
     hc_closed |= watchdog_wakes == 2;
 }}
 static uint32_t hibern8_cap, hibern8_version, h8_entered = 11, h8_left = 12, status_word;
-static unsigned hibern8_reads;
+static unsigned hibern8_reads, host_reads;
 static uint32_t hc_read(unsigned reg) {{
+    host_reads++;
     assert(!ufs_gated);          /* the host's clocks are off: the bus would hang */
     switch (reg) {{
     case UFSHC_UTRLCNR: return completion;
     case UFSHC_UTRLDBR: return doorbell;
     case UFSHC_IS: return status_word;
-    case UFSHC_UTMRLDBR:
+    case UFSHC_UTMRLDBR: return task_doorbell;
     case UFSHC_HCS: return 0;
     }}
     assert(hc_lock != 0);
@@ -412,6 +423,33 @@ int main(void) {{
     now_us = scheduled_us;
     ufshc_power_idle(NULL, NULL);
     assert(gate_us == now_us && !annibale_ufs_at_rest());
+
+    /* A queued callback can outlive eligibility. Even evaluating an MMIO
+     * argument before checking software state is a failure. */
+    bool *guards[] = {{ &ufs_gate_never, &ufs_bw_on, &hc_auto_h8_active, &hc_in,
+                        &hc_dead, &hc_closed, &hc_link_held }};
+    unsigned reads = host_reads;
+    for (unsigned i = 0; i < sizeof(guards) / sizeof(guards[0]); i++) {{
+        *guards[i] = !*guards[i];
+        ufshc_power_gate(NULL, NULL);
+        *guards[i] = !*guards[i];
+        assert(host_reads == reads && !ufs_gated && ufs_gate_checks == 0);
+    }}
+    hc_in_flight = 1;
+    ufshc_power_gate(NULL, NULL);
+    hc_in_flight = 0;
+    take_back = 1;
+    ufshc_power_gate(NULL, NULL);
+    take_back = 0;
+    assert(host_reads == reads && !ufs_gated && ufs_gate_checks == 0);
+    doorbell = 1;
+    ufshc_power_gate(NULL, NULL);
+    assert(host_reads == reads + 1 && !ufs_gated);
+    doorbell = 0;
+    task_doorbell = 1;
+    ufshc_power_gate(NULL, NULL);
+    assert(host_reads == reads + 3 && !ufs_gated);
+    task_doorbell = 0;
     ufshc_power_gate(NULL, NULL);                       /* the link is still awake: looked at again */
     assert(!ufs_gated && last_val[CX] == 5 && !annibale_ufs_at_rest());
     h8_entered++;
@@ -421,6 +459,9 @@ int main(void) {{
     status_word = 0;
     ufshc_power_gate(NULL, NULL);
     assert(ufs_gated && last_val[CX] == 0 && last_val[MX] == 0 && annibale_ufs_at_rest());
+    reads = host_reads;
+    ufshc_power_gate(NULL, NULL);                       /* stale callback while clocks are off */
+    assert(host_reads == reads && ufs_gated && ufs_gates == 1);
     for (unsigned i = 0; i < UFS_BRANCHES; i++) assert(*ufs_gcc_register(ufs_gcc_page, ufs_branches[i]) == 0x4000);
     now_us += 1000;
     ufshc_power_report(power, sizeof(power));
@@ -515,7 +556,7 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "test"
     src.write_text(harness)
     subprocess.run([
-        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        os.environ.get("CC", "cc"), f"-I{ANNIBALE}", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", str(src), "-o", str(exe),
     ], check=True)
     subprocess.run([str(exe)], check=True)

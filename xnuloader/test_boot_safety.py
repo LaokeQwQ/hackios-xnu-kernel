@@ -77,7 +77,7 @@ class TestBootSafetyGPT(unittest.TestCase):
     def test_gpt_slot_snapshot(self):
         """Exercise the real LUN lookup, table reader, writer and getvar decoder on memory disks."""
         ui = (HERE / "loader_06a_screen_ui.inc").read_text()
-        helpers = ui[ui.index("static efi_block_io *\nlun_get_bio("):ui.index("/* The system image can be replaced")]
+        helpers = ui[ui.index("static int\ngpt_match_name("):ui.index("/* The system image can be replaced")]
         harness = r"""
 #include "efi.h"
 #include <assert.h>
@@ -88,8 +88,9 @@ class TestBootSafetyGPT(unittest.TestCase):
 #define BLOCK_PART_UNIT 1
 static struct {
     uint32_t parts;
-    struct { uint16_t flags, lun, unit; char name[36]; } part[4];
+    struct { uint16_t flags, lun, unit; uint32_t block_size; uint64_t blocks; char name[36]; } part[4];
 } block_shared;
+static uint32_t block_media_ids[4];
 static efi_block_io *block_bios[4];
 static uint8_t ufs_buffer[65536];
 static char loader_slot;
@@ -101,11 +102,40 @@ static uint32_t ufs_crc32(const uint8_t *p, uint64_t n) { return crc32(0, p, n);
 """ + helpers + r"""
 #include "loader_slots.inc"
 
+static char android_slot;
+static int platform_annibale;
+static int *PLAT = &platform_annibale;
+static efi_boot_services services, *BS = &services;
+#include "loader_06b_android_slot.inc"
+static unsigned gets_count, sets_count, locate_count;
+static uint32_t boot_lun;
+static int set_ignored;
+static efi_status get_lun(qcom_ufs_boot_lun *u, uint32_t *lun) {
+    (void)u;
+    ++gets_count;
+    *lun = boot_lun;
+    return 0;
+}
+static efi_status set_lun(qcom_ufs_boot_lun *u, uint32_t lun) {
+    (void)u;
+    ++sets_count;
+    if (!set_ignored) boot_lun = lun;
+    return 0;
+}
+static efi_status locate(const efi_guid *guid, void *registration, void **iface) {
+    static qcom_ufs_boot_lun u = {0x10003, NULL, get_lun, set_lun};
+    (void)guid;
+    (void)registration;
+    ++locate_count;
+    *iface = &u;
+    return 0;
+}
+
 static efi_block_media media[2];
 static efi_block_io bios[2];
 static uint8_t disk[2][64 * 4096];
 static unsigned reads, writes, flushes;
-static int fail_read, fail_flush;
+static int fail_read, fail_flush, ignore_write, miss_once, drift_read, drift_write;
 
 static efi_status read_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t size, void *data) {
     assert(!running_live && !kernel_resources_held && !firmware_fault && !held_irq_masked);
@@ -114,13 +144,18 @@ static efi_status read_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64
     reads++;
     if (fail_read == (int)lba) return EFI_ERROR_BIT;
     memcpy(data, disk[id] + lba * bs, size);
+    if (drift_read == (int)reads) bio->media->media_id ^= 1;
     return 0;
 }
 static efi_status write_disk(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t size, void *data) {
     unsigned bs = bio->media->block_size;
     assert(id < 2 && size % bs == 0 && lba < 64 && size / bs <= 64 - lba);
     writes++;
-    memcpy(disk[id] + lba * bs, data, size);
+    if (drift_write == (int)writes) {
+        bio->media->media_id ^= 1;
+        return EFI_ERROR_BIT;
+    }
+    if (!ignore_write && (int)writes!=miss_once) memcpy(disk[id] + lba * bs, data, size);
     return 0;
 }
 static efi_status flush(efi_block_io *bio) {
@@ -135,10 +170,15 @@ static uint8_t *fixture(unsigned bs, uint8_t a, uint8_t b) {
     memset(disk, 0, sizeof(disk));
     reads = writes = flushes = fail_read = fail_flush = 0;
     block_shared.parts = 2;
+    drift_read = drift_write = 0;
     for (unsigned i = 0; i < 2; i++) {
         media[i] = (efi_block_media){.media_id=i, .block_size=bs, .last_block=63};
         bios[i] = (efi_block_io){.media=&media[i], .read_blocks=read_disk, .write_blocks=write_disk, .flush_blocks=flush};
+        media[i].present = 1;
         block_bios[i]=&bios[i];
+        block_media_ids[i]=i;
+        block_shared.part[i].block_size=bs;
+        block_shared.part[i].blocks=64;
         block_shared.part[i].flags=BLOCK_PART_UNIT;
         block_shared.part[i].unit=i;
         block_shared.part[i].lun=i ? 4 : 0;
@@ -165,6 +205,13 @@ static uint8_t *fixture(unsigned bs, uint8_t a, uint8_t b) {
         parts[640] = 0x9d;
         *(uint32_t *)(head+88) = ufs_crc32(parts, 640);
         seal(head);
+        /* A valid secondary copy can independently confirm a torn header. */
+        unsigned tail = 63 - (640 + bs - 1) / bs;
+        uint8_t *alt = disk[i]+63*bs;
+        memcpy(disk[i]+tail*bs,parts,(63-tail)*bs);
+        memcpy(alt,head,bs);
+        *(uint64_t *)(alt+24)=63; *(uint64_t *)(alt+32)=1; *(uint64_t *)(alt+72)=tail;
+        seal(alt);
     }
     return disk[1]+bs;
 }
@@ -301,6 +348,127 @@ int main(void) {
     fixture(4096, 0x6c, 0x6a);
     slot_snapshot_start();
     assert(str_eq(query("current-slot"), "a"));
+
+    /* A unit number is a handle index, not the LUN. No implicit LUN0
+     * fallback to boot media and no first-match choice for duplicates. */
+    fixture(512, 0x6f, 0x6a);
+    block_shared.part[0].lun = 4;
+    block_shared.part[1].lun = 0;
+    assert(lun_get_bio(0, "super") == &bios[1]);
+    block_shared.part[1].lun = 4;
+    assert(lun_get_bio(4, "boot_a") == NULL);
+    assert(!slot_apply_active('b') && !writes && !flushes);
+
+    fixture(512, 0x6f, 0x6a);
+    block_shared.part[0].lun = 0xff;
+    assert(!lun_get_bio(0, "super"));
+    block_shared.parts = 3;
+    block_shared.part[2].unit = 0;
+    strcpy(block_shared.part[2].name, "super");
+    assert(lun_get_bio(0, "super") == &bios[0]);
+    block_shared.part[0].lun = 3;
+    assert(!lun_get_bio(0, "super"));
+    assert(!slot_apply_active('b') && !writes && !flushes);
+
+    for (int fault = 0; fault < 9; ++fault) {
+        fixture(4096, 0x6f, 0x6a);
+        switch (fault) {
+            case 0: media[0].read_only = 1; break;
+            case 1: bios[0].write_blocks = NULL; break;
+            case 2: bios[1].flush_blocks = NULL; break;
+            case 3: block_bios[0] = block_bios[1]; break;
+            case 4: block_shared.part[0].flags |= 2; break;
+            case 5: kernel_resources_held = 1; break;
+            case 6: disk[0][4096 + 16] ^= 1; break;
+            case 7: running_live = disk; break;
+            case 8: disk[1][8192 + 54] ^= 1; break;
+        }
+        assert(!slot_apply_active('b') && !writes && !flushes && !slot_snapshot.valid);
+        kernel_resources_held = 0;
+        running_live = NULL;
+    }
+
+    /* Do not reseal unknown geometry or silently retry on another medium. */
+    unsigned unsafe=0;
+    for (int fault=0;fault<11;fault++) {
+        uint8_t *h=fixture(fault==10 ? 512 : 4096,0x6f,0x6a);
+        switch (fault) {
+            case 0: media[0].present=0; break;
+            case 1: media[1].logical=1; break;
+            case 2: block_media_ids[0]^=1; break;
+            case 3: block_shared.part[1].block_size=512; break;
+            case 4: block_shared.part[0].blocks--; break;
+            case 5: h[32]=62; seal(h); break;
+            case 6: h[56]^=1; break; /* disk ID, not just a CRC */
+            case 7: h[16]^=1; disk[1][63*4096+16]^=1; break;
+            case 8: h[16]^=1; disk[1][62*4096+1]^=1; break;
+            case 9: drift_read=4; break;
+            case 10: drift_write=1; break;
+        }
+        int ok=slot_apply_active('b');
+        if (ok || writes>(unsigned)(fault==10) || flushes || slot_snapshot.valid) {
+            fprintf(stderr,"unexpected slot I/O fault=%d ok=%d writes=%u flushes=%u\n",fault,ok,writes,flushes);
+            unsafe++;
+        }
+    }
+    assert(!unsafe);
+    /* The menu and USB both interpret NULL as permission to reboot. */
+    fixture(4096, 0x6f, 0x6a);
+    services.locate_protocol = locate;
+    const char slots[] = {0, 'a', 'b', 'x'};
+    for (unsigned l = 0; l < sizeof(slots); l++) {
+        for (unsigned a = 0; a < sizeof(slots); a++) {
+            if ((l == 1 && a == 2) || (l == 2 && a == 1)) continue;
+            loader_slot = slots[l];
+            android_slot = slots[a];
+            assert(slot_set_active_other() != NULL && !locate_count && !writes && !flushes);
+        }
+    }
+    loader_slot = 'b';
+    android_slot = 'a';
+    boot_lun = 2;
+    assert(!slot_set_active_other() && boot_lun == 1 && gets_count == 2 && sets_count == 1);
+    assert(str_eq(query("current-slot"), "a"));
+    assert(!slot_set_active_other() && boot_lun == 1 && gets_count == 3 && sets_count == 1);
+    loader_slot = 'a';
+    android_slot = 'b';
+    set_ignored = 1;
+    assert(slot_set_active_other() && !slot_snapshot.valid && boot_lun == 1 && sets_count == 2);
+    set_ignored = 0;
+    assert(!slot_set_active_other() && boot_lun == 2 && sets_count == 3);
+    assert(str_eq(query("current-slot"), "b"));
+    /* Simulate a firmware write which returned success but did not stick. */
+    ignore_write = 1;
+    loader_slot = 'b';
+    android_slot = 'a';
+    assert(slot_set_active_other() && !slot_snapshot.valid && boot_lun == 2 && sets_count == 3);
+
+    /* A successfully returned write may leave either copy unchanged. Verify
+     * both LUNs, and do not touch the primary after a failed backup write. */
+    unsigned unexpected=0;
+    for (int failure=1;failure<=8;failure++) {
+        unsigned bs=failure%2 ? 4096u : 512u;
+        fixture(bs,0x6f,0x6a);
+        uint8_t *header=disk[0]+bs;
+        uint8_t *pa=header+bs, *pb=pa+128;
+        const uint8_t inactive[]={0xd4,0x6c,0x03,0x77,0xd5,0x03,0xbb,0x42,
+                                 0x8e,0xd1,0x37,0xe5,0xa8,0x8b,0xaa,0x34};
+        pa[0]=3; memcpy(pb,inactive,16);
+        pa[32]=24; pa[40]=31; pb[32]=32; pb[40]=39;
+        memcpy(pa+56,u"test_a",14); memcpy(pb+56,u"test_b",14);
+        *(uint32_t *)(header+88)=ufs_crc32(pa,640); seal(header);
+        loader_slot='a'; android_slot='b'; boot_lun=1;
+        ignore_write=0; miss_once=failure;
+        unsigned sets=sets_count;
+        const char *error=slot_set_active_other();
+        if (!error || slot_snapshot.valid || boot_lun!=1 || sets!=sets_count) {
+            fprintf(stderr,"slot accepted missing write %d\n",failure);
+            unexpected++;
+        } else if (failure<=2 || (failure>=5 && failure<=6)) {
+            assert(writes==(failure<=2 ? 2u : 6u));
+        }
+    }
+    assert(!unexpected);
     return 0;
 }
 """
@@ -332,11 +500,12 @@ static uint8_t payload_buf[16384];
 static char loader_slot = 'a';
 static int skip_ufs_arbitration = 1;
 static unsigned flash_writes, flash_flushes, maintain_calls;
+static int fail_flush;
 static efi_block_media boot_media = { .media_id = 0, .block_size = 4096, .last_block = 3 };
 static efi_status mock_write(efi_block_io *bio, uint32_t id, uint64_t lba, uint64_t sz, void *buf) {
     (void)bio; (void)id; (void)lba; (void)sz; (void)buf; flash_writes++; return 0;
 }
-static efi_status mock_flush(efi_block_io *bio) { (void)bio; flash_flushes++; return 0; }
+static efi_status mock_flush(efi_block_io *bio) { (void)bio; flash_flushes++; return fail_flush ? EFI_ERROR_BIT : 0; }
 static efi_block_io boot_bio = { .media = &boot_media, .write_blocks = mock_write, .flush_blocks = mock_flush };
 static efi_block_io *find_partition_named(const char16 *name, uint64_t len) {
     (void)name; (void)len; return &boot_bio;
@@ -386,6 +555,17 @@ int main(void) {
         *(uint32_t *)(payload_buf + 16) = 0x1e0001a2;
         assert(slot_flash_boot_image('a', 8192) == NULL && flash_writes == ver - 1);
     }
+
+    unsigned before_flush = maintain_calls;
+    make_img(1, 2048, 1024, 0x1e0001a2u, 0x1f, 0x8b);
+    fail_flush = 1;
+    assert(slot_flash_boot_image('a', 8192) != NULL && maintain_calls == before_flush);
+    unsigned before_write = flash_writes;
+    boot_media.read_only = 1;
+    assert(slot_flash_boot_image('a', 8192) != NULL && flash_writes == before_write);
+    boot_media.read_only = 0;
+    boot_bio.flush_blocks = NULL;
+    assert(slot_flash_boot_image('a', 8192) != NULL && flash_writes == before_write);
     return 0;
 }
 """
@@ -517,7 +697,7 @@ static void wdt_pet(void) {}
 static int reboots;
 static void reboot(void) { reboots++; }
 static void clean_dcache(uint64_t s, uint64_t e) { (void)s; (void)e; }
-typedef struct { uint32_t media_id; uint32_t block_size; uint64_t last_block; } efi_media;
+typedef struct { uint32_t media_id; uint32_t block_size; uint64_t last_block; uint8_t read_only, present, logical; } efi_media;
 typedef struct efi_block_io {
     efi_media *media;
     efi_status (*read_blocks)(struct efi_block_io *, uint32_t, uint64_t, uint64_t, void *);
@@ -527,14 +707,15 @@ typedef struct efi_block_io {
 #define BLOCK_PART_UNIT 1
 static struct {
     uint32_t parts;
-    struct { uint32_t flags; uint16_t lun, unit; char name[36]; } part[4];
+    struct { uint32_t flags; uint16_t lun, unit; uint32_t block_size; uint64_t blocks; char name[36]; } part[4];
 } block_shared;
+static uint32_t block_media_ids[4];
 static efi_block_io *block_bios[4];
 static uint8_t ufs_buffer[65536];
 #define IOS_MENU_LABEL "iOS 99.1 (T1)"
 #define IOS_MENU_CHECKS {{0,4096,11},{8192,4096,22}}
 static uint8_t menu_disk[12288];
-static efi_media menu_media = {4, 512, 23};
+static efi_media menu_media = {4, 512, 23, 0, 1, 1};
 static efi_status read_menu_disk(efi_block_io *bio, uint32_t id, uint64_t lba,
                                  uint64_t bytes, void *out) {
     uint64_t offset = lba * bio->media->block_size;

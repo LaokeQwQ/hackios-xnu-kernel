@@ -21,11 +21,34 @@ gauge_word(uint8_t reg, uint16_t *value)
 #define GAUGE_MAH_MAX           32767
 
 static bool
-gauge_values_valid(const uint16_t *values, bool has_temperature)
+gauge_values_valid(const uint16_t *values)
 {
-	return values[0] <= 100 && values[1] >= 2500 && values[1] <= 5000 &&
-	       (!has_temperature || (values[3] >= 2331 && values[3] <= 3582)) &&
-	       values[4] <= GAUGE_MAH_MAX && values[5] <= GAUGE_MAH_MAX && values[6] <= GAUGE_MAH_MAX;
+	if (values[0] > 100 || values[1] < 2500 || values[1] > 5000 ||
+	    values[3] < 2331 || values[3] > 3582 ||
+	    values[4] > GAUGE_MAH_MAX || values[5] > GAUGE_MAH_MAX || values[6] > GAUGE_MAH_MAX) {
+		return false;
+	}
+	/* RSOC is the integer percentage of full capacity (SLUUBO7 table 13-1).
+	 * These are separate bus reads. Reject contradictory empty/full endpoints
+	 * and let the normal bus retry take a fresh sample, not a guessed SOC.
+	 * Allow a sub-percent remainder at RSOC 0 and rounding at the 97% knee. */
+	if (values[5] == 0) {
+		/* No denominator: an empty endpoint cannot be inferred while
+		 * there is positive remaining charge. Wait for a coherent pair. */
+		return values[0] != 0 || values[4] == 0;
+	}
+	/* A positive FCC that rounds to zero percent of design is not a
+	 * usable denominator, even if the remaining word was torn with it. */
+	if (values[5] * 200u < values[6]) {
+		return false;
+	}
+	uint32_t raw = values[4] * 10000u / values[5];
+	if (raw > 10100u || (raw == 0 && values[0] != 0) || (raw >= 100 && values[0] == 0) ||
+	    (values[0] * 100u >= SHOWN_FULL_RAW && raw + 100u < SHOWN_FULL_RAW) ||
+	    (raw >= SHOWN_FULL_RAW && (values[0] + 1u) * 100u < SHOWN_FULL_RAW)) {
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -58,7 +81,7 @@ gauge_health(const uint16_t *values, bool complete)
 	if (now < due) {
 		return;
 	}
-	if (!complete || !gauge_values_valid(values, true)) {
+	if (!complete || !gauge_values_valid(values)) {
 		__atomic_store_n(&battery_soh_percent, -1, __ATOMIC_RELAXED);
 		return;
 	}

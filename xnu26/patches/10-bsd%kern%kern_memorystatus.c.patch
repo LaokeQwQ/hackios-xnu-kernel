@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 6f8a417e10ae..9e4b95649696 100644
+index 6f8a417e10ae..fe0cae3d57b3 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
 @@ -1043,7 +1043,7 @@ __options_closed_decl(memorystatus_policy_t, uint8_t, {
@@ -97,3 +97,85 @@ index 6f8a417e10ae..9e4b95649696 100644
  
  	if (memorystatus_swap_all_apps) {
  		/*
+@@ -4502,6 +4502,8 @@
+ /*
+  * Purge kernel memory caches
+  */
++extern uint64_t annibale_gpu_jetsam_reclaim(void) __attribute__((weak));
++
+ static void
+ memstat_purge_caches(jetsam_state_t state)
+ {
+@@ -4536,6 +4538,14 @@
+ 	    vmdr_bytes_reclaimed >> 10);
+ #endif /* CONFIG_DEFERRED_RECLAIM */
+
++	if (annibale_gpu_jetsam_reclaim != NULL) {
++		uint64_t gpu_reclaimed = annibale_gpu_jetsam_reclaim();
++		if (gpu_reclaimed != 0) {
++			memorystatus_log("memorystatus: recovered %llu MB from AnnibaleGPU/MiniIOSurface caches\n",
++			    (unsigned long long)(gpu_reclaimed >> 20));
++		}
++	}
++
+ 	/* TODO: estimate wired memory recovered from zone_gc */
+ 	memorystatus_log("memorystatus: trimming kernel zone allocator\n");
+ 	zone_gc_trim();
+@@ -5018,6 +5028,7 @@
+ 	 * If we run out of HWM processes and our available pages drops below the critical threshold, then,
+ 	 * we target the least recently used process in order of increasing jetsam priority (exception: the FG band).
+ 	 */
++	bool gpu_reclaimed_this_pass = false;
+ 	while (true) {
+ 		bool killed;
+ 		state->memory_reclaimed = 0;
+@@ -5030,6 +5041,23 @@
+ 			break;
+ 		}
+
++		/*
++		 * Wave-68 pre-kill GPU cache reclaim: drain idle AnnibaleGPU / MiniIOSurface wired
++		 * caches (try-lock, bounded idle batch) once per scan BEFORE killing highwater or
++		 * priority victims, then re-evaluate system health.
++		 */
++		if (!gpu_reclaimed_this_pass && annibale_gpu_jetsam_reclaim != NULL &&
++		    (action == MEMORYSTATUS_KILL_HIWATER || action == MEMORYSTATUS_KILL_TOP_PROCESS ||
++		    action == MEMORYSTATUS_KILL_AGGRESSIVE)) {
++			gpu_reclaimed_this_pass = true;
++			uint64_t gpu_pre = annibale_gpu_jetsam_reclaim();
++			if (gpu_pre != 0) {
++				memorystatus_log("memorystatus: pre-kill recovered %llu MB from AnnibaleGPU/MiniIOSurface caches\n",
++				    (unsigned long long)(gpu_pre >> 20));
++				continue;
++			}
++		}
++
+ 		if (cause == kMemorystatusKilledVMCompressorThrashing || cause == kMemorystatusKilledVMCompressorSpaceShortage) {
+ 			memorystatus_log("memorystatus: killing due to \"%s\" - compression_ratio=%u\n", memstat_kill_cause_name[cause], vm_compression_ratio());
+ 		}
+@@ -5448,21 +5476,11 @@
+ void
+ proc_memstat_skip(proc_t p, boolean_t set)
+ {
+-#if DEVELOPMENT || DEBUG
+-	if (p) {
+-		proc_list_lock();
+-		if (set == TRUE) {
+-			p->p_memstat_state |= P_MEMSTAT_SKIP;
+-		} else {
+-			p->p_memstat_state &= ~P_MEMSTAT_SKIP;
+-		}
+-		proc_list_unlock();
+-	}
+-#else
+-#pragma unused(p, set)
+ 	/*
+-	 * do nothing
++	 * Wave-68: match RELEASE iOS kernel (no-op) so a runaway app crossing
++	 * soft HWM is never skipped while Jetsam kills core system daemons.
+ 	 */
+-#endif /* DEVELOPMENT || DEBUG */
++	(void)p;
++	(void)set;
+ 	return;
+ }

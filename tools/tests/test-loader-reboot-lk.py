@@ -91,6 +91,7 @@ static struct {
     uint32_t obs_ops, write_commands, owner_reads, map_reads;
     uint8_t sdam, pending, readback, override_readback;
     unsigned resets, stalls, efi_resets, composed;
+    unsigned takebacks, takeback_fails, flushes, cold_preps;
     char reply[8], message[96], result[40];
 } model;
 
@@ -185,6 +186,23 @@ static void fb_reply(const char *tag, const char *message)
     snprintf(model.reply, sizeof(model.reply), "%s", tag);
     snprintf(model.message, sizeof(model.message), "%s", message);
 }
+static int hc_take_back(const char *when)
+{
+    CHECK(strcmp(when, "before the reset") == 0);
+    CHECK(!kernel_resources_held && !firmware_fault);
+    model.takebacks++;
+    return !model.takeback_fails;
+}
+static void flush_log(void)
+{
+    CHECK(model.takebacks == 1 && !model.takeback_fails && model.stalls == 1);
+    model.flushes++;
+}
+static void loader_prepare_cold_reset(void)
+{
+    CHECK(PLAT == &platform_annibale && model.flushes == 1);
+    model.cold_preps++;
+}
 static int64_t psci_reset_attempt(void) { model.resets++; return -7; }
 static int nvram_fastboot_set(void) { return 0; }
 static void print(const char *format, ...) { (void)format; }
@@ -226,6 +244,7 @@ static void succeeded(uint8_t target)
     CHECK(strcmp(model.reply, "OKAY") == 0);
     CHECK(strcmp(model.result, "reset-failed") == 0);
     CHECK(model.obs_ops == 2 && model.write_commands == 1);
+    CHECK(model.takebacks == 0 && model.cold_preps == 0 && model.flushes == 0);
     CHECK(model.pending == target && model.sdam == target);
     CHECK(model.owner_reads == 2 && model.map_reads == 587);
     cases++;
@@ -320,7 +339,10 @@ int main(int argc, char **argv)
         reset_model("other platform retains EFI LK reset behavior", 0);
         SCREEN.base = 0; PLAT = &other_platform;
         invoke((char *)lk[i]);
-        CHECK(model.resets == 0 && model.efi_resets == 1 && model.stalls == 1);
+        /* The host EFI stub always returns; exercise the PSCI fallback. */
+        CHECK(model.resets == 1 && model.efi_resets == 1 && model.stalls == 1);
+        CHECK(model.takebacks == 1 && model.flushes == 1 && model.cold_preps == 0);
+        CHECK(strcmp(model.result, "reset-failed") == 0);
         CHECK(strcmp(model.reply, "OKAY") == 0);
         CHECK(model.map_reads == 0 && model.obs_ops == 0 && model.write_commands == 0);
         cases++;
@@ -341,7 +363,21 @@ int main(int argc, char **argv)
 
     const char *plain[] = { "reboot", "oem reboot" };
     for (unsigned i = 0; i < 2; i++) {
-        reset_model("ordinary reboot retains direct PSCI behavior", 0);
+        reset_model("clean reboot prepares cold reset, then detects dual return", 0);
+        invoke((char *)plain[i]);
+        CHECK(model.takebacks == 1 && model.flushes == 1 && model.cold_preps == 1);
+        CHECK(model.efi_resets == 1 && model.stalls == 1 && model.resets == 1);
+        CHECK(strcmp(model.result, "reset-failed") == 0 && model.composed == 1);
+        cases++;
+
+        reset_model("failed storage takeback takes direct path", 0);
+        model.takeback_fails = 1;
+        invoke((char *)plain[i]);
+        CHECK(model.takebacks == 1 && model.flushes == 0 && model.cold_preps == 0);
+        CHECK(model.resets == 1 && model.efi_resets == 0 && model.stalls == 0);
+        cases++;
+
+        reset_model("ordinary reboot with resources held takes direct path", 0);
         kernel_resources_held = firmware_fault = 1;
         invoke((char *)plain[i]);
         CHECK(model.resets == 1 && model.efi_resets == 0 && model.stalls == 0);

@@ -14,51 +14,143 @@
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
 #define SURFACE_KEPT            4
+#define SURFACE_PRESENT_MAX     (16u << 20)     /* one 1206x2622 BGRA allocation, not oversized images */
+#define SURFACE_PRESENT_STEP    (1u << 20)      /* recheck the swap queue after at most this many bytes */
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
 
 static struct {
 	IOBufferMemoryDescriptor *      memory;
 	bool                            clear;          /* cleared since it was last a surface's */
 	bool                            busy;           /* being cleared right now */
+	bool                            deferred;       /* interrupted: leave this piece to the delayed call */
 	uint64_t                        since;          /* when it was kept */
 } gSurfaceKept[SURFACE_KEPT];
 static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody else had it too; it put out a piece kept longer */
 static IOLock *         gSurfaceKeptLock;
 static thread_call_t    gSurfaceClearing;
+static bool             gSurfaceClearQueued;    /* protected by gSurfaceKeptLock */
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 #define SURFACE_CONTINUOUS_ALIGN        (2u << 20)      /* the display's page table maps these in 2 MB blocks */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 
+/* Coalesce returns without pushing the oldest dirty entry's deadline out
+ * on every frame. Held-pool lock is held, including when a clear is interrupted. */
+static void
+surfaceClearLaterLocked(void)
+{
+	if (gSurfaceClear && gSurfaceClearing != NULL && !gSurfaceClearQueued) {
+		AbsoluteTime deadline;
+		gSurfaceClearQueued = true;
+		clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(gSurfaceClearing, deadline);
+	}
+}
+
+static bool
+surfacePresenterBusy(const unsigned * waiting, uint64_t latch_due)
+{
+	return __atomic_load_n(waiting, __ATOMIC_RELAXED) ||
+	       (latch_due != 0 && mach_absolute_time() >= latch_due);
+}
+
+/* The presenter has a frame to latch and may already have another queued.
+ * Never drain the pool on that thread. Only the delayed call (waiting == NULL)
+ * clears unconditionally. An interrupted entry stays dirty: both the allocator
+ * and the delayed call still clear and flush the entire allocation before use. */
 void
-MiniIOSurfaceClearKept(void)
+MiniIOSurfaceClearKept(const unsigned * waiting, uint64_t latch_due)
 {
 	if (gSurfaceKeptLock == NULL || !gSurfaceClear) {
 		return;
 	}
-	IOLockLock(gSurfaceKeptLock);
+	if (waiting == NULL) {
+		IOLockLock(gSurfaceKeptLock);
+		gSurfaceClearQueued = false;
+	} else if (surfacePresenterBusy(waiting, latch_due) || !IOLockTryLock(gSurfaceKeptLock)) {
+		return;
+	}
 	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
 		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
 
 		if (memory == NULL || gSurfaceKept[i].clear || gSurfaceKept[i].busy) {
 			continue;
 		}
+		size_t bytes = memory->getCapacity();
+		if (waiting != NULL && (gSurfaceKept[i].deferred || bytes > SURFACE_PRESENT_MAX)) {
+			continue;
+		}
 		gSurfaceKept[i].busy = true;
 		IOLockUnlock(gSurfaceKeptLock);
-		bzero(memory->getBytesNoCopy(), memory->getCapacity());
-		FlushPoC_DcacheRegion((vm_offset_t) memory->getBytesNoCopy(), memory->getCapacity());
+		uint8_t *base = (uint8_t *)memory->getBytesNoCopy();
+		size_t done = 0;
+		while (done < bytes) {
+			size_t count = bytes - done;
+			if (waiting != NULL) {
+				if (surfacePresenterBusy(waiting, latch_due)) {
+					break;
+				}
+				if (count > SURFACE_PRESENT_STEP) {
+					count = SURFACE_PRESENT_STEP;
+				}
+			}
+			bzero(base + done, count);
+			FlushPoC_DcacheRegion((vm_offset_t)(base + done), count);
+			done += count;
+		}
 		IOLockLock(gSurfaceKeptLock);
 		gSurfaceKept[i].busy = false;
-		gSurfaceKept[i].clear = true;
+		gSurfaceKept[i].clear = done == bytes;
+		if (done != bytes) {
+			gSurfaceKept[i].deferred = true; /* Do not restart each frame. */
+			surfaceClearLaterLocked();       /* A racing delayed call may have skipped this busy entry. */
+		}
+		if (waiting != NULL) {
+			break;
+		}
 	}
 	IOLockUnlock(gSurfaceKeptLock);
+}
+
+uint64_t
+MiniIOSurfaceDrainKept(bool try_lock)
+{
+	IOBufferMemoryDescriptor * releaseList[SURFACE_KEPT] = { NULL };
+	uint32_t releaseCount = 0;
+	uint64_t freed = 0;
+
+	IOLock * poolLock = __atomic_load_n(&gSurfaceKeptLock, __ATOMIC_ACQUIRE);
+	if (poolLock == NULL) {
+		return 0;
+	}
+	if (try_lock) {
+		if (!IOLockTryLock(poolLock)) {
+			return 0;
+		}
+	} else {
+		IOLockLock(poolLock);
+	}
+	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy) {
+			freed += gSurfaceKept[i].memory->getCapacity();
+			releaseList[releaseCount++] = gSurfaceKept[i].memory;
+			gSurfaceKept[i].memory = NULL;
+			gSurfaceKept[i].clear = false;
+			gSurfaceKept[i].deferred = false;
+		}
+	}
+	IOLockUnlock(poolLock);
+	for (uint32_t i = 0; i < releaseCount; i++) {
+		releaseList[i]->release();
+	}
+	return freed;
 }
 
 static void
 surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
 {
-	MiniIOSurfaceClearKept();
+	MiniIOSurfaceClearKept(NULL, 0);
 }
 
 /* A piece of memory whose physical pages are one run of `bytes` from its first (fb_direct). */
@@ -149,7 +241,7 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 		for (unsigned i = 0; i < SURFACE_KEPT && memory != NULL; i++) {
 			if (gSurfaceKept[i].memory == NULL) {
 				gSurfaceKept[i].memory = memory;
-				gSurfaceKept[i].clear = gSurfaceKept[i].busy = false;
+				gSurfaceKept[i].clear = gSurfaceKept[i].busy = gSurfaceKept[i].deferred = false;
 				gSurfaceKept[i].since = mach_absolute_time();
 				memory = NULL;
 			} else if (!gSurfaceKept[i].busy && (oldest < 0 || gSurfaceKept[i].since < gSurfaceKept[oldest].since)) {
@@ -159,22 +251,19 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 		if (memory != NULL && oldest >= 0) {
 			evicted = gSurfaceKept[oldest].memory;
 			gSurfaceKept[oldest].memory = memory;
-			gSurfaceKept[oldest].clear = gSurfaceKept[oldest].busy = false;
+			gSurfaceKept[oldest].clear = gSurfaceKept[oldest].busy = gSurfaceKept[oldest].deferred = false;
 			gSurfaceKept[oldest].since = mach_absolute_time();
 			memory = NULL;
 			gSurfacesNotKept[1]++;
+		}
+		if (memory == NULL) {
+			surfaceClearLaterLocked();
 		}
 		IOLockUnlock(gSurfaceKeptLock);
 		if (evicted != NULL) {
 			evicted->release();
 		}
 		if (memory == NULL) {
-			if (gSurfaceClear) {
-				AbsoluteTime deadline;
-
-				clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
-				thread_call_enter_delayed(gSurfaceClearing, deadline);
-			}
 			return;
 		}
 	}

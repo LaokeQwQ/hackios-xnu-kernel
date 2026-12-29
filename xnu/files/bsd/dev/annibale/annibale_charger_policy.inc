@@ -766,4 +766,211 @@ charger_fsm_name(enum charger_fsm_state st)
 	}
 }
 
+/*
+ * Wave-62 + Wave-74 charging parity: health charge limit (chg_limit_soc with
+ * 5% hysteresis) and RedMagic-style bypass charging / charge separation
+ * (0=off, 1=manual, 2=auto_game) with 20% SOC floor hysteresis and Wave-74
+ * tightened heavy/light predicate so pure fast-charging warmth (~38 C at low
+ * GPU load) never falsely triggers bypass stop.
+ */
+#define ANN_CHG_BYPASS_MODE_OFF         0u
+#define ANN_CHG_BYPASS_MODE_MANUAL      1u
+#define ANN_CHG_BYPASS_MODE_AUTO_GAME   2u
+
+#define ANN_CHG_BYPASS_RSN_NONE         0u
+#define ANN_CHG_BYPASS_RSN_MANUAL       1u
+#define ANN_CHG_BYPASS_RSN_AUTO_GAME    2u
+#define ANN_CHG_BYPASS_RSN_UNPLUGGED    3u
+#define ANN_CHG_BYPASS_RSN_LOW_SOC      4u
+#define ANN_CHG_BYPASS_RSN_DARK         5u
+#define ANN_CHG_BYPASS_RSN_LOW_PWR      6u
+#define ANN_CHG_BYPASS_RSN_IDLE         7u
+
+#define ANN_CHG_BYPASS_FLOOR_MIN        15u
+#define ANN_CHG_BYPASS_FLOOR_MAX        95u
+#define ANN_CHG_BYPASS_FLOOR_DEFAULT    20u
+#define ANN_CHG_BYPASS_HYST_SOC         2u
+#define ANN_CHG_BYPASS_ENTER_STREAK     2u
+#define ANN_CHG_BYPASS_EXIT_STREAK      3u
+#define ANN_CHG_LIMIT_SOC_MIN           50u
+#define ANN_CHG_LIMIT_SOC_MAX           100u
+#define ANN_CHG_LIMIT_SOC_DELTA         5u
+
+struct ann_chg_policy_w62 {
+	uint32_t bypass_active;
+	uint32_t bypass_reason;
+	uint32_t heavy_streak;
+	uint32_t light_streak;
+	uint32_t limit_en_want;
+	uint32_t limit_target_soc;
+	uint32_t limit_delta_soc;
+	uint32_t limit_hold_active;
+	uint32_t bypass_entries;
+	uint32_t bypass_exits;
+};
+
+struct ann_chg_inputs_w62 {
+	uint32_t bypass_mode;
+	uint32_t bypass_floor;
+	uint32_t limit_soc;
+	bool     usb_online;
+	int64_t  usb_max_mw;
+	int32_t  usb_vbus_mv;
+	int32_t  usb_icl_ma;
+	int32_t  soc_pct;
+	bool     panel_dark;
+	int32_t  raw_batt_dc;           /* 0.1 C, <= -2700 if unknown */
+	int32_t  soc_temp_dc;           /* 0.1 C, <= -2700 if unknown */
+	uint32_t gpu_busy_pct;          /* 0..100 */
+};
+
+static inline const char *
+ann_chg_bypass_reason_name(uint32_t rsn)
+{
+	switch (rsn) {
+	case ANN_CHG_BYPASS_RSN_NONE:      return "none";
+	case ANN_CHG_BYPASS_RSN_MANUAL:    return "manual";
+	case ANN_CHG_BYPASS_RSN_AUTO_GAME: return "auto_game";
+	case ANN_CHG_BYPASS_RSN_UNPLUGGED: return "unplugged";
+	case ANN_CHG_BYPASS_RSN_LOW_SOC:   return "low_soc";
+	case ANN_CHG_BYPASS_RSN_DARK:      return "dark";
+	case ANN_CHG_BYPASS_RSN_LOW_PWR:   return "low_pwr";
+	case ANN_CHG_BYPASS_RSN_IDLE:      return "idle";
+	default:                           return "unknown";
+	}
+}
+
+static inline void
+ann_chg_policy_step_w62(struct ann_chg_policy_w62 *st, const struct ann_chg_inputs_w62 *in)
+{
+	if (st == NULL || in == NULL) {
+		return;
+	}
+	uint32_t floor_pct = in->bypass_floor;
+	if (floor_pct < ANN_CHG_BYPASS_FLOOR_MIN) {
+		floor_pct = ANN_CHG_BYPASS_FLOOR_MIN;
+	} else if (floor_pct > ANN_CHG_BYPASS_FLOOR_MAX) {
+		floor_pct = ANN_CHG_BYPASS_FLOOR_MAX;
+	}
+	int32_t floor_enter = (int32_t)floor_pct;
+	int32_t floor_exit = (floor_pct > ANN_CHG_BYPASS_FLOOR_MIN) ?
+	    (int32_t)(floor_pct - ANN_CHG_BYPASS_HYST_SOC) :
+	    (int32_t)(ANN_CHG_BYPASS_FLOOR_MIN - ANN_CHG_BYPASS_HYST_SOC);
+	bool prev_bypass = (st->bypass_active != 0u);
+	bool next_bypass = false;
+	uint32_t reason = ANN_CHG_BYPASS_RSN_NONE;
+
+	/* 1. Health charge SOC limit (0 or 100 = disabled; 50..99 = enabled with 5% hysteresis) */
+	if (in->limit_soc >= ANN_CHG_LIMIT_SOC_MIN && in->limit_soc < ANN_CHG_LIMIT_SOC_MAX) {
+		st->limit_en_want = 1u;
+		st->limit_target_soc = in->limit_soc;
+		st->limit_delta_soc = ANN_CHG_LIMIT_SOC_DELTA;
+		int32_t resume_soc = (int32_t)(in->limit_soc - ANN_CHG_LIMIT_SOC_DELTA);
+		if (!in->usb_online || in->soc_pct < 0) {
+			st->limit_hold_active = 0u;
+		} else if (st->limit_hold_active != 0u) {
+			if (in->soc_pct <= resume_soc) {
+				st->limit_hold_active = 0u;
+			}
+		} else if (in->soc_pct >= (int32_t)in->limit_soc) {
+			st->limit_hold_active = 1u;
+		}
+	} else {
+		st->limit_en_want = 0u;
+		st->limit_target_soc = ANN_CHG_LIMIT_SOC_MAX;
+		st->limit_delta_soc = ANN_CHG_LIMIT_SOC_DELTA;
+		st->limit_hold_active = 0u;
+	}
+
+	/* 2. Bypass charging (charge separation) fail-closed state machine */
+	if (in->bypass_mode == ANN_CHG_BYPASS_MODE_OFF) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = false;
+		reason = ANN_CHG_BYPASS_RSN_NONE;
+	} else if (!in->usb_online) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = false;
+		reason = ANN_CHG_BYPASS_RSN_UNPLUGGED;
+	} else if (in->soc_pct < 0 || (!prev_bypass && in->soc_pct < floor_enter) ||
+	    (prev_bypass && in->soc_pct <= floor_exit)) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = false;
+		reason = ANN_CHG_BYPASS_RSN_LOW_SOC;
+	} else if (in->bypass_mode == ANN_CHG_BYPASS_MODE_MANUAL) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = true;
+		reason = ANN_CHG_BYPASS_RSN_MANUAL;
+	} else {
+		/* Only the confirmed, capped budget can establish available power.
+		 * A voltage or type-table current by itself is not a contract. */
+		bool high_pwr = in->usb_max_mw >= 10000LL;
+		bool soc_valid = (in->soc_temp_dc > -2700 && in->soc_temp_dc < 1500);
+		bool batt_valid = (in->raw_batt_dc > -2700 && in->raw_batt_dc < 1500);
+		bool heavy = (in->gpu_busy_pct >= 35u) ||
+		    (soc_valid && in->soc_temp_dc >= 680) ||
+		    (in->gpu_busy_pct >= 20u &&
+		        ((soc_valid && in->soc_temp_dc >= 620) ||
+		         (batt_valid && in->raw_batt_dc >= 380)));
+		bool light = (in->gpu_busy_pct < 15u) &&
+		    (!soc_valid || in->soc_temp_dc <= 550);
+
+		if (in->panel_dark) {
+			st->heavy_streak = 0u;
+			st->light_streak = 0u;
+			next_bypass = false;
+			reason = ANN_CHG_BYPASS_RSN_DARK;
+		} else if (!high_pwr) {
+			st->heavy_streak = 0u;
+			st->light_streak = 0u;
+			next_bypass = false;
+			reason = ANN_CHG_BYPASS_RSN_LOW_PWR;
+		} else if (prev_bypass) {
+			st->heavy_streak = ANN_CHG_BYPASS_ENTER_STREAK;
+			if (light) {
+				if (st->light_streak < ANN_CHG_BYPASS_EXIT_STREAK) {
+					st->light_streak++;
+				}
+			} else {
+				st->light_streak = 0u;
+			}
+			if (st->light_streak >= ANN_CHG_BYPASS_EXIT_STREAK) {
+				st->heavy_streak = 0u;
+				next_bypass = false;
+				reason = ANN_CHG_BYPASS_RSN_IDLE;
+			} else {
+				next_bypass = true;
+				reason = ANN_CHG_BYPASS_RSN_AUTO_GAME;
+			}
+		} else {
+			st->light_streak = 0u;
+			if (heavy) {
+				if (st->heavy_streak < ANN_CHG_BYPASS_ENTER_STREAK) {
+					st->heavy_streak++;
+				}
+			} else {
+				st->heavy_streak = 0u;
+			}
+			if (st->heavy_streak >= ANN_CHG_BYPASS_ENTER_STREAK) {
+				next_bypass = true;
+				reason = ANN_CHG_BYPASS_RSN_AUTO_GAME;
+			} else {
+				next_bypass = false;
+				reason = ANN_CHG_BYPASS_RSN_IDLE;
+			}
+		}
+	}
+
+	if (next_bypass && !prev_bypass) {
+		st->bypass_entries++;
+	} else if (!next_bypass && prev_bypass) {
+		st->bypass_exits++;
+	}
+	st->bypass_active = next_bypass ? 1u : 0u;
+	st->bypass_reason = reason;
+}
+
 #endif /* _ANNIBALE_CHARGER_POLICY_INC_ */

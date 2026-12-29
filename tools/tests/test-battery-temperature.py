@@ -21,7 +21,7 @@ ADC5_SYS_HDR = "xnu/files/bsd/sys/annibale_spmi_adc5.h"
 ADC5_PMIC_HDR = "xnu/files/bsd/dev/annibale/annibale_pmic_adc5.h"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 54
+CASES = 65
 
 
 def function(source, name):
@@ -52,6 +52,7 @@ def build(revision, work_dir):
     iokit = source(IOKIT, revision)
     header = (ROOT / "xnu/files/bsd/sys/annibale_input.h").read_text()
     split_mode = '#include "annibale_charger_policy.inc"' in battery
+    has_w62 = '#include "annibale_charger_w62.inc"' in battery
     has_chls = '#include "annibale_smc.h"' in battery
     has_adc5 = '#include <sys/annibale_spmi_adc5.h>' in battery
     has_hv = '#include "annibale_charger_hv.inc"' in battery
@@ -60,7 +61,10 @@ def build(revision, work_dir):
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
     globals_ = re.findall(r"^static (?:int|uint64_t) battery_.*?;", state, re.M)
     defines = re.findall(r"^#define (?:MCA_PROP_|BATTMGR_|MCA_RECENT_NS|MCA_POLLED|VBUS_PRESENT_UV|SHOWN_|CHARGE_|"
-                         r"GAUGE_MAH_MAX)\w*.*$", battery, re.M)
+                         r"SAMPLE_|GAUGE_MAH_MAX|CHGR_)\w*.*$", battery, re.M)
+    if has_w62:
+        for name in ("annibale_charger_w62.inc", "annibale_battery_wait.inc"):
+            (work_dir / name).write_text(source(Path(BATTERY).with_name(name).as_posix(), revision))
     if split_mode:
         (work_dir / "annibale_charger_policy.inc").write_text(source(POLICY, revision))
         (work_dir / "annibale_charger_mca.inc").write_text(poll_as_cpp(mca_src))
@@ -115,7 +119,7 @@ struct OSSymbol : OSObject {
 struct OSNumber : OSObject {
     uint32_t value;
     static OSNumber *withNumber(unsigned long long n, unsigned bits) {
-        assert(bits == 32); auto p = new OSNumber; p->value = (uint32_t)n; return p;
+        assert(bits == 32 || bits == 64); auto p = new OSNumber; p->value = (uint32_t)n; return p;
     }
 };
 struct OSData : OSObject {
@@ -129,13 +133,16 @@ struct OSData : OSObject {
         return p;
     }
 };
+static OSObject false_object, true_object;
 struct OSDictionary : OSObject {
     std::map<std::string, uint32_t> numbers;
     std::map<std::string, std::vector<uint8_t>> datas;
     std::map<std::string, OSDictionary> children;
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
     void setObject(const char *k, OSObject *v) {
-        if (auto *n = dynamic_cast<OSNumber *>(v)) {
+        if (v == &false_object || v == &true_object) {
+            numbers[k] = v == &true_object;
+        } else if (auto *n = dynamic_cast<OSNumber *>(v)) {
             numbers[k] = n->value;
         } else if (auto *data = dynamic_cast<OSData *>(v)) {
             datas[k] = data->bytes;
@@ -147,7 +154,6 @@ struct OSDictionary : OSObject {
 };
 static std::map<std::string, OSDictionary> dict_properties;
 static bool published_dictionaries;
-static OSObject false_object, true_object;
 #define kOSBooleanFalse (&false_object)
 #define kOSBooleanTrue (&true_object)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
@@ -159,7 +165,9 @@ static OSObject false_object, true_object;
 class AnnibaleBattery {
 public:
     void number(const char *, long long);
+    void number64(const char *, long long);
     void dicts(int32_t);
+    void dicts(int32_t, bool, bool);
     void placeholders(void);
     void report(const annibale_battery_state *);
     void flag(const char *key, bool value) { flags[key] = value; }
@@ -169,7 +177,8 @@ public:
         }
     }
     void setPSProperty(const OSSymbol *key, OSNumber *n) { properties[key->value] = n->value; }
-    void setBatteryInstalled(bool) {} void setExternalConnected(bool v) { flags["ExternalConnected"] = v; }
+    void setBatteryInstalled(bool v) { flags["BatteryInstalled"] = v; }
+    void setExternalConnected(bool v) { flags["ExternalConnected"] = v; }
     void setExternalChargeCapable(bool) {} void setIsCharging(bool v) { flags["IsCharging"] = v; }
     void setCurrentCapacity(unsigned value) { properties["CurrentCapacity"] = value; }
     void setMaxCapacity(unsigned value) { properties["MaxCapacity"] = value; }
@@ -180,7 +189,16 @@ public:
         published_dictionaries = dict_properties.count("BatteryData") && dict_properties.count("ChargerData");
     }
 };
+typedef uint32_t clock_sec_t;
+typedef uint32_t clock_usec_t;
+static void clock_get_calendar_microtime(clock_sec_t *secs, clock_usec_t *usecs) {
+    *secs = 1700000000u;
+    *usecs = 0u;
+}
+bool annibale_battery_bypass_active(void);
 ''' + "\nvoid\n" + function(iokit, "AnnibaleBattery::number")
+    if "AnnibaleBattery::number64(" in iokit:
+        code += "\nvoid\n" + function(iokit, "AnnibaleBattery::number64")
     code += "\nstatic unsigned\n" + function(iokit, "family_code")
     if "set_u32(" in iokit:
         code += "\nstatic void\n" + function(iokit, "set_u32")
@@ -210,6 +228,8 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
         code += "\n#define HAS_POWER_CAPTURE 1\n"
     if split_mode:
         code += "\n#define SPLIT_CHARGER_STAGE1 1\n"
+    if has_w62:
+        code += "\n#define HAS_W62 1\n"
     if has_chls:
         code += "\n#define HAS_CHLS_STAGE4 1\n"
     if has_adc5:
@@ -315,39 +335,6 @@ static void thread_wakeup(event_t ev) {
     else pending_wakeups++;
 }
 #include "annibale-battery-gauge-fixture.inc"
-static charge_limits last_limits;
-static bool last_limits_given;
-static std::vector<std::pair<uint32_t, int32_t>> replies;
-void annibale_pmic_glink_rx(const void *data, uint32_t len);
-static void deliver_reply(uint32_t op, uint32_t property, uint32_t result, int32_t value, uint32_t owner = 32778u) {
-#ifdef SPLIT_CHARGER_STAGE1
-    uint32_t seq = ++pmic_glink_state.seq;
-    if (owner == 32778u) {
-        pmic_glink_state.pending = {true, false, pmic_glink_state.glink_gen, op, property, seq, 0, 0};
-    }
-    uint32_t message[70] = {owner, 1, op, property, result, seq, (uint32_t)value};
-    if (property == 0x21011) {
-        message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value;
-        if (value == 90002000) {
-            message[8] = 3000;
-            message[9] = 9000; message[10] = 9000; message[11] = 2000;
-        }
-    }
-    annibale_pmic_glink_rx(message, sizeof(message));
-    pmic_glink_state.pending.active = false;
-#else
-    uint32_t message[70] = {owner, 1, op, property, result, 7, (uint32_t)value};
-    if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
-    annibale_pmic_glink_rx(message, sizeof(message));
-#endif
-}
-static void stub_poll_and_control(const charge_limits *limits) {
-    charging_calls++; last_limits_given = limits != nullptr;
-    if (limits) last_limits = *limits;
-    for (const auto &[property, value] : replies) {
-        deliver_reply(1, property, 0, value);
-    }
-}
 struct sent { uint32_t opcode, property, value; };
 static std::vector<sent> sent_log;
 static int record_tx(const void *data, uint32_t len) {
@@ -387,6 +374,10 @@ static int record_tx(const void *data, uint32_t len) {
     if split_mode:
         code += "\nstatic void\n" + function(battery, "sample_note_invalid").replace(
             "pmic_glink_poll_and_control(", "stub_poll_and_control(")
+    if "sample_interval(" in battery:
+        code += "\nstatic uint32_t\n" + function(battery, "sample_interval")
+    if has_w62:
+        code += '\n#include "annibale-battery-w62-fixture.inc"\n'
     if has_adc5:
         code += "\nstatic uint64_t\n" + function(battery, "adc5_abs_to_ms")
         code += "\nstatic void\n" + function(battery, "stage2_adc5_observe_unlocked")
@@ -496,7 +487,9 @@ int main(int argc, char **argv) {
         if (which == 43) {
             assert(published_dictionaries);
             assert(!properties.count("CycleCount") && !dict_properties.at("BatteryData").numbers.count("CycleCount"));
-            assert(!properties.count("CurrentCapacity") && !properties.count("DesignCapacity"));
+            assert(!properties.count("CurrentCapacity") && !properties.count("MaxCapacity"));
+            assert(!flags.count("BatteryInstalled") && !properties.count("DesignCapacity"));
+            assert(!battery_present && battery_soc_percent == -1);
             return 0;
         }
         assert(dict_properties.count("BatteryData") == 1 && dict_properties["BatteryData"].count() > 0);
@@ -521,6 +514,7 @@ int main(int argc, char **argv) {
         assert(dict_properties["ChargerData"].numbers["VacVoltageLimit"] >= 4335 &&
                dict_properties["ChargerData"].numbers["VacVoltageLimit"] <= 4505);
         properties.clear();
+        flags.clear();
         dict_properties.clear();
     }
     if (which >= 44) {
@@ -534,8 +528,8 @@ int main(int argc, char **argv) {
     } else if (which == 13 || which == 14) {
         completed = which == 13 ? 4 : 6; qbg_ok = true;
         readings[3] = 2681; check_sample(-505, -5);
-        assert(published.percent_hundredths == (which == 13 ? 6800 : 6200));
-        assert(published.voltage_uv == 4100000 && published.cycles == -1 && published.design_uah == 0);
+        assert(published.percent_hundredths == 6200 && published.current_ua == -200000);
+        assert(published.voltage_uv == 3900000 && published.cycles == -1 && published.design_uah == 0);
         assert(published.full_uah == (which == 13 ? 0 : 6000000));
         assert(published.charge_uah == (which == 13 ? -1 : 3600000));
         completed = 8; check_sample(-505, -5);

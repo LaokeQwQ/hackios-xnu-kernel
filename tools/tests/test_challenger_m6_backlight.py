@@ -90,6 +90,9 @@ def extract(source, cap_source=""):
                 "annibale_backlight_format_cap", "annibale_backlight_thermal_test_get",
                 "annibale_backlight_thermal_test_set",
             )
+    if "struct fb_w65_outdoor" in source:
+        definitions += '#include "MiniFramebufferWave65.h"\n'
+        cap_names += ("annibale_backlight_outdoor",)
     policy = ()
     if "bl_may_write(bool" in source:
         policy = ("bl_micros", "bl_may_write", *cap_names, "bl_commit", "bl_def_drop", "bl_def_fire")
@@ -181,7 +184,7 @@ def run(name, source, output, compiler, cap_source=""):
     command = [
         compiler, "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
         "-fno-omit-frame-pointer", "-Wno-format", str(FIXTURE),
-        "-I", str(directory), "-o", str(executable),
+        "-I", str(directory), "-I", str(Path(__file__).resolve().parents[2] / SOURCE.parent), "-o", str(executable),
     ]
     compiled = subprocess.run(command, text=True, capture_output=True, timeout=60)
     (directory / "compile.log").write_text(compiled.stdout + compiled.stderr)

@@ -62,6 +62,8 @@ struct MiniIOSurface {
 struct IOMobileFramebuffer {
     uint8_t *fBase;
     uint32_t fWidth, fHeight, fPanelWidth, fPanelHeight, fRowBytes;
+    uint32_t *fColumn;
+    bool fColumnValid;
     uint32_t fLayersShown, fStatSurfaces[8], fBufferSeq[2], fRowSeq, fRowHashRows, fAllChangedSeq;
     uint32_t fLastBufSeqBefore, fLastBufSeqAfter;
     int32_t fLastBy0, fLastBy1;
@@ -488,17 +490,21 @@ static void test_video_window() {
     std::vector<uint32_t> mirror(w * h);
     fb_pixel_mirror view{mirror.data(), 0, 0, w, h};
     Capture capture(w, h, 5, "window.log");
+    std::vector<uint32_t> columns(w);
+    capture.fb.fColumn = columns.data();
     capture.fb.mirror = &view;
     auto check = [&](unsigned id, unsigned slot, MiniIOSurface *movie, bool missing = false) {
         Slot ui{1, &controls, h}, video{2, movie, vh, left, top, vw};
         Slot extra = missing ? Slot{3, nullptr, h} : Slot{};
         unsigned clear = missing ? 0 : 1u << (2 - slot);
         memset(flip.va[flip.shown ^ 1], 0xcd, w * h * 4);
+        capture.fb.fColumnValid = true;
         memset(mirror.data(), 0xa5, w * h * 4);
         const uint8_t *rgb = slot == 0 ? capture.submit(id, 7, clear, {video, ui, extra}) :
                                         capture.submit(id, 7, clear, {extra, ui, video});
         const auto &panel = capture.panel[flip.shown];
         assert(panel == mirror);
+        assert(!capture.fb.fColumnValid);
         auto sample = [&](unsigned x, unsigned y) {
             const uint8_t *p = rgb + 3 * ((y / REC_STEP) * (w / REC_STEP) + x / REC_STEP);
             uint32_t px = px_bgra(p[0], p[1], p[2], 255);

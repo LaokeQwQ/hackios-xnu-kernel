@@ -2,8 +2,7 @@
  * How fast frames are asked for and how they reach the panel: the refresh rate CoreAnimation is told
  * (fb_ca_hz), the priority of the threads that put frames on the panel (fb_pri), and the presenter
  * loop with its second, filtered drawing of a frame that stands still (fb_filter=2). Included by
- * MiniIOMobileFramebuffer.cpp after setNumber(). All three are off unless their boot-arg is given, so
- * one kernel can run the rounds that compare them.
+ * MiniIOMobileFramebuffer.cpp after setNumber(). Boot arguments override the defaults below.
  */
 
 /*
@@ -47,13 +46,13 @@ publish_refresh(IOService * fb)
 }
 
 /*
- * Boot-arg fb_pri=N (1 to 95): the scheduling priority of the presenter and its helpers; without it the
- * kernel's default for its threads. On the SM7325 phone at the default priority these threads lost the
+ * Boot-arg fb_pri=N (1 to 95): scheduling priority of the presenter and helpers. The default is
+ * 92; zero selects the kernel default. On the SM7325 phone at kernel default these threads lost the
  * processors to the window server's real-time threads under load, and one frame in ten took 10.9 ms to
  * put on the panel against 3.6 as a rule (oosexgang/hakios-xnu-kernel cd8fdbb, which uses 92,
  * BASEPRI_PREEMPT).
  */
-static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 0);
+static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
     thread_t * new_thread);
 
@@ -67,28 +66,39 @@ panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * 
 }
 
 /*
- * Until the GPU is done with a surface, SWAP_GPU_MS at most. The frame before may be taken by the panel
- * meanwhile, and its surface be the one the window server waits for: that is looked for as well.
+ * Until the GPU is done with a surface, using the remainder of the swap's SWAP_GPU_MS.
+ * Check the earlier frame's latch too; the window server may be waiting on that surface.
  */
 bool
-IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface)
+IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface, uint64_t began)
 {
-	uint64_t began = mach_absolute_time(), now = began, look, limit, ns;
-
+	uint64_t limit;
 	nanoseconds_to_absolutetime(SWAP_GPU_MS * NSEC_PER_MSEC, &limit);
-	while (flip.pending && now - began < limit) {
-		look = flip_look_again();
-		absolutetime_to_nanoseconds(look > now ? look - now : 0, &ns);
-		if (MiniIOSurfaceDrawn(surface, ns / NSEC_PER_MSEC + 1)) {
+
+	/* The latch watchdog and the final fence wait share one budget. Neither
+	 * a delayed flip nor a transition to !pending starts a new timeout. */
+	for (;;) {
+		bool pending = flip.pending;
+		uint64_t look = pending ? flip_look_again() : 0;
+		uint64_t now = mach_absolute_time(), elapsed = now - began;
+		if (elapsed >= limit) {
+			return MiniIOSurfaceDrawn(surface, 0); /* poll once, no more waiting */
+		}
+		uint64_t slice = limit - elapsed;
+		if (pending && (look <= now || look - now < slice)) {
+			slice = look <= now ? 1 : look - now;
+		}
+		uint64_t ns;
+		absolutetime_to_nanoseconds(slice, &ns);
+		uint64_t ms = (ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+		if (MiniIOSurfaceDrawn(surface, ms ? ms : 1)) {
 			return true;
 		}
-		if (MiniIOSurfaceGPUStopped()) {
+		if (!pending || MiniIOSurfaceGPUStopped()) {
 			return false;
 		}
 		flipWatchdog();
-		now = mach_absolute_time();
 	}
-	return MiniIOSurfaceDrawn(surface, SWAP_GPU_MS);
 }
 
 /* fb_direct: the panel reads the swap's surface where it lies, and no processor touches a pixel of it. */
@@ -307,17 +317,23 @@ IOMobileFramebuffer::presenter(void)
 			}
 			fDrewNearest = false;
 			still_frame(lastFrame);
-			show(swap, surfaces);
-			lastFrame = mach_absolute_time();
+			still_note_flip_fast();
+			if (show(swap, surfaces)) {
+				lastFrame = mach_absolute_time();
+				/* An unchanged frame may still have nearest-neighbour rows. */
+				unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
+			} else {
+				/* The previous references are gone. Never redraw a dropped swap at idle. */
+				unsettled = false;
+			}
 		}
-		/* (a frame that drew nothing leaves the rows of the one before, so an unsettled panel stays so) */
-		unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
 		if (unsettled) {
 			clock_interval_to_deadline(SETTLE_MS, kMillisecondScale, &deadline);
 		} else {
 			drop_surfaces(surfaces);
 		}
-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+		/* Idle pool work yields both to a new swap and to this frame's latch. */
+		MiniIOSurfaceClearKept(&fSwapsWaiting, flip.pending ? flip.due : 0);
 	}
 }
 

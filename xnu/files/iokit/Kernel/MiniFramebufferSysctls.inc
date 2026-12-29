@@ -149,8 +149,12 @@ still_touched(thread_call_param_t, thread_call_param_t)
 extern "C" void
 MiniIOMobileFramebufferTouched(void)
 {
-	if (__atomic_load_n(&still.slow, __ATOMIC_ACQUIRE)) {
-		thread_call_enter(still.touched);
+	still_ar_snap_1x_fast(true);
+	if (__atomic_load_n(&still.slow, __ATOMIC_ACQUIRE) && !still_rate_fixed()) {
+		thread_call_t call = __atomic_load_n(&still.touched, __ATOMIC_ACQUIRE);
+		if (call != NULL) {
+			thread_call_enter(call);
+		}
 	}
 }
 
@@ -583,5 +587,170 @@ fb_island_rect_control SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_island_rect, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, fb_island_rect_control, "A", "Dynamic Island black mask geometry x,y,w,h,r in display pixels or 'default'");
+
+static int
+fb_idle_drop_control SYSCTL_HANDLER_ARGS
+{
+	int value = (int) __atomic_load_n(&gFBIdleDrop, __ATOMIC_RELAXED), changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	if (value != 0 && (!flip.ready || dcs.lock == NULL || still_ar.lock == NULL || still_ar.idle_call == NULL ||
+	    flip.intf != 1 || flip.needStart || annibale_safe_graphics_boot())) {
+		return ENOTSUP;
+	}
+	__atomic_store_n(&gFBIdleDrop, (uint32_t) value, __ATOMIC_RELEASE);
+	if (value == 0) {
+		(void) still_ar_snap_1x_fast();
+	} else {
+		still_ar_arm_timer(500u);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_idle_drop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_idle_drop_control, "I", "Wave-65 dynamic idle refresh drop (0=off, 1=120/60/30Hz)");
+
+static int
+fb_refresh_hz_control SYSCTL_HANDLER_ARGS
+{
+	int value = (int) refreshHz(), changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+		int result = still_set_refresh_hz((uint32_t) value);
+	if (result == 0 && gFBInstance != NULL) {
+		IOLockLock(gFBInstance->fSwapLock);
+		IOLockWakeup(gFBInstance->fSwapLock, gFBInstance->fSwap, false);
+		IOLockUnlock(gFBInstance->fSwapLock);
+	}
+	return result;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_refresh_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_refresh_hz_control, "I", "Wave-65 live panel refresh rate (60, 90, 120 Hz)");
+
+static int
+fb_acl_control SYSCTL_HANDLER_ARGS
+{
+	int value = (int) __atomic_load_n(&gFBAclLevel, __ATOMIC_RELAXED), changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 0 || value > 3) {
+		return EINVAL;
+	}
+	if (dcs.lock == NULL) {
+		return ENOTSUP;
+	}
+	IOLockLock(dcs.lock);
+	bool ok = !panel.asleep && !panel.dark && dcs_set_acl_locked((uint32_t) value);
+	if (ok) {
+		__atomic_store_n(&gFBAclLevel, (uint32_t) value, __ATOMIC_RELEASE);
+	}
+	IOLockUnlock(dcs.lock);
+	return ok ? 0 : EIO;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_acl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_acl_control, "I", "Wave-65 OLED ACL level (0=off, 1=low, 2=mid, 3=high)");
+
+static int
+fb_low_floor_control SYSCTL_HANDLER_ARGS
+{
+	int value = (int) __atomic_load_n(&gFBLowFloor, __ATOMIC_RELAXED), changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gFBLowFloor, (uint32_t) value, __ATOMIC_RELEASE);
+	if (dcs.call != NULL && dcs.state == DCS_READY) {
+		thread_call_enter(dcs.call);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_low_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_low_floor_control, "I", "Wave-65 OLED low-brightness floor (0=off, 1=smooth dark tail)");
+
+static int
+fb_outdoor_control(struct sysctl_req * req, bool mode)
+{
+	struct fb_w65_outdoor current;
+	int error = annibale_backlight_outdoor(-1, -1, &current);
+	if (error != 0) {
+		return error;
+	}
+	int value = (int) (mode ? current.mode : current.lux_milli), changed = 0;
+	error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 0 || (mode && value > 2)) {
+		return EINVAL;
+	}
+	return annibale_backlight_outdoor(mode ? value : -1, mode ? -1 : value, NULL);
+}
+
+static int
+fb_hbm_mode_control SYSCTL_HANDLER_ARGS
+{
+	return fb_outdoor_control(req, true);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_hbm_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_hbm_mode_control, "I", "Wave-65 outdoor HBM mode (0=off, 1=force, 2=auto)");
+
+static int
+fb_als_lux_control SYSCTL_HANDLER_ARGS
+{
+	return fb_outdoor_control(req, false);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_als_lux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_als_lux_control, "I", "Wave-65 ALS ambient light in milli-lux for outdoor HBM");
+
+static int
+fb_hbm_state_read SYSCTL_HANDLER_ARGS
+{
+	char text[224];
+	struct fb_w65_outdoor current;
+	int error = annibale_backlight_outdoor(-1, -1, &current);
+	if (error != 0) {
+		return error;
+	}
+	uint32_t snap = 0, d60 = 0, d30 = 0;
+	if (still_ar.lock != NULL) {
+		IOSimpleLockLock(still_ar.lock);
+		snap = still_ar.snap_cnt;
+		d60 = still_ar.d60_cnt;
+		d30 = still_ar.d30_cnt;
+		IOSimpleLockUnlock(still_ar.lock);
+	}
+	int n = snprintf(text, sizeof(text),
+	    "hbm=%u therm_cap=%u boost=%u mode=%u lux=%u acl=%u dim=%u hz=%u ar_div=%u snap=%u d60=%u d30=%u",
+	    current.policy.active ? 1u : 0u, current.policy.therm_capped ? 1u : 0u, current.policy.boost_dbv,
+	    current.mode, current.lux_milli, __atomic_load_n(&dcs.acl_sent, __ATOMIC_ACQUIRE),
+	    (unsigned) __atomic_load_n(&dcs.dim_byte_sent, __ATOMIC_ACQUIRE), refreshHz(),
+	    __atomic_load_n(&still_ar.cur_div, __ATOMIC_ACQUIRE), snap, d60, d30);
+
+	return n < 0 || (size_t) n >= sizeof(text) ? EOVERFLOW : SYSCTL_OUT(req, text, (size_t) n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_hbm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fb_hbm_state_read, "A", "Wave-65 HBM, ACL, dimming, and idle refresh state");
 
 #include "MiniFramebufferSnapshot.inc"

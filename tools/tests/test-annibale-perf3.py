@@ -47,6 +47,8 @@ pd_struct = re.search(
 thermal_constants = "\n".join(line for line in CPUFREQ_C.splitlines() if line.startswith(
     ("#define BATT_", "#define RISE_MS ", "#define CAP_SRC_", "#define HOT_TENTHS ", "#define RELEASE_TENTHS ", "#define CUT_TENTHS ")))
 thermal_state = next(line for line in CPUFREQ_C.splitlines() if line.startswith("static uint8_t batt_thermal_state;"))
+w66_hook = (ANNIBALE / "annibale_cpufreq_w66_hook.inc").read_text()
+w66_policy = w66_hook[:w66_hook.index("/* User controls and telemetry.")]
 thermal_block = CPUFREQ_C[
     CPUFREQ_C.index("static void\nperfctl_publish_wake_targets(") :
     CPUFREQ_C.index("/* The level late frames ask for")
@@ -249,6 +251,7 @@ static uint64_t mock_now;
 static unsigned wakeups;
 static uint64_t mach_absolute_time(void) {{ return mock_now; }}
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) {{ *out = ns; }}
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) {{ *out = t; }}
 static void thread_wakeup(event_t e) {{ (void)e; wakeups++; }}
 
 static int mock_battery = 25;
@@ -257,6 +260,7 @@ static void tell(const char *format, ...) {{ (void)format; }}
 {cpufreq_state}
 {pd_struct}
 {thermal_state}
+{w66_policy}
 {thermal_block}
 {perf_want_fn}
 {perfctl_block}
@@ -329,6 +333,7 @@ int main(void) {{
     // The warm battery cap removes the last possible upshift. Neither
     // notification path should wake or consume the next eligible slot.
     mock_battery = BATT_WARM_C;
+    batt_thermal_update(mock_now);
     assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true, false) == 2);
     perfctl_publish_wake_targets();
     mock_now += wi_wake_gap_abs;
@@ -336,6 +341,7 @@ int main(void) {{
     perfctl_maybe_wake(mock_now, true);
     assert(wakeups == 3);
     mock_battery = BATT_WARM_RELEASE_C - 1;
+    batt_thermal_update(mock_now);
     assert(perf_want(1, 100, mock_now, 300000000ULL, true, 500, true, true, false) == 3);
     perfctl_publish_wake_targets();
     perfctl_maybe_wake(mock_now, true);
@@ -429,6 +435,6 @@ with tempfile.TemporaryDirectory() as tmp:
     c_src.write_text(c_harness)
     subprocess.run([
         *cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        *sanitizers, str(c_src), "-o", str(c_exe),
+        *sanitizers, "-I", str(ANNIBALE), str(c_src), "-o", str(c_exe),
     ], check=True)
     subprocess.run([str(c_exe)], check=True)

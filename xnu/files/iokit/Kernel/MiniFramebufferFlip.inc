@@ -273,31 +273,73 @@ flip_look_again(void)
 	return now + step;
 }
 
-/* Until CTL has taken the last flush (its bits clear at the refresh that latches them), LIMIT_US at most. */
+static TUNABLE(uint32_t, gFlipPollUs, "fb_flip_poll_us", 200);
+
+static inline uint32_t
+flip_poll_step_us(uint32_t waited_us, uint32_t base_us)
+{
+	if (base_us == 0u || base_us >= 1000u) {
+		return 1000u;
+	}
+	uint32_t step = base_us < 50u ? 50u : base_us;
+	if (waited_us < 4000u) {
+		return step;
+	}
+	if (waited_us < 12000u) {
+		uint32_t mid = step * 2u;
+		return mid > 500u ? 500u : mid;
+	}
+	return 1000u;
+}
+
+/* Check the flush once more at the boundary. UNTIL, when set by the presenter,
+ * also bounds the predicted refresh sleep and the final partial polling step. */
 static bool
-flip_taken(uint32_t limit_us, bool may_sleep)
+flip_taken(uint32_t limit_us, bool may_sleep, uint64_t until = 0)
 {
 	flip.taken_valid = false;
 	if (may_sleep && flip.pending && flip.due > mach_absolute_time() &&
 	    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0) {
-		clock_delay_until(flip_look_again());
+		uint64_t next = flip_look_again();
+		clock_delay_until(until && next > until ? until : next);
 	}
-	for (uint32_t waited = 0; waited < limit_us; waited += may_sleep && waited >= 200 ? 1000 : 50) {
+	for (uint32_t waited = 0; ; ) {
 		if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0) {
 			flip_note_taken();
+			if (until && flip.taken > until) {
+				flip.taken_valid = false; /* account for a late latch in the watchdog */
+				return false;
+			}
 			return true;
 		}
-		if (may_sleep && waited >= 200) {
+		if (waited >= limit_us) {
+			return false;
+		}
+		bool sleep = may_sleep && waited >= 200;
+		uint32_t step = sleep ? flip_poll_step_us(waited, gFlipPollUs) : 50;
+		uint64_t wake = 0;
+		if (until || (sleep && step < 1000u)) {
+			uint64_t now = mach_absolute_time(), ticks;
+			if (until && now >= until) {
+				return false;
+			}
+			nanoseconds_to_absolutetime((uint64_t) step * NSEC_PER_USEC, &ticks);
+			wake = now + ticks;
+			if (until && wake >= until) {
+				clock_delay_until(until);
+				waited = limit_us;
+				continue;
+			}
+		}
+		if (!sleep) {
+			delay(step);
+		} else if (step >= 1000u) {
 			IOSleep(1);
 		} else {
-			delay(50);
+			clock_delay_until(wake);
 		}
+		waited += step;
 	}
-	if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0) {
-		flip_note_taken();
-		return true;
-	}
-	return false;
 }
 
 /* The latch observed by flip_target, consumed once by the presenter. A timeout has no reading. */
@@ -374,9 +416,10 @@ flip_point(int which)
 
 static bool flip_resume_probe_locked(const char * reason, bool retry_brightness, bool at_once = false);
 static bool flip_resume_probe(const char * reason);
-static bool flip_restore_autorefresh(void);
+static bool flip_restore_autorefresh(bool stopped = false);
 static bool still_paused(void);
 
+#include "MiniFramebufferWave65.h"
 #include "MiniFramebufferDim.inc"
 #include "MiniFramebufferDCS.inc"
 #include "MiniFramebufferLinkSleep.inc"
@@ -501,6 +544,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 		PE_parse_boot_argn("fb_still", &gStill, sizeof(gStill));
 	}
 	flip.ready = true;
+	still_ar_init();
 	fb_pcc_attach(flip.ctl);
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
 	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
@@ -508,19 +552,24 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 
 /* Where the next frame is drawn: the buffer off screen, once the last flip has been taken. */
 static uint8_t *
-flip_target(uint8_t * base)
+flip_target(uint8_t * base, uint64_t until = 0)
 {
 	if (!flip.ready) {
 		return base;
 	}
-	if (!flip_resume_probe("swap")) {
+	if ((until && mach_absolute_time() >= until) || !flip_resume_probe("swap")) {
 		return NULL;
 	}
-	if (flip.pending && !flip_taken(40000, true)) {
+	/* Resuming refresh can sleep behind the DCS lock. */
+	if (until && mach_absolute_time() >= until) {
+		return NULL;
+	}
+	if (flip.pending && !flip_taken(40000, true, until)) {
 		flip.late++;
 		return NULL;
 	}
 	flip.pending = false;
+	flip.watch_began = 0; /* a later flip must not inherit this stall */
 	return flip.va[flip.shown ^ 1];
 }
 
@@ -576,22 +625,39 @@ flip_present(uint32_t swap)
 }
 
 static bool
-flip_restore_autorefresh(void)
+flip_restore_autorefresh(bool stopped)
 {
 	uint32_t saved = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
 	if (saved == 0) {
 		return true;
 	}
+	/* Touch can arrive while autorefresh is paused. Restore the requested
+	 * divider on the very first frame, not one more frame at the idle rate. */
+	IOSimpleLock * lock = stopped ? NULL : still_ar.lock;
+	if (lock != NULL) {
+		IOSimpleLockLock(lock);
+	}
+	if (still_ar.snap_pending) {
+		saved = still_ar.base_reg;
+	}
 	uint32_t base = FLIP_INTF(flip.intf);
 	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
 	flip_wr(base + FLIP_INTF_AUTOREFRESH, saved);
-	if (flip_rd(base + FLIP_INTF_TEAR_VSYNC) != flip.probe_te ||
-	    flip_rd(base + FLIP_INTF_AUTOREFRESH) != saved) {
-		return false;
+	bool ok = flip_rd(base + FLIP_INTF_TEAR_VSYNC) == flip.probe_te &&
+	    flip_rd(base + FLIP_INTF_AUTOREFRESH) == saved;
+	if (ok) {
+		if (still_ar.snap_pending) {
+			__atomic_store_n(&still_ar.cur_div, 1u, __ATOMIC_RELEASE);
+			still_ar.snap_pending = false;
+			still_ar.snap_cnt++;
+		}
+		still.paused = false;
+		__atomic_store_n(&flip.probe_auto, 0, __ATOMIC_RELEASE);
 	}
-	__atomic_store_n(&flip.probe_auto, 0, __ATOMIC_RELEASE);
-	still.paused = false;
-	return true;
+	if (lock != NULL) {
+		IOSimpleLockUnlock(lock);
+	}
+	return ok;
 }
 
 /* The timed probe restores before any client can submit a frame or DCS packet. */
@@ -600,15 +666,29 @@ flip_resume_probe_locked(const char * reason, bool retry_brightness, bool at_onc
 {
 	panel_wake(at_once);
 	if (at_once) {
+		/* The other CPUs have stopped. Return the inherited timing without
+		 * taking a spin lock that could be held by a stopped CPU. */
+		if (flip.ready && still_rate_fixed()) {
+			__atomic_store_n(&still.fixed_hz, 0u, __ATOMIC_RELEASE);
+			flip.probe_te = still_ar.saved_vsync;
+			flip_wr(FLIP_INTF(flip.intf) + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
+		}
+		if (flip.ready && still_ar.cur_div > 1u) {
+			if (flip.probe_auto) {
+				still_ar.snap_pending = true;
+			} else {
+				still_ar_apply_locked(1u);
+			}
+		}
 		panel_rate(false);              /* (for whoever has the panel next) */
 	}
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
 		return true;
 	}
 	if (still.paused) {
-		return flip_restore_autorefresh();
+		return flip_restore_autorefresh(at_once);
 	}
-	bool restored = flip_restore_autorefresh();
+	bool restored = flip_restore_autorefresh(at_once);
 	if (restored) {
 		flip.probe_deadline = 0;
 		uint32_t want = MiniIOMobileFramebufferDCSWanted();
@@ -764,7 +844,7 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false, true);
 	dcs_quiesce();
-	if (!flip_restore_autorefresh() || !dim_quiesce() || !fb_pcc_quiesce_hw(true)) {
+	if (!flip_restore_autorefresh(true) || !dim_quiesce() || !fb_pcc_quiesce_hw(true)) {
 		annibale_tl("fb return: refresh, mixer or pcc restore unconfirmed\n");
 		return false;
 	}
@@ -823,7 +903,7 @@ MiniIOMobileFramebufferPowerOff(void)
 {
 	flip_resume_probe_locked("poweroff", false, true);
 	dcs_quiesce();
-	flip_restore_autorefresh();
+	flip_restore_autorefresh(true);
 	dim_poweroff();
 	(void)fb_pcc_quiesce_hw(false);
 	if (fbd_active() || fbs.routed) {

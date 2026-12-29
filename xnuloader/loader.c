@@ -33,6 +33,8 @@
 #include "loader_04b_nvram_bootargs.inc"
 #include "device_identity.h"
 #include "loader_05_layout_run_kernel.inc"
+#ifndef DIRECT_PHONE_PLAT
 #include "loader_ramfb.inc"
+#endif
 #include "loader_06_usb_entry.inc"
 #include "loader_06d_usb_hotplug.inc"

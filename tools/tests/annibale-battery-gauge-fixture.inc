@@ -50,3 +50,51 @@ static bool spmi_read_reg(QbgModule *, unsigned reg, uint8_t *byte) {
     }
     return true;
 }
+
+/* Emulate only wire delivery and the DSP acknowledgement boundary. */
+#ifdef HAS_W62
+enum class StopReply { None, Applied, Refused, Reconnect };
+static StopReply stop_reply;
+#endif
+static charge_limits last_limits;
+static bool last_limits_given;
+static std::vector<std::pair<uint32_t, int32_t>> replies;
+void annibale_pmic_glink_rx(const void *data, uint32_t len);
+static void deliver_reply(uint32_t op, uint32_t property, uint32_t result, int32_t value, uint32_t owner = 32778u) {
+#ifdef SPLIT_CHARGER_STAGE1
+    uint32_t seq = ++pmic_glink_state.seq;
+    if (owner == 32778u) {
+        pmic_glink_state.pending = {true, false, pmic_glink_state.glink_gen, op, property, seq, 0, 0};
+    }
+    uint32_t message[70] = {owner, 1, op, property, result, seq, (uint32_t)value};
+    if (property == 0x21011) {
+        message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value;
+        if (value == 90002000) {
+            message[8] = 3000;
+            message[9] = 9000; message[10] = 9000; message[11] = 2000;
+        }
+    }
+    annibale_pmic_glink_rx(message, sizeof(message));
+    pmic_glink_state.pending.active = false;
+#else
+    uint32_t message[70] = {owner, 1, op, property, result, 7, (uint32_t)value};
+    if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
+    annibale_pmic_glink_rx(message, sizeof(message));
+#endif
+}
+static void stub_poll_and_control(const charge_limits *limits) {
+    charging_calls++; last_limits_given = limits != nullptr;
+    if (limits) last_limits = *limits;
+#ifdef HAS_W62
+    if (limits && stop_reply != StopReply::None) {
+        if (stop_reply == StopReply::Reconnect) pmic_glink_state.glink_gen++;
+        pmic_glink_state.stop_unconfirmed = stop_reply == StopReply::Refused;
+        pmic_glink_state.applied_set = !pmic_glink_state.stop_unconfirmed;
+        pmic_glink_state.applied_gen = pmic_glink_state.glink_gen;
+        pmic_glink_state.applied = *limits;
+    }
+#endif
+    for (const auto &[property, value] : replies) {
+        deliver_reply(1, property, 0, value);
+    }
+}

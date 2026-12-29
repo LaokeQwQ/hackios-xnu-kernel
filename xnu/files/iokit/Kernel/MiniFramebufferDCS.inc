@@ -45,8 +45,10 @@
 #define DCS_DEFAULT             4u              /* fb_dcs without the boot-arg */
 
 static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
-/* Opt-in DDIC hardware dimming (53 28, DD=1); default 0 keeps UEFI 53 20 (DD=0) to avoid fighting software fades. */
+/* Opt-in DDIC hardware dimming (53 28, DD=1 in normal range; 53 20 in HBM/off). */
 static TUNABLE(uint32_t, gFBDimDcs, "fb_dim_dcs", 0);
+static uint32_t gFBLowFloor;
+static uint32_t gFBAclLevel;
 
 /* MiniAppleARMBacklight.cpp's: bl_trace=1 traces every request there and every write the panel gets here. */
 extern "C" {
@@ -129,6 +131,8 @@ static struct {
 	uint64_t        sentAt;         /* (atomic) */
 	uint32_t        writes, checks, hbm_checks, hbm_rejected;
 	int32_t         ctrl_display;   /* last DCS 0x54 (Get CTRL Display) readback, -1 if unread (atomic) */
+	uint32_t        acl_sent;
+	uint8_t         dim_byte_sent;
 } dcs;
 
 static uint32_t
@@ -323,6 +327,46 @@ dcs_read(uint8_t cmd)
 	return value;
 }
 
+static bool dcs_set_ctrl_dimming(bool enable, bool verify_readback);
+
+/* Program DCS 0x55 (Write Content Adaptive Brightness Control / ACL), with dcs.lock held. */
+static bool
+dcs_set_acl_locked(uint32_t acl_level)
+{
+	uint8_t val = fb_w65_acl_cmd_byte(acl_level);
+	uint32_t pkt = 0x80150055u | ((uint32_t) val << 8);
+	struct dcs_regs b, a;
+	const char * why;
+
+	if (dcs.state != DCS_READY) {
+		return false;
+	}
+	dcs_snap(&b);
+	why = dcs_send(&pkt, 1, 4);
+	dcs_snap(&a);
+	if (why == NULL) {
+		why = dcs_problem(&b, &a);
+	}
+	if (why != NULL) {
+		dcs_fail(why);
+		return false;
+	}
+	__atomic_store_n(&dcs.acl_sent, acl_level, __ATOMIC_RELEASE);
+	return true;
+}
+
+/* The backlight has already applied user and thermal limits. Never boost here,
+ * including direct low-level writes for screen off and HBM readback fallback. */
+static uint32_t
+dcs_effective(uint32_t value)
+{
+	uint32_t hi_max = dcs_max();
+	if (value <= DCS_PANEL_MAX && __atomic_load_n(&gFBLowFloor, __ATOMIC_RELAXED) != 0u) {
+		value = fb_w65_low_floor_dbv(value, true);
+	}
+	return value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > hi_max ? hi_max : value;
+}
+
 /* 51 hi lo (qcom,mdss-dsi-bl-inverted-dbv: high byte first), VALUE clamped to the active panel range. */
 static bool
 dcs_write(uint32_t value, bool log)
@@ -331,9 +375,14 @@ dcs_write(uint32_t value, bool log)
 	struct dcs_regs b, a;
 	uint64_t began, us;
 	const char * why;
-	uint32_t hi_max = dcs_max();
 
-	value = value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > hi_max ? hi_max : value;
+	value = dcs_effective(value);
+	if (__atomic_load_n(&gFBDimDcs, __ATOMIC_RELAXED) != 0u && dcs.state == DCS_READY) {
+		uint8_t want_dim = fb_w65_dim_cmd_byte(true, value > DCS_PANEL_MAX);
+		if (want_dim != dcs.dim_byte_sent && !dcs_set_ctrl_dimming(want_dim == 0x28u, false)) {
+			return false;       /* a failed DMA must not be followed by another packet */
+		}
+	}
 	words[0] = 0xc0390003u;                         /* last, long packet; 0x39; 3 bytes */
 	words[1] = 0xff000000u | (value & 0xff) << 16 | (value >> 8 & 0xff) << 8 | 0x51u;
 	dcs_snap(&b);
@@ -447,6 +496,7 @@ dcs_set_ctrl_dimming(bool enable, bool verify_readback)
 		return false;
 	}
 	dcs.dim_active = enable;
+	__atomic_store_n(&dcs.dim_byte_sent, enable ? 0x28u : 0x20u, __ATOMIC_RELEASE);
 	if (verify_readback && dcs.canRead) {
 		int32_t ctrl = dcs_read(0x54);
 		if (ctrl >= 0) {
@@ -542,7 +592,7 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
-	if (dcs.state == DCS_READY && want != 0 && want != dcs.sent) {
+	if (dcs.state == DCS_READY && want != 0 && dcs_effective(want) != dcs.sent) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (still_paused() || flip_resume_probe_locked("dcs-write", false)) {
@@ -675,6 +725,10 @@ dcs_start(void)
 	__atomic_store_n(&dcs.ctrl_display, -1, __ATOMIC_RELAXED);
 	if (gDcs == 0) {
 		return;
+	}
+	if (!annibale_safe_graphics_boot()) {
+		PE_parse_boot_argn("fb_low_floor", &gFBLowFloor, sizeof(gFBLowFloor));
+		PE_parse_boot_argn("fb_acl", &gFBAclLevel, sizeof(gFBAclLevel));
 	}
 	dcs.dsi = ml_io_map(DCS_DSI0_PHYS, DCS_DSI_SIZE);
 	dcs.lock = IOLockAlloc();

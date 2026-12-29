@@ -175,6 +175,32 @@ loader_handle_poweroff(void)
 }
 
 static void
+loader_prepare_cold_reset(void)
+{
+	if (SCREEN.base != platform_annibale.fb_base) {
+		return;
+	}
+	struct loader_spmi_pon_ctx pon_ctx = { .channel = -1 };
+	uint8_t pon_owner = 0xffu;
+	pon_ctx.channel = loader_spmi_find_pon_hlos(&pon_owner);
+	if (pon_ctx.channel < 0) {
+		return;
+	}
+	struct annibale_pon_ops ops = {
+		.ctx = &pon_ctx,
+		.spmi_read = loader_spmi_pon_read,
+		.spmi_write = loader_spmi_pon_write,
+		.delay_us = loader_spmi_pon_delay_us,
+	};
+	struct annibale_pon_ps_hold_result pon_res = { 0 };
+	enum annibale_pon_err pon_err = annibale_pon_configure_ps_hold(
+	    &ops, pon_owner, ANNIBALE_PON_RST_HARD, &pon_res);
+	print("cold-reset: pon_err=%d ctl=%x->%x ctl2=%x->%x\n",
+	    (uint64_t)pon_err, (uint64_t)pon_res.orig_ctl, (uint64_t)pon_res.final_ctl,
+	    (uint64_t)pon_res.orig_ctl2, (uint64_t)pon_res.final_ctl2);
+}
+
+static void
 loader_poweroff_halt(void)
 {
 	for (;;) {

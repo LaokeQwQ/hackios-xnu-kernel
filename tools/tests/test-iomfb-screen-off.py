@@ -22,9 +22,11 @@ def source():
     constants = "\n".join(line for line in dcs.splitlines() if line.startswith(
         ("#define DCS_SETTLE_MS ", "#define DCS_CHECKS ", "#define DCS_LOGGED_WRITES ",
          "#define DCS_PANEL_MIN ", "#define DCS_PANEL_MAX ", "#define DCS_HBM_CHECKS ",
-         "#define DCS_HBM_TOLERANCE ")))
+         "#define DCS_HBM_TOLERANCE ", "#define DCS_PANEL_HBM_MAX ")))
     return (HARNESS.replace("@CONSTANTS@", constants).replace("@POWER@", selector)
             .replace("@OFF@", body(uc, "void\nIOMobileFramebuffer::screenOff("))
+            .replace("@MAX@", body(dcs, "static uint32_t\ndcs_max("))
+            .replace("@EFFECTIVE@", body(dcs, "static uint32_t\ndcs_effective("))
             .replace("@RUN@", body(dcs, "static void\ndcs_run("))
             .replace("@CHECK@", body(dcs, "static void\ndcs_check(")))
 
@@ -34,6 +36,7 @@ HARNESS = r"""
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include "MiniFramebufferWave65.h"
 @CONSTANTS@
 
 using thread_call_param_t = void *;
@@ -110,9 +113,13 @@ static int flip_probe_autorefresh(unsigned seconds, bool untilWake) {
     return 0;
 }
 static void dcs_test() { assert(false); }
+static uint32_t gFBLowFloor;
+static bool annibale_backlight_hbm_enabled() { return false; }
+@MAX@
+@EFFECTIVE@
 static bool dcs_write(uint32_t want, bool) {
     assert(!flip.probe_auto && dcsLock.held);
-    dcs.sent = want; dcs.sentAt = now; ++dcs.writes; return true;
+    dcs.sent = dcs_effective(want); dcs.sentAt = now; ++dcs.writes; return true;
 }
 static int32_t dcs_read(int reg) {
     assert(!flip.probe_auto && dcsLock.held && reg == 0x52);
@@ -178,6 +185,13 @@ int main() {
     // Manual probes keep their existing resume-on-DCS contract.
     gFBIdleProbe = 2; flip.probe_auto = 0x80000001u; fireCheck();
     assert(!flip.probe_auto && resumes == 3 && reads == 3 && dcs.checks == 3);
+    // Low-floor remapping must not cause a stream of identical writes.
+    gFBLowFloor = 1; dcs.want = 16; now += 20;
+    dcs_run(nullptr, nullptr);
+    unsigned count = dcs.writes;
+    assert(dcs.sent == DCS_PANEL_MIN);
+    now += 20; dcs_run(nullptr, nullptr);
+    assert(dcs.writes == count);
     assert(!ownerLock.held && !dcsLock.held);
     std::puts("IOMFB screen-off: touch order, delayed read, wake and brightness: ok");
 }
@@ -190,5 +204,5 @@ if __name__ == "__main__":
         exe = Path(td) / ("off.exe" if os.name == "nt" else "off")
         src.write_text(source())
         cxx = shlex.split(os.environ.get("CXX", "c++"))
-        subprocess.run([*cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+        subprocess.run([*cxx, "-I", str(KERNEL), "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

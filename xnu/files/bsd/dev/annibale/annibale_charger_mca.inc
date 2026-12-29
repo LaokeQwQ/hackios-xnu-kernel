@@ -165,6 +165,8 @@ static struct {
 	struct mca_pdo_table pdos;
 	int      (*tx_fn)(const void *data, uint32_t len);
 	bool     notified;      /* a notification came since the battery thread last looked */
+	bool     policy_changed; /* W62 setting changed; consume even if wake raced the sample */
+	bool     bypass_confirmed; /* last observed, acknowledged stop (not a request) */
 	bool     chls_changed;  /* AppleSMC 'CHLS' updated; wake battery_wait immediately */
 	uint32_t notices;
 	uint32_t notice_op, notice_id;
@@ -229,6 +231,7 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 {
 	lck_mtx_lock(&pmic_glink_lock);
 	pmic_glink_state.glink_gen++;
+	pmic_glink_state.bypass_confirmed = false;
 	pmic_glink_state.tx_fn = tx_fn;
 	pmic_glink_state.applied_set = false;
 	pmic_glink_state.pending.active = false;
@@ -264,6 +267,7 @@ mca_invalidate_supply(bool vbus_safe)
 {
 	lck_mtx_lock(&pmic_glink_lock);
 	pmic_glink_state.supply_gen++;
+	pmic_glink_state.bypass_confirmed = false;
 	pmic_glink_state.applied_set = false;
 	pmic_glink_state.mca[MCA_USB_REAL_TYPE].valid = false;
 	pmic_glink_state.mca[MCA_USB_REAL_TYPE].at = 0;

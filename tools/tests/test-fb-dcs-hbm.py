@@ -42,6 +42,7 @@ def main():
         extract_func(src, name)
         for name in (
             "dcs_max",
+            "dcs_effective",
             "dcs_write",
             "dcs_set_ctrl_dimming",
             "dcs_quiesce",
@@ -57,6 +58,12 @@ def main():
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "MiniFramebufferWave65.h"
+
+static uint32_t gFBDimDcs = 0;
+static uint32_t gFBLowFloor = 0;
+static bool dcs_set_ctrl_dimming(bool enable, bool verify_readback);
+static bool MiniIOMobileFramebufferDCSHbmActive(void);
 
 typedef uintptr_t vm_offset_t;
 typedef struct FakeLock { int held; } IOLock;
@@ -215,7 +222,27 @@ int main(void) {
     dcs_check(NULL, NULL);
     assert(gResumes == 2 && dcs.checks == 1 && dcs.hbm_checks == 1);
 
-    printf("test-fb-dcs-hbm: all 7 scenarios passed\n");
+    /* 8. No fresh brightness DMA after a failed CTRL packet. */
+    reset_dcs();
+    gFBDimDcs = 1;
+    gNextSendErr = "synthetic 0x53 failure";
+    assert(!dcs_write(512, false));
+    assert(dcs.state == DCS_FAILED && gSentCount == 1 && !dcs.sent);
+    assert((gSentPackets[0][0] & 255u) == 0x53u);
+
+    /* 9. Neither thermal cap nor screen-off requests may be boosted by DCS. */
+    reset_dcs();
+    gHbmEnabled = true;
+    assert(dcs_write(1350, false) && dcs.sent == 1350);
+    assert(dcs_write(DCS_PANEL_MIN, false) && dcs.sent == DCS_PANEL_MIN);
+    gFBLowFloor = 1;
+    uint32_t previous = 0;
+    for (uint32_t i = DCS_PANEL_MIN; i <= 128; ++i) {
+        uint32_t mapped = dcs_effective(i);
+        assert(mapped >= previous && mapped <= i);
+        previous = mapped;
+    }
+    printf("test-fb-dcs-hbm: all 9 scenarios passed\n");
     return 0;
 }
 '''
@@ -228,7 +255,7 @@ int main(void) {
             [
                 "clang++", "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror", "-Wshadow",
-                str(cfile), "-o", str(exe),
+                "-I", str(ROOT / "xnu/files/iokit/Kernel"), str(cfile), "-o", str(exe),
             ],
             check=True,
         )

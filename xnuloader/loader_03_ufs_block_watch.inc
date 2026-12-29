@@ -24,28 +24,10 @@
  */
 #define BLOCK_MAGIC        0x4b434f4c424e4e41ULL       /* "ANNBLOCK" */
 #define BLOCK_VERSION      3
-#define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
-#define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
+#include "../xnu/files/bsd/dev/annibale/annibale_ufs_geom.h"
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
-
-/*
- * The partitions first, then the logical units they are on (BLOCK_PART_UNIT, named unit0, unit1,
- * ... in the order UEFI lists them). Each partition says which of those it is on and where it
- * begins there, so that a reader of the units themselves -- the kernel's own UFS driver -- finds
- * it; a unit says its logical unit number if its device path does.
- */
-struct loader_block_part {
-	char name[36];
-	uint32_t block_size;
-	uint64_t blocks;
-	uint64_t start_lba;            /* where it begins on its unit, in the unit's blocks (0 for a unit) */
-	uint16_t unit;                 /* the unit it is on, its number among the units; 0xffff: not known */
-	uint8_t lun;                   /* a unit's logical unit number as its device path says; 0xff: it does not */
-	uint8_t flags;                 /* BLOCK_PART_UNIT */
-	uint32_t reserved;
-};
 
 struct loader_block {
 	/* written by the loader, once, before the kernel starts */
@@ -111,6 +93,7 @@ static struct loader_block block_shared __attribute__((aligned(0x2000)));
 static void block_io2_probe(efi_handle h, efi_block_io *bio);
 static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at block_start() */
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
+static uint32_t block_media_ids[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_darwin_var_part = -1;  /* darwin_var's index in the table; -1: not listed this run */
 static int block_darwin_nvram_part = -1;        /* darwin_nvram's, the same way */
@@ -399,6 +382,13 @@ block_tables(void)
 	}
 }
 
+static bool
+block_write_ready(const efi_block_io *bio)
+{
+	return bio && bio->media && bio->media->present && !bio->media->read_only &&
+	    bio->read_blocks && bio->write_blocks && (!bio->media->write_caching || bio->flush_blocks);
+}
+
 static void
 block_start(void)
 {
@@ -415,7 +405,12 @@ block_start(void)
 		uint8_t lun;
 	} units[BLOCK_MAX_UNITS];
 	uint64_t nunits = 0;
+	bool complete = true;
 
+	/* An early enumeration error must not reuse the preceding run's handles. */
+	block_enabled = 0;
+	block_darwin_var_part = -1;
+	block_darwin_nvram_part = -1;
 	memset(&block_shared, 0, sizeof(block_shared));
 	block_tables();
 	/* the logical units: the block devices that are not partitions of another */
@@ -424,9 +419,10 @@ block_start(void)
 			efi_block_io *bio;
 			efi_device_path *dp;
 
-			if (EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) || bio->media->logical ||
-			    bio->media->block_size == 0 || bio->media->block_size > BLOCK_BUFFER_SIZE ||
-			    EFI_ERROR(BS->handle_protocol(handles[i], &dp_guid, (void **)&dp))) {
+			if (EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) ||
+			    !bio || !bio->media || bio->media->logical || bio->media->block_size == 0 ||
+			    bio->media->block_size > BLOCK_BUFFER_SIZE || bio->media->last_block == UINT64_MAX ||
+			    EFI_ERROR(BS->handle_protocol(handles[i], &dp_guid, (void **)&dp)) || !dp) {
 				continue;
 			}
 			units[nunits].bio = bio;
@@ -440,18 +436,37 @@ block_start(void)
 		print("ufs: no partition information: the block service is off\n");
 		return;
 	}
-	block_darwin_var_part = -1;
-	block_darwin_nvram_part = -1;
-	for (uint64_t i = 0; i < count && block_shared.parts + nunits < BLOCK_MAX_PARTS; i++) {
+	for (uint64_t i = 0; i < count; i++) {
+		if (block_shared.parts + nunits >= BLOCK_MAX_PARTS) {
+			complete = false;
+			break;
+		}
 		struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 		efi_partition_info *info;
 		efi_block_io *bio;
 		efi_device_path *dp;
 
-		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2 ||
-		    EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) ||
-		    bio->media->block_size == 0 || bio->media->block_size > BLOCK_BUFFER_SIZE) {
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || !info) {
+			complete = false;
 			continue;
+		}
+		if (info->type != 2) {
+			continue;
+		}
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) ||
+		    !bio || !bio->media || bio->media->block_size == 0 ||
+		    bio->media->block_size > BLOCK_BUFFER_SIZE || bio->media->last_block == UINT64_MAX) {
+			complete = false;
+			continue;
+		}
+		/* A short partition handle would otherwise hide an overlap from
+		 * both the mailbox and native geometry checks. GPT bounds are inclusive. */
+		if (info->end_lba < info->start_lba ||
+		    info->end_lba - info->start_lba != bio->media->last_block) {
+			complete = false;
+		}
+		if (!block_write_ready(bio)) {
+			bp->flags |= BLOCK_PART_NO_WRITE;
 		}
 		ufs_name(info, bp->name, sizeof(bp->name));
 		bp->block_size = bio->media->block_size;
@@ -460,27 +475,27 @@ block_start(void)
 		bp->unit = 0xffff;
 		bp->lun = 0xff;
 		/* its unit: the one whose device path its own begins with */
-		if (!EFI_ERROR(BS->handle_protocol(handles[i], &dp_guid, (void **)&dp))) {
+		if (!EFI_ERROR(BS->handle_protocol(handles[i], &dp_guid, (void **)&dp)) && dp) {
 			uint64_t bytes = device_path_bytes(dp);
 
 			for (uint64_t u = 0; u < nunits; u++) {
-				if (units[u].path_bytes < bytes &&
+				if (units[u].path_bytes != 0 && units[u].path_bytes < bytes &&
 				    memcmp(units[u].path, dp, units[u].path_bytes) == 0) {
 					bp->unit = (uint16_t)u;
 					bp->lun = units[u].lun;
 				}
 			}
 		}
+		block_media_ids[block_shared.parts] = bio->media->media_id;
 		block_bios[block_shared.parts++] = bio;
-		if (bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' && bp->name[3] == 'w' &&
-		    bp->name[4] == 'i' && bp->name[5] == 'n' && bp->name[6] == '_' && bp->name[7] == 'v' &&
-		    bp->name[8] == 'a' && bp->name[9] == 'r' && bp->name[10] == 0 && !bio->media->read_only) {
+		if (annibale_ufs_name_is(bp, "darwin_var") && !bio->media->read_only) {
 			block_darwin_var_part = (int)(block_shared.parts - 1);
 		}
-		if (memcmp(bp->name, "darwin_nvram", sizeof("darwin_nvram")) == 0 && !bio->media->read_only) {
+		if (annibale_ufs_name_is(bp, "darwin_nvram") && !bio->media->read_only) {
 			block_darwin_nvram_part = (int)(block_shared.parts - 1);
 		}
-		if (block_probe_requested && bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' &&
+		if (block_probe_requested && bio->read_blocks && bio->media->present &&
+		    bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' &&
 		    bp->name[3] == 'w' && bp->name[4] == 'i' && bp->name[5] == 'n' && bp->name[6] == 0) {
 			block_io2_probe(handles[i], bio);
 		}
@@ -499,7 +514,27 @@ block_start(void)
 		bp->unit = (uint16_t)u;
 		bp->lun = units[u].lun;
 		bp->flags = BLOCK_PART_UNIT;
+		if (!block_write_ready(units[u].bio)) {
+			bp->flags |= BLOCK_PART_NO_WRITE;
+		}
+		block_media_ids[block_shared.parts] = units[u].bio->media->media_id;
 		block_bios[block_shared.parts++] = units[u].bio;
+	}
+	if (!complete) {
+		for (uint32_t i = 0; i < block_shared.parts; ++i) {
+			block_shared.part[i].flags |= BLOCK_PART_NO_WRITE;
+		}
+		print("ufs: incomplete inventory; all data writes disabled\n");
+	}
+	if (block_darwin_var_part >= 0 && !annibale_ufs_verify_writable_part(
+	    block_shared.part, block_shared.parts, (uint32_t)block_darwin_var_part)) {
+		print("ufs: darwin_var write REFUSED by dynamic geometry guard\n");
+		block_darwin_var_part = -1;
+	}
+	if (block_darwin_nvram_part >= 0 && !annibale_ufs_verify_writable_part(
+	    block_shared.part, block_shared.parts, (uint32_t)block_darwin_nvram_part)) {
+		print("ufs: darwin_nvram write REFUSED by dynamic geometry guard\n");
+		block_darwin_nvram_part = -1;
 	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
 	if (hc_requested && hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 &&
@@ -641,7 +676,15 @@ block_poll(void)
 		efi_block_io *bio = block_bios[part];
 
 		bytes = count * block_shared.part[part].block_size;
-		if (!hc_list_is_uefis()) {
+		/* Never reuse a partition grant for a different media generation or
+		 * issue a write without the read-back and required flush callbacks. */
+		if (!bio || !bio->media || !bio->media->present || !bio->read_blocks ||
+		    bio->media->media_id != block_media_ids[part] ||
+		    bio->media->block_size != block_shared.part[part].block_size ||
+		    bio->media->last_block != block_shared.part[part].blocks - 1) {
+			s = 0x8000000000000007ULL; /* EFI_DEVICE_ERROR */
+			bytes = 0;
+		} else if (!hc_list_is_uefis()) {
 			/* the kernel's own list is in: UEFI's driver must not ring now (the kernel should not ask) */
 			if (hc_refused_reads++ < 4) {
 				print("ufs: a read asked for while the kernel's own transfer list is in the controller: refused\n");
@@ -649,7 +692,8 @@ block_poll(void)
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
 		} else if (op == BLOCK_OP_WRITE) {
-			if (bio == NULL || ((block_darwin_var_part < 0 || part != (uint32_t)block_darwin_var_part) &&
+			if (!block_write_ready(bio) ||
+			    ((block_darwin_var_part < 0 || part != (uint32_t)block_darwin_var_part) &&
 			    (block_darwin_nvram_part < 0 || part != (uint32_t)block_darwin_nvram_part))) {
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
@@ -669,10 +713,12 @@ block_poll(void)
 				flush_dcache((uint64_t)(uintptr_t)block_buffer,
 				    (uint64_t)(uintptr_t)block_buffer + bytes);
 				want = ufs_crc32(block_buffer, bytes);
-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				s = bio->write_blocks(bio, block_media_ids[part], lba, bytes, block_buffer);
+				if (!EFI_ERROR(s) && bio->flush_blocks != NULL) {
+					s = bio->flush_blocks(bio);
+				}
 				if (!EFI_ERROR(s)) {
-					bio->flush_blocks(bio);
-					s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+					s = bio->read_blocks(bio, block_media_ids[part], lba, bytes, block_buffer);
 					flush_dcache((uint64_t)(uintptr_t)block_buffer,
 					    (uint64_t)(uintptr_t)block_buffer + bytes);
 					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {
@@ -687,7 +733,7 @@ block_poll(void)
 				}
 			}
 		} else if (op == BLOCK_OP_READ) {
-			s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+			s = bio->read_blocks(bio, block_media_ids[part], lba, bytes, block_buffer);
 			/* what the controller wrote is in memory; drop whatever this core held of the buffer */
 			flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 		} else {

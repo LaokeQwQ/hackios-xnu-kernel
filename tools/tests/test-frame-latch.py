@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Compile the real framebuffer time conversion and latch routines with a mocked 19.2 MHz clock."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -31,17 +33,21 @@ routines = "\n\n".join([
     function(fb, "micros"),
     function(flip, "flip_note_taken"),
     function(flip, "flip_look_again"),
+    next(line for line in flip.splitlines() if line.startswith("static TUNABLE(uint32_t, gFlipPollUs,")),
+    function(flip, "flip_poll_step_us"),
     function(flip, "flip_taken"),
     function(flip, "flip_latch"),
     function(flip, "flip_program").replace("__builtin_arm_dsb(0xf)", "__atomic_thread_fence(__ATOMIC_SEQ_CST)"),
+    next(line for line in flip.splitlines() if line.startswith("static bool flip_restore_autorefresh(")),
     function(flip, "flip_restore_autorefresh"),
+    function(still, "still_rate_fixed"),
+    function(still, "still_ar_apply_locked"),
     function(still, "flip_pause_refresh"),
     function(still, "still_step"),
     function(flip, "flip_resume_probe_locked"),
     function(flip, "flip_target"),
-    function(flip, "flip_probe_autorefresh").replace(" = false)", ")").replace(
-        "flip_refresh_sample{}", "(struct flip_refresh_sample){0}"),
-    function(flip, "MiniIOMobileFramebufferQuiesce").replace('extern "C"', "static"),
+    function(flip, "flip_probe_autorefresh"),
+    function(flip, "MiniIOMobileFramebufferQuiesce"),
 ])
 
 limits = "".join(line + "\n" for line in flip.splitlines() if line.startswith(
@@ -49,12 +55,14 @@ limits = "".join(line + "\n" for line in flip.splitlines() if line.startswith(
 
 test = r'''
 #include <assert.h>
+#include <initializer_list>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 static inline void IOLog(const char *format, ...) { (void)format; }
+#define TUNABLE(type, name, key, initial) type name = initial
 #define NSEC_PER_USEC 1000ull
 #define NSEC_PER_MSEC 1000000ull
 
@@ -75,7 +83,8 @@ static struct {
     uint32_t ctl, flush, intf, pending_swap, taken_frame, pipes, offset[FLIP_PIPES];
     uint64_t taken;
     bool taken_valid, ready, pending, needStart;
-    uint64_t late, due, pa[2];
+    uint64_t late, due, pa[2], watch_began;
+    uintptr_t mdss;
     unsigned shown, bytes;
     uint8_t *va[2];
     uint32_t probe_auto, probe_te;
@@ -161,7 +170,17 @@ static void flip_wr(uint32_t off, uint32_t value)
 
 static bool flip_resume_probe_locked(const char *reason, bool retry_brightness, bool at_once);
 static bool flip_resume_probe(const char *reason) { return flip_resume_probe_locked(reason, true, false); }
-static struct { bool paused, slow; unsigned pauses; uint64_t since; void *touched; } still;
+static struct { bool paused, slow; unsigned pauses; uint64_t since; void *touched; uint32_t fixed_hz; } still;
+struct IOSimpleLock { bool held; };
+static IOSimpleLock ar_lock;
+static void IOSimpleLockLock(IOSimpleLock *lock) { assert(lock && !lock->held); lock->held = true; }
+static void IOSimpleLockUnlock(IOSimpleLock *lock) { assert(lock && lock->held); lock->held = false; }
+static uint32_t gFBIdleDrop;
+static struct {
+    IOSimpleLock *lock;
+    bool snap_pending;
+    uint32_t base_reg, cur_div, saved_vsync, snap_cnt, d60_cnt, d30_cnt;
+} still_ar;
 static void still_touched(void) {}
 static struct { bool routed; } fbs;
 static bool direct, handed_back;
@@ -197,7 +216,7 @@ static void clock_interval_to_deadline(uint32_t n, uint64_t scale, uint64_t *at)
 static struct flip_refresh_sample flip_sample_refresh(uint32_t base)
 {
     (void)base;
-    return (struct flip_refresh_sample){1, 1, 0};
+    return {1, 1, 0};
 }
 static bool dim_quiesce(void) { return true; }
 static unsigned dcs_quiesce_calls;
@@ -215,8 +234,15 @@ static void loader_set_scanout_pa(uint64_t pa) { assert(pa == 0); scanout_reset 
 
 static void reset(void)
 {
-    flip = (typeof(flip)){ .flush = 1, .intf = 1 };
-    still = (typeof(still)){0};
+    assert(!ar_lock.held);
+    flip = {};
+    flip.flush = flip.intf = 1;
+    flip.mdss = 1;
+    still = {};
+    still_ar = {};
+    still_ar.lock = &ar_lock;
+    still_ar.base_reg = FLIP_AUTOREFRESH_ENABLE | 1;
+    still_ar.cur_div = 1;
     busy_on_pause = false;
     now_ticks = 0;
     hardware_flush = 1;
@@ -224,7 +250,9 @@ static void reset(void)
     hardware_te = hardware_auto = 0;
     clear_after = new_flush_after = -1;
     frame_running = restore_rejected = address_rejected = scanout_reset = false;
-    dcs = (typeof(dcs)){ .dsi = 1, .state = DCS_READY };
+    dcs = {};
+    dcs.dsi = 1;
+    dcs.state = DCS_READY;
     dma = tpg = 0;
     brightness_wanted = brightness_retries = 0;
     pcc_flush_bits = 0;
@@ -443,14 +471,51 @@ int main(void)
     assert(flip_taken(50000, true));
     assert(micros(flip.taken) == 1000 && flip.taken_valid);
 
+    /* The optional presenter deadline includes a predicted refresh and any
+     * partial poll. Keep the implicit, unlimited-by-frame defaults above. */
+    reset();
+    flip.pending = true;
+    flip.due = 5 * 19200;
+    assert(!flip_taken(40000, true, 19200));
+    assert(now_ticks == 19200 && slept_until == 19200 && !flip.taken_valid);
+    reset();
+    flip.pending = true;
+    clear_after = 2;
+    assert(flip_taken(40000, true, 321));
+    assert(now_ticks == 321 && flip.taken == 321 && flip.taken_valid);
+    reset();
+    flip.pending = true;
+    now_ticks = 322;
+    hardware_flush = 0;
+    assert(!flip_taken(40000, true, 321) && !flip.taken_valid);
+    assert(flip_taken(0, false) && flip.taken_valid && flip.taken == 322);
+    reset();
+    flip.pending = true;
+    for (uint32_t us : {0u, 50u, 137u, 200u, 999u, 1000u}) {
+        gFlipPollUs = us;
+        for (uint64_t cap=1; cap<45*19200; cap+=9137) {
+            uint64_t end = now_ticks + cap;
+            assert(!flip_taken(40000, true, end) && !flip.taken_valid);
+            if (now_ticks < end) {
+                // A single call may also stop at its local 40 ms poll limit.
+                assert(end-now_ticks < 6*19200);
+                assert(!flip_taken(40000, true, end) && !flip.taken_valid);
+            }
+            assert(now_ticks == end);
+        }
+    }
+    puts("presenter: 19.2 MHz deadline, six poll rates, clock overrun and late latch: ok");
+
     puts("framebuffer latch: timestamp, resume and boot scanout handoff: ok");
     return 0;
 }
 '''
 
 with tempfile.TemporaryDirectory(prefix="frame-latch-") as directory:
-    source = Path(directory) / "latch.c"
+    source = Path(directory) / "latch.cpp"
     executable = Path(directory) / "latch"
     source.write_text(test)
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-O2", str(source), "-o", str(executable)], check=True)
+    cxx = shlex.split(os.environ.get("CXX", "c++"))
+    subprocess.run([*cxx, "-std=gnu++17", "-Wall", "-Wextra", "-Werror", "-O2",
+                    str(source), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)

@@ -14,6 +14,7 @@
  * ANNIBALE_HARVEST_OFF and ANNIBALE_PREWARM_OFF disable the halves; both default on.
  * ANNIBALE_PREWARM_DIR overrides the store root (default /private/var/db/annibale-pipeharvest).
  */
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -59,13 +60,68 @@ static unsigned char (*rw_harvest_keys)[CC_SHA256_DIGEST_LENGTH];
 static unsigned rw_harvest_nkeys;
 static unsigned char (*rw_touched_keys)[CC_SHA256_DIGEST_LENGTH];
 static unsigned rw_touched_nkeys;
-static unsigned rw_harvest_writes_since_prune;
 
 static volatile int rw_prewarm_stopping;
 static pthread_mutex_t rw_prewarm_exit_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rw_prewarm_exit_cond = PTHREAD_COND_INITIALIZER;
 static bool rw_prewarm_in_compile;
-static bool rw_prewarm_atexit_armed;
+
+/* Never scan the shared pipeline store on a renderer's pipeline-creation
+ * thread. One background job serves harvest and replay together. A request
+ * made after the scan starts needs a fresh pass, not another worker.
+ * This lock never covers cache I/O, a graphics call, or a dispatch. */
+static pthread_mutex_t rw_prune_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool rw_prune_active, rw_prune_pending;
+
+static void
+rw_prune_worker(void *unused)
+{
+	(void)unused;
+	for (;;) {
+		pthread_mutex_lock(&rw_prune_lock);
+		if (!rw_prune_pending ||
+		    __atomic_load_n(&rw_prewarm_stopping, __ATOMIC_ACQUIRE)) {
+			rw_prune_active = rw_prune_pending = false;
+			pthread_mutex_unlock(&rw_prune_lock);
+			return;
+		}
+		rw_prune_pending = false;
+		pthread_mutex_unlock(&rw_prune_lock);
+
+		struct rw_prewarm_prune_stats pst;
+		if (rw_prewarm_prune(rw_prewarm_root_dir(), NULL, &pst) &&
+		    (pst.stage1_orphans || pst.stage2_orphans || pst.stage3_entries)) {
+			rw_print("prewarm prune: %llu -> %llu bytes (s1=%u s2=%u s3_entries=%u "
+				 "s3_blobs=%u)\n",
+				 (unsigned long long)pst.bytes_before,
+				 (unsigned long long)pst.bytes_after,
+				 pst.stage1_orphans, pst.stage2_orphans,
+				 pst.stage3_entries, pst.stage3_blobs);
+		}
+	}
+}
+
+static void
+rw_request_prune(bool after_write)
+{
+	static unsigned writes;
+	bool enqueue = false;
+	pthread_mutex_lock(&rw_prune_lock);
+	if (!__atomic_load_n(&rw_prewarm_stopping, __ATOMIC_ACQUIRE) &&
+	    (!after_write || ++writes >= 64u)) {
+		if (after_write) {
+			writes = 0;
+		}
+		rw_prune_pending = true;
+		enqueue = !rw_prune_active;
+		rw_prune_active = true;
+	}
+	pthread_mutex_unlock(&rw_prune_lock);
+	if (enqueue) {
+		dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0),
+		    NULL, rw_prune_worker);
+	}
+}
 
 static void
 rw_prewarm_set_identity(const char *air_uuid, const char *drv_uuid)
@@ -199,7 +255,7 @@ rw_harvest_record(const unsigned char key[CC_SHA256_DIGEST_LENGTH],
 		  const struct rwa_render_shape *shape,
 		  const struct rwa_linked_function *linked, unsigned num_linked)
 {
-	bool should_prune = false;
+	bool recorded = false;
 	const char *root = rw_prewarm_root_dir();
 
 	pthread_mutex_lock(&rw_harvest_lock);
@@ -278,18 +334,15 @@ rw_harvest_record(const unsigned char key[CC_SHA256_DIGEST_LENGTH],
 		if (rw_touched_nkeys < RW_PREWARM_MAX_ENTRIES_PER_PROG) {
 			memcpy(rw_touched_keys[rw_touched_nkeys++], key, CC_SHA256_DIGEST_LENGTH);
 		}
-		if (++rw_harvest_writes_since_prune >= 64u) {
-			rw_harvest_writes_since_prune = 0;
-			should_prune = true;
-		}
+		recorded = true;
 		if ((rw_harvest_nkeys & (rw_harvest_nkeys - 1u)) == 0) {
 			rw_print("prewarm harvest: %u pipelines recorded\n", rw_harvest_nkeys);
 		}
 	}
 done:
 	pthread_mutex_unlock(&rw_harvest_lock);
-	if (should_prune) {
-		(void)rw_prewarm_prune(root, NULL, NULL);
+	if (recorded) {
+		rw_request_prune(true);
 	}
 }
 
@@ -379,7 +432,7 @@ rw_prewarm_thread(void *arg)
 	if (total == 0) {
 		rw_prewarm_write_progress(root, prog, "idle", 0, 0, 0,
 		    (unsigned)q.entries.count);
-		(void)rw_prewarm_prune(root, NULL, NULL);
+		rw_request_prune(false);
 		rw_prewarm_quarantine_free(&q);
 		goto out;
 	}
@@ -567,16 +620,7 @@ next_entry:
 	    replayed + cached + theirs, (unsigned)total, failed + bad,
 	    (unsigned)q.entries.count + quarantined);
 	if (!stopped) {
-		struct rw_prewarm_prune_stats pst;
-		if (rw_prewarm_prune(root, NULL, &pst) &&
-		    (pst.stage1_orphans || pst.stage2_orphans || pst.stage3_entries)) {
-			rw_print("prewarm prune: %llu -> %llu bytes (s1=%u s2=%u s3_entries=%u "
-				 "s3_blobs=%u)\n",
-				 (unsigned long long)pst.bytes_before,
-				 (unsigned long long)pst.bytes_after,
-				 pst.stage1_orphans, pst.stage2_orphans,
-				 pst.stage3_entries, pst.stage3_blobs);
-		}
+		rw_request_prune(false);
 	}
 	{
 		struct mach_timebase_info tb;
@@ -597,25 +641,37 @@ out:
 	return NULL;
 }
 
-static void
-rw_prewarm_start(AnnibaleMetalDevice *device_object, struct rwa_device *device)
+/* Harvest-only launches still enqueue maintenance. Arm the stop gate
+ * for them too; exit never waits on a cache sweep or starts a new one. */
+static bool
+rw_prewarm_begin(void)
 {
 	static bool started;
+	bool replay = getenv("ANNIBALE_PREWARM_OFF") == NULL;
 
-	if (getenv("ANNIBALE_PREWARM_OFF") != NULL) {
-		return;
+	if (!replay && getenv("ANNIBALE_HARVEST_OFF") != NULL) {
+		return false;
 	}
 	pthread_mutex_lock(&rw_harvest_lock);
 	if (started) {
 		pthread_mutex_unlock(&rw_harvest_lock);
-		return;
+		return false;
 	}
 	started = true;
-	if (!rw_prewarm_atexit_armed) {
-		rw_prewarm_atexit_armed = true;
-		(void)atexit(rw_prewarm_shutdown);
+	if (atexit(rw_prewarm_shutdown) != 0) {
+		__atomic_store_n(&rw_prewarm_stopping, 1, __ATOMIC_RELEASE);
+		replay = false;
 	}
 	pthread_mutex_unlock(&rw_harvest_lock);
+	return replay;
+}
+
+static void
+rw_prewarm_start(AnnibaleMetalDevice *device_object, struct rwa_device *device)
+{
+	if (!rw_prewarm_begin()) {
+		return;
+	}
 	struct rw_prewarm_job *job = calloc(1, sizeof(*job));
 	pthread_t thread;
 

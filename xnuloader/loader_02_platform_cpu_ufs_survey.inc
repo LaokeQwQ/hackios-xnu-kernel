@@ -19,10 +19,12 @@ psci_reset_attempt(void)
 }
 /* LC-RESET-END */
 
+static void loader_prepare_cold_reset(void);
+
 static void
 reboot(void)
 {
-	if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
+	if (kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
 		/* the direct door first: takeback, log flush and the UEFI reset callbacks could all
 		 * reach storage while the kernel may still own it */
 		int64_t status = psci_reset_attempt();
@@ -35,7 +37,12 @@ reboot(void)
 		}
 	}
 	flush_log();
+	if (PLAT == &platform_annibale) {
+		loader_prepare_cold_reset();
+	}
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+	(void)psci_reset_attempt();
+	__asm__ volatile ("msr daifset, #0xf");
 	for (;;) {
 	}
 }

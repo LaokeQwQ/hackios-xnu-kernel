@@ -2,7 +2,28 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 index 64d187a50afc..1c3ff6ff16ff 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -1724,7 +1724,19 @@ after_root_check:
+@@ -1198,7 +1198,19 @@ static int kern_secure_kernel = 1;
+ static int kern_secure_kernel = 0;
+ #endif
+ 
+-SYSCTL_INT(_kern, OID_AUTO, secure_kernel, CTLFLAG_RD | CTLFLAG_LOCKED, &kern_secure_kernel, 0, "");
++static int
++sysctl_kern_secure_kernel SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	int val = kern_secure_kernel;
++	if (rw_minimac_is_app_store_hidden(req->p)) {
++		val = 1;
++	}
++	return sysctl_handle_int(oidp, &val, 0, req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, secure_kernel,
++    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_secure_kernel, "I", "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_trace_level, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_trace_level, 0, "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -1724,7 +1736,19 @@ after_root_check:
  #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
  #endif
  			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());

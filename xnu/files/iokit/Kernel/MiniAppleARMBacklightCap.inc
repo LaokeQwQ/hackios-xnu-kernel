@@ -60,6 +60,18 @@ bl_apply_cap(uint64_t target_mn)
 	uint64_t mn = target_mn;
 	uint64_t max_mn = bl_active_max_mn();
 
+	/* Outdoor boost is a request, never a second override in the DCS writer.
+	 * Re-evaluate under bl.lock on brightness, ALS and thermal timer changes. */
+	if (bl.outdoor.mode != 0 && bl_hbm_enabled()) {
+		int temp = bl.thermal_last_temp_c;
+		bool known = temp >= -40 && temp <= 125;
+		uint32_t boost = fb_w65_hbm_eval(&bl.outdoor.policy, bl.outdoor.mode, bl.outdoor.lux_milli,
+		    (uint32_t) panel_value(target_mn), known ? temp * 10 : -2000, -2000,
+		    !known || target_mn == 0, bl_micros(mach_absolute_time()) / 1000u);
+		if (boost != 0 && panel_millinits(boost) > mn) {
+			mn = panel_millinits(boost);
+		}
+	}
 	if (bl.user_cap_mn != 0 && mn > bl.user_cap_mn) {
 		mn = bl.user_cap_mn;
 	}
@@ -120,6 +132,7 @@ bl_thermal_arm_locked(uint64_t now)
 static void
 bl_thermal_disarm_locked(void)
 {
+	bl.outdoor.policy = {};
 	bl.thermal_armed = false;
 	if (bl.thermal_call != NULL) {
 		(void) thread_call_cancel(bl.thermal_call);
@@ -157,6 +170,33 @@ bl_reapply_locked(const char * why)
 	    why, bl.user_target_mn / 1000, bl.user_target_mn % 1000, eff_mn / 1000, eff_mn % 1000, eff_v,
 	    bl.user_cap_mn, bl.thermal_cap_mn);
 	bl_log();
+}
+
+extern "C" int
+annibale_backlight_outdoor(int mode, int lux_milli, struct fb_w65_outdoor *snapshot)
+{
+	if (mode < -1 || mode > 2 || lux_milli < -1) {
+		return EINVAL;
+	}
+	if (bl.lock == NULL) {
+		return ENOTSUP;
+	}
+	IOLockLock(bl.lock);
+	if (mode >= 0 && (uint32_t) mode != bl.outdoor.mode) {
+		bl.outdoor.mode = (uint32_t) mode;
+		bl.outdoor.policy = {};
+	}
+	if (lux_milli >= 0) {
+		bl.outdoor.lux_milli = (uint32_t) lux_milli;
+	}
+	if (mode >= 0 || (lux_milli >= 0 && bl.outdoor.mode != 0)) {
+		bl_reapply_locked("outdoor");
+	}
+	if (snapshot != NULL) {
+		*snapshot = bl.outdoor;
+	}
+	IOLockUnlock(bl.lock);
+	return 0;
 }
 
 /*
@@ -248,6 +288,10 @@ bl_thermal_tick(thread_call_param_t, thread_call_param_t)
 
 		bl.thermal_last_disp_c = disp_c;
 		bl_thermal_apply_temp_locked(now, temp_c, false);
+		if (bl.outdoor.mode != 0 && bl_hbm_enabled()) {
+			/* ALS may be constant across the dwell and maximum exposure windows. */
+			bl_reapply_locked("outdoor");
+		}
 		bl_thermal_arm_locked(now);
 	}
 	IOLockUnlock(bl.lock);

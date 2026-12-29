@@ -510,33 +510,6 @@ menu_kernel_version(const uint8_t *k, uint64_t size)
 	print("menu: %s\n", menu_kernel_text);
 }
 
-static efi_block_io *
-lun_get_bio(uint16_t target_lun, const char *probe_part)
-{
-	uint16_t target_unit = target_lun;
-	for (uint32_t i = 0; i < block_shared.parts; i++) {
-		if (!(block_shared.part[i].flags & BLOCK_PART_UNIT) &&
-		    str_eq(block_shared.part[i].name, probe_part) &&
-		    block_shared.part[i].unit != 0xffff) {
-			target_unit = block_shared.part[i].unit;
-			break;
-		}
-	}
-	for (uint32_t i = 0; i < block_shared.parts; i++) {
-		if ((block_shared.part[i].flags & BLOCK_PART_UNIT) &&
-		    (block_shared.part[i].lun == target_lun || block_shared.part[i].unit == target_unit)) {
-			return block_bios[i];
-		}
-	}
-	return NULL;
-}
-
-static efi_block_io *
-lun4_get_bio(void)
-{
-	return lun_get_bio(4, "boot_a");
-}
-
 static int
 gpt_match_name(const uint8_t *entry, const char *ascii_name)
 {
@@ -569,25 +542,13 @@ gpt_find_entry(uint8_t *entries, uint32_t num_entries, uint32_t entry_size, cons
 static efi_status
 safe_read_blocks(efi_block_io *bio, uint64_t lba, uint64_t num_blocks, uint32_t bs, void *buf)
 {
-	efi_status s = bio->read_blocks(bio, bio->media->media_id, lba, num_blocks * bs, buf);
+	uint32_t id = bio->media->media_id;
+	efi_status s = bio->read_blocks(bio, id, lba, num_blocks * bs, buf);
 	if (EFI_ERROR(s)) {
 		uint8_t *p = (uint8_t *)buf;
 		for (uint64_t b = 0; b < num_blocks; b++) {
-			s = bio->read_blocks(bio, bio->media->media_id, lba + b, bs, p + b * bs);
-			if (EFI_ERROR(s)) break;
-		}
-	}
-	return s;
-}
-
-static efi_status
-safe_write_blocks(efi_block_io *bio, uint64_t lba, uint64_t num_blocks, uint32_t bs, const void *buf)
-{
-	efi_status s = bio->write_blocks(bio, bio->media->media_id, lba, num_blocks * bs, (void *)buf);
-	if (EFI_ERROR(s)) {
-		const uint8_t *p = (const uint8_t *)buf;
-		for (uint64_t b = 0; b < num_blocks; b++) {
-			s = bio->write_blocks(bio, bio->media->media_id, lba + b, bs, (void *)(p + b * bs));
+			if (!bio->media || bio->media->media_id != id || bio->media->block_size != bs) break;
+			s = bio->read_blocks(bio, id, lba + b, bs, p + b * bs);
 			if (EFI_ERROR(s)) break;
 		}
 	}
@@ -1037,6 +998,9 @@ slot_flash_boot_image(char slot, uint64_t bytes)
 	if (bio == NULL || bio->media == NULL || bio->media->block_size == 0) {
 		return "boot partition not found";
 	}
+	if (bio->media->read_only || !bio->write_blocks || !bio->flush_blocks) {
+		return "boot partition not writable";
+	}
 	const uint8_t *img = (const uint8_t *)(uintptr_t)PAYLOAD_BASE;
 	if (bytes < 4096 || bytes > PAYLOAD_CONTAINER_MAX ||
 	    boot_image_kind(img, bytes, bytes, skip_ufs_arbitration) != SLOT_LOADER) {
@@ -1057,7 +1021,9 @@ slot_flash_boot_image(char slot, uint64_t bytes)
 		}
 		wdt_pet();
 	}
-	bio->flush_blocks(bio);
+	if (EFI_ERROR(bio->flush_blocks(bio))) {
+		return "boot partition flush failed";
+	}
 	slot_maintain_current();
 	return NULL;
 }

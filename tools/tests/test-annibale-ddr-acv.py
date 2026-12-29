@@ -225,7 +225,8 @@ annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, ui
 	assert(g_call_count < (int)(sizeof(g_calls) / sizeof(g_calls[0])));
 	struct bcm_call *c = &g_calls[g_call_count++];
 	c->client = client;
-	strlcpy(c->name, name, sizeof(c->name));
+	int n = snprintf(c->name, sizeof(c->name), "%s", name);
+	assert(n >= 0 && (size_t)n < sizeof(c->name));
 	c->vote_x = vote_x;
 	c->vote_y = vote_y;
 	c->keepalive = keepalive;
@@ -290,6 +291,7 @@ test_default_disabled(void)
 	assert(g_call_count == 2);
 	assert(strcmp(g_calls[0].name, "SH0") == 0 && g_calls[0].keepalive);
 	assert(strcmp(g_calls[1].name, "MC0") == 0 && g_calls[1].keepalive);
+	assert(g_calls[0].vote_y == 1066 && g_calls[1].vote_y == 4224);
 	assert(ddr_asked_mhz == 4224 && ddr_acv_voted == 0 && ddr_acv_requests == 0);
 	assert(annibale_ddr_request(0));
 	assert(g_call_count == 4);
@@ -329,6 +331,7 @@ test_opt_in_lifecycle(void)
 	assert(annibale_ddr_request(3187));
 	assert(g_call_count == 5);
 	assert(strcmp(g_calls[3].name, "SH0") == 0 && strcmp(g_calls[4].name, "MC0") == 0);
+	assert(g_calls[3].vote_y == 806 && g_calls[4].vote_y == 3187);
 	assert(ddr_asked_mhz == 3187 && ddr_acv_voted == 0x2u && ddr_acv_requests == 1);
 
 	read_ddr_stats(stats, sizeof(stats));
@@ -440,6 +443,7 @@ def run_host_asan():
 
 def run_xnu_arm64_compile():
     if not BUILD_JSON.is_file():
+        print("test-annibale-ddr-acv: XNU arm64 compile SKIP (no build flags)")
         return
     entry = json.loads(BUILD_JSON.read_text().strip().rstrip(","))
     args = list(entry["arguments"])
@@ -465,12 +469,13 @@ def run_xnu_arm64_compile():
                 tok in line for tok in ("ddr_acv", "annibale_ddr_request", "ddr_stats_sysctl")
             ):
                 raise AssertionError(f"unexpected warning in modified code: {line}")
+    print("test-annibale-ddr-acv: XNU arm64 compile PASS")
 
 
 def main():
     run_host_asan()
+    print("test-annibale-ddr-acv: host ASan+UBSan PASS")
     run_xnu_arm64_compile()
-    print("test-annibale-ddr-acv: host ASan+UBSan and XNU arm64 compile PASS")
 
 
 if __name__ == "__main__":

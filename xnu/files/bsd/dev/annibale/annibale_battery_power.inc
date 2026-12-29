@@ -2,8 +2,6 @@
 #define POWER_SAMPLE_COUNT 512
 #define POWER_REPORT_SIZE (POWER_SAMPLE_COUNT * 128 + 128)
 
-extern uint64_t annibale_soc_slept_ms(void);    /* annibale_ddr.c */
-
 static LCK_MTX_DECLARE(battery_power_lock, &pmic_glink_lck_grp);
 static struct {
 	uint64_t start;

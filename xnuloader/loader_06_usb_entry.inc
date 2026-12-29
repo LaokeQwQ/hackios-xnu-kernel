@@ -897,8 +897,9 @@ fb_command(char *cmd)
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
-			if (PLAT == &platform_annibale &&
-			    (str_eq(cmd, "reboot-bootloader") || str_eq(cmd, "oem reboot-lk"))) {
+			int lk_reboot = (PLAT == &platform_annibale &&
+			    (str_eq(cmd, "reboot-bootloader") || str_eq(cmd, "oem reboot-lk")));
+			if (lk_reboot) {
 				if (!spmi_reboot_lk_prepare()) {
 					fb_reply("FAIL", "LK reboot target preparation failed");
 					return;
@@ -907,17 +908,27 @@ fb_command(char *cmd)
 				(void)nvram_fastboot_set();
 			}
 			fb_reply("OKAY", "");
-			if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault) {
-				/* annibale matches ArmPsciResetSystemLib; on any platform a held or faulted
-				 * state takes the same direct door before the stall and the callbacks. A
-				 * return means no reset: the loop below stays usable and owns the cable. */
+			if (lk_reboot || kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
+				/* annibale LK reboot and any held or faulted state take the direct door
+				 * before the stall and the callbacks. A return means no reset: the loop
+				 * below stays usable and owns the cable. */
 				int64_t status = psci_reset_attempt();
 				print("PSCI SYSTEM_RESET returned %d; USB command loop retained\n", (uint64_t)status);
 				set_result("reset-failed", (uint64_t)status, 0);
 				compose_logs(NULL, 0);
 			} else {
 				BS->stall(200000);
+				flush_log();
+				if (PLAT == &platform_annibale) {
+					loader_prepare_cold_reset();
+				}
 				ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+				/* Neither reset should return. Keep the same failure state as the
+				 * direct path instead of presenting a successful command forever. */
+				int64_t status = psci_reset_attempt();
+				print("cold reset and PSCI returned %d; USB command loop retained\n", (uint64_t)status);
+				set_result("reset-failed", (uint64_t)status, 0);
+				compose_logs(NULL, 0);
 			}
 		} else {
 			fb_reply("FAIL", "unknown command");

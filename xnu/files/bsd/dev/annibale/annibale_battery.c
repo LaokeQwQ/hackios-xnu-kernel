@@ -19,6 +19,7 @@
 #include <mach/mach_time.h>
 #include <os/atomic_private.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_ddr.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
 #include <sys/annibale_spmi_adc5.h>
@@ -243,6 +244,7 @@ static uint64_t adc5_abs_to_ms(uint64_t abs_time);
 #include "annibale_charger_hv.inc"
 #include "annibale_battery_trace.inc"
 #include "annibale_battery_power.inc"
+#include "annibale_charger_w62.inc"
 
 /* UCSI may itself have failed during takeover. Only use fresh USB data-port readings. */
 bool annibale_charger_data_port(void);
@@ -416,11 +418,29 @@ charge_status(bool external, int32_t chgr, int32_t current_ua, int percent)
 #define CHGR_POLL_MS            500
 static bool battery_soon;
 
+/* Do not send the first reading into the 5 s / resting 30 s wait after
+ * a transient boot failure. Bound the extra attempts even on a dead bus. */
+#define SAMPLE_BOOT_RETRIES     3
+static uint32_t
+sample_interval(bool sampled, bool soon, unsigned *boot_retries)
+{
+	if (sampled) {
+		*boot_retries = 0;
+		return soon ? SAMPLE_SOON_MS : SAMPLE_MS;
+	}
+	if (*boot_retries > 0) {
+		(*boot_retries)--;
+		return SAMPLE_SOON_MS;
+	}
+	return SAMPLE_MS;
+}
+
 static void
 sample_note_invalid(void)
 {
 	lck_mtx_lock(&pmic_glink_lock);
 	pmic_glink_state.diag_temp_valid = false;
+	pmic_glink_state.bypass_confirmed = false;
 	pmic_glink_state.diag_fsm = (pmic_glink_state.fault_mask & CHG_FAULT_ISOLATE_MASK) != 0 ||
 	    pmic_glink_state.stop_unconfirmed ? CHG_STATE_FAULT : CHG_STATE_HOLD;
 	lck_mtx_unlock(&pmic_glink_lock);
@@ -621,31 +641,27 @@ sample(void)
 		wr(pin, 4, saved_io[pin]);
 		wr(pin, 0, saved_cfg[pin]);
 	}
-	bool has_temperature = count > 3;
+	uint16_t fb_soc = 0, fb_mv = 0;
 	if (count != sizeof(registers)) {
-		uint16_t fb_soc = 0, fb_mv = 0;
 		int16_t fb_ma = 0;
-		if (qbg_read_fallback(&fb_soc, &fb_mv, &fb_ma)) {
-			values[0] = fb_soc;
-			values[1] = fb_mv;
-			values[2] = (uint16_t)fb_ma;
-			/* QBG supplies only these three fields. Retain completed BQ words. */
-		} else {
+		/* Keep the secondary gauge check on partial reads, but never mix
+		 * its SOC, voltage or current into an already complete BQ quartet.
+		 * Without the fourth BQ word no source can supply temperature. */
+		if (count < 4 || !qbg_read_fallback(&fb_soc, &fb_mv, &fb_ma) || fb_soc > 100) {
 			printf("battery: BQ27Z561 read failed at command %#x (%u completed)\n", registers[count], count);
 			sample_note_invalid();
 			return false;
 		}
 	}
-	if (!gauge_values_valid(values, has_temperature)) {
+	/* Without an RM/FCC pair the BQ RSOC alone drives the display.
+	 * Opposite endpoints on the two gauges warrant a fresh read. */
+	bool split_endpoints = values[5] == 0 && count != sizeof(registers) &&
+	    ((values[0] == 0 && fb_soc * 100u >= SHOWN_FULL_RAW) ||
+	    (values[0] * 100u >= SHOWN_FULL_RAW && fb_soc == 0));
+	if (split_endpoints || !gauge_values_valid(values)) {
 		printf("battery: BQ27Z561 invalid sample: SOC=%u voltage=%u temperature=%u RM=%u FCC=%u DC=%u\n",
 		    values[0], values[1], values[3], values[4], values[5], values[6]);
 		sample_note_invalid();
-		return false;
-	}
-	if (!has_temperature) {
-		/* QBG supplies no temperature. Notify fail-closed protection without publishing a sample. */
-		sample_note_invalid();
-		printf("battery: BQ27Z561 read failed at command %#x (%u completed)\n", registers[count], count);
 		return false;
 	}
 	struct annibale_battery_state state = {0};
@@ -660,11 +676,15 @@ sample(void)
 	static struct charge_latch latch = { .band = -1 };
 	struct charge_limits limits;
 	int32_t type = XM_UNKNOWN, pdo_ma = 0, prev_vbus_uv = 0;
+	lck_mtx_lock(&pmic_glink_lock);
+	uint32_t session = pmic_glink_state.glink_gen, supply = pmic_glink_state.supply_gen;
+	lck_mtx_unlock(&pmic_glink_lock);
 	bool prev_type_valid = mca_recent(MCA_USB_REAL_TYPE, &type);
 	if (!prev_type_valid) {
 		type = XM_UNKNOWN;
 	}
-	if (!mca_recent(MCA_PDOS, &pdo_ma)) {
+	bool prev_pdo_valid = mca_recent(MCA_PDOS, &pdo_ma);
+	if (!prev_pdo_valid) {
 		pdo_ma = 0;
 	}
 	bool prev_vbus_valid = mca_recent(MCA_VBUS, &prev_vbus_uv);
@@ -678,12 +698,20 @@ sample(void)
 	struct annibale_smc_charge_limit chls = { 0 };
 	annibale_smc_get_charge_limit(&chls);
 	struct charger_chls_eval chls_eval;
-	charger_chls_evaluate(chls.written != 0u, chls.soc, chls.flags, percent, true, battery_only != 0,
+	/* Preserve the stricter limit on a partial read: QBG must not lift
+	 * a charge hold or mask an overvoltage reported by either gauge. */
+	int limit_percent = values[5] == 0 && fb_soc > values[0] ? shown_percent(0, 0, fb_soc) : percent;
+	int32_t limit_mv = fb_mv > values[1] ? fb_mv : values[1];
+	charger_chls_evaluate(chls.written != 0u, chls.soc, chls.flags, limit_percent, true, battery_only != 0,
 	    &chls_eval);
 	uint32_t hv_icl_cap_ma = 0u;
 	bool hv_hold_9v_cap = pmic_glink_hv_precheck_icl_cap(state.temperature_hundredths, type, &prev_pdos,
 	    faults, chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT, battery_only != 0,
 	    prev_vbus_valid, prev_vbus_uv, &hv_icl_cap_ma);
+	bool prev_ext = prev_vbus_valid ? (prev_vbus_uv > VBUS_PRESENT_UV) : (annibale_battery_external() != 0);
+	struct charger_contract prev_contract;
+	charger_select_contract(prev_ext && !mca_otg_sourcing(), prev_vbus_valid, prev_vbus_uv,
+	    prev_type_valid, type, prev_pdo_valid ? &prev_pdos : NULL, &prev_contract);
 	struct charge_policy_constraints policy_c = {
 		.confirmed_volt_mv = (!hv_hold_9v_cap && prev_vbus_5v && pdo0_is_5v) ? CHARGE_PD_5V_MV : 0u,
 		.port_icl_cap_ma = hv_hold_9v_cap ? hv_icl_cap_ma : 0u,
@@ -691,8 +719,10 @@ sample(void)
 		.battery_only = battery_only != 0,
 		.force_stop = chls_eval.reason == CHARGER_HOLD_CHLS_LIMIT,
 	};
-	charge_limits_for_ex(state.temperature_hundredths, (int32_t)values[1], type, pdo_ma, &policy_c,
+	charge_limits_for_ex(state.temperature_hundredths, limit_mv, type, pdo_ma, &policy_c,
 	    &latch, &limits);
+	bool bypass_requested = w62_evaluate_step(state.temperature_hundredths, limit_percent,
+	    prev_ext, &prev_contract, &limits);
 	uint64_t asked = mach_absolute_time();
 	pmic_glink_poll_and_control(&limits);
 	uint32_t dctl = 0, dsts = 0;
@@ -786,6 +816,18 @@ sample(void)
 	bool app_ok = pmic_glink_state.applied_set && pmic_glink_state.applied_gen == cur_gen;
 	bool susp_after = app_ok && pmic_glink_state.applied.input_suspend;
 	bool chg_en = app_ok && pmic_glink_state.applied.enable;
+	/* A stop request is not a bypass acknowledgement. Require a matching
+	 * session, applied stop and fresh charger readings before reporting it. */
+	bool budget_ok = w62_policy.bypass_reason == ANN_CHG_BYPASS_RSN_MANUAL ||
+	    (type_answered && type_now == type && contract.confirmed && prev_contract.confirmed &&
+	    (type < XM_PD || type > XM_PPS || pdo_answered) &&
+	    contract.voltage_mv == prev_contract.voltage_mv && contract.current_ma == prev_contract.current_ma);
+	pmic_glink_state.bypass_confirmed = bypass_requested && budget_ok &&
+	    session == cur_gen && supply == hud_supply_gen && app_ok && !chg_en && !susp_after &&
+	    !pmic_glink_state.stop_unconfirmed && (pmic_glink_state.fault_mask & CHG_FAULT_STOP_MASK) == 0 &&
+	    state.external && !otg_sourcing && vbus_now && vbus_uv > VBUS_PRESENT_UV &&
+	    chgr_now && chgr >= CHGR_INHIBIT && chgr <= CHGR_DISABLE &&
+	    state.status != 1 && state.current_ua < CHARGE_FLOW_UA;
 	struct mca_answer vbus_ans = pmic_glink_state.mca[MCA_VBUS];
 	struct mca_answer ibus_ans = pmic_glink_state.mca[MCA_IBUS];
 	lck_mtx_unlock(&pmic_glink_lock);
@@ -1075,6 +1117,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	if (pins) {
 		bool woken = false;
 		bool stage2_done = false;
+		unsigned boot_retries = SAMPLE_BOOT_RETRIES;
 
 		for (;;) {
 			bool sampled = sample();
@@ -1088,7 +1131,8 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 				stage2_done = true;
 				stage2_probe_once();
 			}
-			woken = battery_wait(battery_power_interval(sampled && (battery_soon || woken) ? SAMPLE_SOON_MS : SAMPLE_MS));
+			uint32_t interval = sample_interval(sampled, battery_soon || woken, &boot_retries);
+			woken = battery_wait(battery_power_interval(interval));
 		}
 	}
 	printf("battery: failed to map pins\n");

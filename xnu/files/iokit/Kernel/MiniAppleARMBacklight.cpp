@@ -33,9 +33,11 @@
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/errno.h>
 #include "../../bsd/sys/annibale_spmi_adc5.h"
 
 #include "MiniDrivers.h"
+#include "MiniFramebufferWave65.h"
 
 /*
  * brightness: the panel's own range, from its minimum (qcom,mdss-dsi-bl-min-level) to the ceiling of its
@@ -99,6 +101,7 @@ static TUNABLE(uint32_t, gBLDedup, "bl_dedup", 1);
 static TUNABLE(uint32_t, gBLThermalCap, "bl_thermal_cap", 1);
 /* Opt-in thermal-capped HBM (> 0x1a5e up to 0x34bc / 1999.71 nits); requires bl_thermal_cap=1. */
 static TUNABLE(uint32_t, gFBHbm, "fb_hbm", 0);
+static TUNABLE(uint32_t, gFBHbmModeBoot, "fb_hbm_mode", 0);
 static int gBLThermalTestC = kBLThermalUnknownC;
 extern "C" {
 TUNABLE(uint32_t, annibale_bl_trace, "bl_trace", 0);
@@ -309,6 +312,7 @@ static struct {
 	uint64_t                user_until;     /* deadline until which slider updates are active */
 	uint64_t                last_v;         /* current panel brightness value */
 	uint64_t                last_millinits; /* current effective brightness in millinits */
+	struct fb_w65_outdoor   outdoor;        /* policy request, before thermal and user caps */
 	uint64_t                user_target_mn; /* latest requested brightness before thermal/user cap */
 	uint64_t                user_cap_mn;    /* brightness-nits-cap / BLNitsCap in millinits (0: uncapped) */
 	uint64_t                thermal_cap_mn; /* kernel board/battery thermal cap in millinits (0: uncapped) */
@@ -1100,6 +1104,7 @@ MiniAppleARMBacklightStart(IOService * provider)
 	bl.last_v = saved_v;
 	bl.last_millinits = saved_mn;
 	bl.user_target_mn = saved_mn;
+	bl.outdoor.mode = gFBHbmModeBoot <= 2u ? gFBHbmModeBoot : 0u;
 	bl.thermal_last_temp_c = kBLThermalUnknownC;
 	bl.thermal_last_disp_c = kBLThermalUnknownC;
 	bl.nvram_seeded = restored;

@@ -33,7 +33,6 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 }
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
-
 #include "MiniDrivers.h"
 #include "../../bsd/sys/annibale_graphics_boot.h"
 #include "MiniIOSurface.h"
@@ -50,7 +49,7 @@ micros(uint64_t absolute)
 	absolutetime_to_nanoseconds(absolute, &ns);
 	return ns / 1000;
 }
-
+static inline uint32_t refreshHz(void);
 #include "MiniFramebufferFlip.inc"
 
 extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
@@ -102,7 +101,7 @@ enum { kFBFrameInfoPresented, kFBFrameInfoRequested, kFBFrameInfoFence, kFBFrame
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
-#define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
+#define SWAP_GPU_MS             500                     /* one fence budget for the swap, including retained layers */
 #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -186,7 +185,7 @@ static TUNABLE(uint32_t, gRows, "fb_rows", 1);           /* draw only the rows t
 #define SWAP_WAIT_SHOWN         0x1u
 #define SWAP_WAIT_ALL           0x2u
 #define SWAP_WAIT_POLL          0x80000000u
-static TUNABLE(uint32_t, gQueue, "fb_queue", 1);
+static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
 swapQueue(void)
 {
@@ -197,7 +196,8 @@ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 static inline uint32_t
 refreshHz(void)
 {
-	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
+	uint32_t live = __atomic_load_n(&still.fixed_hz, __ATOMIC_ACQUIRE);
+	return live != 0 ? live : (gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz);
 }
 static inline uint32_t
 recStep(void)
@@ -438,9 +438,9 @@ public:
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap, MiniFramebufferLayers & layers);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	bool show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t began, uint64_t ready,
-	    uint64_t copy_began), waitDrawn(MiniIOSurface * surface);
+	    uint64_t copy_began), waitDrawn(MiniIOSurface * surface, uint64_t began);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
@@ -737,7 +737,7 @@ IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayers & layer
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
 	layers.snapshot(swap, fSwap[slot], fSwapSurfaces[slot]);
-	fSwapsWaiting++;
+	__atomic_add_fetch(&fSwapsWaiting, 1u, __ATOMIC_RELAXED); /* also sampled by idle work */
 	if (fInFlightCount < SWAPS_IN_FLIGHT) {
 		fInFlight[fInFlightCount++] = swapWord(swap, SWAP_ID);
 	}
@@ -749,7 +749,7 @@ void
 IOMobileFramebuffer::finishSwapLocked()
 {
 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
+	__atomic_sub_fetch(&fSwapsWaiting, 1u, __ATOMIC_RELAXED);
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 }
 
@@ -803,8 +803,8 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 	}
 }
 
-/* A swap's surfaces onto the panel, once the GPU is done with them. */
-void
+/* A swap's surfaces onto the panel, once the GPU is done with them. False: do not settle this swap. */
+bool
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
@@ -814,10 +814,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool report, cleared_black = false, drew_panel, source_tl = gTouchLat && fSourceTl;
 	uint32_t swap_id = swapWord(swap, SWAP_ID);
 
-	bool unfinished = false, gpu_up = true;
 	uint64_t frame_since = 0;
 
-	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
+	/* Only newly set layers contribute to the timing sample, but every sampled pixel needs a fence. */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if ((set & (1u << layer)) && surfaces[layer] != NULL) {
 			if (surfaces[layer]->drawn != 0 && surfaces[layer]->drawnSince != 0 &&
@@ -825,36 +824,31 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				frame_since = surfaces[layer]->drawnSince;
 			}
 		}
-		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
-			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
-			unfinished = true;
-			if (gpu_up) {
-				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
-			}
+		if (surfaces[layer] == NULL || waitDrawn(surfaces[layer], began)) {
+			continue;
 		}
-	}
-	/*
-	 * Once the kernel has closed GPU submissions (MiniIOSurfaceGPUStopped()), no surface still waiting
-	 * for the GPU will ever be finished. The window server goes on swapping between two such surfaces,
-	 * and putting them on the panel as they are turned the whole screen bright and dark many times a second. The
-	 * swap is taken and let go without drawing: the panel keeps its last finished frame, as a display
-	 * controller waiting on the GPU's fence would.
-	 */
-	if (unfinished && !gpu_up) {
-		if (!fGPUStopSaid) {
+		/* Neither composition nor direct scanout may consume an unfinished surface. Retire only
+		 * this swap, keeping the previous frame on glass and the next one in the queue. */
+		if (!MiniIOSurfaceGPUStopped()) {
+			IOLog("MiniIOMobileFramebuffer: swap %u dropped: layer %u fence not ready (budget %u ms)\n",
+			    swap_id, layer, SWAP_GPU_MS);
+		} else if (!fGPUStopSaid) {
 			fGPUStopSaid = true;
-			IOLog("MiniIOMobileFramebuffer: swap %u and later ones with surfaces the GPU never finished are not shown: "
-			    "the GPU has stopped; the panel keeps its last frame\n", swapWord(swap, SWAP_ID));
+			IOLog("MiniIOMobileFramebuffer: swap %u dropped: GPU stopped; the panel keeps its last frame\n", swap_id);
 		}
 		IOLockLock(fSwapLock);
+		fStatLost++;
 		finishSwapLocked();
 		IOLockUnlock(fSwapLock);
 		swapEnded(swap_id, false);
 		frameInfoDone(swap_id, 0);
-		return;
+		return false;
 	}
 	fStatWaiting += mach_absolute_time() - began;
+	/* One deadline across GPU fences, pacing and all attempts to acquire a target. */
+	uint64_t hold_ticks;
+	nanoseconds_to_absolutetime(SWAP_HELD_MS * NSEC_PER_MSEC, &hold_ticks);
+	const uint64_t hold_until = began + hold_ticks;
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
@@ -883,17 +877,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	copy_began = began;
 	IOLockLock(fLock);
 	uint8_t * target;
-	while ((target = flip_target(fBase)) == NULL) {
-		bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
+	while ((target = flip_target(fBase, hold_until)) == NULL) {
+		bool pending = flip.pending && __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0;
 		IOLockUnlock(fLock);
 		IOLockLock(fSwapLock);
-		if (refresh_failed || fSwapsWaiting > 1) {
+		if (!pending || mach_absolute_time() >= hold_until || fSwapsWaiting > 1) {
 			fStatLost++;
 			finishSwapLocked();
 			IOLockUnlock(fSwapLock);
 			swapEnded(swap_id, false);
 			frameInfoDone(swap_id, ready);
-			return;
+			if (pending) {
+				flipWatchdog(); /* a continuous queue may never reach the idle check */
+			}
+			return false;
 		}
 		IOLockUnlock(fSwapLock);
 		IOLockLock(fLock);
@@ -1072,6 +1069,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	} else if (source_tl) {
 		annibale_tl("tl: src %u begin %llu end %llu layers %u\n", swap_id, micros(source_begin), micros(source_end), layers);
 	}
+	return true;
 }
 
 /*

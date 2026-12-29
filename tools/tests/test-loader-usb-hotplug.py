@@ -11,6 +11,9 @@ LOADER = ROOT / "xnuloader"
 HOTPLUG_INC = LOADER / "loader_06d_usb_hotplug.inc"
 
 PRELUDE = r"""
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -617,12 +620,11 @@ int main(void)
         assert loop_fn.index("usb_wait(0xff, 0);") < loop_fn.index("usb_hp_note_connected();")
 
         # Verify full freestanding AArch64 UEFI compilation of loader.c (generic & phone) with -Werror.
-        # Under -DDIRECT_PHONE_PLAT, pre-existing loader_ramfb.inc leaves ramfb_phone_screen() unused.
         clang = shutil.which("clang")
         if clang:
             for variant, extra in (
                 ("generic", []),
-                ("phone", ["-DDIRECT_PHONE_PLAT", "-Wno-unused-function"]),
+                ("phone", ["-DDIRECT_PHONE_PLAT"]),
             ):
                 obj = Path(td) / f"loader-{variant}.obj"
                 subprocess.run([
