@@ -44,12 +44,15 @@ extern void annibale_usbc_set_s8_status_fn(void (*fn)(char *buf, size_t cap));
 extern void __cxa_pure_virtual(void);
 }
 
+extern bool MiniAppleKeyStoreHasPasscode(void);
+
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 
@@ -743,6 +746,25 @@ usb_ucsi_monitor_thread(void *, wait_result_t)
 
 /* ---- Pre-deadline clean quiesce (5 s before xnuloader hard reset) ---- */
 
+/* IOUSBDeviceController::stop can commandSleep waiting for its teardown callout.
+ * Enter the controller's gate after dropping state_lock and keep the loop alive
+ * until runAction opens the gate again. */
+static void
+usb_stop_xdci(IOService *xdci, IOService *provider)
+{
+	IOWorkLoop *loop = xdci->getWorkLoop();
+	if (loop == NULL) {
+		IOLog("annibale_usb: XDCI stop missing controller work loop\n");
+		return;
+	}
+	loop->retain();
+	(void)loop->runAction([](OSObject *target, void *nub, void *, void *, void *) -> IOReturn {
+		static_cast<IOService *>(target)->stop(static_cast<IOService *>(nub));
+		return kIOReturnSuccess;
+	}, xdci, provider);
+	loop->release();
+}
+
 static void
 annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 {
@@ -776,7 +798,7 @@ annibale_usb_quiesce_worker(thread_call_param_t, thread_call_param_t)
 	usb_publish_cable_resource(false, gUsbRt.conn_gen);
 
 	if (xdci != NULL && nub != NULL) {
-		xdci->stop(nub);
+		usb_stop_xdci(xdci, nub);
 	}
 	if (nub != NULL) {
 		(void)nub->unregisterInterrupt(0);
@@ -1156,7 +1178,7 @@ annibale_usb_run_d1_device_hs(const struct annibale_usb_stamp *st,
 	lck_mtx_lock(gUsbRt.state_lock);
 	if (gUsbRt.quiesced) {
 		lck_mtx_unlock(gUsbRt.state_lock);
-		xdci->stop(nub);
+		usb_stop_xdci(xdci, nub);
 		return;
 	}
 	gUsbRt.xdci_svc = xdci;

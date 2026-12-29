@@ -1158,8 +1158,17 @@ mini_aks_change_secret(MiniAKSState * st, int32_t handle,
 }
 
 static inline size_t
-mini_aks_encode_device_state(MiniAKSBag * bag, uint64_t now_sec, uint8_t * buf, size_t cap)
+mini_aks_encode_device_state(MiniAKSState * st, int32_t handle, uint64_t now_sec, uint8_t * buf, size_t cap)
 {
+	/* MobileKeyBag encodes DeviceHandle as -uid. Only mobile's state query
+	 * shares the loaded system bag on this single-user device. */
+	if (handle == -501 && st->sys_loaded && !st->sys_load_failed) {
+		handle = 0;
+	}
+	MiniAKSBag * bag = mini_aks_get_bag(st, handle);
+	if (bag == NULL) {
+		return 0;
+	}
 	uint32_t ss = mini_aks_compute_state_flags(bag, now_sec);
 	uint32_t sls = mini_aks_compute_lock_state(bag, now_sec);
 	uint64_t sb = mini_aks_backoff_remaining(bag, now_sec);

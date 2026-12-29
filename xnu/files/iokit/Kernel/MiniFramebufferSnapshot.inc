@@ -58,6 +58,8 @@ fb_snapshot_resolve_locked(IOMobileFramebuffer *owner, struct fb_snapshot_source
 			avail = s->info.allocSize - (uint64_t)s->info.offset;
 			base = s->pixels();
 		}
+	} else if (fbd.under.surface) {
+		return false; /* The pair must have a valid direct source before its rows are read. */
 	} else if (flip.ready && dpuScale.active && flip.va[flip.shown] != NULL &&
 	    dpuScale.src_w > 0 && dpuScale.src_h > 0 && dpuScale.stride > 0) {
 		w = dpuScale.src_w;
@@ -157,7 +159,9 @@ fb_snapshot_sysctl SYSCTL_HANDLER_ARGS
 		hdr.stride = src.stride;
 		hdr.format = src.format;
 		hdr.byte_count = src.byte_count;
-		if (src.wc_row_copy) {
+		if (fbd.under.surface) {
+			fbd_copy_rows(copy, 0, src.height);
+		} else if (src.wc_row_copy) {
 			for (uint32_t y = 0; y < src.height; y++) {
 				size_t off = (size_t)y * (size_t)src.stride;
 				memcpy(copy + off, src.pixels + off, (size_t)src.stride);

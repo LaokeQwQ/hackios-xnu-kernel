@@ -42,6 +42,7 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define USB_HANDOFF_FLAG_UFS_BLOCK       (1u << 2)
 #define USB_HANDOFF_FLAG_PERSISTENT      (1u << 3)
 #define USB_HANDOFF_FLAG_FW_CONNECTED    (1u << 4)
+#define USB_HANDOFF_FLAG_DEV_BUILD       (1u << 5)
 
 struct annibale_usb_handoff_dt {
 	uint64_t magic;

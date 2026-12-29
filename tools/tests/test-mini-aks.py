@@ -191,6 +191,8 @@ int main(void) {
 	/* 3. keybagd --init first-boot handshake (no systembag.kb on disk) */
 	MiniAKSState st;
 	mini_aks_init(&st);
+	uint8_t der[256];
+	assert(mini_aks_encode_device_state(&st, -501, 100, der, sizeof(der)) == 0);
 	int32_t handle = -1;
 	/* 1st call from keybagd -> NotFound so keybagd tries filesystem */
 	assert(mini_aks_get_system(&st, true, &handle) == kMiniAKSReturnNotFound);
@@ -199,6 +201,10 @@ int main(void) {
 	assert(st.sys_loaded && !st.bags[0].has_passcode);
 	assert(mini_aks_compute_state_flags(&st.bags[0], 100) == 0x6);
 	assert(mini_aks_compute_lock_state(&st.bags[0], 100) == kMiniAKSLockDisabled);
+	assert(mini_aks_get_bag(&st, -501) == NULL);
+	assert(mini_aks_encode_device_state(&st, -502, 100, der, sizeof(der)) == 0);
+	size_t der_len = mini_aks_encode_device_state(&st, -501, 100, der, sizeof(der));
+	assert(der_len > 0 && find_der_val(der, der_len, "sls") == kMiniAKSLockDisabled);
 
 	/* 4. Two-phase set passcode: "" -> "123456" */
 	int32_t temp = -1;
@@ -231,9 +237,11 @@ int main(void) {
 	/* During backoff, even correct passcode returns Busy */
 	assert(mini_aks_unlock_device(&st, 0, (const uint8_t *)"123456", 6, 130, &changed) == kMiniAKSReturnBusy);
 	/* Check multi-byte DER device state encoding (backoff=40, sfa=5, sls=1) */
-	uint8_t der[256];
-	size_t der_len = mini_aks_encode_device_state(&st.bags[0], 130, der, sizeof(der));
+	der_len = mini_aks_encode_device_state(&st, 0, 130, der, sizeof(der));
 	assert(der_len > 0);
+	uint8_t mobile[256];
+	assert(mini_aks_encode_device_state(&st, -501, 130, mobile, sizeof(mobile)) == der_len);
+	assert(memcmp(der, mobile, der_len) == 0);
 	assert(find_der_val(der, der_len, "sb") == 40);
 	assert(find_der_val(der, der_len, "sfa") == 5);
 	assert(find_der_val(der, der_len, "sls") == kMiniAKSLockLocked);
@@ -345,7 +353,7 @@ int main(void) {
 		assert(mini_aks_compute_lock_state(&bfu.bags[0], 25) == kMiniAKSLockBioUnlocked);
 		assert(mini_aks_compute_state_flags(&bfu.bags[0], 25) ==
 		    (kMiniAKSStateLocked | kMiniAKSStateBeenUnlocked | kMiniAKSStateMesaToken));
-		der_len = mini_aks_encode_device_state(&bfu.bags[0], 25, der, sizeof(der));
+		der_len = mini_aks_encode_device_state(&bfu, 0, 25, der, sizeof(der));
 		assert(find_der_val(der, der_len, "sls") == 7);
 		assert((find_der_val(der, der_len, "ss") & kMiniAKSStateMesaToken) != 0);
 

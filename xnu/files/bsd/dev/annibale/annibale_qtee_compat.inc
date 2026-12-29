@@ -220,6 +220,58 @@ qtee_ensure_compat_loader_locked(void)
 }
 
 static int
+qtee_read_split_mdt(const char *fw_base, uint8_t **buf, size_t *len, uint32_t *arch, size_t *image_len)
+{
+	char mdt_path[128];
+	uint64_t mdt_sz = 0;
+	snprintf(mdt_path, sizeof(mdt_path), "image/%s.mdt", fw_base);
+	if (!annibale_ufs_fat16_path_read(mdt_path, &mdt_sz, NULL, 0) ||
+	    mdt_sz < sizeof(struct qtee_elf64_ehdr) || mdt_sz > 262144u) {
+		printf("qtee: split fw %s missing or invalid size (%llu)\n",
+		    mdt_path, (unsigned long long)mdt_sz);
+		return ENOENT;
+	}
+	uint8_t *mdt_buf = kalloc_data((size_t)mdt_sz, Z_WAITOK);
+	if (mdt_buf == NULL) {
+		return ENOMEM;
+	}
+	uint64_t bytes = 0;
+	if (!annibale_ufs_fat16_path_read(mdt_path, &bytes, mdt_buf, mdt_sz) || bytes != mdt_sz) {
+		kfree_data(mdt_buf, (size_t)mdt_sz);
+		return EIO;
+	}
+	int err = qtee_split_mbn_measure(mdt_buf, (size_t)mdt_sz, arch, NULL, image_len);
+	if (err != 0) {
+		kfree_data(mdt_buf, (size_t)mdt_sz);
+		return err;
+	}
+	*buf = mdt_buf;
+	*len = (size_t)mdt_sz;
+	return 0;
+}
+
+/* Protected by qtee_lock. The first successful load transfers ownership to the region. */
+static struct qtee_shm qtee_fp_reserve;
+
+void
+annibale_qtee_reserve_fp_firmware(void)
+{
+	uint8_t *mdt = NULL;
+	size_t len = 0, image_len = 0;
+	int err = qtee_read_split_mdt("fingerpr_ann", &mdt, &len, NULL, &image_len);
+	if (err == 0) {
+		kfree_data(mdt, len);
+		lck_mtx_lock(&qtee_lock);
+		if (qtee_fp_reserve.va == NULL) {
+			err = qtee_shm_reserve(&qtee_fp_reserve, image_len);
+		}
+		lck_mtx_unlock(&qtee_lock);
+	}
+	printf("qtee: fingerprint boot reservation image=%zu bytes=%zu err=%d\n",
+	    image_len, err == 0 ? (size_t)round_page(image_len) : 0u, err);
+}
+
+static int
 qtee_prepare_split_region_locked(const char *fw_base, struct qtee_dyn_region **rgn_out)
 {
 	int free_slot = -1;
@@ -238,54 +290,43 @@ qtee_prepare_split_region_locked(const char *fw_base, struct qtee_dyn_region **r
 		return ENOMEM;
 	}
 
-	char mdt_path[128];
-	uint64_t mdt_sz = 0;
-	snprintf(mdt_path, sizeof(mdt_path), "image/%s.mdt", fw_base);
-	if (!annibale_ufs_fat16_path_read(mdt_path, &mdt_sz, NULL, 0) ||
-	    mdt_sz < sizeof(struct qtee_elf64_ehdr) || mdt_sz > 262144u) {
-		printf("qtee: split fw %s missing or invalid size (%llu)\n",
-		    mdt_path, (unsigned long long)mdt_sz);
-		return ENOENT;
-	}
-	uint8_t *mdt_buf = kalloc_data((size_t)mdt_sz, Z_WAITOK);
-	if (mdt_buf == NULL) {
-		return ENOMEM;
-	}
-	if (!annibale_ufs_fat16_path_read(mdt_path, &mdt_sz, mdt_buf, mdt_sz)) {
-		kfree_data(mdt_buf, (size_t)mdt_sz);
-		return EIO;
-	}
-
-	uint32_t arch = 2u;
-	size_t mbn_total = 0;
-	int err = qtee_split_mbn_measure(mdt_buf, (size_t)mdt_sz, &arch, NULL, &mbn_total);
+	uint8_t *mdt = NULL;
+	size_t len = 0, mbn_total = 0;
+	uint32_t arch = 0;
+	int err = qtee_read_split_mdt(fw_base, &mdt, &len, &arch, &mbn_total);
 	if (err != 0) {
-		kfree_data(mdt_buf, (size_t)mdt_sz);
 		return err;
 	}
 
 	struct qtee_dyn_region *r = &qtee_dyn_regions[free_slot];
 	bzero(r, sizeof(*r));
-	err = qtee_shm_alloc(&r->shm, mbn_total);
-	if (err != 0) {
-		kfree_data(mdt_buf, (size_t)mdt_sz);
-		return err;
+	bool reserved = strcmp(fw_base, "fingerpr_ann") == 0 && qtee_fp_reserve.va != NULL;
+	if (reserved && qtee_fp_reserve.size != round_page(mbn_total)) {
+		kmem_free(kernel_map, (vm_offset_t)qtee_fp_reserve.va, qtee_fp_reserve.size);
+		bzero(&qtee_fp_reserve, sizeof(qtee_fp_reserve));
+		reserved = false;
 	}
-
-	err = qtee_split_mbn_populate(fw_base, mdt_buf, (size_t)mdt_sz,
-	    r->shm.va, r->shm.size, annibale_ufs_fat16_path_read);
-	kfree_data(mdt_buf, (size_t)mdt_sz);
+	struct qtee_shm *shm = reserved ? &qtee_fp_reserve : &r->shm;
+	if (!reserved) {
+		err = qtee_shm_reserve(shm, mbn_total);
+	}
+	if (err == 0) {
+		err = qtee_split_mbn_populate(fw_base, mdt, len, shm->va, shm->size, annibale_ufs_fat16_path_read);
+	}
+	kfree_data(mdt, len);
 	if (err != 0) {
-		/* Keep ShmBridge allocation out of general reuse; mark slot unused only if unregistered. */
-		if (!r->shm.registered) {
-			kmem_free(kernel_map, (vm_offset_t)r->shm.va, r->shm.size);
-			bzero(r, sizeof(*r));
+		if (!reserved && shm->va != NULL) {
+			kmem_free(kernel_map, (vm_offset_t)shm->va, shm->size);
+			bzero(shm, sizeof(*shm));
 		}
-		printf("qtee: split fw %s populate failed (%d)\n", fw_base, err);
+		printf("qtee: split fw %s staging failed (%d)\n", fw_base, err);
 		return err;
 	}
-
-	FlushPoC_DcacheRegion((vm_offset_t)r->shm.va, r->shm.size);
+	if (reserved) {
+		r->shm = qtee_fp_reserve;
+		bzero(&qtee_fp_reserve, sizeof(qtee_fp_reserve));
+	}
+	qtee_shm_register(&r->shm);
 	uint16_t objid = (uint16_t)(QTEE_DYN_RGN_OBJID_BASE + (uint32_t)free_slot);
 	r->used = true;
 	strlcpy(r->fw_base, fw_base, sizeof(r->fw_base));
@@ -294,8 +335,8 @@ qtee_prepare_split_region_locked(const char *fw_base, struct qtee_dyn_region **r
 	r->mem_rgn_handle = QTEE_HANDLE_MAKE_LOCAL(QTEE_MEM_RGN_SRVR_ID, objid);
 	r->mem_map_handle = QTEE_HANDLE_MAKE_LOCAL(QTEE_MEM_MAP_SRVR_ID, objid);
 	*rgn_out = r;
-	printf("qtee: staged split MBN %s (%zu bytes, shm=%zu pa=%#llx objid=%u)\n",
-	    fw_base, mbn_total, r->shm.size, (unsigned long long)r->shm.pa, objid);
+	printf("qtee: staged split MBN %s (%zu bytes, shm=%zu pa=%#llx objid=%u reserved=%d)\n",
+	    fw_base, mbn_total, r->shm.size, (unsigned long long)r->shm.pa, objid, reserved);
 	return 0;
 }
 

@@ -140,8 +140,8 @@ int ann_surface_fits_adreno(const struct ann_surface *surface, unsigned bytes_pe
  * NSException on anything else -- so a format outside this table cannot reach a drawable at
  * all, and this function answers for the ones that can.
  *
- * Note which of those the kernel then substitutes: surfaceCreate turns 'w30r', 'l10r',
- * 'w30R' and 'b3a8' into 'BGRA' (MiniIOSurface.cpp:466-479), so the FourCC read back from a
+ * The kernel preserves 'l10r' for BGR10A2 and substitutes 'BGRA' for XR formats
+ * such as 'w30r', 'w30R' and 'b3a8', so the FourCC read back from a
  * surface need not be the one asked for. That is why the caller compares against what the
  * kernel reported rather than against what it would have asked for.
  *

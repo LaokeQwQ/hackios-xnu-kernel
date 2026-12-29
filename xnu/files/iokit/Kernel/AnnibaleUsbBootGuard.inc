@@ -44,6 +44,10 @@ usb_boot_guard_observe(void)
 	if (usb_boot_guard_state() != USB_BOOT_WAITING) {
 		return;
 	}
+	if (MiniAppleKeyStoreHasPasscode()) {
+		usb_boot_guard_finish(USB_BOOT_CANCELLED);
+		return;
+	}
 	lck_mtx_t *lock = __atomic_load_n(&gUsbRt.state_lock, __ATOMIC_ACQUIRE);
 	if (lock == NULL) {
 		return;
@@ -77,7 +81,8 @@ usb_boot_guard_timeout(void)
 		return;
 	}
 	bool partner = __atomic_load_n(&gUsbRt.ucsi_allow_dev, __ATOMIC_ACQUIRE);
-	if (get_system_inshutdown() || !annibale_battery_external() || (!partner && !annibale_charger_data_port())) {
+	if (get_system_inshutdown() || MiniAppleKeyStoreHasPasscode() ||
+	    !annibale_battery_external() || (!partner && !annibale_charger_data_port())) {
 		usb_boot_guard_finish(USB_BOOT_CANCELLED);
 		return;
 	}
@@ -114,7 +119,8 @@ usb_boot_guard_thread(void *, wait_result_t)
 static void
 usb_boot_guard_start(const struct annibale_usb_handoff_dt *dt)
 {
-	if (!annibale_usb_handoff_is_persistent(dt) || !(dt->flags & ANNIBALE_USB_HANDOFF_FLAG_FW_CONNECTED)) {
+	const uint32_t need = ANNIBALE_USB_HANDOFF_FLAG_FW_CONNECTED | ANNIBALE_USB_HANDOFF_FLAG_DEV_BUILD;
+	if (!annibale_usb_handoff_is_persistent(dt) || (dt->flags & need) != need) {
 		return;
 	}
 	uint32_t off = USB_BOOT_OFF;

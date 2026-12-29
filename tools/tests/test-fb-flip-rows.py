@@ -195,7 +195,7 @@ public:
     void islandMask(struct fb_island_mask *m, uint32_t gw, uint32_t gh);
     bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
     void islandPanel(void);
-    bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
+    bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool, MiniIOSurface *);
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
     bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);

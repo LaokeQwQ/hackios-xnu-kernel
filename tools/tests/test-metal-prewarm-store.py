@@ -31,6 +31,7 @@ def extract_fn(text: str, marker: str) -> str:
 HARNESS = r'''
 #include <assert.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -42,11 +43,43 @@ HARNESS = r'''
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "annibalemetal_prewarm_store.h"
+
+static unsigned entry_reads;
+static bool fail_entry_read;
+static bool counted_read(const char *p, size_t max, uint8_t **out, size_t *len) {
+    if (strstr(p, "/entries/")) {
+        entry_reads++;
+        if (fail_entry_read) return false;
+    }
+    return rw_prewarm_read_file(p, max, out, len);
+}
+#define rw_prewarm_read_file counted_read
 #include "annibalemetal_prewarm_policy.h"
+#undef rw_prewarm_read_file
 
 static volatile unsigned commit_in_flight;
 static volatile unsigned rw_fg_compile_active;
 static volatile int rw_prewarm_stopping;
+static pthread_mutex_t rw_harvest_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned rw_harvest_nkeys;
+static bool rw_harvest_prune_active;
+static dispatch_semaphore_t entered, release_prune;
+static unsigned prune_calls;
+static pthread_t submitter;
+
+static bool held_prune(const char *root, const struct rw_prewarm_limits *lim,
+                       struct rw_prewarm_prune_stats *stats) {
+    assert(!pthread_equal(submitter, pthread_self()));
+    ++prune_calls;
+    dispatch_semaphore_signal(entered);
+    if (prune_calls == 1)
+        assert(!dispatch_semaphore_wait(release_prune, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+    return rw_prewarm_prune(root, lim, stats);
+}
+#define rw_prewarm_prune held_prune
+__ASYNC_FNS__
+#undef rw_prewarm_prune
 
 static inline void rw_fg_compile_enter(void) {
     __atomic_add_fetch(&rw_fg_compile_active, 1u, __ATOMIC_ACQ_REL);
@@ -348,6 +381,87 @@ static void test_crash_quarantine_and_fail_closed(const char *root) {
     rw_prewarm_dlist_free(&bl2);
 }
 
+static void test_background_prune(const char *root) {
+    entered = dispatch_semaphore_create(0);
+    release_prune = dispatch_semaphore_create(0);
+    submitter = pthread_self();
+    pthread_mutex_lock(&rw_harvest_lock);
+    rw_harvest_nkeys = 63;
+    rw_harvest_schedule_prune(root);
+    assert(!rw_harvest_prune_active);
+    rw_harvest_nkeys = 64;
+    rw_harvest_schedule_prune(root);
+    assert(rw_harvest_prune_active);
+    pthread_mutex_unlock(&rw_harvest_lock);
+    assert(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+    /* The scan is blocked here. Writers can still acquire the lock, and two
+     * threshold crossings during the scan need just one follow-up scan. */
+    pthread_mutex_lock(&rw_harvest_lock);
+    for (rw_harvest_nkeys = 65; rw_harvest_nkeys <= 192; rw_harvest_nkeys++)
+        rw_harvest_schedule_prune(root);
+    pthread_mutex_unlock(&rw_harvest_lock);
+    dispatch_semaphore_signal(release_prune);
+    assert(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+    for (unsigned i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&rw_harvest_lock);
+        bool active = rw_harvest_prune_active;
+        pthread_mutex_unlock(&rw_harvest_lock);
+        if (!active) break;
+        usleep(1000);
+    }
+    pthread_mutex_lock(&rw_harvest_lock);
+    assert(!rw_harvest_prune_active && prune_calls == 2);
+    rw_harvest_nkeys = 256;
+    __atomic_store_n(&rw_prewarm_stopping, 1, __ATOMIC_RELEASE);
+    rw_harvest_schedule_prune(root);
+    assert(!rw_harvest_prune_active);
+    __atomic_store_n(&rw_prewarm_stopping, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&rw_harvest_lock);
+    dispatch_release(entered);
+    dispatch_release(release_prune);
+}
+
+static void test_prune_inventory(const char *root) {
+    uint8_t data[128] = {1}, key[32], sha[32];
+    uint32_t shape = 7;
+    make_key("kept", key);
+    assert(rw_prewarm_entry_write(root, "test", key, data, sizeof(data), "v",
+        NULL, 0, NULL, &shape, sizeof(shape), NULL, 0));
+    char path[PATH_MAX], hex[65];
+    rw_prewarm_sha256(data, sizeof(data), sha);
+    rw_prewarm_hex_encode(sha, hex);
+    snprintf(path, sizeof(path), "%s/blobs/%s", root, hex);
+    struct rw_prewarm_prune_stats ps;
+    entry_reads = 0;
+    assert(rw_prewarm_prune(root, NULL, &ps));
+    assert(!entry_reads && ps.bytes_before == ps.bytes_after && ps.bytes_before > sizeof(data));
+    set_mtime(path, time(NULL) - 8*24*3600);
+    fail_entry_read = true;
+    assert(!rw_prewarm_prune(root, NULL, &ps));
+    assert(file_exists(path) && entry_reads == 1);
+    fail_entry_read = false;
+    assert(rw_prewarm_prune(root, NULL, &ps) && entry_reads == 2 && file_exists(path));
+
+    /* Five sparse 27 MiB orphans exercise the actual 128/96 MiB thresholds. */
+    for (unsigned i = 0; i < 5; i++) {
+        char orphan[PATH_MAX];
+        snprintf(orphan, sizeof(orphan), "%s/blobs/%064x", root, i+1);
+        int fd = open(orphan, O_WRONLY|O_CREAT|O_EXCL, 0600);
+        assert(fd >= 0 && !ftruncate(fd, 27u<<20) && !close(fd));
+    }
+    char lock[PATH_MAX];
+    snprintf(lock, sizeof(lock), "%s/state/.prune.lock", root);
+    int fd = open(lock, O_RDWR);
+    assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+    assert(rw_prewarm_prune(root, NULL, &ps) && !ps.bytes_before && entry_reads == 2);
+    assert(!close(fd));
+    assert(rw_prewarm_prune(root, NULL, &ps));
+    assert(ps.bytes_before > (128u<<20) && ps.bytes_after <= (96u<<20));
+    assert(ps.stage2_orphans == 2 && !ps.stage3_entries && file_exists(path));
+    printf("PASS inventory 0 cold entry reads, error keeps references, %llu -> %llu bytes\n",
+           (unsigned long long)ps.bytes_before, (unsigned long long)ps.bytes_after);
+}
+
 static void test_three_stage_lru_pruner(const char *root) {
     uint8_t blob_old_orph[600], blob_med_orph[1000], blob_rec_orph[800];
     uint8_t blob_shared[1200], blob_u1[1200], blob_u2[1200], blob_u3[1200];
@@ -502,6 +616,21 @@ static void test_yield_progress_and_stop(const char *root) {
     assert(unlink(sp) == 0);
 }
 
+static void test_stale_sentinel_temp(const char *root) {
+    assert(rw_prewarm_ensure_dirs(root, "restart"));
+    char old[PATH_MAX];
+    snprintf(old, sizeof(old), "%s/state/restart.current.tmp.%ld.1", root, (long)getpid());
+    int fd = open(old, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && write(fd, "old", 3) == 3 && close(fd) == 0);
+    uint8_t key[RW_PREWARM_SHA_BYTES] = {1};
+    assert(rw_prewarm_sentinel_write(root, "restart", "air-v1", key, NULL));
+    char bytes[4] = {0};
+    fd = open(old, O_RDONLY);
+    assert(fd >= 0 && read(fd, bytes, sizeof(bytes)) == 3 && close(fd) == 0);
+    assert(!strcmp(bytes, "old"));
+    assert(rw_prewarm_sentinel_clear(root, "restart"));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     char d1[PATH_MAX], d2[PATH_MAX], d3[PATH_MAX], d4[PATH_MAX];
@@ -510,10 +639,15 @@ int main(int argc, char **argv) {
     snprintf(d3, sizeof(d3), "%s/prune", argv[1]);
     snprintf(d4, sizeof(d4), "%s/yield", argv[1]);
 
+    test_stale_sentinel_temp(argv[1]);
     test_sanitize_and_hex();
     test_dedup_roundtrip_and_corruption(d1);
     test_crash_quarantine_and_fail_closed(d2);
     test_three_stage_lru_pruner(d3);
+    char inventory[PATH_MAX];
+    snprintf(inventory, sizeof(inventory), "%s/inventory", argv[1]);
+    test_prune_inventory(inventory);
+    test_background_prune(inventory);
     assert(rw_prewarm_ensure_dirs(d4, "backboardd"));
     test_yield_progress_and_stop(d4);
     printf("PASS prewarm_store (dedup, roundtrip, crash-quarantine, fail-closed, lru-3stage, yield)\n");
@@ -531,7 +665,13 @@ def build_and_run(store_text: str, policy_text: str, yield_fn: str, expect_pass:
         exe = tdir / "test"
         run_root = tdir / "run"
         run_root.mkdir()
-        src.write_text(HARNESS.replace("__YIELD_FN__", yield_fn))
+        prewarm = PREWARM_INC.read_text()
+        async_fns = "\n".join([
+            next(line for line in prewarm.splitlines() if line.startswith("#define RW_HARVEST_PRUNE_INTERVAL")),
+            extract_fn(prewarm, "static void\nrw_harvest_prune("),
+            extract_fn(prewarm, "static void\nrw_harvest_schedule_prune("),
+        ])
+        src.write_text(HARNESS.replace("__YIELD_FN__", yield_fn).replace("__ASYNC_FNS__", async_fns))
         subprocess.run(
             [
                 "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",

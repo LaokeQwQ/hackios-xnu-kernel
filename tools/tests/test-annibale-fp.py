@@ -9,6 +9,10 @@ ROOT = Path(__file__).resolve().parents[2]
 BSD = ROOT / "xnu/files/bsd"
 DRIVERS = BSD / "dev/annibale"
 
+compat = (DRIVERS / "annibale_qtee_compat.inc").read_text()
+region_types = compat[compat.index("struct qtee_dyn_region {"):compat.index("static uint32_t qtee_compat_loader_obj;")]
+region_loader = compat[compat.index("static int\nqtee_read_split_mdt("):compat.index("int\nannibale_qtee_compat_open_builtin(")]
+
 HARNESS = r"""
 #define ANNIBALE_FP_HOST_TEST 1
 #include <CommonCrypto/CommonDigest.h>
@@ -289,6 +293,52 @@ mock_fw_reader(const char *path, uint64_t *size_out, volatile void *dst, uint64_
 	return false;
 }
 
+/* Exercise the production loader with a contiguous allocator that fails after boot. */
+#define round_page(n) (((n) + 16383u) & ~(size_t)16383u)
+#define lck_mtx_lock(lock) ((void)0)
+#define lck_mtx_unlock(lock) ((void)0)
+#define QTEE_HANDLE_MAKE_LOCAL(server, id) (id)
+#define kmem_free(map, va, size) free((void *)(va))
+typedef uintptr_t vm_offset_t;
+struct qtee_shm { uint8_t *va; uint64_t pa; size_t size; bool registered; };
+static bool fragmented, fail_segment;
+static unsigned reservations, registrations;
+static const uint8_t *mock_mdt;
+static size_t mock_mdt_len;
+
+static int qtee_shm_reserve(struct qtee_shm *shm, size_t size)
+{
+	if (fragmented) return ENOMEM;
+	reservations++;
+	shm->size = round_page(size);
+	shm->va = calloc(1, shm->size);
+	assert(shm->va);
+	return 0;
+}
+
+static void qtee_shm_register(struct qtee_shm *shm)
+{
+	assert(shm->va && !shm->registered);
+	shm->registered = true;
+	registrations++;
+}
+
+static bool annibale_ufs_fat16_path_read(const char *path, uint64_t *size, volatile void *dst, uint64_t cap)
+{
+	if (strstr(path, ".mdt")) {
+		*size = mock_mdt_len;
+		if (dst && cap >= *size) memcpy((void *)dst, mock_mdt, *size);
+		return !dst || cap >= *size;
+	}
+	if (fail_segment) return false;
+	const char *ext = strrchr(path, '.');
+	char file[32];
+	snprintf(file, sizeof(file), "image/mockta%s", ext);
+	return mock_fw_reader(file, size, dst, cap);
+}
+
+""" + region_types + region_loader + r"""
+
 static void
 test_split_mbn_assembly(void)
 {
@@ -332,6 +382,33 @@ test_split_mbn_assembly(void)
 	assert(assembled[0x2000] == 0x77 && assembled[0x2000 + 47] == 0x77);
 	assert(memcmp(assembled + 0x3000, mock_b03, sizeof(mock_b03)) == 0);
 	free(assembled);
+
+	/* Match the measured 11,939,928-byte image while keeping the mock segments small. */
+	ph[3].p_offset = 11939928u - sizeof(mock_b03);
+	memcpy(mdt + sizeof(eh), ph, sizeof(ph));
+	mock_mdt = mdt;
+	mock_mdt_len = hdr_sz + 48;
+	struct qtee_dyn_region *region = NULL;
+	fragmented = true;
+	assert(qtee_prepare_split_region_locked("fingerpr_ann", &region) == ENOMEM);
+	fragmented = false;
+	annibale_qtee_reserve_fp_firmware();
+	uint8_t *pages = qtee_fp_reserve.va;
+	assert(pages && qtee_fp_reserve.size == 729u * 16384u && registrations == 0);
+	fragmented = true;
+	assert(qtee_prepare_split_region_locked("fpapp", &region) == ENOMEM);
+	fail_segment = true;
+	assert(qtee_prepare_split_region_locked("fingerpr_ann", &region) == ENOENT);
+	assert(!region && qtee_fp_reserve.va == pages && registrations == 0);
+	fail_segment = false;
+	assert(qtee_prepare_split_region_locked("fingerpr_ann", &region) == 0);
+	assert(region->shm.va == pages && !qtee_fp_reserve.va && region->image_len == 11939928u);
+	assert(memcmp(pages + ph[3].p_offset, mock_b03, sizeof(mock_b03)) == 0);
+	struct qtee_dyn_region *again = NULL;
+	assert(qtee_prepare_split_region_locked("fingerpr_ann", &again) == 0);
+	assert(again == region && registrations == 1 && reservations == 1);
+	free(pages);
+	memset(region, 0, sizeof(*region));
 }
 
 static void

@@ -3,6 +3,8 @@
 #include "air_metal_rgb2p.h"
 
 struct rwa_fence;
+typedef struct rwa_texture *(*rw_texture_create_fn)(struct rwa_device *,
+	const struct rwa_texture_shape *, char *, size_t);
 
 static struct {
 	void *handle;
@@ -56,8 +58,7 @@ static struct {
 	__typeof__(&rwa_render_get_reflection) render_get_reflection;
 	__typeof__(&rwa_compute_imageblock_data_size) compute_imageblock_data_size;
 	__typeof__(&rwa_dispatch_nowait_imageblock) dispatch_nowait_imageblock;
-	struct rwa_texture *(*texture_create)(struct rwa_device *,
-					      const struct rwa_texture_shape *, char *, size_t);
+	rw_texture_create_fn texture_create, texture_create_memoryless;
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			     const unsigned[3], const void *, size_t, char *, size_t);
 	int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -187,6 +188,7 @@ mesa_available(void)
 	*(void **)&mesa.compute_imageblock_data_size = dlsym(mesa.handle, "rwa_compute_imageblock_data_size");
 	*(void **)&mesa.dispatch_nowait_imageblock = dlsym(mesa.handle, "rwa_dispatch_nowait_imageblock");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
+	*(void **)&mesa.texture_create_memoryless = dlsym(mesa.handle, "rwa_texture_create_memoryless");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");

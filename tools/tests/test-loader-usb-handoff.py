@@ -149,6 +149,8 @@ static void host_wait_irq(void) {
     longjmp(reset_jmp, 1);
 }
 
+static const char *fake_loader_ver = "v0.3.10";
+static const char *loader_version(void) { return fake_loader_ver; }
 static int fastboot_idle_resident(void) { return 0; }
 static int hc_list_is_uefis(void) { return uefis_list; }
 static int nvram_fastboot_set_verified(void) { nvram_calls++; return nvram_ok; }
@@ -434,12 +436,29 @@ int main(void) {
     usb_handoff_fill_dt(&dt);
     assert(dt.mode == USB_HANDOFF_DEVICE_HS && dt.deadline_ticks == 0);
     assert(dt.flags == (USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK | USB_HANDOFF_FLAG_PERSISTENT));
+    /* Formal release versions must not set DEV_BUILD; commit hashes and pre-release tags must. */
+    assert(!usb_handoff_is_dev_version("v0.3.10"));
+    assert(!usb_handoff_is_dev_version("v1.12.34"));
+    assert(usb_handoff_is_dev_version("v0.3.11-usb.1"));
+    assert(usb_handoff_is_dev_version("7db6f287664b"));
+    assert(usb_handoff_is_dev_version("7db6f287664b-dirty"));
+    assert(usb_handoff_is_dev_version("unknown"));
+    assert(usb_handoff_is_dev_version("v0.3"));
+    assert(usb_handoff_is_dev_version(NULL));
     reset_state();
     usb_run_requested = 0;
     usb_connected = 1;
+    fake_loader_ver = "v0.3.10";
     assert(usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1", k_lo, k_hi, 0, 7, 0));
     usb_handoff_fill_dt(&dt);
-    assert(dt.flags & USB_HANDOFF_FLAG_FW_CONNECTED);
+    assert((dt.flags & USB_HANDOFF_FLAG_FW_CONNECTED) && !(dt.flags & USB_HANDOFF_FLAG_DEV_BUILD));
+    reset_state();
+    usb_run_requested = 0;
+    usb_connected = 1;
+    fake_loader_ver = "7db6f287664b-dirty";
+    assert(usb_handoff_maybe_begin_persistent(&pi, "annibale_usb=1", k_lo, k_hi, 0, 7, 0));
+    usb_handoff_fill_dt(&dt);
+    assert((dt.flags & USB_HANDOFF_FLAG_FW_CONNECTED) && (dt.flags & USB_HANDOFF_FLAG_DEV_BUILD));
     assert(dt.deadline_ticks == 0 && nvram_calls == 0);
     /* Persistent mode never expires by wall clock, feeds WDT only while running_live != NULL. */
     fake_now = t0 + 86400ULL * FREQ;

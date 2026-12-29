@@ -399,7 +399,7 @@ qtee_shm_create_try(uint64_t pa, size_t size, int mode, uint64_t *handle_out)
 }
 
 static int
-qtee_shm_alloc(struct qtee_shm *shm, size_t size)
+qtee_shm_reserve(struct qtee_shm *shm, size_t size)
 {
 	vm_offset_t va = 0;
 	size_t alloc_sz = round_page(size);
@@ -414,11 +414,18 @@ qtee_shm_alloc(struct qtee_shm *shm, size_t size)
 		kmem_free(kernel_map, va, alloc_sz);
 		return EFAULT;
 	}
-	FlushPoC_DcacheRegion(va, alloc_sz);
-
 	shm->va = (uint8_t *)va;
 	shm->pa = pa;
 	shm->size = alloc_sz;
+	return 0;
+}
+
+static void
+qtee_shm_register(struct qtee_shm *shm)
+{
+	uint64_t pa = shm->pa;
+	size_t alloc_sz = shm->size;
+	FlushPoC_DcacheRegion((vm_offset_t)shm->va, alloc_sz);
 
 	if (qtee_shm_enabled) {
 		int e = EIO;
@@ -440,7 +447,16 @@ qtee_shm_alloc(struct qtee_shm *shm, size_t size)
 			qtee_shm_enabled = false;
 		}
 	}
-	return 0;
+}
+
+static int
+qtee_shm_alloc(struct qtee_shm *shm, size_t size)
+{
+	int err = qtee_shm_reserve(shm, size);
+	if (err == 0) {
+		qtee_shm_register(shm);
+	}
+	return err;
 }
 
 /* ---- Inbound callback dispatcher (KRNL / MEM_MAP / CListenerCBO) ---- */

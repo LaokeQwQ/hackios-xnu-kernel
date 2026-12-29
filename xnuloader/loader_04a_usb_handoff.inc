@@ -30,6 +30,33 @@ static int usb_in_owned;
 static int usb_rx_queued;
 static int64_t usb_command_bytes;
 static int usb_run_requested;
+static const char *loader_version(void); /* LC-BID in loader_06_usb_entry.inc */
+
+/* Formal releases carry a pure "vMAJOR.MINOR.PATCH" version from build-all.sh;
+ * commit hashes, "-dirty", "unknown" and pre-release tags ("vX.Y.Z-...") are dev builds. */
+static int
+usb_handoff_is_dev_version(const char *v)
+{
+	if (v == NULL || v[0] != 'v') {
+		return 1;
+	}
+	const char *p = v + 1;
+	for (int part = 0; part < 3; part++) {
+		if (*p < '0' || *p > '9') {
+			return 1;
+		}
+		while (*p >= '0' && *p <= '9') {
+			p++;
+		}
+		if (part < 2) {
+			if (*p != '.') {
+				return 1;
+			}
+			p++;
+		}
+	}
+	return *p != '\0';
+}
 
 static int
 usb_handoff_expired(void)
@@ -260,6 +287,9 @@ usb_handoff_maybe_begin_persistent(const struct payload_info *pi, const char *cm
 	usb_handoff_flags = USB_HANDOFF_FLAG_WDT_ARMED | USB_HANDOFF_FLAG_UFS_BLOCK | USB_HANDOFF_FLAG_PERSISTENT;
 	if (usb_connected) {
 		usb_handoff_flags |= USB_HANDOFF_FLAG_FW_CONNECTED;
+	}
+	if (usb_handoff_is_dev_version(loader_version())) {
+		usb_handoff_flags |= USB_HANDOFF_FLAG_DEV_BUILD;
 	}
 	usb_handoff_instance = (now ^ (uint64_t)(uintptr_t)&__ImageBase) | 1ULL;
 	usb_handoff_deadline = 0;

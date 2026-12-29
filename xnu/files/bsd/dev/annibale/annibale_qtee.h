@@ -59,6 +59,9 @@ struct annibale_qtee_compat_app {
 /* Open an embedded/already-loaded legacy QSEE TA (e.g. "keymaster64") via UID 122 op=2 (lookup). */
 int annibale_qtee_compat_open_builtin(const char *app_name, struct annibale_qtee_compat_app *app_out);
 
+/* Reserve contiguous pages at boot. Firmware loading and ShmBridge registration stay on demand. */
+void annibale_qtee_reserve_fp_firmware(void);
+
 /*
  * Assemble a split MBN TA ("image/<fw_base>.mdt" + ".b00"..".bNN") from the modem FAT16
  * partition into a ShmBridge region and load it via UID 122 op=0 (loadFromRegion).

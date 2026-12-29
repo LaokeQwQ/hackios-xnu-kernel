@@ -111,7 +111,7 @@ struct IOMobileFramebuffer {
         flip_whole();
         return true;
     }
-    bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool);
+    bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool, MiniIOSurface *);
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
     void recordScanout(uint8_t *, uint32_t, uint32_t);
@@ -121,10 +121,13 @@ struct IOMobileFramebuffer {
 #define FLIP_FOURCC_BGRA FOURCC('B','G','R','A')
 #define FLIP_FOURCC_L10R FOURCC('l','1','0','r')
 static struct { bool active; uint32_t src_w, src_h, stride, fmt; } dpuScale;
+static MiniIOSurface *fbd_pair_ui() { return nullptr; }
+static uint32_t fbd_pair_pixel(uint32_t, uint32_t, uint32_t) { abort(); }
 // DRIVER_RECORD
 
 /* Use the driver's direct-scanout checks with a simulated DPU. */
-static unsigned gFbDirect = 1;
+static unsigned gFbDirect = 1, gFbPlanes = 0;
+static bool fbd_planes_show(MiniIOSurface *, MiniIOSurface *, int32_t *, int32_t *, uint32_t, uint32_t) { abort(); }
 static struct { bool failed, hudFailed, hud; } fbd;
 static bool fbd_ensure_ready(unsigned, unsigned, unsigned, unsigned) { abort(); }
 static void fbd_hud_unstage_guarded() { abort(); }

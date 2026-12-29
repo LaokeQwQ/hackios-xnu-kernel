@@ -63,7 +63,42 @@ extern void miniamfi_blob_entitlements_init(struct cs_blob *cs_blob);
 extern kern_return_t miniamfi_osent_boolean(const void *os_entitlements, const char *name);
 
 #define MINIAMFI_INSTALLED_BUNDLES      "/private/var/containers/Bundle/"
+#define MINIAMFI_ROOTHIDE_PREFIX        "/private/var/containers/Bundle/Application/.jbroot-"
 #define MINIAMFI_PLATFORM_APPLICATION   "platform-application"
+
+static bool
+miniamfi_is_roothide_path(const char *path)
+{
+	const size_t plen = sizeof(MINIAMFI_ROOTHIDE_PREFIX) - 1;
+	uint64_t val = 0;
+
+	if (strncmp(path, MINIAMFI_ROOTHIDE_PREFIX, plen) != 0) {
+		return false;
+	}
+	const char *hex = path + plen;
+	for (size_t i = 0; i < 16; i++) {
+		unsigned char c = (unsigned char)hex[i];
+		unsigned int nib;
+		if (c >= '0' && c <= '9') {
+			nib = (unsigned int)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			nib = (unsigned int)(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			nib = (unsigned int)(c - 'A' + 10);
+		} else {
+			return false;
+		}
+		val = (val << 4) | nib;
+	}
+	if (hex[16] != '/' || val == 0) {
+		return false;
+	}
+	uint8_t check = 0;
+	for (int shift = 8; shift < 64; shift += 8) {
+		check ^= (uint8_t)(val >> shift);
+	}
+	return check == (uint8_t)val;
+}
 
 /*
  * On a device the trust cache holds only the operating system's code, so an application
@@ -74,6 +109,11 @@ extern kern_return_t miniamfi_osent_boolean(const void *os_entitlements, const c
  * policy (imgact_setup_platform_restrictions(), ipc_policy_for_task()); under that policy a
  * crash reporter's task_set_exception_ports() without an identity-protected behavior is a fatal
  * EXC_GUARD (Weibo 16.11.0 is killed while its first scene is created).
+ *
+ * RootHide bootstraps reside under /private/var/containers/Bundle/Application/.jbroot-<16HEX>/,
+ * and Procursus/OwnGoal tools signed with ldid carry CodeDirectory flags=0 (without CS_ADHOC).
+ * Grant CS_PLATFORM_BINARY to RootHide bootstrap paths and signed binaries declaring
+ * platform-application while keeping third-party UUID app containers non-platform.
  */
 static int
 miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
@@ -94,29 +134,32 @@ miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, _
 	}
 	char *pathbuf = NULL;
 	const char *vpath = NULL;
+	bool installed_app = false;
+	bool roothide = false;
 	if (vp != NULL) {
 		pathbuf = kalloc_data(MAXPATHLEN, Z_WAITOK);
 		if (pathbuf != NULL) {
 			int pathlen = MAXPATHLEN;
 			if (vn_getpath(vp, pathbuf, &pathlen) == 0) {
 				vpath = pathbuf;
+				roothide = miniamfi_is_roothide_path(vpath);
+				installed_app = !roothide &&
+				    strncmp(vpath, MINIAMFI_INSTALLED_BUNDLES, sizeof(MINIAMFI_INSTALLED_BUNDLES) - 1) == 0;
 			}
 		}
 	}
-	if (*cs_flags & CS_ADHOC) {
-		void *entitlements = csblob_os_entitlements_get(cs_blob);
-		bool has_platform_app = (entitlements != NULL &&
-		    miniamfi_osent_boolean(entitlements, MINIAMFI_PLATFORM_APPLICATION) == KERN_SUCCESS);
-		bool is_installed = (vpath != NULL &&
-		    strncmp(vpath, MINIAMFI_INSTALLED_BUNDLES, sizeof(MINIAMFI_INSTALLED_BUNDLES) - 1) == 0);
+	void *entitlements = csblob_os_entitlements_get(cs_blob);
+	bool wants_platform = (entitlements != NULL &&
+	    miniamfi_osent_boolean(entitlements, MINIAMFI_PLATFORM_APPLICATION) == KERN_SUCCESS);
 
-		bool strip_installed = is_installed && (miniamfi_app_no_platform != 0u);
-
-		if (has_platform_app ||
-		    (!strip_installed && rw_msbx_should_grant_platform_binary(&minisandbox_state,
-		    *cs_flags, vpath, false, miniamfi_app_no_platform))) {
+	if (wants_platform || roothide) {
+		*cs_flags |= CS_PLATFORM_BINARY;
+	} else if ((*cs_flags & CS_ADHOC) != 0u) {
+		bool strip_installed = installed_app && (miniamfi_app_no_platform != 0u);
+		if (!strip_installed && rw_msbx_should_grant_platform_binary(&minisandbox_state,
+		    *cs_flags, vpath, false, miniamfi_app_no_platform)) {
 			*cs_flags |= CS_PLATFORM_BINARY;
-		} else if (strip_installed && !has_platform_app) {
+		} else if (strip_installed) {
 			(void)__atomic_add_fetch(&minisandbox_state.appNoPlatformCount, 1ULL, __ATOMIC_RELAXED);
 		}
 	}

@@ -68,6 +68,7 @@
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <dispatch/dispatch.h>
+#include <mach/vm_page_size.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -357,14 +358,8 @@ ann_surface_fits_adreno(const struct ann_surface *surface, unsigned bytes_per_pi
  * for format 30 over one surface 883 times in round lock3cpu4 of 2026-10-30. A surface of
  * another FourCC is refused below with both names.
  *
- * Two families are in the table and then refused, each for its own measured reason:
- *
- *   the XR formats (550-555, and 94)   the kernel substitutes 'w30r', 'l10r', 'w30R' and
- *       'b3a8' with 'BGRA' of the same geometry (MiniIOSurface.cpp:466-479), so a ten-bit
- *       surface asked for comes back eight-bit and a texture made to the asked-for format
- *       would compute wrong colours into it rather than fail;
- *   the combined YCbCr formats (500-629) require a multi-plane texture and YCbCr sampling.
- *       NV12 planes can be imported separately as R8Unorm and RG8Unorm.
+ * MiniIOSurface preserves 'l10r' for BGR10A2. XR surfaces ('w30r', 'w30R' and 'b3a8')
+ * use BGRA storage. NV12 planes can be imported separately as R8Unorm and RG8Unorm.
  */
 struct ann_format {
 	unsigned metal;
@@ -492,6 +487,31 @@ ann_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 	    "those FourCCs, and 500-629 because they are two planes", metal_pixel_format, served,
 	    refused);
 	return -1;
+}
+
+/* MiniIOSurface reports a child's allocation in the parent's coordinate space. Only the
+ * end of the entire logical allocation can be followed by kernel-owned page padding.
+ * A linear GMEM blit rounds the row to 16 pixels and the height to four rows. */
+static bool
+ann_surface_has_padded_rows(const struct ann_surface *surface, const struct ann_surface *kernel,
+    unsigned long plane, const struct ann_texture_shape *want)
+{
+	if (!surface->surface || plane || surface->planes || surface->offset || kernel->offset ||
+	    surface->surface != kernel->surface || surface->width != kernel->width ||
+	    surface->height != kernel->height || surface->rowBytes != kernel->rowBytes ||
+	    want->width != surface->width || want->height != surface->height ||
+	    want->type != 2 || want->depth != 1 || want->array_length != 1 ||
+	    want->sample_count != 1 || want->mip_levels != 1 ||
+	    (want->usage && !(want->usage & 4u)))
+		return false;
+	if (!((surface->pixelFormat == 'BGRA' && (want->pixel_format == 80 || want->pixel_format == 81)) ||
+	      (surface->pixelFormat == 'l10r' && want->pixel_format == 94)))
+		return false;
+	uint64_t pitch = surface->rowBytes, rows = surface->height;
+	return want->width && (rows & 3) && !(pitch & 63) && pitch >= (uint64_t)want->width * 4 &&
+	    surface->size <= UINT32_MAX &&
+	    surface->size == pitch * rows && kernel->size == round_page_kernel(surface->size) &&
+	    pitch * ((rows + 3) & ~3ULL) <= kernel->size;
 }
 
 /* IOSurface offsets are relative to the allocation, including for a nonzero plane 0 offset. */
@@ -658,24 +678,26 @@ typedef struct rwa_texture *(*ann_import_call)(struct rwa_device *device,
 					       int surface_id, unsigned offset,
 					       unsigned row_bytes, char *why, size_t why_size);
 
+static ann_import_call ann_padded_import;
+
 static ann_import_call
 ann_import(void)
 {
 	static ann_import_call import;
-	static int looked;
+	static dispatch_once_t once;
 
-	if (!looked) {
+	dispatch_once(&once, ^{
 		void *library = dlopen("/annibale/lib/libannibaleair.dylib", RTLD_NOW | RTLD_NOLOAD);
 
-		looked = 1;
 		if (library != NULL) {
 			*(void **)&import = dlsym(library, "rwa_texture_from_surface");
+			*(void **)&ann_padded_import = dlsym(library, "rwa_texture_from_padded_surface");
 		}
 		printf("annibaledrawable: the compiler library %s, and %s "
 		       "rwa_texture_from_surface\n",
 		    library != NULL ? "is loaded in this process" : "is not loaded here",
 		    import != NULL ? "has" : "has NOT");
-	}
+	});
 	return import;
 }
 
@@ -733,6 +755,8 @@ ann_texture_for_surface(struct rwa_device *mesa_device, const struct ann_surface
 	 * release.
 	 */
 	struct ann_texture_shape import_shape = *want;
+	if (ann_padded_import && ann_surface_has_padded_rows(&surface, &kernel, plane, want))
+		import = ann_padded_import;
 	if (import_shape.pixel_format >= 550 && import_shape.pixel_format <= 555) {
 		import_shape.pixel_format = (import_shape.pixel_format == 551 ||
 		    import_shape.pixel_format == 553 || import_shape.pixel_format == 555) ? 81 : 80;
@@ -754,11 +778,11 @@ ann_texture_for_surface(struct rwa_device *mesa_device, const struct ann_surface
 	static unsigned said;
 	if (said < 48) {
 		printf("annibaledrawable: %s import %u: surface %u plane %lu '%c%c%c%c' %ux%u, %u bytes a row "
-		    "from %u, texture %ux%u of format %u\n", getprogname(), said++, id, plane,
+		    "from %u, texture %ux%u of format %u%s\n", getprogname(), said++, id, plane,
 		    (char)(surface.pixelFormat >> 24), (char)(surface.pixelFormat >> 16),
 		    (char)(surface.pixelFormat >> 8), (char)surface.pixelFormat, surface.width,
 		    surface.height, surface.rowBytes, surface.offset, want->width, want->height,
-		    want->pixel_format);
+		    want->pixel_format, import == ann_padded_import ? " padded" : "");
 	}
 	return texture;
 }

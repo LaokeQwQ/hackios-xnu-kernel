@@ -56,7 +56,7 @@ struct Scene {
         auto *dst = reinterpret_cast<uint8_t *>(out.panel.data());
         fb_pixel_mirror mirror{out.mirror.data(), 3, 7, 17, 19};
         assert(fbDrawYuv420RectMirror(dst, w, h, pitch, &plane, crop, crop,
-            plane.yW - crop, plane.yH - crop, left, top, right, bottom, &mirror, map));
+            plane.yW - crop, plane.yH - crop, left, top, right, bottom, &mirror, nullptr));
         assert(fbCompositeOverRectMirror(dst, w, h, pitch, reinterpret_cast<uint8_t *>(ui.data()),
             uiW, uiH, (uiW + 1) * 4, l10r ? FOURCC('l','1','0','r') : FOURCC('B','G','R','A'),
             0, 0, uiW, uiH, 0, 0, w, h, &mirror, map));

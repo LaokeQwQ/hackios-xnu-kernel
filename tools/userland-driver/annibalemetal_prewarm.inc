@@ -60,6 +60,8 @@ static unsigned char (*rw_harvest_keys)[CC_SHA256_DIGEST_LENGTH];
 static unsigned rw_harvest_nkeys;
 static unsigned char (*rw_touched_keys)[CC_SHA256_DIGEST_LENGTH];
 static unsigned rw_touched_nkeys;
+static bool rw_harvest_prune_active;
+#define RW_HARVEST_PRUNE_INTERVAL 64u
 
 static volatile int rw_prewarm_stopping;
 static pthread_mutex_t rw_prewarm_exit_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -248,6 +250,42 @@ rw_harvest_is_quarantined_locked(const unsigned char key[CC_SHA256_DIGEST_LENGTH
 	return false;
 }
 
+/* The count only increases during this process's lifetime. Combine requests that
+ * arrive before the scan starts, then recheck the count for writes during the scan.
+ * The job owns only its path and never waits for a Metal device at shutdown. */
+static void
+rw_harvest_prune(void *context)
+{
+	char *root = context;
+	pthread_mutex_lock(&rw_harvest_lock);
+	while (!__atomic_load_n(&rw_prewarm_stopping, __ATOMIC_ACQUIRE)) {
+		unsigned generation = rw_harvest_nkeys / RW_HARVEST_PRUNE_INTERVAL;
+		pthread_mutex_unlock(&rw_harvest_lock);
+		(void)rw_prewarm_prune(root, NULL, NULL);
+		pthread_mutex_lock(&rw_harvest_lock);
+		if (generation == rw_harvest_nkeys / RW_HARVEST_PRUNE_INTERVAL)
+			break;
+	}
+	rw_harvest_prune_active = false;
+	pthread_mutex_unlock(&rw_harvest_lock);
+	free(root);
+}
+
+/* Called under rw_harvest_lock after a successful entry write. */
+static void
+rw_harvest_schedule_prune(const char *root)
+{
+	if (rw_harvest_prune_active || rw_harvest_nkeys % RW_HARVEST_PRUNE_INTERVAL ||
+	    __atomic_load_n(&rw_prewarm_stopping, __ATOMIC_ACQUIRE))
+		return;
+	char *copy = strdup(root);
+	if (copy) {
+		rw_harvest_prune_active = true;
+		dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), copy,
+		    rw_harvest_prune);
+	}
+}
+
 static void
 rw_harvest_record(const unsigned char key[CC_SHA256_DIGEST_LENGTH],
 		  const void *vertex_air, size_t vertex_len, const char *vertex_name,
@@ -255,7 +293,6 @@ rw_harvest_record(const unsigned char key[CC_SHA256_DIGEST_LENGTH],
 		  const struct rwa_render_shape *shape,
 		  const struct rwa_linked_function *linked, unsigned num_linked)
 {
-	bool recorded = false;
 	const char *root = rw_prewarm_root_dir();
 
 	pthread_mutex_lock(&rw_harvest_lock);
@@ -334,16 +371,13 @@ rw_harvest_record(const unsigned char key[CC_SHA256_DIGEST_LENGTH],
 		if (rw_touched_nkeys < RW_PREWARM_MAX_ENTRIES_PER_PROG) {
 			memcpy(rw_touched_keys[rw_touched_nkeys++], key, CC_SHA256_DIGEST_LENGTH);
 		}
-		recorded = true;
+		rw_harvest_schedule_prune(root);
 		if ((rw_harvest_nkeys & (rw_harvest_nkeys - 1u)) == 0) {
 			rw_print("prewarm harvest: %u pipelines recorded\n", rw_harvest_nkeys);
 		}
 	}
 done:
 	pthread_mutex_unlock(&rw_harvest_lock);
-	if (recorded) {
-		rw_request_prune(true);
-	}
 }
 
 /* Yield while foreground compile or frame commit is active; returns false on stop. */
@@ -481,17 +515,21 @@ rw_prewarm_thread(void *arg)
 			rw_prewarm_entry_free(&e);
 			continue;
 		}
+		/* A resident pipeline needs no replay. Only a miss consumes the disk
+		 * payload, which must still pass the blob and pipeline key checks. */
+		struct rwa_stitch_node *sn_bufs[RW_LINKED_MAX] = { NULL };
+		if (rw_pipe_present(job->device, e.key)) {
+			cached++;
+			goto next_entry;
+		}
 		if (!rw_prewarm_entry_load_blobs(root, &e)) {
 			bad++;
-			rw_prewarm_dlist_free(&entry_blobs);
-			rw_prewarm_entry_free(&e);
-			continue;
+			goto next_entry;
 		}
 
 		struct rwa_render_shape shape;
 		memcpy(&shape, e.shape, sizeof(shape));
 		struct rwa_linked_function linked[RW_LINKED_MAX];
-		struct rwa_stitch_node *sn_bufs[RW_LINKED_MAX] = { NULL };
 		bool conv_ok = (e.num_linked <= RW_LINKED_MAX);
 		for (unsigned i = 0; conv_ok && i < e.num_linked; i++) {
 			linked[i].name = e.linked[i].name;
@@ -527,6 +565,7 @@ rw_prewarm_thread(void *arg)
 			bad++;
 			goto next_entry;
 		}
+		/* The foreground may have populated the cache during I/O. */
 		if (rw_pipe_present(job->device, key)) {
 			cached++;
 			goto next_entry;
