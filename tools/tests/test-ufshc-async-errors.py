@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host regression test (ASan+UBSan) for UFS async completion validation and bounded error logging."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,6 +26,10 @@ HARNESS = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#if defined(__linux__)
+#define uint64_t unsigned long long  /* Darwin's %llu logging ABI */
+#endif
 
 #define SLOTS               32
 #define UCD_RESPONSE        512
@@ -58,7 +63,7 @@ static uint32_t buf_count(buf_t bp) { return bp->count; }
 static uint32_t buf_flags(buf_t bp) { return bp->flags; }
 static void buf_setresid(buf_t bp, uint32_t r) { bp->resid = r; }
 static void buf_seterror(buf_t bp, int e) { bp->error = e; }
-static void buf_biodone(buf_t bp) { bp->biodone++; }
+static void buf_biodone(buf_t bp);
 
 struct ufshc_sg {
     uint64_t pa;
@@ -73,11 +78,13 @@ struct hc_cmd {
 @HC_SLOT_STRUCT@
 
 static struct hc_slot hc_slots[SLOTS];
-static uint32_t hc_free = 0xfffffffeu;
+#define TEST_FREE 0x7ffffffeu  /* slots 0 and 31 are reserved */
+static uint32_t hc_free, hc_nslots = SLOTS - 2, hc_write_in_flight;
+static uint64_t hc_lock_ticks, hc_slot_wait_ticks, hc_most_in_flight, hc_slot_waits, hc_flight_hist[6];
 static volatile uint32_t hc_active_slots;
 static volatile uint32_t hc_pending_slots;
 static uint32_t hc_in_flight;
-static uint32_t fake_utrldbr;
+static uint32_t fake_utrldbr, mmio_reads;
 static lck_mtx_t hc_lock;
 
 static bool hc_usable = true, hc_in = true, hc_dead = false, hc_closed = false;
@@ -103,11 +110,12 @@ static void hc_say(const char *format, ...) {
     va_end(ap);
 }
 
-static void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
-static void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
-static void wakeup(void *chan) { (void)chan; }
+static void lck_mtx_lock(lck_mtx_t *l) { assert(!*l); *l = 1; }
+static void lck_mtx_unlock(lck_mtx_t *l) { assert(*l); *l = 0; }
+static void wakeup(void *chan) { assert(hc_lock && chan == &hc_free); }
 static uint32_t hc_read(uint32_t reg) {
     assert(reg == UFSHC_UTRLDBR);
+    mmio_reads++;
     return fake_utrldbr;
 }
 
@@ -138,24 +146,12 @@ static int ufs_build_sg(buf_t bp, struct ufshc_sg *sg, uint32_t max_segs, uint32
     return 0;
 }
 
-static struct hc_slot *hc_take(bool wait) {
-    (void)wait;
-    uint32_t i = (uint32_t)__builtin_ctz(hc_free);
-    hc_free &= ~(1u << i);
-    hc_in_flight++;
-    struct hc_slot *s = &hc_slots[i];
-    s->done = false;
-    s->is_async = false;
-    s->bp = NULL;
-    return s;
-}
-
-static void hc_give(struct hc_slot *s) {
-    uint32_t slot = (uint32_t)(s - hc_slots);
-    hc_free |= (1u << slot);
-    hc_in_flight--;
-    wakeup(&hc_free);
-}
+#define os_atomic_andnot(p, v, order) ((void)__atomic_and_fetch((p), ~(v), __ATOMIC_RELAXED))
+#define msleep(...) assert(!"completion thread unexpectedly blocked")
+static uint64_t mach_absolute_time(void) { return 1; }
+static void ufshc_power_busy(void) { assert(!hc_lock && hc_in_flight); }
+static void hc_leave_awake(void) { assert(hc_lock && hc_in_flight); hc_in_flight--; }
+#include "annibale_ufshc_slots.inc"
 
 static void hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t slot, uint32_t lba, uint32_t blocks) {
     (void)lun; (void)lba; (void)blocks;
@@ -203,11 +199,11 @@ static void init_slots(void) {
         hc_slots[i].utrd = utrd_mem[i];
         hc_slots[i].ucd = (volatile uint32_t *)ucd_mem[i];
     }
-    hc_free = 0xfffffffeu;
+    hc_free = TEST_FREE;
     hc_active_slots = 0;
     hc_pending_slots = 0;
     fake_utrldbr = 0;
-    hc_in_flight = 0;
+    hc_in_flight = hc_write_in_flight = 0;
 }
 
 static void set_response(uint32_t slot, uint32_t ocs, uint8_t op, uint8_t tag, uint8_t resp, uint8_t status, uint8_t sk, uint8_t asc, uint8_t ascq) {
@@ -231,12 +227,61 @@ static void set_response(uint32_t slot, uint32_t ocs, uint8_t op, uint8_t tag, u
 
 @PROCESS_COMPLETIONS@
 
+static struct buf *followup;
+static void buf_biodone(buf_t bp) {
+    assert(!hc_lock);
+    bp->biodone++;
+    if (followup) {
+        struct buf *next = followup;
+        followup = NULL;
+        assert(ufshc_strategy_async(next, 0, BLOCK, true) == 0);
+    }
+}
+
+static void check_saturation(void) {
+    struct buf writes[16] = {0};
+    for (unsigned i = 0; i < 16; i++) writes[i].count = BLOCK;
+    for (unsigned i = 0; i < 15; i++) {
+        assert(ufshc_strategy_async(&writes[i], 0, i * BLOCK, true) == 0);
+    }
+    assert(hc_write_in_flight == 15 && hc_in_flight == 15);
+    assert(hc_take_for(false, true) == NULL);
+    struct hc_slot *reader = hc_take(false);
+    assert(reader && !reader->is_write && hc_write_in_flight == 15);
+    lck_mtx_lock(&hc_lock);
+    hc_give(reader);
+    lck_mtx_unlock(&hc_lock);
+
+    /* The callback may submit a successor on this same completion thread.
+     * It must not sleep waiting for the slot that it just finished. */
+    followup = &writes[15];
+    set_response(1, OCS_SUCCESS, UPIU_RESPONSE, 1, 0, 0, 0, 0, 0);
+    fake_utrldbr &= ~2u;
+    hc_pending_slots = 2;
+    ufshc_process_completions();
+    assert(writes[0].biodone == 1 && !followup && hc_write_in_flight == 15);
+    for (unsigned i = 1; i <= 15; i++) {
+        set_response(i, OCS_SUCCESS, UPIU_RESPONSE, i, 0, 0, 0, 0, 0);
+    }
+    fake_utrldbr = 0;
+    ufshc_process_completions();
+    for (unsigned i = 0; i < 16; i++) assert(writes[i].biodone == 1);
+    assert(hc_free == TEST_FREE && !hc_in_flight && !hc_write_in_flight && !hc_active_slots);
+
+    /* A delayed ISR bit can outlive the final completion and clock vote. */
+    uint32_t reads = mmio_reads;
+    hc_pending_slots = 2;
+    ufshc_process_completions();
+    assert(mmio_reads == reads && !hc_pending_slots && hc_free == TEST_FREE);
+}
+
 static void submit_and_complete_verify_fua(struct buf *bp, uint8_t lun, uint64_t off, bool write, bool expect_fua,
     uint32_t ocs, uint8_t op, uint8_t tag_delta, uint8_t resp, uint8_t status, uint8_t sk, uint8_t asc, uint8_t ascq) {
     assert(ufshc_strategy_async(bp, lun, off, write) == 0);
     uint32_t active = hc_active_slots;
     assert(active != 0);
     uint32_t slot = (uint32_t)__builtin_ctz(active);
+    assert(hc_slots[slot].is_write == write && hc_write_in_flight == (uint32_t)write);
     assert(hc_slots[slot].lun == lun);
     assert(hc_slots[slot].lun_offset == off);
     if (write) {
@@ -251,7 +296,7 @@ static void submit_and_complete_verify_fua(struct buf *bp, uint8_t lun, uint64_t
     ufshc_process_completions();
     (void)before_comp;
     assert(bp->biodone == 1);
-    assert(hc_in_flight == 0);
+    assert(hc_in_flight == 0 && hc_write_in_flight == 0 && hc_free == TEST_FREE);
 }
 
 static void submit_and_complete(struct buf *bp, uint8_t lun, uint64_t off, bool write,
@@ -261,6 +306,11 @@ static void submit_and_complete(struct buf *bp, uint8_t lun, uint64_t off, bool 
 
 int main(void) {
     init_slots();
+    struct buf invalid = { .count = BLOCK };
+    assert(ufshc_strategy_async(&invalid, 0, (1ULL << 32) * BLOCK, false) == EINVAL);
+    invalid.count = (UINT16_MAX + 1u) * BLOCK;
+    assert(ufshc_strategy_async(&invalid, 0, 0, false) == EINVAL);
+    assert(hc_free == TEST_FREE && !hc_in_flight && !hc_write_in_flight);
 
     /* 1. Healthy async read and write (including B_FUA flag -> WRITE(10) FUA bit). */
     hc_dma_coherent = false;
@@ -336,6 +386,7 @@ int main(void) {
     assert(log_count == HC_ASYNC_ERR_LOG_CAP + 1);
     assert(strstr(log_lines[HC_ASYNC_ERR_LOG_CAP], "suppressed") != NULL);
     assert(hc_async_completions == 3 + 5 + HC_ASYNC_ERR_LOG_CAP + 10);
+    check_saturation();
     return 0;
 }
 """
@@ -354,14 +405,17 @@ source = (HARNESS
     .replace("@LOG_CAP_DECL@", intr_inc[cap_start:cap_end])
     .replace("@PROCESS_COMPLETIONS@", extract_block(intr_inc, "static void\nufshc_process_completions(", "\n}")))
 
+# Model the single ARM DSB with a host fence; the rest is production completion code.
+source = source.replace('__asm__ volatile ("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
+
 with tempfile.TemporaryDirectory() as tmp:
     cfile = Path(tmp) / "test.c"
     cfile.write_text(source)
     prog = Path(tmp) / "test"
     subprocess.run(
-        ["cc", "-std=c11", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+        [os.environ.get("CC", "cc"), f"-I{DRIVER}", "-std=c11", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
          "-Wall", "-Wextra", "-Werror", str(cfile), "-o", str(prog)],
         check=True,
     )
     subprocess.run([str(prog)], check=True)
-print("UFS async error validation & bounded logging: all assertions passed (ASan+UBSan)")
+print("UFS async completion, errors, bounded logging & saturated callback: all assertions passed (ASan+UBSan)")

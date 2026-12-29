@@ -144,6 +144,12 @@ int apfs_w_clone(struct apfs_wtx *w, uint64_t src, uint64_t dir, const char *nam
 /* The object's document id, assigned from the volume's counter the first time. */
 int apfs_w_docid(struct apfs_wtx *w, uint64_t id, uint32_t *docid);
 
+#if !defined(KERNEL) && defined(APFS_DISPOSABLE_GROWTH)
+/* Test hosts only: one dedicated, disposable copy expanded to its exact size.
+ * Commits synchronously. Discard the copy on any error; never use a live mount. */
+int apfs_w_expand_disposable(struct apfs_wtx *w, uint64_t new_blocks);
+#endif
+
 #ifndef KERNEL
 /*
  * A volume built over data already on the disk (apfs_wadopt.inc; apfs-tool annfs).  Object

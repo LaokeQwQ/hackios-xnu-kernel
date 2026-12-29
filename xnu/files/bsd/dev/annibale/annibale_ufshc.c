@@ -200,6 +200,7 @@ static uint32_t hc_free;                        /* bit i: hc_slots[i] free */
 static uint32_t hc_polled;                      /* the slot after them: ufshc_write_polled's, never in hc_free */
 static volatile uint32_t hc_active_slots;
 static volatile uint32_t hc_pending_slots;
+static volatile uint32_t hc_write_in_flight;
 static uint32_t hc_watchdog_event;
 static volatile uint32_t hc_watchdog_parked;
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
@@ -374,52 +375,7 @@ hc_leave_awake(void)
 	}
 }
 
-static struct hc_slot *
-hc_take(bool wait)
-{
-	struct hc_slot *s = NULL;
-	uint64_t t0 = mach_absolute_time();
-
-	lck_mtx_lock(&hc_lock);
-	hc_lock_ticks += mach_absolute_time() - t0;
-	while (os_atomic_load(&hc_free, acquire) == 0 && wait && !hc_dead && hc_in) {
-		uint64_t w0 = mach_absolute_time();
-
-		hc_slot_waits++;
-		msleep(&hc_free, &hc_lock, PRIBIO, "ufshc", NULL);
-		hc_slot_wait_ticks += mach_absolute_time() - w0;
-	}
-	uint32_t cur = os_atomic_load(&hc_free, acquire);
-	if (cur != 0 && hc_in && !hc_dead) {
-		uint32_t i = (uint32_t)__builtin_ctz(cur);
-
-		os_atomic_andnot(&hc_free, (1u << i), relaxed);
-		s = &hc_slots[i];
-		s->done = false;
-		s->is_async = false;
-		s->bp = NULL;
-		uint32_t f = os_atomic_inc_orig(&hc_in_flight, relaxed) + 1;
-		if (f > hc_most_in_flight) {
-			hc_most_in_flight = f;
-		}
-		hc_flight_hist[f <= 1 ? 0 : f <= 2 ? 1 : f <= 4 ? 2 : f <= 8 ? 3 : f <= 16 ? 4 : 5]++;
-	}
-	lck_mtx_unlock(&hc_lock);
-	if (s != NULL) {
-		ufshc_power_busy();
-	}
-	return s;
-}
-
-/* The caller holds hc_lock, as does the callout when it checks the idle deadline. */
-static void
-hc_give(struct hc_slot *s)
-{
-	uint32_t slot = (uint32_t)(s - hc_slots);
-	os_atomic_or(&hc_free, (1u << slot), release);
-	hc_leave_awake();
-	wakeup(&hc_free);
-}
+#include "annibale_ufshc_slots.inc"
 
 #include "annibale_ufshc_rw.inc"
 #include "annibale_ufshc_rpmb.inc"

@@ -15,6 +15,11 @@ def extract_ioctl_block():
     h_end = text.index("/* The inode record again", h_start)
     fn_start = text.index("#define APFS_DIRSTAT_QUEUE_MAX")
     fn_end = text.index("/* ------------------------------------------------------------------ attributes */", fn_start)
+    # Compile the original include in its real position, not an include in the mocks.
+    fpfs = text.index('#include "apfs_fpfs_compat.h"')
+    assert fn_start < fpfs < fn_end
+    for dependency in ("#define APFS_WCALL(", "apfs_node_refresh(struct", "apfs_parent_syncroot(struct"):
+        assert text.index(dependency) < fpfs
     return text[h_start:h_end] + "\n" + text[fn_start:fn_end]
 
 
@@ -48,6 +53,12 @@ HARNESS = r"""
 #define APFS_WA_FLAGS 0x08u
 #define APFS_WA_IFLAGS 0x200u
 #define UF_COMPRESSED 0x00000020u
+#define APFS_DECMPFS_XATTR_NAME "com.apple.decmpfs"
+#define APFS_FPFS_HOST_TEST 1
+#ifndef ENOATTR
+#define ENOATTR ENODATA
+#endif
+#define APFS_ROOT_DIR_INO_NUM 2
 #define F_FULLFSYNC 51
 #define F_BARRIERFSYNC 85
 #define Z_WAITOK 0
@@ -62,7 +73,7 @@ typedef int (*apfs_dir_cb)(void *ctx, const char *name, size_t name_len, uint64_
 
 struct apfs_nx { uint32_t block_size; };
 struct apfs_vol { uint16_t role; };
-struct apfs_wtx { int dummy; };
+struct apfs_wtx; /* opaque to vnode operations */
 struct apfs_wattr { uint32_t set, flags; uint64_t iflags_on, iflags_off; };
 struct apfs_inode {
     uint64_t obj_id, parent_id, internal_flags, size, alloced_size;
@@ -108,6 +119,18 @@ static void apfs_node_refresh(struct apfs_mount *am, struct apfs_node *an) { (vo
 static void apfs_wdirty(struct apfs_mount *am, bool here) { (void)am; (void)here; }
 static int apfs_w_setattr(struct apfs_wtx *w, uint64_t id, struct apfs_wattr *a) { (void)w; (void)id; (void)a; return 0; }
 static uint64_t apfs_parent_syncroot(struct apfs_mount *am, struct apfs_node *an) { (void)am; (void)an; return 0; }
+static int mock_xattr_set_calls = 0;
+static int mock_xattr_rm_calls = 0;
+static int apfs_w_setxattr(struct apfs_wtx *w, uint64_t id, const char *name, const void *data, size_t len, int flags) {
+    (void)w; (void)id; (void)name; (void)data; (void)len; (void)flags;
+    mock_xattr_set_calls++;
+    return 0;
+}
+static int apfs_w_rmxattr(struct apfs_wtx *w, uint64_t id, const char *name) {
+    (void)w; (void)id; (void)name;
+    mock_xattr_rm_calls++;
+    return 0;
+}
 static int apfs_graft_ioctl(vnode_t vp, u_long cmd, caddr_t data, vfs_context_t ctx) {
     (void)vp; (void)cmd; (void)data; (void)ctx; return ENOTTY;
 }
@@ -170,6 +193,7 @@ static int apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, v
 """
 
 TESTS = r"""
+struct apfs_wtx { int dummy; };
 int main(void) {
     struct apfs_wtx wtx = {0};
     struct apfs_mount am = { .am_nx = { .block_size = 4096 }, .am_w = &wtx };
@@ -181,6 +205,18 @@ int main(void) {
 
     struct vnode dir_vp = { .isdir = 1, .node = { .an_mount = &am, .an_id = 10, .an_ino = mock_inodes[10] } };
     struct vnode reg_vp = { .isdir = 0, .node = { .an_mount = &am, .an_id = 11, .an_ino = mock_inodes[11] } };
+
+    /* A writable mount does not prove exclusive ownership of trailing blocks.
+       The ioctl must neither mutate the request nor report a no-op success. */
+    uint64_t size = 16ULL << 30;
+    struct vnop_ioctl_args grow = { .a_vp = &dir_vp, .a_command = APFS_IOC_RESIZE_CONTAINER,
+                                   .a_data = (caddr_t)&size };
+    assert(apfs_vnop_ioctl(&grow) == ENOTSUP && size == (16ULL << 30));
+    size = 0;
+    assert(apfs_vnop_ioctl(&grow) == ENOTSUP && size == 0);
+    mock_wtx_broken = true;
+    assert(apfs_vnop_ioctl(&grow) == EROFS);
+    mock_wtx_broken = false;
 
     /* 1. Purgeable ioctls match macOS APFS contract (no ENOTTY). */
     uint64_t pflags = 0xdeadbeefULL;
@@ -197,9 +233,21 @@ int main(void) {
     ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_UPDATE_PURGENCY, .a_data = (caddr_t)&up };
     assert(apfs_vnop_ioctl(&ap) == 0);
 
-    struct apfs_purgeable_ext pext = {0};
+    struct apfs_purgeable_ext pext;
+    memset(&pext, 0x77, sizeof(pext));
     ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_GET_PURGEABLE_EXT, .a_data = (caddr_t)&pext };
-    assert(apfs_vnop_ioctl(&ap) == ENOTSUP);
+    assert(apfs_vnop_ioctl(&ap) == 0 && pext.words[0] == 0 && pext.words[1] == 0);
+
+    struct apfs_purgeable_ext_48 pext48;
+    memset(&pext48, 0x88, sizeof(pext48));
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_GET_PURGEABLE_EXT_48, .a_data = (caddr_t)&pext48 };
+    assert(apfs_vnop_ioctl(&ap) == 0);
+    for (int i = 0; i < 6; i++) assert(pext48.words[i] == 0);
+
+    memset(&pext48, 0x99, sizeof(pext48));
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_SET_PURGEABLE_EXT, .a_data = (caddr_t)&pext48 };
+    assert(apfs_vnop_ioctl(&ap) == 0);
+    for (int i = 0; i < 6; i++) assert(pext48.words[i] == 0);
 
     /* 2. Dir stats on regular file returns EINVAL. */
     uint64_t arg = 0;
@@ -360,6 +408,51 @@ int main(void) {
     ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_CLONEGROUP_ITERATE, .a_data = (caddr_t)&cgi };
     assert(apfs_vnop_ioctl(&ap) == ENOTSUP);
 
+    /* 11. FPFS dataless cmpfs, sync root, and revoke children contracts. */
+    uint8_t decmp_hdr[16] = {
+        0x66, 0x70, 0x6d, 0x63, /* 'fpmc' */
+        0x01, 0x00, 0x00, 0x80, /* 0x80000001 dataless */
+        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    struct apfs_dataless_cmpfs_arg darg = { .data_ptr = (uint64_t)(uintptr_t)decmp_hdr, .data_len = sizeof(decmp_hdr) };
+    ap = (struct vnop_ioctl_args){ .a_vp = &reg_vp, .a_command = APFS_IOC_SET_DATALESS_CMPFS_ATTRS, .a_data = (caddr_t)&darg };
+    assert(apfs_vnop_ioctl(&ap) == 0 && mock_xattr_set_calls == 1);
+
+    /* IOC arguments are byte buffers. Exercise valid fields at an odd address
+     * as well as native alignment, without changing either 64-bit ABI. */
+    _Alignas(uint64_t) unsigned char packed_arg[sizeof(darg) + 2] = { 0 };
+    memcpy(packed_arg + 1, &darg, sizeof(darg));
+    ap.a_data = (caddr_t)(packed_arg + 1);
+    assert(apfs_vnop_ioctl(&ap) == 0 && mock_xattr_set_calls == 2);
+    ap.a_data = (caddr_t)&darg;
+
+    uint8_t bad_hdr[16] = { 0 };
+    darg.data_ptr = (uint64_t)(uintptr_t)bad_hdr;
+    assert(apfs_vnop_ioctl(&ap) == EINVAL);
+    darg.data_len = 8;
+    assert(apfs_vnop_ioctl(&ap) == EINVAL);
+
+    uint32_t unset_arg = 0;
+    ap = (struct vnop_ioctl_args){ .a_vp = &reg_vp, .a_command = APFS_IOC_UNSET_DATALESS_CMPFS_ATTRS, .a_data = (caddr_t)&unset_arg };
+    assert(apfs_vnop_ioctl(&ap) == 0 && mock_xattr_rm_calls == 1);
+
+    uint64_t rev_arg = 0;
+    ap = (struct vnop_ioctl_args){ .a_vp = &reg_vp, .a_command = APFS_IOC_REVOKE_CHILDREN, .a_data = (caddr_t)&rev_arg };
+    assert(apfs_vnop_ioctl(&ap) == ENOTDIR);
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_REVOKE_CHILDREN, .a_data = (caddr_t)&rev_arg };
+    assert(apfs_vnop_ioctl(&ap) == 0);
+
+    uint64_t sr_id = 999;
+    dir_vp.node.an_ino.internal_flags |= APFS_INODE_IS_SYNC_ROOT;
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_GET_SYNC_ROOT, .a_data = (caddr_t)&sr_id };
+    assert(apfs_vnop_ioctl(&ap) == 0 && sr_id == dir_vp.node.an_id);
+    _Alignas(uint64_t) unsigned char packed_id[sizeof(sr_id) + 2];
+    memset(packed_id, 0x5a, sizeof(packed_id));
+    ap.a_data = (caddr_t)(packed_id + 1);
+    assert(apfs_vnop_ioctl(&ap) == 0);
+    memcpy(&sr_id, packed_id + 1, sizeof(sr_id));
+    assert(sr_id == dir_vp.node.an_id && packed_id[0] == 0x5a && packed_id[sizeof(sr_id) + 1] == 0x5a);
+
     kfree_data(am.am_dirstats, APFS_DIRSTAT_MAX * sizeof(*am.am_dirstats));
     puts("PASS: APFS vnop_ioctl dir-stats and purgeable contract tests passed");
     return 0;
@@ -375,7 +468,8 @@ def main():
         cfile.write_text(HARNESS + "\n" + prod + "\n" + TESTS)
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-function", "-fsanitize=address,undefined", str(cfile), "-o", str(binary)],
+             "-Wno-unused-function", "-DKERNEL=1", "-I", str(APFS_DIR), "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+             str(cfile), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary)], check=True)

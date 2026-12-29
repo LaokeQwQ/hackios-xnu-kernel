@@ -552,6 +552,9 @@ apfs_parent_syncroot(struct apfs_mount *am, struct apfs_node *an)
 #define APFS_DIRSTAT_BATCH_MAX 2048
 #define APFS_DIRSTAT_NODES_MAX 32768
 
+/* Uses APFS_WCALL, apfs_node_refresh and apfs_parent_syncroot above. */
+#include "apfs_fpfs_compat.h"
+
 struct apfs_dirstat_walk {
 	uint64_t dirs[APFS_DIRSTAT_QUEUE_MAX];
 	uint64_t child_ids[APFS_DIRSTAT_BATCH_MAX];
@@ -896,6 +899,8 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		bzero(ap->a_data, sizeof(struct apfs_fs_purgeable));
 		return 0;
 	case APFS_IOC_GET_PURGEABLE_EXT:
+		bzero(ap->a_data, sizeof(struct apfs_purgeable_ext));
+		return 0;
 	case APFS_IOC_CLONEGROUP_ITERATE:
 		return ENOTSUP;
 	case APFS_IOC_SET_SYNCROOT:
@@ -918,8 +923,14 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 	case APFS_IOC_PARENT_SYNCROOT:
 		*(uint64_t *)ap->a_data = apfs_parent_syncroot(am, an);
 		return 0;
-	default:
+	default: {
+		int fpfs_handled = 0;
+		int fpfs_err = apfs_fpfs_ioctl(vp, am, an, w, ap->a_command, ap->a_data, &fpfs_handled);
+		if (fpfs_handled) {
+			return fpfs_err;
+		}
 		return apfs_graft_ioctl(vp, ap->a_command, ap->a_data, ap->a_context);    /* else ENOTTY */
+	}
 	}
 }
 

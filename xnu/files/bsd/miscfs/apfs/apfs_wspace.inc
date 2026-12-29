@@ -258,15 +258,13 @@ out:
 	return error;
 }
 
-void
-wsp_unload(struct apfs_wtx *w)
+static void
+wsp_release(struct wspace *sp, uint32_t bs)
 {
-	struct wspace *sp = &w->sp;
-
 	if (sp->chunks != NULL) {
 		for (uint64_t i = 0; i < sp->chunk_count; i++) {
 			if (sp->chunks[i].bitmap != NULL) {
-				apfs_free(sp->chunks[i].bitmap, w->bs);
+				apfs_free(sp->chunks[i].bitmap, bs);
 			}
 		}
 		apfs_free(sp->chunks, sp->chunk_count * sizeof(*sp->chunks));
@@ -281,10 +279,10 @@ wsp_unload(struct apfs_wtx *w)
 		apfs_free(sp->cab_addr, sp->cab_count * sizeof(*sp->cab_addr));
 	}
 	if (sp->sm != NULL) {
-		apfs_free(sp->sm, w->bs);
+		apfs_free(sp->sm, bs);
 	}
 	if (sp->ip_bm != NULL) {
-		apfs_free(sp->ip_bm, w->bs);
+		apfs_free(sp->ip_bm, bs);
 	}
 	if (sp->freed != NULL) {
 		apfs_free(sp->freed, sp->freed_cap * sizeof(*sp->freed));
@@ -293,6 +291,12 @@ wsp_unload(struct apfs_wtx *w)
 		apfs_free(sp->ip_freed, sp->ip_freed_cap * sizeof(*sp->ip_freed));
 	}
 	memset(sp, 0, sizeof(*sp));
+}
+
+void
+wsp_unload(struct apfs_wtx *w)
+{
+	wsp_release(&w->sp, w->bs);
 }
 
 static int
@@ -874,3 +878,174 @@ out:
 	apfs_free(blk, w->bs);
 	return error;
 }
+
+#if !defined(KERNEL) && defined(APFS_DISPOSABLE_GROWTH)
+/*
+ * Host-only, for a disposable, dedicated copy of a single container. The caller
+ * owns the whole backing store, including the new tail, and discards that copy on
+ * failure. In particular a device length alone never establishes that contract
+ * on a mounted system. Keep the old geometry and allocator intact until commit.
+ */
+int
+apfs_w_expand_disposable(struct apfs_wtx *w, uint64_t new_blocks)
+{
+	if (w == NULL || w->nx == NULL || w->bs == 0 || new_blocks == 0) {
+		return EINVAL;
+	}
+	struct apfs_nx *nx = w->nx;
+	struct wspace *sp = &w->sp;
+	if (w->broken || !nx->writable || nx->dev.read == NULL ||
+	    nx->dev.write == NULL || nx->dev.flush == NULL) {
+		return EROFS;
+	}
+	if (w->open || w->nblk != 0 || nx->view_xid != 0 || sp->nfreed != 0 ||
+	    sp->nip_freed != 0 || w->place != 0 || w->alloc_end != 0) {
+		return EBUSY;
+	}
+	if (nx->dev.size == 0 || nx->dev.size % w->bs != 0 ||
+	    new_blocks != nx->dev.size / w->bs || new_blocks <= sp->block_count) {
+		return EINVAL;
+	}
+	if (w->bs != APFS_NX_MINIMUM_BLOCK_SIZE || nx->block_size != w->bs ||
+	    sp->sm_size != w->bs || sp->block_count == 0 || sp->ip_blocks > (uint64_t)w->bs * 8 ||
+	    nx->block_count != sp->block_count || w_le64(w->nxsb + 40) != sp->block_count ||
+	    w_le64(w->nxsb + 16) != nx->xid || nx->xid >= UINT64_MAX - 1 ||
+	    sp->free_count > sp->block_count || sp->per_chunk != w->bs * 8 ||
+	    sp->per_cib == 0 || sp->per_cib > (w->bs - 40) / 32 ||
+	    sp->chunk_count != 1 + (sp->block_count - 1) / sp->per_chunk ||
+	    sp->cib_count != 1 + (sp->chunk_count - 1) / sp->per_cib) {
+		return EIO;
+	}
+
+	uint64_t chunks = 1 + (new_blocks - 1) / sp->per_chunk;
+	uint64_t cibs = 1 + (chunks - 1) / sp->per_cib;
+	uint64_t cabs = 0;
+	if (sp->cab_count != 0) {
+		if (sp->per_cab == 0 || sp->per_cab > (w->bs - 40) / 8 ||
+		    sp->cab_count != 1 + (sp->cib_count - 1) / sp->per_cab) {
+			return EIO;
+		}
+		cabs = 1 + (cibs - 1) / sp->per_cab;
+	}
+
+	/* Only the trailing address table may grow. Never cover the pool's ring. */
+	uint32_t off = w_le32(sp->sm + SM_ADDR_OFFSET);
+	if (off < SM_IP_NEXT_OFF + sizeof(uint32_t) || off > w->bs ||
+	    (uint64_t)w_le32(sp->sm + SM_IP_XID_OFF) + 8 > off ||
+	    (uint64_t)w_le32(sp->sm + SM_IP_BITMAP_OFF) + 2 > off ||
+	    (uint64_t)w_le32(sp->sm + SM_IP_NEXT_OFF) + 2ULL * sp->ip_bm_blocks > off) {
+		return EOPNOTSUPP;
+	}
+	/*
+	 * The volume COW may dirty old chunks too. Reserve a full replacement
+	 * generation, including the previously partial CIB and every CAB. Pool
+	 * blocks from the previous checkpoint cannot be reused during this one.
+	 */
+	if ((cabs != 0 ? cabs : cibs) > (w->bs - off) / 8 ||
+	    chunks + cibs + cabs > wsp_ip_free_blocks(w)) {
+		return ENOSPC;
+	}
+	for (uint64_t i = 0; i < sp->chunk_count; i++) {
+		const struct wchunk *ch = &sp->chunks[i];
+		uint64_t remaining = sp->block_count - i * sp->per_chunk;
+		if (ch->dirty || sp->cib_dirty[i / sp->per_cib] ||
+		    ch->addr != i * sp->per_chunk ||
+		    ch->blocks != (remaining < sp->per_chunk ? remaining : sp->per_chunk) ||
+		    ch->free > ch->blocks) {
+			return EIO;
+		}
+	}
+
+	/* Copy all mutable metadata. Clean chunk bitmaps can be reread lazily. */
+	struct wspace next = *sp;
+	next.freed = NULL;
+	next.freed_cap = 0;
+	next.ip_freed = NULL;
+	next.ip_freed_cap = 0;
+	next.block_count = new_blocks;
+	next.chunk_count = chunks;
+	next.cib_count = (uint32_t)cibs;
+	next.cab_count = (uint32_t)cabs;
+	next.free_count += new_blocks - sp->block_count;
+	next.chunks = apfs_alloc(chunks * sizeof(*next.chunks));
+	next.cib_addr = apfs_alloc(cibs * sizeof(*next.cib_addr));
+	next.cib_dirty = apfs_alloc(cibs * sizeof(*next.cib_dirty));
+	next.cab_addr = cabs ? apfs_alloc(cabs * sizeof(*next.cab_addr)) : NULL;
+	next.sm = apfs_alloc(w->bs);
+	next.ip_bm = apfs_alloc(w->bs);
+	uint8_t *sb = apfs_alloc(w->bs);
+	int error = ENOMEM;
+	if (next.chunks == NULL || next.cib_addr == NULL || next.cib_dirty == NULL ||
+	    (cabs && next.cab_addr == NULL) || next.sm == NULL || next.ip_bm == NULL || sb == NULL) {
+		goto done;
+	}
+	memcpy(sb, w->nxsb, w->bs);
+	memcpy(next.sm, sp->sm, w->bs);
+	memcpy(next.ip_bm, sp->ip_bm, w->bs);
+	memcpy(next.cib_addr, sp->cib_addr, sp->cib_count * sizeof(*sp->cib_addr));
+	if (cabs) {
+		memcpy(next.cab_addr, sp->cab_addr, sp->cab_count * sizeof(*sp->cab_addr));
+	}
+	for (uint64_t i = 0; i < sp->chunk_count; i++) {
+		next.chunks[i] = sp->chunks[i];
+		next.chunks[i].bitmap = NULL;
+	}
+	for (uint64_t i = sp->chunk_count - 1; i < chunks; i++) {
+		struct wchunk *ch = &next.chunks[i];
+		ch->addr = i * sp->per_chunk;
+		uint64_t rem = new_blocks - ch->addr;
+		uint32_t want = (uint32_t)(rem < sp->per_chunk ? rem : sp->per_chunk);
+		if (want == ch->blocks) {
+			continue;
+		}
+		error = wsp_bitmap(w, ch);
+		if (error) {
+			goto done;
+		}
+		for (uint32_t bit = ch->blocks; bit < want; bit++) {
+			bit_set(ch->bitmap, bit, false);
+		}
+		ch->free += want - ch->blocks;
+		ch->blocks = want;
+		ch->dirty = true;
+		next.cib_dirty[i / sp->per_cib] = true;
+	}
+
+	w_put_le64(next.sm + 48, new_blocks);
+	w_put_le64(next.sm + SM_CHUNK_COUNT, chunks);
+	w_put_le32(next.sm + SM_CIB_COUNT, next.cib_count);
+	w_put_le32(next.sm + SM_CAB_COUNT, next.cab_count);
+	w_put_le64(next.sm + SM_FREE_COUNT, next.free_count);
+	w_put_le64(sb + 40, new_blocks);
+
+	/* Begin against the old view, never in the middle of someone else's tx. */
+	error = wtx_begin(w);
+	if (error) {
+		goto done;
+	}
+	struct wspace old = *sp;
+	uint8_t *old_sb = w->nxsb;
+	*sp = next;
+	w->nxsb = sb;
+	nx->block_count = new_blocks;
+	w->ops++;
+	error = apfs_wtx_commit(w);
+	if (error) {
+		/* Commit poisoned the handle. Restore geometry, not writability.
+		 * The disposable backing copy itself must not be published. */
+		next = *sp;
+		*sp = old;
+		w->nxsb = old_sb;
+		nx->block_count = old.block_count;
+	} else {
+		next = old;
+		sb = old_sb;
+	}
+done:
+	wsp_release(&next, w->bs);
+	if (sb != NULL) {
+		apfs_free(sb, w->bs);
+	}
+	return error;
+}
+#endif /* host-only disposable copy */

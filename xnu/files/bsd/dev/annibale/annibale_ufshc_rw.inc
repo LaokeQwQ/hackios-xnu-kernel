@@ -50,7 +50,7 @@ ufshc_add_write_range(uint8_t lun, uint64_t start_lba, uint64_t end_lba)
 static bool
 hc_write_inside(uint8_t lun, uint64_t lba, uint64_t blocks)
 {
-	if (lun != hc_write_lun) {
+	if (lun != hc_write_lun || blocks == 0 || blocks > UINT64_MAX - lba) {
 		return false;
 	}
 	for (unsigned i = 0; i < hc_write_ranges; i++) {
@@ -597,7 +597,7 @@ hc_ring_for_link_state(struct hc_slot *s, bool link_probe)
 {
 	uint32_t bit = 1u << s->number;
 	boolean_t istate;
-	bool ok;
+	bool ok, async = s->is_async;
 
 	lck_mtx_lock(&hc_lock);
 	istate = ml_set_interrupts_enabled(FALSE);
@@ -606,14 +606,14 @@ hc_ring_for_link_state(struct hc_slot *s, bool link_probe)
 	    !(hc_read(UFSHC_IS) & IS_FATAL) : hc_can_ring(bit);
 	if (ok) {
 		s->start_time = mach_absolute_time();
-		if (s->is_async) {
+		if (async) {
 			os_atomic_or(&hc_active_slots, bit, release);
 		}
 		hc_write(UFSHC_UTRLDBR, bit);
 	}
 	ml_set_interrupts_enabled(istate);
 	lck_mtx_unlock(&hc_lock);
-	if (ok && s->is_async) {
+	if (ok && async) {   /* completion may already have recycled the slot */
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		if (__builtin_expect(os_atomic_load(&hc_watchdog_parked, acquire) != 0, 0) &&
 		    os_atomic_cmpxchg(&hc_watchdog_parked, 1u, 0u, acq_rel)) {
@@ -840,7 +840,7 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len, bool
 		while (len > 0 && error == 0 && tail - head < SLOTS) {
 			uint64_t first = offset / BLOCK;
 			uint64_t blocks = len / BLOCK;
-			struct hc_slot *s = hc_take(head == tail);
+			struct hc_slot *s = hc_take_for(head == tail, true);
 			struct hc_cmd c;
 			int e;
 
@@ -927,7 +927,7 @@ ufshc_write_polled(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t le
 	if (!hc_usable || hc_polled == 0 || !hc_write_enabled) {
 		return ENXIO;
 	}
-	if (offset % BLOCK != 0 || len % BLOCK != 0 || (offset + len) / BLOCK > 0xffffffffULL) {
+	if (offset % BLOCK != 0 || len % BLOCK != 0 || offset / BLOCK + len / BLOCK > UINT32_MAX) {
 		return EINVAL;
 	}
 	ufshc_power_late();
@@ -980,18 +980,20 @@ ufshc_write_polled(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t le
 		sc.upiu[3] = (uint8_t)hc_polled;
 		sc.upiu[16] = 0x35; /* SYNCHRONIZE CACHE(10) */
 		sc.dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
-		if (hc_place(s, &sc, 0) == 0 && hc_can_ring(bit)) {
-			hc_write(UFSHC_UTRLDBR, bit);
-			for (started = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & bit) != 0;) {
-				if (hc_us_since(started) > POLLED_TIMEOUT_US) {
-					return ETIMEDOUT;
-				}
-				__builtin_arm_yield();
+		int error = hc_place(s, &sc, 0);
+		if (error != 0 || !hc_can_ring(bit)) {
+			return error != 0 ? error : ENXIO;
+		}
+		hc_write(UFSHC_UTRLDBR, bit);
+		for (started = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & bit) != 0;) {
+			if (hc_us_since(started) > POLLED_TIMEOUT_US) {
+				return ETIMEDOUT;
 			}
-			__asm__ volatile ("dsb sy" ::: "memory");
-			if (!hc_answer_ok(s, false)) {
-				return EIO;
-			}
+			__builtin_arm_yield();
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		if (!hc_answer_ok(s, false)) {
+			return EIO;
 		}
 	}
 	return 0;
@@ -1015,7 +1017,8 @@ ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write)
 	if (is_write && !hc_write_enabled) {
 		return EROFS;
 	}
-	if (count == 0 || count % BLOCK != 0 || lun_offset % BLOCK != 0) {
+	if (count == 0 || count % BLOCK != 0 || lun_offset % BLOCK != 0 ||
+	    first_lba + blocks > UINT32_MAX || blocks > UINT16_MAX) {
 		return EINVAL;
 	}
 	if (is_write) {
@@ -1029,7 +1032,7 @@ ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write)
 		return err;
 	}
 
-	s = hc_take(true);
+	s = hc_take_for(true, is_write);
 	if (s == NULL) {
 		return ENXIO;
 	}
@@ -1064,7 +1067,6 @@ ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write)
 	s->lun = lun;
 	s->lun_offset = lun_offset;
 	s->blocks = blocks;
-	s->is_write = is_write;
 	s->is_async = true;
 	s->done = false;
 	s->error = 0;
@@ -1090,7 +1092,7 @@ ufshc_sync_cache(uint8_t lun)
 	if (!hc_usable || !hc_in || hc_dead || hc_closed || !hc_write_enabled) {
 		return ENXIO;
 	}
-	s = hc_take(true);
+	s = hc_take_for(true, true);
 	if (s == NULL) {
 		return ENXIO;
 	}
@@ -1132,7 +1134,7 @@ ufshc_unmap(uint8_t lun, uint64_t lba, uint32_t blocks)
 		return EPERM;
 	}
 
-	s = hc_take(true);
+	s = hc_take_for(true, true);
 	if (s == NULL) {
 		return ENXIO;
 	}

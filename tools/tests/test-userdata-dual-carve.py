@@ -191,14 +191,18 @@ class Carve(unittest.TestCase):
             with self.subTest(root=root, var=var):
                 self.assert_carve_refused(parts, root, var)
 
-    def test_new_carve_prints_stock_writes_only_if_they_fit(self):
+    def test_new_carve_reports_fit_without_device_instructions(self):
         parts = [(33, 'userdata', 16 * GIB // BS, LAST_USABLE)]
         # The stock images exceed 14 GiB by 512 blocks.
         for size, fits in ((14, False), (15, True)):
-            r, _ = self.run_tool(parts, '--root-gib', str(size))
+            r, d = self.run_tool(parts, '--root-gib', str(size))
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual('dd if=appos.dmg' in r.stdout, fits)
-            self.assertEqual('dd if=os.dmg' in r.stdout, fits)
+            self.assertTrue(Path(d, 'gpt-head.new').is_file() and Path(d, 'gpt-tail.new').is_file())
+            self.assertEqual('23G90 containers exceed' in r.stdout, not fits)
+            self.assertIn('Offline GPT candidates only', r.stdout)
+            self.assertNotIn('dd if=', r.stdout)
+            self.assertNotIn('f2fs-resize /data', r.stdout)
+            self.assertNotIn('are ready!', r.stdout)
 
     def test_new_carve_refuses_overlapping_partitions(self):
         first = 16 * GIB // BS
@@ -251,7 +255,8 @@ class Carve(unittest.TestCase):
         seg_info = ''.join(f'  {i} ' + ('0|0 ' * 10) + '\n' for i in range(new_segs, segs_main, 10))
         r, d = self.run_tool(parts, '--root-gib', '16', '--var-gib', '104', meta=meta, seg_info=seg_info)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('all tail segments are empty and safe to shrink', r.stdout)
+        self.assertIn('all reported tail segments are empty; live state not checked', r.stdout)
+        self.assertNotIn('safe to shrink', r.stdout)
         e = self.entries(d)
         self.assertEqual(e['userdata']['last'], LAST_USABLE - cut_segs * 512)
 

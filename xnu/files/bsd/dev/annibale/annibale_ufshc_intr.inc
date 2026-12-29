@@ -109,11 +109,13 @@ ufshc_process_completions(void)
 {
 	uint32_t pending = os_atomic_xchg(&hc_pending_slots, 0, acquire);
 	uint32_t active = os_atomic_load(&hc_active_slots, acquire);
-	if ((pending | active) == 0) {
-		return;                         /* and the controller's clocks may be off */
+	/* A delayed interrupt or watchdog observation can outlive the last active
+	 * slot and its clock vote. Pending bits alone never authorize MMIO. */
+	if (active == 0) {
+		return;
 	}
 	uint32_t dbr = hc_read(UFSHC_UTRLDBR);
-	uint32_t done = pending | (active & ~dbr);
+	uint32_t done = active & (pending | ~dbr);
 
 	if (done == 0) {
 		return;
@@ -201,13 +203,12 @@ ufshc_process_completions(void)
 			}
 
 			os_atomic_inc(&hc_async_completions, relaxed);
-			/* Executed in kernel thread context outside lock; buf_biodone is strictly forbidden in ISR */
-			buf_biodone(bp);
-
-			/* Slot return and wakeup strictly under hc_lock to eliminate lost-wakeup race with hc_take */
+			/* Release the slot and write credit before a callback can submit more
+			 * I/O on this same completion thread. Do not touch s after this. */
 			lck_mtx_lock(&hc_lock);
 			hc_give(s);
 			lck_mtx_unlock(&hc_lock);
+			buf_biodone(bp);  /* thread context only, outside hc_lock */
 		}
 	}
 }

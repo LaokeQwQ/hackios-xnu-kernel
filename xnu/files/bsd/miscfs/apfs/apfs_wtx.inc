@@ -665,7 +665,19 @@ apfs_wtx_commit(struct apfs_wtx *w)
 		goto fail;
 	}
 	/* live now; block zero is only where a reader starts looking */
+#if !defined(KERNEL) && defined(APFS_DISPOSABLE_GROWTH)
+	/* A new extent must also be discoverable from block zero. Do not publish
+	 * the disposable copy after a failed header write or final flush. */
+	error = nx->dev.write(nx->dev.ctx, 0, w->nxsb, w->bs);
+	if (!error) {
+		error = wtx_flush(w);
+	}
+	if (error) {
+		goto fail;
+	}
+#else
 	(void)nx->dev.write(nx->dev.ctx, 0, w->nxsb, w->bs);
+#endif
 
 	for (uint32_t i = 0; i < n; i++) {
 		apfs_nx_cache_forget(nx, list[i].addr);

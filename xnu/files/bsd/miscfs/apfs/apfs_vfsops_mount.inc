@@ -26,6 +26,23 @@ apfs_free_mount(struct apfs_mount *am)
 	kfree_type(struct apfs_mount, am);
 }
 
+/* The next NXSB can follow this one immediately, even on a writable device. */
+static bool
+apfs_mount_extent(uint64_t base, uint64_t devsize, uint32_t devblock,
+    uint64_t blocks, uint32_t bs, uint64_t *extent)
+{
+	if (devblock == 0 || bs < APFS_NX_MINIMUM_BLOCK_SIZE || bs > APFS_NX_MAXIMUM_BLOCK_SIZE ||
+	    (bs & (bs - 1)) != 0 || blocks < 16 || blocks > (UINT64_MAX - base) / bs) {
+		return false;
+	}
+	uint64_t size = blocks * bs;
+	if (size % devblock != 0 || (devsize != 0 && base + size > devsize)) {
+		return false;
+	}
+	*extent = size;
+	return true;
+}
+
 /*
  * Which container of the device and which volume of it: containers lie back to back, each
  * saying in its superblock how big it is (nx_block_count blocks of nx_block_size), so the
@@ -52,6 +69,9 @@ apfs_volume_open(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t containe
 		return EINVAL;
 	}
 	(void)VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&devblocks, 0, ioctl_ctx);
+	if (devblocks > UINT64_MAX / devblock) {
+		return EINVAL;
+	}
 
 	am = kalloc_type(struct apfs_mount, Z_WAITOK | Z_ZERO);
 	if (am == NULL) {
@@ -101,9 +121,7 @@ apfs_volume_open(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t containe
 			for (int b = 7; b >= 0; b--) {
 				bc = (bc << 8) | sb[40 + b];
 			}
-			nx_size = bc * bs;
-			if (bs < 4096 || bc == 0 || (nx_size % devblock) != 0 ||
-			    (devsize != 0 && dc->dc_base + nx_size > devsize)) {
+			if (!apfs_mount_extent(dc->dc_base, devsize, devblock, bc, bs, &nx_size)) {
 				printf("apfs: container %u: %llu blocks of %u do not fit the device\n", i,
 				    (unsigned long long)bc, bs);
 				error = EINVAL;
@@ -126,6 +144,7 @@ apfs_volume_open(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t containe
 
 	bzero(&dev, sizeof(dev));
 	dev.ctx = dc;
+	/* Container extent, not a free-space claim on the rest of the device. */
 	dev.size = nx_size;
 	dev.read = apfs_dev_read;
 	dev.read_data = apfs_dev_read_data;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Carve dual iOS partitions (16 GiB darwin root + 104 GiB darwin_var + darwin_nvram) off the end of Android's userdata.
+"""Plan dual iOS partitions (16 GiB darwin root + 104 GiB darwin_var + darwin_nvram) off the end of Android's userdata.
 
 Usage: userdata-dual-carve.py DIR [--root-gib 16] [--var-gib 104]
        userdata-dual-carve.py DIR --split-nvram
@@ -233,6 +233,16 @@ def split_nvram(d, head, tail, disk, ph, bh, entries):
     return 0
 
 
+def print_carve_notice(root_blocks):
+    print('Offline GPT candidates only: no live shrink or partition changes verified.')
+    print('The legacy mountpoint-only f2fs-resize procedure is unsupported.')
+    print('Do not apply candidates without matching the target block device to /data and')
+    print('verifying both live F2FS superblocks before and after shrink against the planned limit.')
+    # A custom layout may fit a smaller system image, but not the three stock 23G90 containers.
+    if root_blocks < 3666944 + 3584:
+        print(f'The 23G90 containers exceed the {root_blocks}-block root partition. Use a fitting image only.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dir', help='directory with gpt-head.bin, gpt-tail.bin, etc.')
@@ -342,10 +352,9 @@ def main():
                 )
             if len(valid) != cut_segs:
                 sys.exit(f'userdata-dual-carve: incomplete segment_info, only {len(valid)} of {cut_segs} tail segments')
-            print('f2fs segment verification: all tail segments are empty and safe to shrink')
+            print('f2fs snapshot: all reported tail segments are empty; live state not checked')
     else:
         fs_blocks = part_blocks - cut_blocks
-        new_blocks = fs_blocks
 
     part_end = entries[u]['first'] + fs_blocks
     root_start = (part_end + per_seg - 1) // per_seg * per_seg
@@ -377,23 +386,10 @@ def main():
     table[slot_var * es:(slot_var + 1) * es] = new_entry(es, APFS_CONTAINER, var_start, var_end, args.var_name)
     table[slot_nvram * es:(slot_nvram + 1) * es] = new_entry(es, NVRAM_TYPE, nvram_start, nvram_end, NVRAM_NAME)
     table = bytes(table)
-    changed_tail = write_tables(d, head, tail, ph, bh, disk, table, table,
-                                {u, slot_root, slot_var, slot_nvram}, 'new dual-boot GPT')
+    write_tables(d, head, tail, ph, bh, disk, table, table,
+                 {u, slot_root, slot_var, slot_nvram}, 'new dual-boot GPT')
 
-    print('Execution Sequence on Device (adb root shell in single Android session):')
-    print(f'  1. /data/local/tmp/f2fs-resize /data {new_blocks}')
-    print('     (Do NOT reboot before applying GPT, or fs_mgr resize.f2fs will expand it back)')
-    print_gpt_writes(ph, disk, changed_tail, 2)
-    # A custom layout may fit a smaller system image, but not the three stock 23G90 containers.
-    if root_blocks < 3666944 + 3584:
-        print(f'  5. The 23G90 containers exceed the {root_blocks}-block root partition. Use a fitting image only.')
-        return 0
-    print('  5. Write unmodified Apple iOS 26 containers (os.dmg + systemos.dmg + appos.dmg) to rootfs:')
-    print(f'     dd if=os.dmg of=/dev/block/sda{slot_root + 1} bs=4096 seek=0 conv=notrunc,fsync')
-    print(f'     dd if=systemos.dmg of=/dev/block/sda{slot_root + 1} bs=4096 seek=2382336 conv=notrunc,fsync')
-    print(f'     dd if=appos.dmg of=/dev/block/sda{slot_root + 1} bs=4096 seek=3666944 conv=notrunc,fsync')
-    print(f'  6. Verified: /dev/ufs_{args.root_name} (rootfs), /dev/ufs_{args.var_name} (data) and '
-          f'/dev/ufs_{NVRAM_NAME} are ready!')
+    print_carve_notice(root_blocks)
     return 0
 
 

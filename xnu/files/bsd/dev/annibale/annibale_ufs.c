@@ -50,22 +50,10 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 /* the page the loader publishes: the same layout as struct loader_block in xnuloader/loader.c */
 #define BLOCK_MAGIC        0x4b434f4c424e4e41ULL       /* "ANNBLOCK" */
 #define BLOCK_VERSION      3
-#define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
-#define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+#include "annibale_ufs_geom.h"
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
-
-struct loader_block_part {
-	char name[36];
-	uint32_t block_size;
-	uint64_t blocks;
-	uint64_t start_lba;            /* where it begins on its unit, in the unit's blocks */
-	uint16_t unit;                 /* the unit it is on, its number among the units; 0xffff: not known */
-	uint8_t lun;                   /* a unit's logical unit number as its device path says; 0xff: it does not */
-	uint8_t flags;                 /* BLOCK_PART_UNIT */
-	uint32_t reserved;
-};
 
 struct loader_block {
 	uint64_t magic;
@@ -493,13 +481,21 @@ ufs_entry(const char *name)
 	return BLOCK_MAX_PARTS;
 }
 
-/* The LBAs of partition part (darwin_var, darwin_nvram) are let through to native writes. */
+/* Only verified unit 0 can own a K90 data partition. Validate against
+ * the same inventory the firmware path used, without copying it to the stack. */
 static void
 ufs_native_writable(int part)
 {
 	uint64_t start_lba, end_lba;
 
-	if (part < 0 || ufs_lun[part] == 0xff) {
+	if (part < 0 || (uint32_t)part >= ufs_parts || ufs_lun[part] == 0xff) {
+		return;
+	}
+	if (ufs_lun[part] != 0 ||
+	    !annibale_ufs_verify_writable_part(ufs_page->part, ufs_parts, (uint32_t)part) ||
+	    ufs_lun_offset[part] != ufs_page->part[part].start_lba * ANNIBALE_UFS_BLOCK_BYTES) {
+		printf("ufs: /dev/ufs_%s (LUN %u) write range REFUSED by dynamic geometry guard\n",
+		    ufs_page->part[part].name, ufs_lun[part]);
 		return;
 	}
 	start_lba = ufs_lun_offset[part] / 4096;
@@ -573,7 +569,8 @@ ufs_native_map(bool all_units)
 		for (uint32_t i = 0; i < ufs_parts; i++) {
 			volatile struct loader_block_part *e = &ufs_page->part[i];
 
-			if (e->unit < 8 && (mask & (1u << e->unit)) && e->block_size == 4096) {
+			if (e->unit < 8 && (mask & (1u << e->unit)) && e->block_size == 4096 &&
+			    e->start_lba <= UINT64_MAX / 4096 && e->blocks <= UINT64_MAX / 4096 - e->start_lba) {
 				ufs_lun[i] = (uint8_t)e->unit;
 				ufs_lun_offset[i] = e->start_lba * 4096;
 			}

@@ -25,6 +25,10 @@ import zlib
 APFS_TYPE = uuid.UUID("7c3457ef-0000-11aa-aa11-00306543ecac")
 HEADER = struct.Struct("<8sIIIIQQQQ16sQIII")
 MAX_BACKUP_BYTES = 16 << 20
+DARWIN_VAR_MIN_BYTES = 4 << 30
+DARWIN_VAR_MAX_BYTES = 512 << 30
+DARWIN_NVRAM_BYTES = 32 << 20
+UFS_PROFILE_CHOICES = (256, 512, 1024)
 
 spec = importlib.util.spec_from_file_location("annfs_inspect", Path(__file__).with_name("annfs-inspect.py"))
 annfs = importlib.util.module_from_spec(spec)
@@ -244,17 +248,81 @@ def plan(head, tail, disk_bytes, sector_bytes, root_bytes=16 << 30, var_metadata
     return report
 
 
+def plan_dynamic_layout(disk_bytes, sector_bytes, userdata_first_lba, userdata_last_lba,
+                        var_bytes, root_bytes=14 << 30, nvram_bytes=DARWIN_NVRAM_BYTES,
+                        route="A"):
+    """Plan Route A geometry only, without inspecting or altering a GPT."""
+    require(route == "A", "only Route A is supported: boot requires a separate darwin_var")
+    require(all(type(value) is int for value in (
+        disk_bytes, sector_bytes, userdata_first_lba, userdata_last_lba,
+        var_bytes, root_bytes, nvram_bytes,
+    )), "sizes and LBAs must be integers")
+    require(sector_bytes in (512, 4096), "sector size must be 512 or 4096 bytes")
+    require(0 < disk_bytes < (1 << 64) and disk_bytes % sector_bytes == 0,
+            "disk size must be a positive sector-aligned 64-bit byte count")
+    require(DARWIN_VAR_MIN_BYTES <= var_bytes <= DARWIN_VAR_MAX_BYTES,
+            "darwin_var size must be between 4 GiB and 512 GiB")
+    require(root_bytes > 0, "darwin size must be positive")
+    require(nvram_bytes == DARWIN_NVRAM_BYTES, "darwin_nvram must be exactly 32 MiB")
+    require(var_bytes % 4096 == 0 and root_bytes % 4096 == 0,
+            "partition sizes must be 4 KiB aligned")
+
+    total_lbas = disk_bytes // sector_bytes
+    first_usable = 34 if sector_bytes == 512 else 6
+    last_usable = total_lbas - first_usable
+    require(first_usable <= userdata_first_lba <= userdata_last_lba < last_usable,
+            "userdata bounds exceed usable GPT area")
+
+    # Build contiguous, nonempty ranges in order, without moving userdata.
+    parts = [{"name": "userdata", "first_lba": userdata_first_lba, "last_lba": userdata_last_lba}]
+    for name, size in (("darwin_var", var_bytes), ("darwin", root_bytes), ("darwin_nvram", nvram_bytes)):
+        first = parts[-1]["last_lba"] + 1
+        last = first + size // sector_bytes - 1
+        require((first * sector_bytes) % 4096 == 0, f"{name} must start on a 4 KiB boundary")
+        require(first <= last <= last_usable, f"invalid or out-of-bounds {name} range")
+        parts.append({"name": name, "first_lba": first, "last_lba": last, "bytes": size})
+
+    return {
+        "status": "planned_dynamic",
+        "route": route,
+        "disk_bytes": disk_bytes,
+        "sector_bytes": sector_bytes,
+        "last_usable_lba": last_usable,
+        "ios_total_bytes": root_bytes + var_bytes + nvram_bytes,
+        "partitions": parts,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("head")
-    parser.add_argument("tail")
+    parser.add_argument("head", nargs="?")
+    parser.add_argument("tail", nargs="?")
     parser.add_argument("--disk-bytes", type=lambda value: int(value, 0), required=True)
     parser.add_argument("--sector-bytes", type=int, required=True)
     parser.add_argument("--root-bytes", type=lambda value: int(value, 0), default=16 << 30)
+    parser.add_argument("--var-bytes", type=lambda value: int(value, 0))
+    parser.add_argument("--userdata-first-lba", type=lambda value: int(value, 0))
+    parser.add_argument("--userdata-last-lba", type=lambda value: int(value, 0))
+    parser.add_argument("--route", choices=("A", "B"), help="dynamic layouts: only A supports a separate darwin_var")
     parser.add_argument("--var-metadata", help="saved complete 64 MiB ANNFS metadata")
     parser.add_argument("--output-dir", help="new host directory for candidate GPT copies and plan JSON")
     args = parser.parse_args(argv)
     try:
+        if args.var_bytes is not None:
+            require(args.head is None and args.tail is None and args.var_metadata is None and args.output_dir is None,
+                    "dynamic layout cannot check GPT or metadata inputs or emit candidate files")
+            require(args.userdata_first_lba is not None and args.userdata_last_lba is not None,
+                    "--userdata-first-lba and --userdata-last-lba required with --var-bytes")
+            report = plan_dynamic_layout(
+                args.disk_bytes, args.sector_bytes,
+                args.userdata_first_lba, args.userdata_last_lba,
+                args.var_bytes, args.root_bytes, DARWIN_NVRAM_BYTES, args.route or "A",
+            )
+            print(json.dumps(report, indent=2))
+            return 0
+        require(args.route is None and args.userdata_first_lba is None and args.userdata_last_lba is None,
+                "route and userdata bounds require --var-bytes")
+        require(args.head is not None and args.tail is not None, "head and tail GPT backups required")
         metadata = None if args.var_metadata is None else annfs.read_metadata(args.var_metadata)
         report = plan(read_backup(args.head), read_backup(args.tail), args.disk_bytes,
                       args.sector_bytes, args.root_bytes, metadata, args.output_dir)

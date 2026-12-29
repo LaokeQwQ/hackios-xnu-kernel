@@ -273,6 +273,15 @@ ufshc_power_may_gate(void)
 	ufs_h8_awake = hc_read(UFSHC_QCOM_HW_H8_ENTER) - hc_read(UFSHC_QCOM_HW_H8_EXIT);
 }
 
+/* No register of a gated host may be read, not even to test whether it is idle.
+ * Check software state first, with ufs_power_lock and hc_lock held. */
+static inline bool
+ufshc_clock_gate_allowed(void)
+{
+	return !ufs_gate_never && !ufs_gated && !ufs_bw_on && hc_auto_h8_active && hc_in &&
+	       !hc_dead && !hc_closed && !hc_link_held && hc_in_flight == 0 && *hc_loader.take_back == 0;
+}
+
 static void
 ufshc_power_gate(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
@@ -280,9 +289,9 @@ ufshc_power_gate(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	lck_mtx_lock(&ufs_power_lock);
 	lck_mtx_lock(&hc_lock);
-	again = !ufs_gate_never && !ufs_gated && !ufs_bw_on && hc_auto_h8_active && hc_in && !hc_dead &&
-	    !hc_closed && !hc_link_held && hc_in_flight == 0;
-	asleep = again && hc_read(UFSHC_UTRLDBR) == 0 && hc_read(UFSHC_UTMRLDBR) == 0 && hc_read(UFSHC_IS) == 0 &&
+	again = ufshc_clock_gate_allowed();
+	asleep = again && hc_read(UFSHC_UTRLDBR) == 0 && hc_read(UFSHC_UTMRLDBR) == 0 &&
+	    hc_read(UFSHC_IS) == 0 &&
 	    hc_read(UFSHC_QCOM_HW_H8_ENTER) - hc_read(UFSHC_QCOM_HW_H8_EXIT) == ufs_h8_awake + 1;
 	if (asleep) {
 		os_atomic_store(&ufs_gated, true, release);

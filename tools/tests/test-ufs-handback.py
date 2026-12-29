@@ -70,7 +70,7 @@ static uint8_t hc_area[16];
 static int hc_requested, hc_known = 1;
 static uint64_t ticks;
 static bool hc_in = true, hc_closed, hc_dead, hc_link_held, uic_asleep, bad_read;
-static bool hc_auto_h8_active;
+static bool hc_auto_h8_active, sampling;
 static void ufshc_power_may_gate(void) { assert(!hc_auto_h8_active); }
 static uint32_t hc_runtime_ahit = AHIT_5_MS;
 static uint32_t hc_leave;
@@ -92,7 +92,7 @@ static struct {
     struct { uint32_t list_in, switched_in, switched_out, cnr_at_switch; } kernel_native;
 } block_shared = {{0}, {0, 1, 0, 1}};
 
-static uint64_t mach_absolute_time(void) { return ticks += 1000; }
+static uint64_t mach_absolute_time(void) { return ticks += sampling ? 100 : 1000; }
 static uint64_t hc_us_since(uint64_t start) { return mach_absolute_time() - start; }
 static uint64_t hc_ms_since(uint64_t start) { return hc_us_since(start) / 1000; }
 #define READ_SYSREG(reg) mach_absolute_time()
@@ -106,7 +106,19 @@ static void hc_yield(void);
 #define lck_mtx_unlock(lock) ((void)0)
 #define hc_say(...) ((void)(0 && printf(__VA_ARGS__)))
 
-static uint32_t hc_read(uint32_t off) { return regs[off / 4]; }
+/* Also compile the runtime link sysctl, normally hidden by #ifdef SYSCTL_PROC. */
+#define SYSCTL_PROC(...)
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, char *req)
+#define SYSCTL_OUT(req, text, n) (memcpy(req, text, n), 0)
+#define os_atomic_load(p, order) (*(p))
+static bool hc_usable = true, ufs_gated, timeout;
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+static uint32_t hc_in_flight, ufs_h8_awake, mmio_count;
+static uint32_t hc_read(uint32_t off) {
+    assert(!ufs_gated && (off < 0x38 || off > 0x48)); /* UIC error codes clear on read */
+    mmio_count++;
+    return regs[off / 4];
+}
 static void uic_tick(void)
 {
     uint32_t cmd = hc_read(UFSHC_UICCMD);
@@ -166,6 +178,16 @@ static int hc_read_blocks(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t l
 }
 static void hc_write(uint32_t off, uint32_t value)
 {
+    if (sampling && off == UFSHC_UICCMD) {
+        assert(value == UIC_DME_GET && hc_link_held);
+        uic_starts++;
+        if (!timeout) {
+            regs[UFSHC_IS / 4] |= UFSHC_IS_UCCS;
+            regs[UFSHC_UICCMDARG2 / 4] = uic_result;
+            regs[UFSHC_UICCMDARG3 / 4] = uic_starts;
+        }
+        return;
+    }
     if (off == BASE || off == BASE_HI) {
         assert(hc_read(RUN) == 0 && hc_read(DB) == 0 && hc_read(TASK_DB) == 0);
         base_writes++;
@@ -409,6 +431,41 @@ int main(void)
             assert((hc_read(UFSHC_IE) & (UFSHC_IE_UHES | UFSHC_IE_UHXS)) == 0);
         }
     }
+    /* Runtime telemetry must not start commands while gated, owned by a
+     * manual UIC caller, transferring data or already in Auto-Hibern8. */
+    char text[256];
+    memset(regs, 0, sizeof(regs));
+    regs[BASE / 4] = hc_list_lo;
+    regs[BASE_HI / 4] = hc_list_hi;
+    regs[RUN / 4] = 1;
+    regs[UFSHC_HCS / 4] = HCS_UCRDY;
+    hc_in = hc_auto_h8_active = sampling = true;
+    hc_closed = hc_dead = hc_link_held = false;
+    take_back = uic_starts = uic_result = mmio_count = 0;
+    ufs_gated = true;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text) && !strcmp(text, "state=gated"));
+    ufs_gated = false;
+    hc_link_held = true;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text) && hc_link_held);
+    hc_link_held = false;
+    hc_in_flight = 1;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text) && !strcmp(text, "state=busy"));
+    hc_in_flight = 0;
+    assert(mmio_count == 0);
+    regs[UFSHC_QCOM_HW_H8_ENTER / 4] = ufs_h8_awake + 1;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text) && !strcmp(text, "state=busy"));
+    assert(!hc_link_held && !uic_starts);
+    regs[UFSHC_QCOM_HW_H8_EXIT / 4] = 1;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text));
+    assert(!hc_link_held && uic_starts == 6 && strstr(text, "tx_lanes=1 rx_lanes=2 tx_gear=3 rx_gear=4"));
+    assert(strstr(text, "series=5 pwrmode=0x6") && strstr(text, "uec=unavailable"));
+    uic_result = 1;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text) && !strcmp(text, "state=busy"));
+    assert(!hc_link_held && uic_starts == 7);
+    timeout = true;
+    uint64_t began = ticks;
+    assert(!sysctl_annibale_ufs_link(NULL, NULL, 0, text) && !strcmp(text, "state=busy"));
+    assert(!hc_link_held && uic_starts == 8 && ticks - began <= UIC_SAMPLE_US + 100);
     return 0;
 }
 """
@@ -421,4 +478,4 @@ with tempfile.TemporaryDirectory(prefix="ufs-handback-") as directory:
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     str(source), "-o", str(binary)], check=True)
     subprocess.run([binary], check=True)
-print("UFS hand-back: stop, UIC completion, Hibern8 wake by read and GPT read-back verified")
+print("UFS hand-back: stop, UIC completion, Hibern8 wake by read, GPT read-back and read-only link telemetry verified")
