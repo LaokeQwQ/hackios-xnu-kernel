@@ -28,13 +28,17 @@
 #include <sys/kernel.h>
 #include <sys/codesign.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/kpi_socket.h>
 #include <sys/priv.h>
 #include <sys/kauth.h>
 #include <sys/proc_internal.h>
 #include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
+#include <netinet/in.h>
 #include <libkern/libkern.h>
 #include <libkern/crypto/sha2.h>
 #include <kern/startup.h>
@@ -42,6 +46,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <os/refcnt.h>
+#include <pexpert/pexpert.h>
 #include <mach/vm_param.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
@@ -50,6 +55,8 @@
 #endif
 #include <security/mac_framework.h>
 #include <security/mac_policy.h>
+#include "kern_minimac_policy.h"
+#include "kern_minimac_parity.inc"
 
 void minimac_policy_init(void);
 extern void miniamfi_blob_entitlements_init(struct cs_blob *cs_blob);
@@ -68,27 +75,6 @@ extern kern_return_t miniamfi_osent_boolean(const void *os_entitlements, const c
  * crash reporter's task_set_exception_ports() without an identity-protected behavior is a fatal
  * EXC_GUARD (Weibo 16.11.0 is killed while its first scene is created).
  */
-static bool
-miniamfi_is_installed_application(struct vnode *vp)
-{
-	char *path;
-	int len = MAXPATHLEN;
-	bool installed = false;
-
-	if (vp == NULL) {
-		return false;
-	}
-	path = kalloc_data(MAXPATHLEN, Z_WAITOK);
-	if (path == NULL) {
-		return false;
-	}
-	if (vn_getpath(vp, path, &len) == 0) {
-		installed = strncmp(path, MINIAMFI_INSTALLED_BUNDLES, sizeof(MINIAMFI_INSTALLED_BUNDLES) - 1) == 0;
-	}
-	kfree_data(path, MAXPATHLEN);
-	return installed;
-}
-
 static int
 miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
     struct cs_blob *cs_blob, unsigned int *cs_flags, __unused unsigned int *signer_type, __unused int flags,
@@ -106,14 +92,41 @@ miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, _
 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
 		miniamfi_blob_entitlements_init(cs_blob);
 	}
+	char *pathbuf = NULL;
+	const char *vpath = NULL;
+	if (vp != NULL) {
+		pathbuf = kalloc_data(MAXPATHLEN, Z_WAITOK);
+		if (pathbuf != NULL) {
+			int pathlen = MAXPATHLEN;
+			if (vn_getpath(vp, pathbuf, &pathlen) == 0) {
+				vpath = pathbuf;
+			}
+		}
+	}
 	if (*cs_flags & CS_ADHOC) {
 		void *entitlements = csblob_os_entitlements_get(cs_blob);
+		bool has_platform_app = (entitlements != NULL &&
+		    miniamfi_osent_boolean(entitlements, MINIAMFI_PLATFORM_APPLICATION) == KERN_SUCCESS);
+		bool is_installed = (vpath != NULL &&
+		    strncmp(vpath, MINIAMFI_INSTALLED_BUNDLES, sizeof(MINIAMFI_INSTALLED_BUNDLES) - 1) == 0);
 
-		if (!miniamfi_is_installed_application(vp) ||
-		    (entitlements != NULL &&
-		    miniamfi_osent_boolean(entitlements, MINIAMFI_PLATFORM_APPLICATION) == KERN_SUCCESS)) {
+		bool strip_installed = is_installed && (miniamfi_app_no_platform != 0u);
+
+		if (has_platform_app ||
+		    (!strip_installed && rw_msbx_should_grant_platform_binary(&minisandbox_state,
+		    *cs_flags, vpath, false, miniamfi_app_no_platform))) {
 			*cs_flags |= CS_PLATFORM_BINARY;
+		} else if (strip_installed && !has_platform_app) {
+			(void)__atomic_add_fetch(&minisandbox_state.appNoPlatformCount, 1ULL, __ATOMIC_RELAXED);
 		}
+	}
+	uint32_t valcat = rw_msbx_choose_validation_category(&minisandbox_state,
+	    (*cs_flags & CS_PLATFORM_BINARY) != 0u, vpath);
+	if (valcat != RW_MSBX_VALCAT_INVALID) {
+		(void)csblob_set_validation_category(cs_blob, valcat);
+	}
+	if (pathbuf != NULL) {
+		kfree_data(pathbuf, MAXPATHLEN);
 	}
 	return 0;
 }
@@ -250,24 +263,34 @@ miniamfi_match_constraint(user_addr_t arg)
 }
 
 static int
-miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
+miniamfi_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	struct {
 		uint64_t input_flags;
 		user_addr_t output_flags;
 	} args;
-	uint64_t flags = AMFI_DYLD_OUTPUT_ALLOW_ALL;
-	uint64_t state = AMFI_BOOTARG_STATE_NOT_ENFORCING;
+	unsigned int valcat = CS_VALIDATION_CATEGORY_INVALID;
+	if (p != PROC_NULL && hakios_hide_jb_apps != 0u) {
+		(void)csproc_get_validation_category(p, &valcat);
+	}
+	uint64_t flags = rw_msbx_amfi_dyld_policy_flags(&minisandbox_state, (uint32_t)valcat, hakios_hide_jb_apps);
+	uint64_t state = rw_msbx_amfi_bootarg_state(&minisandbox_state, (uint32_t)valcat, hakios_hide_jb_apps);
 	int error;
 
 	if (call == AMFI_SYSCALL_MATCH_CONSTRAINT) {
 		return miniamfi_match_constraint(arg);
 	}
 	if (call == AMFI_SYSCALL_QUERY_BOOTARG_STATE) {
+		if (rw_jb_diag_proc_matches(p)) {
+			rw_jb_diag_push('A', state == 0ULL ? '0' : 'P', "query_bootarg_0x60");
+		}
 		return copyout(&state, arg, sizeof(state));
 	}
 	if (call != AMFI_SYSCALL_CHECK_DYLD_POLICY) {
 		return ENOPOLICY;               /* what user space got before there was a handler */
+	}
+	if (rw_jb_diag_proc_matches(p)) {
+		rw_jb_diag_push('A', flags == 0x001ULL ? '1' : 'P', "dyld_policy_0x5a");
 	}
 	error = copyin(arg, &args, sizeof(args));
 	if (error == 0) {
@@ -339,6 +362,8 @@ minisandbox_check(user_addr_t arg)
 	struct minisandbox_check_args args;
 	uint64_t sandboxed;
 	proc_t target;
+	unsigned int valcat = CS_VALIDATION_CATEGORY_INVALID;
+	bool is_self = false;
 	int error;
 
 	error = copyin(arg, &args, sizeof(args));
@@ -346,6 +371,33 @@ minisandbox_check(user_addr_t arg)
 		return error;
 	}
 	if (args.operation != 0) {
+		uint64_t check_res = 0ULL;
+		if (hakios_hide_jb_apps != 0u && args.result != 0 &&
+		    args.pid > 0 && args.pid <= INT_MAX) {
+			target = proc_find((pid_t)args.pid);
+			if (target != PROC_NULL) {
+				bool pidver_ok = ((args.flags & SANDBOX_CHECK_PIDVERSION_FLAG) == 0 ||
+				    (uint64_t)proc_pidversion(target) == args.pidversion);
+				is_self = (target == current_proc());
+				if (pidver_ok) {
+					(void)csproc_get_validation_category(target, &valcat);
+				}
+				proc_rele(target);
+				if (pidver_ok && valcat == CS_VALIDATION_CATEGORY_APP_STORE) {
+					char opbuf[32];
+					size_t oplen = 0;
+					opbuf[0] = '\0';
+					if (copyinstr(args.operation, opbuf, sizeof(opbuf), &oplen) == 0 &&
+					    rw_msbx_sandbox_check_should_deny((uint32_t)valcat, opbuf,
+					    is_self, hakios_hide_jb_apps)) {
+						check_res = 1ULL;
+					}
+				}
+			}
+		}
+		if (args.result != 0) {
+			(void)copyout(&check_res, args.result, sizeof(check_res));
+		}
 		return 0;
 	}
 	if (!args.result) {
@@ -363,7 +415,12 @@ minisandbox_check(user_addr_t arg)
 		proc_rele(target);
 		return ESRCH;
 	}
-	sandboxed = minisandbox_proc_is_sandboxed(target) ? 1ULL : 0ULL;
+	is_self = (target == current_proc());
+	if (hakios_hide_jb_apps != 0u) {
+		(void)csproc_get_validation_category(target, &valcat);
+	}
+	sandboxed = (minisandbox_proc_is_sandboxed(target) ||
+	    rw_msbx_sandbox_check_should_deny((uint32_t)valcat, NULL, is_self, hakios_hide_jb_apps)) ? 1ULL : 0ULL;
 	proc_rele(target);
 	return copyout(&sandboxed, args.result, sizeof(sandboxed));
 }
@@ -455,14 +512,10 @@ minisandbox_container_path(user_addr_t arg)
 	return error;
 }
 
-/* Which request numbers have been seen: one log line each, to learn what user space asks for. */
-static uint64_t minisandbox_seen;
-
 static int
 minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
-	if (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {
-		minisandbox_seen |= 1ULL << call;
+	if (rw_msbx_record_syscall_first_seen(&minisandbox_state, call, minisandbox_log_verbose)) {
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
 		    call == SANDBOX_SYSCALL_CHECK ||
 		    (call >= SANDBOX_SYSCALL_CONTAINER_PATH && call <= SANDBOX_SYSCALL_EXTENSION_RELEASE) ? "answered" : "allowed");
@@ -567,12 +620,21 @@ static TUNABLE(uint32_t, minisandbox_by_entitlement, "privs", 1);
 static int
 minisandbox_priv_grant(kauth_cred_t cred, int priv)
 {
-	static int seen[32];
-	static unsigned seen_count;
 	proc_t proc = current_proc();
 
 	if (priv == PRIV_WORK_INTERVAL) {
 		return 0;
+	}
+	if (priv == PRIV_GLOBAL_PROC_INFO && hakios_hide_jb_apps != 0u && proc != PROC_NULL) {
+		unsigned int valcat = CS_VALIDATION_CATEGORY_INVALID;
+		if (csproc_get_validation_category(proc, &valcat) == 0 &&
+		    rw_msbx_should_deny_app_global_proc_info(&minisandbox_state, (uint32_t)valcat,
+		    hakios_hide_jb_apps)) {
+			if (rw_jb_diag_proc_matches(proc)) {
+				rw_jb_diag_push('P', 'D', "PRIV_GLOBAL_PROC_INFO");
+			}
+			return EPERM;
+		}
 	}
 	/* (the entitlements are the current process's: only for a question about its own credential) */
 	for (unsigned i = 0; minisandbox_by_entitlement && cred == kauth_cred_get() &&
@@ -584,13 +646,7 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 			break;
 		}
 	}
-	for (unsigned i = 0; i < seen_count; i++) {
-		if (seen[i] == priv) {
-			return EPERM;
-		}
-	}
-	if (seen_count < sizeof(seen) / sizeof(seen[0])) {
-		seen[seen_count++] = priv;
+	if (rw_msbx_record_priv_refused(&minisandbox_state, (int32_t)priv)) {
 		printf("minisandbox: privilege %d refused to %s[%d] (first time)\n", priv, proc->p_comm,
 		    proc_getpid(proc));
 	}
@@ -599,7 +655,16 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 
 static const struct mac_policy_ops minisandbox_ops = {
 	.mpo_policy_syscall = minisandbox_policy_syscall,
+	.mpo_system_check_sysctlbyname = minisandbox_system_check_sysctlbyname,
 	.mpo_priv_grant = minisandbox_priv_grant,
+	.mpo_proc_check_fork = minisandbox_proc_check_fork,
+	.mpo_socket_check_connect = minisandbox_socket_check_connect,
+	.mpo_vnode_check_open = minisandbox_vnode_check_open,
+	.mpo_vnode_check_create = minisandbox_vnode_check_create,
+	.mpo_vnode_check_access = minisandbox_vnode_check_access,
+	.mpo_vnode_check_readdir = minisandbox_vnode_check_readdir,
+	.mpo_iokit_check_filter_properties = minisandbox_iokit_check_filter_properties,
+	.mpo_iokit_check_get_property = minisandbox_iokit_check_get_property,
 	.mpo_cred_label_destroy = minisandbox_label_destroy,
 	.mpo_cred_label_associate = minisandbox_label_associate,
 	.mpo_cred_label_associate_fork = minisandbox_extension_fork,

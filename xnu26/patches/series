@@ -115,3 +115,12 @@
 113-osfmk%arm64%caches_asm.s.patch
 114-osfmk%kern%lock_ticket.c.patch
 115-osfmk%kern%locks.c.patch
+116-osfmk%vm%vm_apple_protect.c.patch
+117-bsd%kern%kern_proc.c.patch
+118-bsd%vfs%vfs_syscalls.c.patch
+119-bsd%kern%kern_mib.c.patch
+120-bsd%dev%arm64%sysctl.c.patch
+121-osfmk%kern%clock.c.patch
+122-osfmk%kern%task.c.patch
+123-osfmk%arm64%cswitch.s.patch
+124-osfmk%arm64%pcb.c.patch

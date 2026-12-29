@@ -49,6 +49,8 @@ kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
 kern_return_t miniamfi_entitlement_string(struct proc *proc, const char *name, const char *value);
 kern_return_t miniamfi_entitlement_object(struct proc *proc, const char *name, void **object);
 bool miniamfi_entitlement_present(struct proc *proc, const char *name);
+int miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size);
+bool rw_minimac_extract_teamid(const char *team_ent, const char *app_id_ent, char *out_buf, size_t out_size);
 }
 
 static OSDictionary *
@@ -514,4 +516,28 @@ miniamfi_entitlement_present(struct proc *proc, const char *name)
 		entitlements->release();
 	}
 	return present;
+}
+
+int
+miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size)
+{
+	if (proc == NULL || out_buf == NULL || out_size < 2) {
+		return -1;
+	}
+	out_buf[0] = '\0';
+	OSDictionary *entitlements = copy_entitlements(proc);
+	if (entitlements == NULL) {
+		return -1;
+	}
+	const char *team_str = NULL;
+	const char *app_id_str = NULL;
+	if (const OSString *s = OSDynamicCast(OSString, entitlements->getObject("com.apple.developer.team-identifier"))) {
+		team_str = s->getCStringNoCopy();
+	}
+	if (const OSString *s = OSDynamicCast(OSString, entitlements->getObject("application-identifier"))) {
+		app_id_str = s->getCStringNoCopy();
+	}
+	bool ok = rw_minimac_extract_teamid(team_str, app_id_str, out_buf, out_size);
+	entitlements->release();
+	return ok ? 0 : -1;
 }

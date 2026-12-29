@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -271,6 +271,14 @@ sysctl_brand_string(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ 	__unused void *unused_arg1 = arg1;
+ 	__unused int unused_arg2 = arg2;
+ 
++	{
++		extern bool rw_minimac_is_app_store_hidden(proc_t p);
++		if (rw_minimac_is_app_store_hidden(req->p)) {
++			static const char stock_brand[] = "Apple processor";
++			return SYSCTL_OUT(req, stock_brand, sizeof(stock_brand));
++		}
++	}
++
+ 	if (brand_string != NULL) {
+ 		return SYSCTL_OUT(req, brand_string, brand_string_len);
+ 	}

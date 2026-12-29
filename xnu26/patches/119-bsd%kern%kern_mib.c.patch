@@ -1,0 +1,16 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -461,6 +461,12 @@ sysctl_hw_cpufamily(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ 		{
+ 			cpufamily = cpuid_get_cpufamily();
+ 		}
++		{
++			extern bool rw_minimac_is_app_store_hidden(proc_t p);
++			if (cpufamily == 0 && rw_minimac_is_app_store_hidden(req->p)) {
++				cpufamily = (int)CPUFAMILY_ARM_TILOS;
++			}
++		}
+ #else
+ #error unknown architecture
+ #endif

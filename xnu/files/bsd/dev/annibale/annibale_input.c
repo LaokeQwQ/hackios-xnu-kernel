@@ -475,4 +475,8 @@ annibale_input_init(void)
 	annibale_ufs_init();
 	annibale_net_init();
 	annibale_bt_probe_init();
+	extern void annibale_fairplay_init(void);
+	extern void annibale_usb_mtp_init(void);
+	annibale_fairplay_init();
+	annibale_usb_mtp_init();
 }

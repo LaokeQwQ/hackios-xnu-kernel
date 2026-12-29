@@ -2,7 +2,33 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 index b897c9c..2d8e6ff 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -2008,6 +2008,14 @@ restart:
+@@ -422,4 +422,25 @@ namei(struct nameidata *ndp)
+ 		}
+ 	}
+ 
++	/* Hide jailbreak/bootstrap/non-stock paths from App Store third-party apps */
++	if (ndp->ni_pathlen >= 3 && cnp->cn_pnbuf[0] == '/') {
++		extern bool rw_minimac_jb_diag_active(void);
++		char _jb_c1 = cnp->cn_pnbuf[1];
++		bool _jb_cand = (_jb_c1 == 'v' || _jb_c1 == 'p' || _jb_c1 == 'j' || _jb_c1 == 'a' ||
++		    _jb_c1 == 'A' || _jb_c1 == 'L' || _jb_c1 == 'b' || _jb_c1 == 's' || _jb_c1 == 'e' ||
++		    _jb_c1 == 'r' || _jb_c1 == '.' || _jb_c1 == '/' ||
++		    (_jb_c1 == 'S' && ndp->ni_pathlen >= 42 && cnp->cn_pnbuf[16] == 'L'));
++		if (_jb_cand) {
++			extern bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);
++			if (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {
++				if (rw_minimac_jb_diag_active()) {
++					extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++					rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 1);
++				}
++				error = ENOENT;
++				goto error_out;
++			}
++		}
++	}
++
+ 	if (ndp->ni_pathlen == 0) {
+@@ -2008,6 +2029,14 @@ restart:
  		ndp->ni_vp = dp = tdp;
  		if (dp->v_type != VDIR) {
  #if DEVELOPMENT || DEBUG
