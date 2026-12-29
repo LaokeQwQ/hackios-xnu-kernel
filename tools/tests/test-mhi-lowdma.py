@@ -33,10 +33,11 @@ def production_code():
     rpc = read(DEV / "annibale/annibale_adsp_fastrpc_rpc.inc")
     # Some versions define these in the driver, others in its shared layout header.
     constants = defines(fw, {"ELEMENT", "IPCR_ELEMENTS", "IPCR_BUFFER", "SEGMENT",
-                             "MAX_SEGMENTS", "TCSR_SOC_HW_VERSION", "IPCR_UL", "IPCR_DL"})
+                             "MAX_SEGMENTS", "TCSR_SOC_HW_VERSION", "IPCR_UL", "IPCR_DL", "BAR_MAP"})
     adsp = defines(rpc, {"ADSP_FASTRPC_HEAP_SIZE", "ADSP_FASTRPC_INVOKE_BUF_SZ",
                          "ADSP_FASTRPC_STAGING_SZ"})
-    includes = [line for line in fw.splitlines() if line == '#include "mhi_pcie_dma.h"']
+    includes = [line for line in fw.splitlines()
+                if line in ('#include "mhi_pcie_dma.h"', '#include "mhi_pcie_mmio.h"')]
     pool_mb, = re.findall(r"-DLX_POOL_MB=(\d+)u", read(ROOT / "tools/mk-ath12k.sh"))
     ipcr = between(fw, "bool\nmhi_pcie_ipcr(void)", "\n}")
     channel = between(fw, "static bool\nchannel(struct ring *r,", "\n}")

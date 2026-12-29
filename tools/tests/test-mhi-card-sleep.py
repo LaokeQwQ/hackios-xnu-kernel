@@ -84,7 +84,13 @@ static void doorbell(uint32_t reg, uint64_t v)
     if (v && !bell) bell_at = now;
     bell = v != 0;
 }
-#define MHI_CHDB(n) (0x300 + 8 * (n))
+static uint32_t chdb_base = 0x300u;
+static bool mhi_chdb_reg(uint32_t ch, uint32_t *out)
+{
+    if (chdb_base == UINT32_MAX || ch >= 128u) { *out = 0u; return false; }
+    *out = chdb_base + 8u * ch;
+    return true;
+}
 static void lck_spin_lock(int *l) { (void)l; assert(!locked); locked = 1; }
 static void lck_spin_unlock(int *l) { (void)l; assert(locked); locked = 0; }
 static void lck_mtx_lock(int *l) { (void)l; }
@@ -226,6 +232,12 @@ int main(void)
     /* wifi_card_sleep=0, and a link without L1.2: nothing is touched */
     fresh(); option = 0; mhi_pcie_may_sleep(true); assert(bell && !l1(root) && root[0x80 / 4] == 0xb0110040);
     fresh(); card[0x184 / 4] = 0; mhi_pcie_may_sleep(true); assert(bell && !l1(root) && root[0x188 / 4] == 0x4600 && said == 2);
+
+    /* link-down 0xffffffff CHDBOFF during wake leaves wake_doorbell=0 and never rings a misaligned doorbell */
+    chdb_base = UINT32_MAX; bells = 0; bell = false;
+    mhi_pcie_wake();
+    assert(wake_doorbell == 0u && bells == 0u && !bell);
+    chdb_base = 0x300u;
     return 0;
 }
 """

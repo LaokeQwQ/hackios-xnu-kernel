@@ -197,19 +197,24 @@ void
 mhi_pcie_wake(void)
 {
 	bool was_linked;
+	uint32_t wake_reg = 0;
+	bool has_wake = mhi_chdb_reg(WAKE_CHANNEL, &wake_reg);
 
 	lck_spin_lock(&sleep_lock);
 	was_linked = card_sleep.link;
 	card_sleep.votes = 1;
 	card_sleep.given = card_sleep.failed = card_sleep.link = false;
-	wake_doorbell = MHI_CHDB(WAKE_CHANNEL);
-	doorbell(wake_doorbell, 1);
+	wake_doorbell = has_wake ? wake_reg : 0;
+	if (wake_doorbell != 0) {
+		doorbell(wake_doorbell, 1);
+	}
 	lck_spin_unlock(&sleep_lock);
 	if (was_linked) {
 		annibale_wake_pin_disarm(&clkreq);
 		annibale_busy(ANNIBALE_BUSY_PCIE, true);
 	}
-	printf("pcie: the card is asked to stay awake (the wake doorbell)\n");
+	printf("pcie: the card is asked to stay awake (%s)\n",
+	    wake_doorbell != 0 ? "the wake doorbell" : "wake doorbell unavailable");
 }
 
 /* The last processor to sleep, interrupts off: whether the link can do without its clocks. The pin is a source of wakeups then. */
