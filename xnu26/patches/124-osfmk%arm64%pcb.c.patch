@@ -1,0 +1,13 @@
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -1012,6 +1012,9 @@ machine_thread_init(void)
+ 	savestate->fp = 0;
+ 	savestate->sp = (uint64_t)kstackptr;
+ 	savestate->pc_was_in_userspace = false;
++#if HAS_ARM_FEAT_SSBS2
++	savestate->ssbs = 1;
++#endif
+ #if defined(HAS_APPLE_PAC)
+ 	/* Sign the initial kernel stack saved state */
+ 	uint64_t intr = ml_pac_safe_interrupts_disable();

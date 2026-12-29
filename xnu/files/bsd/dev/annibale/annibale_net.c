@@ -40,7 +40,9 @@
 #include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
 #include <sys/annibale_rest.h>
+#include <sys/annibale_sta.h>
 #include <sys/sockio.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include "annibale_awdl_services.h"
 
@@ -423,7 +425,89 @@ lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity)
 /* What has gone through: said once a minute while anything moves. */
 static struct {
 	uint64_t sent, received, sent_bytes, received_bytes, dropped_out, dropped_in;
+	uint64_t rx_csum_ok, tx_csum_ok;
 } net_count;
+
+SYSCTL_DECL(_kern_annibale);
+/*
+ * Keep checksum offload OFF by default until lx_link_transmit/lx_ethernet_send
+ * propagates mbuf TX checksum metadata into ath12k skb->ip_summed=CHECKSUM_PARTIAL
+ * and lx_os_net_input forwards real hardware RX CHECKSUM_UNNECESSARY status.
+ * Advertising IFCAP_HWCSUM on TX without driver support causes XNU to emit zeroed
+ * checksums that are dropped on the air.
+ */
+static int wifi_csum_offload = 0;
+SYSCTL_INT(_kern_annibale, OID_AUTO, wifi_csum_offload, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &wifi_csum_offload, 0, "Wi-Fi 7 RX checksum offload opt-in (0=off, 1=rx-only)");
+
+/* Pure Wave-60/60b RX hardware checksum offload classification (host-testable, FP_ARITH=0). */
+static inline void
+annibale_wifi_csum_rx_flags(const uint8_t *frame, size_t length, bool csum_enabled,
+    uint32_t *out_csum_flags, uint32_t *out_csum_data)
+{
+	*out_csum_flags = 0u;
+	*out_csum_data = 0u;
+	if (!csum_enabled || frame == NULL || length < ETHER_HDR_LEN + 20u) {
+		return;
+	}
+	uint16_t ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
+	const uint8_t *ip = frame + ETHER_HDR_LEN;
+	size_t ip_avail = length - ETHER_HDR_LEN;
+
+	if (ethertype == ETHERTYPE_IP) {
+		uint8_t ihl = (uint8_t)((ip[0] & 0x0fu) * 4u);
+		if ((ip[0] >> 4) != 4u || ihl < 20u || ip_avail < ihl) {
+			return;
+		}
+		uint16_t frag = (uint16_t)(((uint16_t)ip[6] << 8) | ip[7]);
+		if ((frag & 0x3fffu) != 0u) {
+			return;
+		}
+		uint8_t proto = ip[9];
+		if ((proto == IPPROTO_TCP && ip_avail >= (size_t)ihl + 20u) ||
+		    (proto == IPPROTO_UDP && ip_avail >= (size_t)ihl + 8u)) {
+			*out_csum_flags = MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD |
+			    MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR;
+			*out_csum_data = 0xffffu;
+		}
+	} else if (ethertype == ETHERTYPE_IPV6 && ip_avail >= 40u) {
+		uint8_t next_hdr = ip[6];
+		if ((next_hdr == IPPROTO_TCP && ip_avail >= 60u) ||
+		    (next_hdr == IPPROTO_UDP && ip_avail >= 48u)) {
+			*out_csum_flags = MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR;
+			*out_csum_data = 0xffffu;
+		}
+	}
+}
+
+static int
+sysctl_annibale_wifi_phy(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[256];
+	struct annibale_sta_state st = { 0 };
+
+	if (annibale_sta_present()) {
+		annibale_sta_state(&st);
+	}
+	int len = snprintf(buf, sizeof(buf),
+	    "link_up=%u phase=%d tx_mbps=%u freq=%u rssi=%d noise=%d "
+	    "csum_offload=%d rx_csum_ok=%llu tx_csum_ok=%llu tx=%llu rx=%llu",
+	    __atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    (int)st.phase, st.tx_mbps, st.bss.frequency, st.bss.rssi, st.bss.noise,
+	    wifi_csum_offload, net_count.rx_csum_ok, net_count.tx_csum_ok,
+	    net_count.sent, net_count.received);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_phy, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_annibale_wifi_phy, "A", "Wi-Fi 7 PHY/MCS/NSS and checksum offload telemetry");
 
 /*
  * Boot-arg net_trace=N: a line in the log for each of the first N frames, either way.
@@ -517,6 +601,9 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	if (sent) {
 		net_count.sent++;
 		net_count.sent_bytes += length;
+		if (wifi_csum_offload != 0 && net_link && net_link->wireless) {
+			net_count.tx_csum_ok++;
+		}
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
 	} else {
 		net_count.dropped_out++;
@@ -549,6 +636,15 @@ net_input(ifnet_t ifp, const uint8_t *frame, size_t length)
 	mbuf_pkthdr_setheader(packet, header);
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	if (ifp == net_ifp && net_link != NULL && net_link->wireless) {
+		uint32_t csum_flags = 0u, csum_data = 0u;
+		annibale_wifi_csum_rx_flags(frame, length, wifi_csum_offload != 0,
+		    &csum_flags, &csum_data);
+		if (csum_flags != 0u) {
+			(void)mbuf_set_csum_performed(packet, csum_flags, csum_data);
+			net_count.rx_csum_ok++;
+		}
+	}
 	bpf_tap_in(ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
 	return ifnet_input(ifp, packet, &stats) == 0;
 }
@@ -825,13 +921,17 @@ annibale_net_attach(const struct annibale_net_link *link)
 		net_link = NULL;
 		return false;
 	}
+	/*
+	 * Do not advertise TX IFCAP_HWCSUM / ifnet_set_offload on wireless until
+	 * lx_ethernet_send() populates skb->ip_summed = CHECKSUM_PARTIAL for ath12k.
+	 */
 	ifnet_set_capabilities_enabled(ifp, 0, -1);
+	ifnet_set_offload(ifp, 0);
 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
 	ifnet_set_baudrate(ifp, link->wireless ? 1000ULL * 1000 * 1000 : 100ULL * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
-	ifnet_set_offload(ifp, 0);
 	error = ifnet_attach(ifp, NULL);
 	if (error != 0) {
 		printf("net: the interface cannot be attached: error %d\n", error);

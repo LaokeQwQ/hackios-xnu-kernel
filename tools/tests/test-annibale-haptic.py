@@ -113,7 +113,7 @@ static uint32_t sine(int16_t *out, uint32_t count, double hz, double amplitude, 
 }
 
 static uint32_t take_all(uint8_t *out) {
-    return stream_take(&stream, out, periods, STREAM_RING);
+    return stream_take_sharp(&stream, out, periods, NULL, NULL, STREAM_RING);
 }
 
 static bool on_resonance(uint32_t n) {
@@ -236,7 +236,7 @@ static void test_continuous(double hz, double amplitude) {
         double want = amplitude * hz / (us == LRA_PERIOD_US ? VIB_CAL_F0_DECIDHZ / 10.0 : 1e6 / us) * 255;
 
         assert(want < (us == LRA_PERIOD_US ? stream.hold : stream.hold_off) && fabs(out[i] - want) <= 0.03 * want + 0.5);
-        assert(periods[i] + TLRA_STEP_US > us && periods[i] <= us);    /* the measured carrier, to a step */
+        assert((uint32_t)periods[i] + TLRA_STEP_US > us && periods[i] <= us);    /* the measured carrier, to a step */
     }
 }
 
@@ -491,7 +491,7 @@ def main():
         source.write_text(HARNESS.replace("DRIVER_FUNCTIONS", functions))
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-                        "-I", str(DIR), str(source), "-o", str(binary)], check=True)
+                        "-I", str(DIR), str(source), "-lm", "-o", str(binary)], check=True)
         result = subprocess.run([str(binary)], capture_output=True, text=True)
         print(result.stdout + result.stderr, end="")
         assert result.returncode == 0, result.returncode

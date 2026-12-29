@@ -60,6 +60,8 @@ static uint32_t amp_route = ANNIBALE_AUDIO_ROUTE_SPEAKER;
 static bool amp_route_repower;
 static int held, initialized;
 static int amp, audio_lock;
+static void *audio_sink;
+static bool annibale_audio_reach_end_route(void *sink) { assert(held && sink == audio_sink); return true; }
 static int *amp_state_lock = &amp;
 static void usb_pcm_volume(unsigned gain, bool mute) { assert(held && !gain && mute); }
 static void gpio_init_once(void) { initialized = 1; }

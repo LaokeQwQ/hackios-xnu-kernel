@@ -169,6 +169,10 @@ PCM_HEADER = r'''
 #define PERIOD_BYTES 3840
 struct gpr_pkt { uint8_t buf[1024]; uint32_t len; };
 static uint32_t gpr_token, map_handle=0x1234, reach_sent_count, reach_done_count;
+static uint32_t reach_program_mask;
+static int spin, *audio_spin_lock=&spin;
+static void lck_spin_lock(int *p) { assert(!*p); *p=1; }
+static void lck_spin_unlock(int *p) { assert(*p); *p=0; }
 static uint64_t dsp_address=0x1cf66f000ULL;
 static int fault;
 static unsigned summaries;
@@ -199,7 +203,9 @@ PCM_MAIN = r'''
 int main(void) {
  for(fault=0;fault<7;fault++) {
     reach_sent_count=reach_done_count=summaries=0;
+    reach_program_mask = 1u<<2;
     assert(send_audio_period(2)==(fault==0));
+    assert(!spin && reach_program_mask == (fault ? 1u<<2 : 0u));
     assert(reach_sent_count==(fault==0));
     assert(reach_done_count==(fault==0));
     assert(summaries==(fault==0));

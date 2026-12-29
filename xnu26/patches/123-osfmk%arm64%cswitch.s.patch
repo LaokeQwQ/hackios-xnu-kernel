@@ -1,0 +1,42 @@
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -59,12 +59,16 @@
+ 	mov		x$1, sp
+ 	str		x$1, [$0, SS64_KERNEL_SP]
+ #if HAS_ARM_FEAT_SSBS2
+-#if APPLEVIRTUALPLATFORM
++#if APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	adrp	x$1, EXT(gARM_FEAT_SSBS)@page
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	mrs		x$1, S3_3_C4_C2_6
++#else
+ 	mrs		x$1, SSBS
++#endif
+ 	lsr     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+ 	strb	w$1, [$0, SS64_KERNEL_SSBS]
+ 1:
+@@ -126,14 +130,18 @@
+ 	ldr		x$1, [$0, SS64_KERNEL_SP]
+ 	mov		sp, x$1
+ #if HAS_ARM_FEAT_SSBS2
+-#if APPLEVIRTUALPLATFORM
++#if APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	adrp	x$1, EXT(gARM_FEAT_SSBS)@page
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+-#endif // APPLEVIRTUALPLATFORM
++#endif // APPLEVIRTUALPLATFORM || ARM64_BOARD_CONFIG_BCM2837
+ 	ldrb	w$1, [$0, SS64_KERNEL_SSBS]
+ 	lsl     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	msr		S3_3_C4_C2_6, x$1
++#else
+ 	msr		SSBS, x$1
++#endif
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+ #if HAS_MTE

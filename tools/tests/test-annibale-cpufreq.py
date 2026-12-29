@@ -24,6 +24,7 @@ text = (ANNIBALE / "annibale_cpufreq.c").read_text()
 for part in (
     "annibale_cpufreq_tsens.inc",
     "annibale_cpufreq_scmi.inc",
+    "annibale_cpufreq_w66_hook.inc",
     "annibale_cpufreq_report.inc",
     "annibale_cpufreq_launch.inc",
     "annibale_cpufreq_park.inc",
@@ -31,8 +32,6 @@ for part in (
 ):
     inc = f'#include "{part}"\n'
     assert inc in text, f"missing include {part}"
-    text = text.replace(inc, (ANNIBALE / part).read_text())
-text = text.replace('#include "annibale_launch_boost.h"\n', (ANNIBALE / "annibale_launch_boost.h").read_text())
 
 block = """struct sysctl_req { int value; char out[512]; size_t out_len; };
 #define SYSCTL_DECL(parent)
@@ -192,8 +191,9 @@ static int printf_stub(const char *format, ...)
 static const ml_topology_info_t *ml_get_topology_info(void) { return &topology; }
 static boolean_t ml_set_interrupts_enabled(boolean_t on) { (void)on; return 1; }
 static uint64_t mach_absolute_time(void) { return now_ns++; }
-static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
-static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
+static unsigned ns_per_tick = 1;
+static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a * ns_per_tick; }
+static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n / ns_per_tick; }
 static void thread_deallocate(thread_t t) { if (t != NULL && mock_lb_refs > 0) mock_lb_refs--; }
 static kern_return_t kernel_thread_start(thread_continue_t f, void *arg, thread_t *t) { (void)arg; thread_fn = f; *t = 0; threads++; return 0; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
@@ -213,8 +213,8 @@ static thread_call_t thread_call_allocate_with_priority(thread_call_func_t f, th
 static bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline) { (void)call; (void)deadline; return false; }
 static bool thread_call_cancel(thread_call_t call) { (void)call; return false; }
 static void thread_set_thread_name(thread_t t, const char *name) { (void)t; (void)name; }
-static uint32_t ddr_asked_khz, recommended, recommends;
-static void annibale_ddr_request(uint32_t khz) { ddr_asked_khz = khz; }
+static uint32_t ddr_asked_mhz, recommended, recommends;
+static bool annibale_ddr_request(uint32_t mhz) { ddr_asked_mhz = mhz; return true; }
 static void sched_perfcontrol_update_recommended_cores(uint32_t cores) { recommended = cores; recommends++; }
 static int batt_temp_c = 25;
 static int annibale_battery_temperature(void) { return batt_temp_c; }
@@ -419,6 +419,9 @@ static void reset(uint32_t m)
     memset(sched_cpu_stats, 0, sizeof(sched_cpu_stats));
     thermal_snapshot_reset(false);
     batt_thermal_state = 0;
+    cpufreq_w66_reset();
+    w66_slew_steps = w73_ddr_saves = 0;
+    w73_ddr_hot = false;
     batt_temp_c = 25;
     for (unsigned g = 0; g < 3; g++)
         for (unsigned s = 0; s < 0x18; s++)
@@ -437,6 +440,7 @@ static void run(unsigned n)
 static unsigned now_mhz(void) { return perf_domain[1].khz[perf_domain[1].now] / 1000; }
 
 #include "annibale-cpufreq-intervals.inc"
+#include "annibale-cpufreq-thermal.inc"
 
 int main(void)
 {
@@ -1176,6 +1180,7 @@ int main(void)
 
     test_rush_hold();
     test_interval_wakes();
+    test_battery_governor();
 
     puts("annibale cpufreq: ok");
     return 0;
@@ -1190,6 +1195,6 @@ with tempfile.TemporaryDirectory() as tmp:
     c.write_text(head + block + tail)
     subprocess.run([
         *cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-Wno-unused-function", *sanitizers, "-I", str(Path(__file__).parent), "-o", str(exe), str(c),
+        "-Wno-unused-function", *sanitizers, "-I", str(ANNIBALE), "-I", str(Path(__file__).parent), "-o", str(exe), str(c),
     ], check=True)
     subprocess.run([str(exe)], check=True)

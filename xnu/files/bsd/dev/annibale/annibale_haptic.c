@@ -70,6 +70,7 @@
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 
@@ -89,6 +90,10 @@ static uint32_t amplitude = 0x60;                       /* level 3's DIRECT_PLAY
 static uint32_t vmax_ios_mv = WF_VMAX_MV;              /* level 4's VMAX: DIRECT_PLAY's 255 */
 static bool configured, playing, broken, leaving;
 static bool written;                            /* something was written: the way out disables the module, configured or not */
+static uint32_t haptic_boost_en = 1u;           /* Wave-64: 1=boost crisp/transient taps, 0=bypass */
+static uint32_t haptic_sharpness_mode = 1u;     /* Wave-64: 1=sharpness-aware, 0=legacy */
+static uint32_t haptic_gain_scale_pct = 100u;   /* Wave-64: 50..100% intensity scale */
+static uint32_t haptic_last_sharp_hz, haptic_last_shape;
 
 /* every line to the loader's log as well (and to the console when that may be written) */
 static int say(const char *format, ...) __printflike(1, 2);
@@ -877,7 +882,8 @@ serve(void)
 		uint64_t now = now_us();
 		uint32_t queued;
 		uint16_t period_us = LRA_PERIOD_US;
-		uint8_t amp = 0;
+		uint16_t sharp_hz = 0;
+		uint8_t amp = 0, shape = HAPTIC_SHAPE_WARM_HOLD;
 		bool burst, stop;
 
 		lck_spin_lock(&stream_lock);
@@ -890,9 +896,21 @@ serve(void)
 		stop = stop_asked;
 		stop_asked = false;
 		if (queued > 0 && (state == QUIET || (state == PLAYING && now >= next))) {
-			queued -= stream_take(&stream, &amp, &period_us, 1);
+			queued -= stream_take_sharp(&stream, &amp, &period_us, &sharp_hz, &shape, 1);
 		}
 		lck_spin_unlock(&stream_lock);
+
+		if (amp != 0) {
+			uint32_t sharp_mode = __atomic_load_n(&haptic_sharpness_mode, __ATOMIC_RELAXED);
+			uint32_t boost_en = __atomic_load_n(&haptic_boost_en, __ATOMIC_RELAXED);
+			uint32_t gain_pct = __atomic_load_n(&haptic_gain_scale_pct, __ATOMIC_RELAXED);
+			if (sharp_mode == 0u && shape != HAPTIC_SHAPE_LONG_LOOP) {
+				shape = stream_select_waveform_sharp((uint32_t)amp << 7, sharp_hz, 0u, 0u);
+			}
+			amp = stream_scale_amp_wave64(amp, shape, boost_en, gain_pct);
+			__atomic_store_n(&haptic_last_sharp_hz, sharp_hz, __ATOMIC_RELAXED);
+			__atomic_store_n(&haptic_last_shape, shape, __ATOMIC_RELAXED);
+		}
 
 		/* a long burst's held part at its carrier: the period changes with the play on, before its amplitude */
 		if (amp != 0 && period_us != driving_us) {
@@ -1101,3 +1119,69 @@ annibale_haptic_quiesce(void)
 		}
 	}
 }
+
+SYSCTL_DECL(_kern_annibale);
+
+static int
+sysctl_annibale_haptic_boost(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int val = (int)haptic_boost_en;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		haptic_boost_en = val != 0 ? 1u : 0u;
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, haptic_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_annibale_haptic_boost, "I", "PMIH010X short-tap boost mode (0=bypass, 1=boost)");
+
+static int
+sysctl_annibale_haptic_sharpness(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int val = (int)haptic_sharpness_mode;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		haptic_sharpness_mode = val != 0 ? 1u : 0u;
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, haptic_sharpness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_annibale_haptic_sharpness, "I", "CoreHaptics sharpness waveform map (0=legacy, 1=sharpness-aware)");
+
+static int
+sysctl_annibale_haptic_gain_scale(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int val = (int)haptic_gain_scale_pct;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 50) val = 50;
+		if (val > 100) val = 100;
+		haptic_gain_scale_pct = (uint32_t)val;
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, haptic_gain_scale, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_annibale_haptic_gain_scale, "I", "PMIH010X haptic intensity scale percent (50..100)");
+
+static int
+sysctl_annibale_haptic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[192];
+	int len = snprintf(buf, sizeof(buf),
+	    "boost=%u sharp_mode=%u gain_pct=%u last_sharp_hz=%u last_shape=%u streams=%u capped=%u",
+	    haptic_boost_en, haptic_sharpness_mode, haptic_gain_scale_pct,
+	    haptic_last_sharp_hz, haptic_last_shape, streams, capped);
+	if (len < 0) return EINVAL;
+	if ((size_t)len >= sizeof(buf)) len = (int)sizeof(buf) - 1;
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, haptic_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_annibale_haptic_stats, "A", "PMIH010X Wave-64 sharpness & stream telemetry");

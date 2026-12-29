@@ -115,6 +115,13 @@ pcm_set_route(uint32_t route)
 	pcm_path = PCM_PATH_SWITCHING;
 	if (previous != next) {
 		usb_pcm_volume(0, true);
+		/* Same lock order as audio_play(). The HAL control worker can
+		 * retry on fresh demand; never wait for DSP completions here. */
+		if (!annibale_audio_reach_end_route(audio_sink)) {
+			pcm_path = PCM_PATH_BLOCKED;
+			lck_mtx_unlock(&audio_lock);
+			return EBUSY;
+		}
 	}
 	lck_mtx_unlock(&audio_lock);
 	bool ok = annibale_audio_amp_set_route(route);
@@ -351,12 +358,25 @@ audio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 	return 0;
 }
 
+extern bool annibale_audio_reach_failed(void);
+
+/* Report a stopped DSP before uiomove consumes the caller's frames. This
+ * is distinct from a full ring (best-effort) or an independent USB DAC. */
 static int
 audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	int16_t frames[CHUNK_FRAMES * ANNIBALE_AUDIO_CHANNELS];
 	int error = 0;
 
+	if (annibale_audio_reach_failed()) {
+		lck_mtx_lock(&audio_lock);
+		bool local = audio_sink != NULL && (pcm_path == PCM_PATH_RECEIVER ||
+		    (pcm_path == PCM_PATH_MEDIA && !usb_pcm.epoch));
+		lck_mtx_unlock(&audio_lock);
+		if (local) {
+			return EIO;
+		}
+	}
 	while (uio_resid(uio) >= ANNIBALE_AUDIO_FRAME) {
 		user_ssize_t bytes = uio_resid(uio);
 

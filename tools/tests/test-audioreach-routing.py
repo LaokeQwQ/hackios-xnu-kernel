@@ -160,7 +160,19 @@ GRAPH_HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 
-#define AUDIOREACH_ROUTING_TEST 1
+#define KERNEL 1
+#define THREAD_UNINT 0
+#define THREAD_CONTINUE_NULL 0
+#define NSEC_PER_MSEC 1000000
+typedef void *event_t;
+static uint32_t in_flight_mask, delayed, waits;
+static void assert_wait_timeout(event_t e, int mode, int ticks, int scale) {
+    assert(e == &in_flight_mask && !mode && ticks == 10 && scale == NSEC_PER_MSEC);
+}
+static void thread_block(int mode) {
+    assert(!mode && ++waits <= 31);
+    in_flight_mask &= delayed;
+}
 #define RATE 48000u
 #define CHANNELS 2u
 #define PERIOD_FRAMES 960u
@@ -168,8 +180,8 @@ GRAPH_HARNESS = r'''
 #define BUFFER_BYTES 0x10000u
 
 #define say(...) ((void)0)
-#ifndef __DECONST
-#define __DECONST(t, v) ((t)(uintptr_t)(const void *)(v))
+#ifndef __DEVOLATILE
+#define __DEVOLATILE(t, v) ((t)(uintptr_t)(v))
 #endif
 
 static uint8_t mock_reach_buffer[BUFFER_BYTES];
@@ -185,8 +197,9 @@ static bool annibale_audio_amp_power(bool on) {
     return true;
 }
 
-static bool send_audio_period(uint32_t slot) {
-    assert(slot < 4);
+static bool queue_audio_period_async(uint32_t slot) {
+    assert(slot < IN_FLIGHT && !(in_flight_mask & (1u << slot)));
+    in_flight_mask |= 1u << slot;
     assert(zero_periods_sent == slot);
     /* Verify buffer content is all zero (muted) */
     for (uint32_t i = 0; i < PERIOD_BYTES; i++) {
@@ -230,7 +243,9 @@ static bool wait_for_spf_ready(struct gpr_pkt *p) {
 
 GRAPH_FUNCTIONS
 
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    delayed = !strcmp(argv[1],"late") ? 1u : 0u;
     /* Fill buffer with non-zero noise to ensure bzero actually clears it */
     memset(mock_reach_buffer, 0xaa, sizeof(mock_reach_buffer));
     commands = 0;
@@ -241,13 +256,14 @@ int main(void) {
     assert(ok && !reach_init_pending);
     assert(commands == 11);
     /* Verify exactly 4 zero-PCM periods were sent */
-    assert(zero_periods_sent == 4);
+    assert(zero_periods_sent == 4 && waits > 0);
+    assert(in_flight_mask == delayed); /* no made-up ownership transition on timeout */
     /* Verify amp power sequence: power(true) then power(false) */
     assert(amp_power_calls == 2);
     assert(amp_powered_history[0] == true);
     assert(amp_powered_history[1] == false);
 
-    printf("PASS: build_audioreach_graphs BCLK 4-period zero stabilization & calibration\n");
+    printf("PASS: BCLK 4-period zero stabilization, calibration and %s DMA completion\n", argv[1]);
     return 0;
 }
 '''
@@ -268,7 +284,7 @@ FEEDER_HARNESS = r'''
 #define PERIOD_FRAMES 960
 #define QUIET_PERIODS 250
 #define IDLE_ROUNDS 40u
-#define AMP_RETRY_PERIODS 50u
+/* AMP_RETRY_DEFINE */
 #define SLOTS 8
 #define IN_FLIGHT 4
 #define RING_FRAMES 32768u
@@ -279,17 +295,22 @@ FEEDER_HARNESS = r'''
 #define THREAD_AWAKENED 0
 #define THREAD_CONTINUE_NULL 0
 #define audio_spin_lock ((void *)1)
-#ifndef __DECONST
-#define __DECONST(t, v) ((t)(uintptr_t)(const void *)(v))
+#ifndef __DEVOLATILE
+#define __DEVOLATILE(t, v) ((t)(uintptr_t)(v))
 #endif
 
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 typedef int wait_result_t;
 typedef void *event_t;
 
+typedef uint32_t (*annibale_audio_sink_t)(const int16_t *, uint32_t);
+static uint32_t reach_program_mask;
 static uint32_t ring_head = 960, ring_tail = 0;
 static uint32_t in_flight_mask = 0, reach_sent_count = 0, reach_done_count = 0;
 static uint32_t reach_sync_mode = 0;
-static bool reach_write_failed = false, reach_stream_active = false, locked = false;
+static bool reach_write_failed = false, reach_bad_completion, reach_stream_active = false, locked = false;
 static volatile bool reach_init_pending = true;
 static volatile uint32_t reach_vol_wake_gen = 0;
 
@@ -329,6 +350,14 @@ static void thread_terminate(void *p) {
 
 static bool annibale_audio_volume(uint32_t *a, bool *b, uint32_t *c) { (void)a; (void)b; (void)c; return false; }
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
+static uint32_t reach_loudness_mode = 0;
+static bool reach_lowlat_primed = false;
+static void reach_w63_sync_controls(uint32_t vol_below, bool vol_muted, uint32_t loudness_mode) { (void)vol_muted; (void)loudness_mode; annibale_guard_attenuation(vol_below); }
+static uint32_t reach_w63_feeder_eval(bool amp_powered, bool active, uint32_t backlog, uint32_t inflight, uint32_t *prefill_out) {
+    (void)amp_powered; (void)active; (void)backlog; (void)inflight;
+    if (prefill_out) *prefill_out = 0;
+    return IN_FLIGHT;
+}
 static void annibale_audio_amp_set_volume(uint32_t a, bool b) { (void)a; (void)b; }
 
 static bool annibale_audio_amp_power(bool on) {
@@ -363,11 +392,16 @@ static bool send_audio_period(uint32_t slot) {
     return true;
 }
 
-static void clock_interval_to_deadline(uint32_t ms, int scale, uint64_t *out) { (void)ms; (void)scale; *out = 0; }
+static uint64_t mock_uptime;
+static void clock_interval_to_deadline(uint32_t ms, int scale, uint64_t *out) {
+    assert(scale == NSEC_PER_MSEC);
+    *out = mock_uptime + (uint64_t)ms * NSEC_PER_MSEC;
+}
 static void assert_wait_deadline(event_t e, int mode, uint64_t deadline) { (void)e; (void)mode; (void)deadline; }
 static void thread_block(int mode) {
     (void)mode;
     iterations++;
+    mock_uptime += 5ull * NSEC_PER_MSEC;
     reach_done_count += (unsigned)__builtin_popcount(in_flight_mask);
     in_flight_mask = 0;
 
@@ -409,8 +443,8 @@ int main(int argc, char **argv) {
         if (!setjmp(finished)) {
             reach_feeder_thread(NULL, 0);
         }
-        /* Verified: feeder survived 5 iterations despite amp failures, did not terminate */
-        assert(amp_on_attempts >= 1);
+        /* Five short wakeups must not re-trigger a failed amplifier. */
+        assert(amp_on_attempts == 1);
         assert(!reach_write_failed);
         /* Verify sink still accepts audio! */
         const int16_t sample_frames[2] = { 100, -100 };
@@ -466,18 +500,21 @@ def run_graph_test():
         bin_path = Path(td) / 'test'
         c_path.write_text(src)
         subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c_path), '-o', str(bin_path)], check=True)
-        res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
-        print(res.stdout.strip())
+        for mode in ("normal","late"):
+            subprocess.run([str(bin_path), mode], check=True, timeout=10)
 
 
 def run_feeder_test():
     funcs = [
-        extract_function(reach_text, 'stop_feeder'),
+        'static void clock_get_uptime(uint64_t *t) { *t=mock_uptime; }\n',
+        REACH_SOURCE.with_name('annibale_audio_reach_flow.inc').read_text(),
         extract_function(reach_text, 'reach_feeder_thread'),
         extract_function(reach_text, 'reach_audio_sink'),
         extract_function(reach_text, 'annibale_audio_reach_is_active'),
     ]
     src = FEEDER_HARNESS.replace('#include <setjmp.h>\n', '#include <setjmp.h>\n' + SPEAKER_BUSY)
+    retry = next(s for s in reach_text.splitlines() if s.startswith('#define AMP_RETRY_MS '))
+    src = src.replace('/* AMP_RETRY_DEFINE */', retry)
     src = src.replace('FEEDER_FUNCTIONS', ''.join(funcs))
     with tempfile.TemporaryDirectory(prefix='feeder-test-') as td:
         c_path = Path(td) / 'test.c'
@@ -511,7 +548,7 @@ static uint32_t reach_sync_mode;
 static uint64_t buffer_pa, dsp_address;
 static uint8_t dma[BUFFER_BYTES];
 static volatile uint8_t *reach_buffer;
-static volatile bool reach_init_pending;
+static volatile bool reach_init_pending, reach_write_failed;
 static bool has_speaker_arg;
 static uint32_t speaker_arg;
 static unsigned locks, adsp, smmu, maps, rings, guard, pins, amps, events, sinks, threads;

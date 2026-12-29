@@ -61,6 +61,11 @@ struct sysctl_req { char text[320]; };
 _Static_assert(sizeof(struct annibale_audio_volume) == 8, "volume ABI");
 typedef uint32_t (*annibale_audio_sink_t)(const int16_t *, uint32_t);
 static annibale_audio_sink_t audio_sink;
+static bool local_owned;
+static bool annibale_audio_reach_end_route(annibale_audio_sink_t sink) {
+    assert(sink == audio_sink);
+    return !local_owned;
+}
 static int audio_lock;
 static void lck_mtx_lock(int *p) { assert(!*p); *p = 1; }
 static void lck_mtx_unlock(int *p) { assert(*p == 1); *p = 0; }
@@ -394,6 +399,13 @@ static void check_receiver(void) {
     audio_play(pcm, 2);
     one(); silent();
     assert(local_b == before + 4);
+    local_owned = true;
+    assert(select_path(media) == EBUSY && amp_target == receiver);
+    expect_route("sink=blocked", 0);
+    audio_play(pcm, 2);
+    one(); silent();
+    assert(local_b == before + 4);
+    local_owned = false;
     amp_success = false;
     intercept_switch = true;
     assert(select_path(media) == EIO);

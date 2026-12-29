@@ -20,6 +20,13 @@
  * know to lift it around user memory accesses.
  */
 #define __ARM_PAN_AVAILABLE__     1
+/*
+ * Wave-50/51: Oryon SM8750 implements FEAT_SSBS2 and FEAT_TLBIRANGE (+tlb-rmi).
+ * Runtime ID_AA64PFR1_EL1 / gARM_FEAT_SSBS and ID_AA64ISAR0_EL1 / gARM_FEAT_TLBIRANGE
+ * guards keep non-SSBS / non-TLBIRANGE CPUs (such as QEMU cortex-a76) safe.
+ */
+#define HAS_ARM_FEAT_SSBS2        1
+#define __ARM_RANGE_TLBI__        1
 
 /*
  * iOS 26 has only arm64e programs. The kernel stays arm64 and leaves the pointer

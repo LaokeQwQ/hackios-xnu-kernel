@@ -57,9 +57,18 @@
 #define STREAM_STEP_GAIN        ((uint64_t)ANNIBALE_AUDIO_RATE * 10000000u)        /* a step's weight: the rate over */
 #define STREAM_TWO_PI_MILLIONTHS 6283185ull                                        /* 2 pi f, f in tenths of Hz */
 
+enum annibale_haptic_shape {
+	HAPTIC_SHAPE_WARM_HOLD = 1,     /* < 195 Hz warm/soft hold */
+	HAPTIC_SHAPE_TRANSIENT = 2,     /* 195..234 Hz transient impact */
+	HAPTIC_SHAPE_CRISP_TAP = 3,     /* >= 235 Hz crisp click */
+	HAPTIC_SHAPE_LONG_LOOP = 4,     /* >= STREAM_TRANSIENT sustained loop */
+};
+
 struct haptic_stream {
 	uint8_t         ring[STREAM_RING];              /* DIRECT_PLAY amplitudes, one a motor period, never 0 */
 	uint16_t        ring_us[STREAM_RING];           /* the drive period each is played at */
+	uint16_t        ring_sharp_hz[STREAM_RING];     /* Wave-64 instantaneous slew-rate frequency */
+	uint8_t         ring_shape[STREAM_RING];        /* enum annibale_haptic_shape */
 	uint32_t        head, tail;                     /* queued and taken, counting on (unsigned wrap) */
 	bool            burst;                          /* a burst is coming in (silence before one is dropped) */
 	bool            crossed;                        /* the current period holds a sign change */
@@ -73,6 +82,8 @@ struct haptic_stream {
 	uint32_t        first_cross, last_cross, crosses; /* the burst's sign changes: the first's and last's sample, how many */
 	uint32_t        drive_us;                       /* the burst's drive period */
 	uint32_t        hold, hold_off;                 /* the amplitude kept after the six periods: on the resonance, off it */
+	uint16_t        last_sharp_hz;
+	uint8_t         last_shape;
 	int8_t          sign;                           /* the last voiced sample's sign: crossings */
 	struct haptic_told {                            /* since annibale_haptic.c last took them */
 		uint32_t peak_in;                       /* of 32768 */
@@ -83,6 +94,68 @@ struct haptic_stream {
 		uint32_t periods, limited, dropped, bursts;
 	} told;
 };
+
+/* Wave-64 pure-integer (FP_ARITH=0) instantaneous slew-rate frequency in Hz [40, 400]. */
+static inline uint16_t
+stream_calc_sharp_hz(uint32_t step, uint32_t p_peak, bool crossed, uint32_t fallback_hz)
+{
+	uint32_t fb = fallback_hz < 40u ? 40u : (fallback_hz > 400u ? 400u : fallback_hz);
+
+	if (p_peak == 0u || step == 0u) {
+		return (uint16_t)fb;
+	}
+	uint64_t denom = STREAM_TWO_PI_MILLIONTHS * (uint64_t)p_peak;
+	uint64_t hz = ((uint64_t)step * ((uint64_t)ANNIBALE_AUDIO_RATE * 1000000ULL) + (denom >> 1)) / denom;
+	if (!crossed && hz > fb) {
+		/* Guard DC step-from-silence spikes without discarding genuine sub-f0 soft swipes. */
+		hz = fb;
+	}
+	if (hz < 40u) {
+		hz = 40u;
+	} else if (hz > 400u) {
+		hz = 400u;
+	}
+	return (uint16_t)hz;
+}
+
+static inline uint8_t
+stream_select_waveform_sharp(uint32_t strength, uint32_t sharp_hz, uint32_t age, uint32_t sharpness_mode)
+{
+	if (age >= STREAM_TRANSIENT) {
+		return HAPTIC_SHAPE_LONG_LOOP;
+	}
+	if (sharpness_mode == 0u) {
+		return strength >= 16384u ? HAPTIC_SHAPE_TRANSIENT : HAPTIC_SHAPE_WARM_HOLD;
+	}
+	if (sharp_hz >= 235u) {
+		return HAPTIC_SHAPE_CRISP_TAP;
+	}
+	if (sharp_hz >= 195u) {
+		return HAPTIC_SHAPE_TRANSIENT;
+	}
+	return HAPTIC_SHAPE_WARM_HOLD;
+}
+
+static inline uint8_t
+stream_scale_amp_wave64(uint8_t raw_amp, uint8_t shape, uint32_t boost_en, uint32_t gain_scale_pct)
+{
+	uint32_t pct = gain_scale_pct < 50u ? 50u : (gain_scale_pct > 100u ? 100u : gain_scale_pct);
+	uint32_t amp = ((uint32_t)raw_amp * pct + 50u) / 100u;
+
+	if (boost_en != 0u && shape != HAPTIC_SHAPE_LONG_LOOP) {
+		if (shape == HAPTIC_SHAPE_CRISP_TAP) {
+			amp = (amp * 112u + 50u) / 100u;
+		} else if (shape == HAPTIC_SHAPE_TRANSIENT) {
+			amp = (amp * 106u + 50u) / 100u;
+		}
+	}
+	if (amp == 0u) {
+		amp = 1u;
+	} else if (amp > HAP_AMP_FULL) {
+		amp = HAP_AMP_FULL;
+	}
+	return (uint8_t)amp;
+}
 
 static void
 stream_init(struct haptic_stream *s, uint32_t full_scale_mv)
@@ -110,17 +183,25 @@ stream_queued(const struct haptic_stream *s)
 	return s->head - s->tail;
 }
 
-/* the oldest `most' amplitudes at most, and the drive periods they are played at when `period_us' is given */
+/* the oldest `most' amplitudes at most, and optionally drive periods, sharp_hz, and shape */
 static uint32_t
-stream_take(struct haptic_stream *s, uint8_t *out, uint16_t *period_us, uint32_t most)
+stream_take_sharp(struct haptic_stream *s, uint8_t *out, uint16_t *period_us,
+    uint16_t *sharp_hz_out, uint8_t *shape_out, uint32_t most)
 {
 	uint32_t n = stream_queued(s);
 
 	n = n < most ? n : most;
 	for (uint32_t i = 0; i < n; i++) {
-		out[i] = s->ring[(s->tail + i) % STREAM_RING];
+		uint32_t idx = (s->tail + i) % STREAM_RING;
+		out[i] = s->ring[idx];
 		if (period_us != NULL) {
-			period_us[i] = s->ring_us[(s->tail + i) % STREAM_RING];
+			period_us[i] = s->ring_us[idx];
+		}
+		if (sharp_hz_out != NULL) {
+			sharp_hz_out[i] = s->ring_sharp_hz[idx];
+		}
+		if (shape_out != NULL) {
+			shape_out[i] = s->ring_shape[idx];
 		}
 	}
 	s->tail += n;
@@ -160,8 +241,12 @@ stream_queue(struct haptic_stream *s, uint32_t strength, uint32_t drive_us)
 	s->told.peak_out = amp > s->told.peak_out ? amp : s->told.peak_out;
 	s->told.drive_us = drive_us > s->told.drive_us ? drive_us : s->told.drive_us;
 	if (stream_queued(s) < STREAM_RING) {
-		s->ring[s->head % STREAM_RING] = (uint8_t)amp;
-		s->ring_us[s->head % STREAM_RING] = (uint16_t)drive_us;
+		uint32_t idx = s->head % STREAM_RING;
+		s->ring[idx] = (uint8_t)amp;
+		s->ring_us[idx] = (uint16_t)drive_us;
+		s->ring_sharp_hz[idx] = s->last_sharp_hz ? s->last_sharp_hz : (uint16_t)(VIB_CAL_F0_DECIDHZ / 10u);
+		s->ring_shape[idx] = s->last_shape ? s->last_shape :
+		    stream_select_waveform_sharp(strength, s->ring_sharp_hz[idx], s->age, 1u);
 		s->head++;
 	} else {
 		s->told.dropped++;
@@ -191,11 +276,16 @@ stream_carrier_us(const struct haptic_stream *s)
 static uint32_t
 stream_strength(struct haptic_stream *s, uint32_t drive_us)
 {
-	uint32_t step = s->crossed || s->step >= s->step_before ? s->step : s->step_before;
+	uint32_t p_peak = s->peak;
+	bool was_crossed = s->crossed;
+	uint32_t step = was_crossed || s->step >= s->step_before ? s->step : s->step_before;
 	uint32_t decihz = drive_us == LRA_PERIOD_US ? VIB_CAL_F0_DECIDHZ : 10000000 / drive_us;
 	uint64_t strength = (uint64_t)step * STREAM_STEP_GAIN / (STREAM_TWO_PI_MILLIONTHS * decihz);
 
-	s->top = s->peak > s->top ? s->peak : s->top;
+	s->top = p_peak > s->top ? p_peak : s->top;
+	s->last_sharp_hz = stream_calc_sharp_hz(s->step, p_peak, was_crossed, decihz / 10u);
+	s->last_shape = stream_select_waveform_sharp((uint32_t)(strength < s->top ? strength : s->top),
+	    s->last_sharp_hz, s->age, 1u);
 	s->step_before = s->step;
 	s->step = 0;
 	s->peak = 0;

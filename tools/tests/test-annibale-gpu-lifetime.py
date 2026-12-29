@@ -1055,7 +1055,8 @@ def unit(source, memory):
     uapi = source[source.index("/* Linux's include/uapi") : source.index("static IOLock * gGPULock;")]
     stats = re.search(r"static struct \{.*?\} gGPUStat;", source, re.S).group()
     records = source[source.index("struct gpu_buffer {") : source.index("class AnnibaleGPUUserClient :")]
-    fields = source[source.index("\ttask_t                  fTask;") : source.index("\npublic:\n\tvirtual bool initWithTask")]
+    begin = source.index("\ttask_t                  fTask;")
+    fields = source[begin:source.index("\npublic:\n", begin)]
     return (PRELUDE + uapi + "\n"
             "static bool gGPUReported, gGPUCached, gGPUCoherent;\n" + stats + "\nstatic uint32_t gGPUIrqsSeen;\n" + records
             + "\nstruct AnnibaleGPUUserClient : IOUserClient {\n" + fields

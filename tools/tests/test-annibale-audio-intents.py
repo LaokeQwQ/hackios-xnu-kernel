@@ -29,6 +29,7 @@ HEADER = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
@@ -85,7 +86,8 @@ static void smem_poke(uint32_t at, uint32_t value) {
     lck_mtx_lock(&gate_lock); memcpy(smem+at,&value,4); lck_mtx_unlock(&gate_lock);
 }
 static uint32_t smem_item(uint32_t item,uint32_t *size) { (void)item;*size=0;return 0; }
-static uint64_t now_us(void) { return __atomic_add_fetch(&ticks,1,__ATOMIC_RELAXED); }
+/* Match Darwin uint64_t for the kernel elapsed-time log format. */
+static unsigned long long now_us(void) { return __atomic_add_fetch(&ticks,1,__ATOMIC_RELAXED); }
 static void sleep_us(unsigned us) { __atomic_add_fetch(&ticks,us,__ATOMIC_RELAXED); }
 static void ipcc_ring(unsigned client,unsigned signal) { (void)client;(void)signal; }
 static void annibale_pmic_glink_set_tx(int (*fn)(const void *,uint32_t)) { (void)fn; }

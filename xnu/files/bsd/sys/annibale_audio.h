@@ -60,6 +60,8 @@ struct annibale_audio_route {
 typedef uint32_t (*annibale_audio_sink_t)(const int16_t *frames, uint32_t count);
 
 void annibale_audio_set_sink(const char *name, annibale_audio_sink_t sink);
+/* With new writers excluded: discard unsubmitted frames; false while a local period is owned. */
+bool annibale_audio_reach_end_route(annibale_audio_sink_t sink);
 /* The volume iOS has set last (ANNIBALE_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool annibale_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 /* The receiver/loudspeaker route (ANNIBALE_AUDIO_SET_ROUTE), in the smart amplifier driver. */
@@ -100,6 +102,11 @@ struct annibale_guard_report {
 void annibale_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
 /* Select PCM volume for a fixed amplifier profile before starting the feeder. */
 void annibale_guard_pcm_volume(void);
+void annibale_guard_set_hpf_hz(uint32_t hz);
+void annibale_guard_set_gain(uint32_t gain);
+uint32_t annibale_guard_get_hpf_hz(void);
+uint32_t annibale_guard_get_gain_eighths(void);
+void annibale_guard_peek_report(struct annibale_guard_report *report);
 /* Requested attenuation in eighths of a dB, or ANNIBALE_GUARD_SILENT. */
 void annibale_guard_attenuation(uint32_t below);
 void annibale_guard_process(int16_t *frames, uint32_t count);    /* stereo frames, in place */

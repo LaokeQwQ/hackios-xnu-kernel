@@ -7,6 +7,7 @@
 #include "annibale_usb_xhci.h"
 #include "annibale_usb_host.h"
 #include "annibale_usb_route.h"
+#include "annibale_dwc3_recover.h"
 #include "annibale_usb_xhci_regs.inc"
 #include "annibale_usb_xhci_control.inc"
 
@@ -311,13 +312,26 @@ annibale_usb_xhci_poll(void)
 		(void)annibale_usb_xhci_stop();
 		return x.state;
 	}
+	g_annibale_dwc3_recover.cable_online = (ps & X_CCS) != 0;
+#ifdef KERNEL
+	if (annibale_dwc3_consume_recover_req()) {
+		g_annibale_dwc3_recover.manual_recoveries++;
+		g_annibale_dwc3_recover.recoveries++;
+		g_annibale_dwc3_recover.configured = false;
+		return x_recover((ps & X_CCS) != 0);
+	}
+#endif
 	if (x.state == ANNIBALE_USB_XHCI_STREAM) {
 		/* A fresh connection bit invalidates ALL prior transfers, even
 		 * if a quick disconnect and reconnect were coalesced into one IRQ. */
 		if (!(ps & X_CCS) || (ps & X_CSC)) {
+			g_annibale_dwc3_recover.configured = false;
 			return x_recover(false);
 		}
 		if (!x_pump()) {
+			g_annibale_dwc3_recover.iofail_recoveries++;
+			g_annibale_dwc3_recover.recoveries++;
+			g_annibale_dwc3_recover.configured = false;
 			return x_recover(true);
 		}
 		return x.state;
@@ -333,14 +347,24 @@ annibale_usb_xhci_poll(void)
 		x_wr(x.port, X_PP | (ps & X_CHANGES));
 	}
 	if (!(ps & X_CCS)) {
+		g_annibale_dwc3_recover.configured = false;
+		g_annibale_dwc3_recover.enum_start_us = 0ULL;
 		x.state = ANNIBALE_USB_XHCI_IDLE;
 	} else if (x.state == ANNIBALE_USB_XHCI_IDLE || (ps & X_CSC)) {
 		x.edge_us = x_now();
+		g_annibale_dwc3_recover.enum_start_us = x.edge_us;
 		x.state = ANNIBALE_USB_XHCI_DEBOUNCE;
 	} else if (x.state == ANNIBALE_USB_XHCI_DEBOUNCE && x_now() - x.edge_us >= 100000u) {
 		if (!x_address() || !x_configure()) {
+			if (annibale_dwc3_enum_watchdog_due(&g_annibale_dwc3_recover,
+			    true, false, x_now())) {
+				g_annibale_dwc3_recover.stall_recoveries++;
+				g_annibale_dwc3_recover.recoveries++;
+			}
 			return x_recover(true);
 		}
+		g_annibale_dwc3_recover.configured = true;
+		g_annibale_dwc3_recover.enum_start_us = 0ULL;
 		annibale_usb_host_port_event(true, 0);
 		x.routed = annibale_usb_route_attach();
 		if (!x.routed) {

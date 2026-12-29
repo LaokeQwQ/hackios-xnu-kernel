@@ -98,6 +98,7 @@ bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
 bool annibale_audio_reach_init_pending(void);
 bool annibale_audio_reach_is_active(void);
+bool annibale_audio_reach_failed(void);
 void annibale_audio_reach_wake(void);
 void annibale_audio_reach_init(void);
 
@@ -113,7 +114,7 @@ void annibale_audio_reach_init(void);
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
 #define QUIET_PERIODS           (5u * RATE / PERIOD_FRAMES) /* 5 s silence threshold */
-#define AMP_RETRY_PERIODS       50u             /* 1 s between attempts to start the amplifiers */
+#define AMP_RETRY_MS            1000u           /* minimum delay after a failed start, including idle */
 #define IDLE_ROUNDS             40u             /* 1 s of 25 ms feeder rounds without PCM */
 
 static uint64_t buffer_pa;
@@ -125,7 +126,8 @@ static uint32_t gpr_token = 100;
 static volatile uint32_t reach_sent_count;
 static volatile uint32_t reach_done_count;
 static volatile uint32_t in_flight_mask;
-static volatile bool reach_write_failed;
+static uint32_t reach_program_mask; /* audio_spin_lock: real PCM from fill through completion */
+static volatile bool reach_write_failed, reach_bad_completion;
 static volatile bool reach_init_pending;
 static volatile bool reach_stream_active;
 static volatile uint32_t reach_vol_wake_gen;
@@ -139,6 +141,7 @@ static lck_spin_t *audio_spin_lock;
 static lck_mtx_t *cmd_oob_lock;
 
 #include "annibale_audio_smmu.inc"
+#include "annibale_audio_reach_w63.inc"
 
 /* ---- GPR packet builder & command dispatcher ------------------------------------------------- */
 
@@ -608,13 +611,6 @@ build_audioreach_graphs(void)
 		}
 		(void)queue_audio_period_async(s);
 	}
-#elif defined(AUDIOREACH_ROUTING_TEST)
-	for (uint32_t s = 0; s < 4; s++) {
-		if (reach_buffer != NULL) {
-			bzero(__DEVOLATILE(void *, reach_buffer + s * PERIOD_BYTES), PERIOD_BYTES);
-		}
-		(void)send_audio_period(s);
-	}
 #endif
 	(void)annibale_audio_amp_power(true);
 	(void)annibale_audio_amp_power(false);
@@ -622,8 +618,9 @@ build_audioreach_graphs(void)
 	uint32_t wait_iters = 0;
 	while (__atomic_load_n(&in_flight_mask, __ATOMIC_ACQUIRE) != 0) {
 		if (++wait_iters > 30) {
-			say("audioreach: waiting for warmup inflight timed out after 300 ms, clearing\n");
-			__atomic_store_n(&in_flight_mask, 0, __ATOMIC_RELEASE);
+			/* A timeout does not return DMA ownership. The normal feeder
+			 * skips busy slots until their actual WRITE_DONE arrives. */
+			say("audioreach: warmup still in flight, retaining busy slots\n");
 			break;
 		}
 		assert_wait_timeout((event_t)__DEVOLATILE(void *, &in_flight_mask), THREAD_UNINT, 10, NSEC_PER_MSEC);
@@ -658,6 +655,9 @@ send_audio_period(uint32_t slot)
 	    words[1] != (uint32_t)(period_addr >> 32) || words[2] != map_handle || words[3] != 0 || words[7] != 0) {
 		return false;
 	}
+	lck_spin_lock(audio_spin_lock);
+	reach_program_mask &= ~(1u << slot);
+	lck_spin_unlock(audio_spin_lock);
 	reach_sent_count++;
 	reach_done_count++;
 	/* Confirm the first completed period, then sample progress once per second. */
@@ -665,6 +665,12 @@ send_audio_period(uint32_t slot)
 		say("PCM periods: slot %u sent %u done %u\n", slot, reach_sent_count, reach_done_count);
 	}
 	return true;
+}
+
+bool
+annibale_audio_reach_failed(void)
+{
+	return __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE);
 }
 
 bool
@@ -697,6 +703,7 @@ reach_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 		return false;
 	}
 	if (payload == NULL || len < 32) {
+		__atomic_store_n(&reach_bad_completion, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 		return true;
@@ -704,9 +711,10 @@ reach_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	uint32_t words[8];
 	memcpy(words, payload, sizeof(words));
 	uint64_t done_addr = ((uint64_t)words[1] << 32) | words[0];
-	if (words[2] != map_handle || words[3] != 0 || words[7] != 0 ||
+	if (words[2] != map_handle ||
 	    done_addr < dsp_address || done_addr >= dsp_address + (uint64_t)SLOTS * PERIOD_BYTES ||
 	    ((done_addr - dsp_address) % PERIOD_BYTES) != 0) {
+		__atomic_store_n(&reach_bad_completion, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 		return true;
@@ -715,6 +723,15 @@ reach_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	uint32_t slot = (uint32_t)((done_addr - dsp_address) / PERIOD_BYTES);
 	uint32_t done = 0, sent = 0;
 	lck_spin_lock(audio_spin_lock);
+	if (words[3] != 0 || words[7] != 0) {
+		if (!(in_flight_mask & (1u << slot))) {
+			__atomic_store_n(&reach_bad_completion, true, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+	}
+	if (in_flight_mask & (1u << slot)) {
+		reach_program_mask &= ~(1u << slot);
+	}
 	in_flight_mask &= ~(1u << slot);
 	done = ++reach_done_count;
 	sent = reach_sent_count;
@@ -750,6 +767,7 @@ queue_audio_period_async(uint32_t slot)
 	if (!annibale_adsp_gpr_send(p.buf, p.len, 0, NULL, NULL, 0)) {
 		lck_spin_lock(audio_spin_lock);
 		in_flight_mask &= ~(1u << slot);
+		reach_program_mask &= ~(1u << slot);
 		lck_spin_unlock(audio_spin_lock);
 		return false;
 	}
@@ -768,6 +786,9 @@ fill_period_slot(uint32_t slot, bool muted)
 	bool has_audio = false;
 
 	lck_spin_lock(audio_spin_lock);
+	if (ring_tail != ring_head) {
+		reach_program_mask |= 1u << slot;
+	}
 	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
 		int16_t l = 0, r = 0;
 		if (ring_tail != ring_head) {
@@ -788,7 +809,8 @@ fill_period_slot(uint32_t slot, bool muted)
 	}
 	lck_spin_unlock(audio_spin_lock);
 
-	/* Run speaker protection (200 Hz second-order HPF + thermal/excursion limiter) */
+	/* Apply landscape stereo L/R swap if enabled, then run speaker protection. */
+	annibale_reach_apply_stereo_spin(local, PERIOD_FRAMES, __atomic_load_n(&reach_audio_spin, __ATOMIC_ACQUIRE));
 	annibale_guard_process(local, PERIOD_FRAMES);
 
 	for (uint32_t s = 0; s < PERIOD_FRAMES * CHANNELS; s++) {
@@ -801,17 +823,7 @@ fill_period_slot(uint32_t slot, bool muted)
 	return has_audio;
 }
 
-/* A failed submission or completion ends playback for good; the caller returns right after. */
-static void
-stop_feeder(const char *why)
-{
-	__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
-	__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
-	(void)annibale_audio_amp_power(false);
-	(void)run_graphs(false);
-	say("%s; playback stopped\n", why);
-	thread_terminate(current_thread());
-}
+#include "annibale_audio_reach_flow.inc"
 
 /* Feeder background thread with 4-slot async GPR pipelining paced by ADSP I2S1 clock */
 static void
@@ -820,14 +832,17 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t next = 0;
 	uint32_t quiet_count = QUIET_PERIODS;
 	bool amp_powered = false;
-	uint32_t amp_retry_cooldown = 0;
+	uint64_t amp_retry_after = 0;
 	uint32_t last_vol_gen = 0;
+	uint32_t last_loudness = 0;
 	uint32_t vol_below = 18 * 8;
 	bool vol_muted = false;
 	bool graphs_built_on_hw = false;
 	bool report_drain = false;
 	bool graphs_running = true;
-	uint32_t idle_rounds = 0;
+	uint32_t idle_rounds = 0, restart_done = 0;
+	uint64_t prefill_until = 0;
+	bool restarted = false;
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
 	for (unsigned wait = 0; wait < 240 && !annibale_adsp_gpr_ready(); wait++) {
@@ -848,20 +863,27 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	}
 	for (;;) {
 		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
-			stop_feeder("PCM completion failed");
-			return;
+			if (!reach_park_failed_stream(!restarted)) {
+				return;
+			}
+			restarted = true;
+			restart_done = reach_done_count;
+			graphs_running = amp_powered = report_drain = reach_lowlat_primed = false;
+			quiet_count = QUIET_PERIODS;
+			prefill_until = idle_rounds = last_vol_gen = 0;
 		}
 
 		uint32_t cur_wake = __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE);
 		uint32_t cur_below = 0, cur_gen = 0;
+		uint32_t cur_loud = __atomic_load_n(&reach_loudness_mode, __ATOMIC_ACQUIRE);
 		bool cur_muted = false;
-		if (annibale_audio_volume(&cur_below, &cur_muted, &cur_gen) && cur_gen != last_vol_gen) {
+		if (annibale_audio_volume(&cur_below, &cur_muted, &cur_gen) &&
+		    (cur_gen != last_vol_gen || cur_loud != last_loudness)) {
 			last_vol_gen = cur_gen;
+			last_loudness = cur_loud;
 			vol_below = cur_below;
 			vol_muted = cur_muted;
-			/* 3 dB under what iOS sets: on 12-08, after the boost was gone, iOS's 50% (23 dB down)
-			 * was still heard as a little loud */
-			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + 3 * 8);
+			reach_w63_sync_controls(vol_below, vol_muted, cur_loud);
 			annibale_audio_amp_set_volume(vol_below, vol_muted);
 		}
 
@@ -875,6 +897,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		done = reach_done_count;
 		lck_spin_unlock(audio_spin_lock);
 
+		if (restarted && done - restart_done >= 50u) {
+			restarted = false; /* allow another restart after 1 s of clean completions */
+		}
 		bool active = (backlog > 0) || (inflight > 0) || (amp_powered && quiet_count < QUIET_PERIODS);
 		__atomic_store_n(&reach_stream_active, active, __ATOMIC_RELAXED);
 		if (!active && report_drain) {
@@ -905,16 +930,34 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
-		while (inflight < IN_FLIGHT && !slot_busy) {
-			bool have_work = (backlog >= PERIOD_FRAMES) ||
-			    (backlog > 0 && inflight == 0) ||
+		uint32_t prefill_frames = 0;
+		uint32_t target_in_flight = reach_w63_feeder_eval(amp_powered, active, backlog, inflight, &prefill_frames);
+
+		while (inflight < target_in_flight && !slot_busy) {
+			/* A return from an external output can change gain or mute while
+			 * the DSP graphs restart. Re-read controls before consuming even
+			 * the first pending period. The wait check below observes the
+			 * same generation, so this does not sleep or replay any PCM. */
+			if (__atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE) != cur_wake ||
+			    __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+				break;
+			}
+			bool have_work = reach_pcm_ready(backlog, inflight, prefill_frames, &prefill_until) ||
 			    (backlog == 0 && amp_powered && quiet_count < QUIET_PERIODS && inflight < 2);
 			if (!have_work) {
 				break;
 			}
-			if (!amp_powered && !vol_muted && amp_retry_cooldown == 0) {
+			if (amp_retry_after) {
+				uint64_t now;
+				clock_get_uptime(&now);
+				if (now >= amp_retry_after) {
+					amp_retry_after = 0;
+				}
+			}
+			if (!amp_powered && !vol_muted && !amp_retry_after) {
 				bool non_silent = false;
 				lck_spin_lock(audio_spin_lock);
+				backlog = ring_head - ring_tail; /* a route change may have flushed it */
 				uint32_t check_frames = backlog < PERIOD_FRAMES ? backlog : PERIOD_FRAMES;
 				if (ring_storage != NULL && check_frames > 0) {
 					for (uint32_t i = 0; i < check_frames; i++) {
@@ -939,19 +982,19 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						}
 						bool warm_ok = reach_sync_mode != 0 ?
 						    send_audio_period(warm_slot) : queue_audio_period_async(warm_slot);
-						if (!warm_ok) {
-							stop_feeder("PCM warmup submission failed");
-							return;
+						if (!warm_ok || __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+							__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+							break;
 						}
 						next++;
 						inflight++;
 					}
+					if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+						break;
+					}
 					report_drain = true;
 
-					amp_powered = annibale_audio_amp_power(true);
-					quiet_count = amp_powered ? 0 : quiet_count;
-					amp_retry_cooldown = amp_powered ? 0 : AMP_RETRY_PERIODS;
-					say("damp: smart amplifier %s\n", amp_powered ? "powered on" : "did not start; continuing");
+					amp_powered = reach_start_amplifier(&amp_retry_after, &quiet_count);
 					lck_spin_lock(audio_spin_lock);
 					backlog = ring_head - ring_tail;
 					lck_spin_unlock(audio_spin_lock);
@@ -964,22 +1007,16 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t slot = next % SLOTS;
 			bool loud = fill_period_slot(slot, vol_muted);
 			quiet_count = loud ? 0 : quiet_count + 1;
-			if (amp_retry_cooldown > 0) {
-				amp_retry_cooldown--;
-			}
-			if (loud && !amp_powered && amp_retry_cooldown == 0) {
-				amp_powered = annibale_audio_amp_power(true);
-				quiet_count = amp_powered ? 0 : quiet_count;
-				amp_retry_cooldown = amp_powered ? 0 : AMP_RETRY_PERIODS;
-				say("damp: smart amplifier %s\n", amp_powered ? "powered on" : "did not start; continuing");
+			if (loud && !amp_powered && !amp_retry_after) {
+				amp_powered = reach_start_amplifier(&amp_retry_after, &quiet_count);
 			}
 			__atomic_store_n(&reach_stream_active, true, __ATOMIC_RELAXED);
 
 			bool ok = reach_sync_mode != 0 ?
 			    send_audio_period(slot) : queue_audio_period_async(slot);
 			if (!ok) {
-				stop_feeder("PCM submission failed");
-				return;
+				__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+				break;
 			}
 			report_drain = true;
 			next++;
@@ -992,6 +1029,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			if (reach_sync_mode != 0 && backlog < PERIOD_FRAMES) {
 				break;
 			}
+		}
+		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+			continue;
 		}
 		if (amp_powered && quiet_count >= QUIET_PERIODS && inflight == 0 && backlog == 0) {
 			if (!annibale_audio_amp_power(false)) {
@@ -1011,12 +1051,15 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		lck_spin_lock(audio_spin_lock);
 		uint32_t cur_backlog = ring_head - ring_tail;
 		uint32_t cur_inflight = (uint32_t)__builtin_popcount(in_flight_mask);
-		bool can_feed = cur_inflight < IN_FLIGHT &&
+		bool can_feed = cur_inflight < target_in_flight &&
 		    (in_flight_mask & (1u << (next % SLOTS))) == 0 &&
-		    (cur_backlog >= PERIOD_FRAMES || (cur_backlog > 0 && cur_inflight == 0));
+		    reach_pcm_ready(cur_backlog, cur_inflight, prefill_frames, &prefill_until);
 		lck_spin_unlock(audio_spin_lock);
 
-		if (can_feed || __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE) != cur_wake ||
+		/* A short write racing a parked graph must arm the finite
+		 * prefill timer instead of sleeping on an infinite deadline. */
+		if ((!graphs_running && cur_backlog) || can_feed ||
+		    __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE) != cur_wake ||
 		    __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
@@ -1037,6 +1080,10 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 		return count;
 	}
 	lck_spin_lock(audio_spin_lock);
+	if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+		lck_spin_unlock(audio_spin_lock);
+		return 0;
+	}
 	while (taken < count && (ring_head - ring_tail) < RING_FRAMES) {
 		uint32_t at = ring_head & RING_MASK;
 		ring_storage[2 * at] = frames[2 * taken];
@@ -1137,6 +1184,7 @@ annibale_audio_reach_init(void)
 		thread_set_thread_name(th, "reach-audio-feeder");
 		thread_deallocate(th);
 	} else {
+		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&reach_init_pending, false, __ATOMIC_RELEASE);
 	}
 	say("ADSP AudioReach initialization completed\n");

@@ -18,7 +18,8 @@
  *     fastest level at once, for as long as frames are late;
  *   - a frame still being worked on after cpufreq_rush=N percent of its time gets cpufreq_rush_mhz=N or more
  *     until it is finished: most frames need a fraction of their time at BOOST_MHZ, a few several times that;
- *   - while a touch or frames in a run keep it up, the memory is asked for cpufreq_ddr_mhz=N as well;
+ *   - while a touch or frames in a run keep it up, memory is asked for cpufreq_ddr_mhz=N
+ *     subject to the W73 battery thermal limit;
  *   - never faster than cpufreq_mhz=N when set (default CEILING_MHZ = 0 allows the firmware's full
  *     SCMI table, up to 3532 MHz on domain 0 and 4320 MHz on domain 1);
  *   - a thermal limit caps the level, moved a step at a time the way Linux's step_wise thermal
@@ -29,13 +30,15 @@
  *     clear stands by its last reading for TSENS_STALE_MS before it leaves the maximum.
  *     CUT_TENTHS (95 C) matches the stock K90 emerg0 passive trip (95 C, 8 C hysteresis), paired
  *     with a battery temperature ceiling (42 C warm cap to boost level, 45 C hot cap to level 0,
- *     2 C hysteresis).
+ *     2 C hysteresis). The optional W66 battery envelope can only lower that limit.
+ *     Both domains step toward their own W66 caps once per 500 ms sample.
  * cpufreq=3 keeps the domain at the ceiling instead (still under the same temperature rule), to
  * compare with.
  *
  * Split by responsibility:
  *   - annibale_cpufreq_tsens.inc:  TSENS sampling, CAS cache, gap streaks, 88-byte snapshot
  *   - annibale_cpufreq_scmi.inc:   SCMI protocol 0x13 transport, validation, fault recovery, GET
+ *   - annibale_cpufreq_w66_hook.inc: supplementary battery envelope, controls and telemetry
  *   - annibale_cpufreq_report.inc: monotonic duration accounting and 30 s window reporting
  *   - annibale_cpufreq_park.inc:   fast-core parking via sched_perfcontrol_update_recommended_cores
  *   - annibale_cpufreq_frames.inc: work-interval and rush-clock perfcontrol callbacks
@@ -267,6 +270,7 @@ annibale_cpufreq_touched(void)
 
 #include "annibale_cpufreq_tsens.inc"
 #include "annibale_cpufreq_scmi.inc"
+#include "annibale_cpufreq_w66_hook.inc"
 
 /*
  * Work-interval callbacks only need to know whether an upshift is possible.
@@ -296,14 +300,16 @@ perfctl_publish_wake_targets(void)
 	os_atomic_store(&wi_wake_targets, targets, relaxed);
 }
 
-static uint32_t
-batt_thermal_cap(uint32_t d)
+static void
+batt_thermal_update(uint64_t now)
 {
-	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	int batt_c = annibale_battery_temperature();
 	uint8_t next = batt_thermal_state;
 
 	if (batt_c > -100) {
+		/* The shared battery reading is in whole degrees. Hold the previous
+		 * thermal decision across an unavailable sample, just like the CPU. */
+		w73_ddr_hot = batt_c >= (ANN_GP_W73_DDR_COOL_DC + 9) / 10;
 		if (batt_c >= BATT_HOT_C) {
 			next = 2;
 		} else if (batt_c >= BATT_WARM_C) {
@@ -318,7 +324,15 @@ batt_thermal_cap(uint32_t d)
 			tell("cpufreq: battery %d C -> thermal cap state %u\n", batt_c, next);
 		}
 	}
-	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
+	cpufreq_w66_update(batt_c, now);
+}
+
+static uint32_t
+batt_thermal_cap(uint32_t d)
+{
+	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+	uint32_t legacy = batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
+	return cpufreq_w66_refine_batt_cap(d, legacy);
 }
 
 /* The level late frames ask for in domain d, 0 without any: up while they come, down once they stop. */
@@ -391,7 +405,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 		}
 	}
 	bcap = batt_thermal_cap(d);
-	if (batt_thermal_state != 0) {
+	if (batt_thermal_state != 0 || bcap < pd->ceiling) {
 		uint32_t bbits = batt_thermal_state >= 2 ? CAP_SRC_BATT_HOT : CAP_SRC_BATT_WARM;
 		if (bcap < cap) {
 			cap = bcap;
@@ -522,6 +536,10 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		span = now - then;
 		if (span == 0) {
 			continue;
+		}
+		/* Parking, launch placement and both cap decisions use the same battery sample. */
+		if (governing) {
+			batt_thermal_update(now);
 		}
 		/* A tick brought forward says nothing about load: a few milliseconds of one frame read as a busy core. */
 		if (now - measured >= measure_abs) {
@@ -724,7 +742,7 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		 * GPU HFI drain never delays an urgent processor downclock.
 		 */
 		ddr_until = (boosts & 3) != 0 ? now + down_abs : ddr_until;
-		annibale_ddr_request(governing && now < ddr_until ? ddr_mhz : 0);
+		annibale_ddr_request(governing && now < ddr_until ? cpufreq_w73_ddr_mhz(ddr_mhz) : 0);
 		AnnibaleGPUIdleSpeed();
 		absolutetime_to_nanoseconds(span, &ns);
 		report_ns += ns;

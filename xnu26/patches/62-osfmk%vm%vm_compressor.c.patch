@@ -2,14 +2,18 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 index 147488f36ea4..8c6160157a98 100644
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -864,6 +864,12 @@ vm_compressor_set_size(void)
+@@ -864,6 +864,16 @@ vm_compressor_set_size(void)
  
  	if (vm_compression_limit == 0) {
  		compressor_pool_size = max_mem;
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
-+		/* heap VA, see ZONE_MAP_VA_SIZE in zalloc.c; the pool's VA is ~1.2x its size */
-+		if (compressor_pool_size > (4ULL << 30)) {
-+			compressor_pool_size = 4ULL << 30;
++		/*
++		 * Without KTRR, kmem VA shares space with ZONE_MAP_VA_SIZE (16 GiB).
++		 * Allow up to 6 GiB (~7.2 GiB VA) on 12/16 GiB K90 for high-memory
++		 * games and multi-app retention without starving kmem_range_init.
++		 */
++		if (compressor_pool_size > (6ULL << 30)) {
++			compressor_pool_size = 6ULL << 30;
 +		}
 +#endif
  	}

@@ -699,7 +699,7 @@ static AnnibaleGPU * gGPUService;
 bool
 AnnibaleGPUStart(void)
 {
-	if (gGPUService != NULL) {
+	if (__atomic_load_n(&gGPUService, __ATOMIC_ACQUIRE) != NULL) {
 		return (gGPUService->getState() & (kIOServiceRegisteredState | kIOServiceInactiveState)) == kIOServiceRegisteredState;
 	}
 	IOService * provider = IOService::getPlatform();
@@ -742,7 +742,7 @@ AnnibaleGPUStart(void)
 	if (__atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE) == NULL) {
 		__atomic_store_n(&gGPUIdleCall, thread_call_allocate(gpuIdleSpeedRun, NULL), __ATOMIC_RELEASE);
 	}
-	gGPUService = gpu; /* Keep the actual registered service for repeated start checks. */
+	__atomic_store_n(&gGPUService, gpu, __ATOMIC_RELEASE); /* Publish locks only after successful start. */
 	return true;
 }
 
@@ -874,8 +874,8 @@ class AnnibaleGPUUserClient : public IOUserClient
 	int32_t submitQueueSlot(uint32_t queueId);
 	IOReturn show(const struct annibale_show * request);
 	IOReturn iogpuControlMethod(uint32_t selector, IOExternalMethodArguments * args);
-
 public:
+	static uint64_t jetsamReclaimAll(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -1001,7 +1001,7 @@ AnnibaleGPUUserClient::iogpuControlMethod(uint32_t selector, IOExternalMethodArg
 		args->structureOutputSize = 0x40u;
 		return kIOReturnSuccess;
 	case 2: {
-		uint64_t reg_id = gGPUService != NULL ? gGPUService->getRegistryEntryID() : 1ULL;
+		uint64_t reg_id = __atomic_load_n(&gGPUService, __ATOMIC_ACQUIRE) != NULL ? gGPUService->getRegistryEntryID() : 1ULL;
 
 		if (args->structureOutput == NULL || args->structureOutputSize < 0x218u) {
 			return kIOReturnBadArgument;
@@ -1197,3 +1197,4 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	}
 	return ret;
 }
+#include "AnnibaleGPUJetsam.inc"

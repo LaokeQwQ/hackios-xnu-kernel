@@ -575,7 +575,8 @@ def main():
             run(boundaries(source.replace(old,new,1),fixture),target,label,success=False)
         ready_block=source[source.index('\tif (selector != kAnnibaleShow &&'):source.index('\tbzero(&r, sizeof(r));')]
         param_block=source[source.index('\tcase kMsmGetParam:'):source.index('\tcase kMsmSetParam:')]
-        locked=PUBLISHER+r'''
+        # Also instantiate the real provider vtable for non-dead-stripping host linkers.
+        locked=PUBLISHER+function(source, "AnnibaleGPU::start")+r'''
         enum { kAnnibaleShow=1,kMsmGetParam=2,kIOReturnSuccess=0,kIOReturnNotReady=3,kIOReturnBadArgument=4 };
         static bool gGPUReported, backend_ready;
         static void gpuLockIoctl(uint32_t){IOLockLock(gGPULock);}

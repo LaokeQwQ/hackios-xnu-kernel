@@ -11,7 +11,17 @@ index 19e7e67a276c..ac9f640fcd3c 100644
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -1943,7 +1945,12 @@ pmap_map_bd_with_options(
+@@ -542,6 +544,9 @@
+ SECURITY_READ_ONLY_LATE(uint32_t) pmap_max_asids = 0;
+ SECURITY_READ_ONLY_LATE(uint16_t) asid_chunk_size = 0;
+ SECURITY_READ_ONLY_LATE(__static_testable bitmap_t*) asid_bitmap;
++#if __ARM_RANGE_TLBI__
++SECURITY_READ_ONLY_LATE(bool) gARM_FEAT_TLBIRANGE = false;
++#endif /* __ARM_RANGE_TLBI__ */
+ #if !HAS_16BIT_ASID
+ SECURITY_READ_ONLY_LATE(int) pmap_asid_plru = 1;
+ static bitmap_t asid_plru_bitmap[BITMAP_LEN(MAX_HW_ASIDS)] MARK_AS_PMAP_DATA;
+@@ -1943,7 +1948,12 @@ pmap_map_bd_with_options(
  
  	switch (options & PMAP_MAP_BD_MASK) {
  	case PMAP_MAP_BD_WCOMB:
@@ -24,7 +34,35 @@ index 19e7e67a276c..ac9f640fcd3c 100644
  			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -4952,8 +4959,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -2374,6 +2384,9 @@
+ 	virtual_space_end = VM_MAX_KERNEL_ADDRESS;
+ 
+ 	bitmap_full(&asid_bitmap[0], pmap_max_asids);
++#if __ARM_RANGE_TLBI__
++	gARM_FEAT_TLBIRANGE = (((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xfull) >= 2ull);
++#endif /* __ARM_RANGE_TLBI__ */
+ #if !HAS_16BIT_ASID
+ 	bitmap_full(&asid_plru_bitmap[0], MAX_HW_ASIDS);
+ 	// Clear the highest-order bit, which corresponds to MAX_HW_ASIDS + 1
+@@ -4519,7 +4532,7 @@
+ 	while (va < end) {
+ 		vm_map_address_t l;
+ 
+-#if XNU_TARGET_OS_XR
++#if XNU_TARGET_OS_XR || defined(__arm64__)
+ 		/* rdar://84856940 */
+ 		unsigned int const BATCH_SIZE = 128 * pt_attr_leaf_size(pt_attr);
+ 
+@@ -4752,7 +4765,7 @@
+ 		 * with the incoming pmap's nested region.  However, the ARMv8 ARM is not crystal clear
+ 		 * on whether such a global/inactive-nonglobal overlap is acceptable, so we may need
+ 		 * to consider additional invalidation here in the future. */
+-		if ((npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES)) {
++		if (gARM_FEAT_TLBIRANGE && (npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES)) {
+ 			flush_core_tlb_allrange_async(generate_rtlbi_param((ppnum_t)npages_prev, 0, last_nested_region_addr, page_shift_prev));
+ 		} else {
+ 			/*
+@@ -4952,8 +4965,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -35,7 +73,7 @@ index 19e7e67a276c..ac9f640fcd3c 100644
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6035,16 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6041,16 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -52,7 +90,7 @@ index 19e7e67a276c..ac9f640fcd3c 100644
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7251,8 @@ void
+@@ -7235,7 +7257,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -62,7 +100,39 @@ index 19e7e67a276c..ac9f640fcd3c 100644
  }
  
  #if CONFIG_COREDUMP
-@@ -12243,7 +12260,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -7737,6 +7760,9 @@
+ 	unsigned int options __unused)
+ {
+ #if __ARM_RANGE_TLBI__
++	if (!gARM_FEAT_TLBIRANGE) {
++		return false;
++	}
+ 	unsigned int    bits;
+ 	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
+ 	phys_attribute_clear_range(pmap, start, end, bits, options);
+@@ -10553,7 +10579,12 @@
+ 
+ 	asid = pmap->hw_asid;
+ 
++#if __ARM_RANGE_TLBI__
++	const size_t full_flush_thresh = gARM_FEAT_TLBIRANGE ? ARM64_FULL_TLB_FLUSH_THRESHOLD : 256;
++	if (npages > full_flush_thresh) {
++#else
+ 	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
++#endif
+ 		boolean_t       flush_all = FALSE;
+ 
+ 		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
+@@ -10567,7 +10598,7 @@
+ 		return;
+ 	}
+ #if __ARM_RANGE_TLBI__
+-	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++	if (gARM_FEAT_TLBIRANGE && npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
+ 		/**
+ 		 * Note that casting npages to 32 bits here is always safe thanks to
+ 		 * the ARM64_FULL_TLB_FLUSH_THRESHOLD check above.
+@@ -12243,7 +12274,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -72,7 +142,7 @@ index 19e7e67a276c..ac9f640fcd3c 100644
  #endif
  }
  
-@@ -12253,7 +12271,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12285,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else

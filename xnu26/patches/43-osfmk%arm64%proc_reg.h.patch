@@ -17,7 +17,21 @@ index f4d148bd1b44..a1b2c3d4e5f6 100644
  #elif defined (VMAPPLE)
  
  /* I-Cache. */
-@@ -1145,18 +1153,18 @@
+@@ -752,8 +760,12 @@
+ #if __ARM_ARCH_8_5__
+ #define SCTLR_EIS_DEFAULT         (0)
+-#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#endif
++
++#if __ARM_ARCH_8_5__ || HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
+ 
+@@ -1145,18 +1157,18 @@
  #endif /* HAS_16BIT_ASID */
  
  #define TCR_EL1_BASE \
@@ -40,7 +54,7 @@ index f4d148bd1b44..a1b2c3d4e5f6 100644
  	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
  	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
  	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
-@@ -1835,7 +1843,8 @@
+@@ -1835,7 +1847,8 @@
  #define SH_NONE         0x0 /* Non shareable  */
  #define SH_NONE         0x0 /* Device shareable */
  #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */

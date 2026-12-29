@@ -58,6 +58,7 @@ struct apple80211req {
 };
 
 #include "annibale_apple80211_names.inc"
+#include "annibale_apple80211_wave56.inc"
 
 /* ---- the layouts ------------------------------------------------------------------------------------------ */
 
@@ -686,8 +687,13 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 			memcpy(what->ssid, asked->names[0] + 8, name_len);
 		}
 	}
-	what->passive = asked->scan_type == 2;
-	what->dwell_ms = asked->dwell_ms;
+	if (annibale_wifi_cached_scan_is_fresh(asked->scan_type)) {
+		annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, 0);
+		error = 0; goto out;
+	}
+	uint32_t eff_type = asked->scan_type == ANNIBALE_SCAN_TYPE_CACHED ? ANNIBALE_SCAN_TYPE_ACTIVE : asked->scan_type;
+	what->passive = eff_type == ANNIBALE_SCAN_TYPE_PASSIVE;
+	what->dwell_ms = annibale_wifi_scan_tune_dwell(eff_type, asked->dwell_ms);
 	/* (more channels than there is room to name: every channel) */
 	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
 		unsigned frequency = channel_frequency(&asked->channels[i]);
@@ -708,12 +714,8 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = annibale_sta_ask_scan(what);
 	}
 out:
-	if (asked != NULL) {
-		kfree_data(asked, sizeof(*asked));
-	}
-	if (what != NULL) {
-		kfree_data(what, sizeof(*what));
-	}
+	if (asked != NULL) kfree_data(asked, sizeof(*asked));
+	if (what != NULL) kfree_data(what, sizeof(*what));
 	return error;
 }
 
@@ -847,6 +849,13 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 			return request->req_len < sizeof(asked) ? EINVAL : error;
 		}
 		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
+		if (annibale_wifi_power_off_purge_needed(asked.state[0] != 0)) {
+			/* Wave-56: purge ghost BSS entries & scan cursors on power-off. */
+			annibale_sta_clear_heard();
+			lck_mtx_lock(&apple80211_lock);
+			bzero(result_readers, sizeof(result_readers));
+			lck_mtx_unlock(&apple80211_lock);
+		}
 		return annibale_sta_ask_power(asked.state[0] != 0);
 	}
 	case 10:

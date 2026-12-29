@@ -307,7 +307,7 @@ index 6aa6fe46ae6c..1a1cfbe78a6d 100644
  
  	b		common_start
  
-@@ -747,10 +937,17 @@ common_start:
+@@ -747,10 +937,30 @@ common_start:
  	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
  #endif /* HAS_APPLE_PAC */
  
@@ -322,6 +322,19 @@ index 6aa6fe46ae6c..1a1cfbe78a6d 100644
 +	LOADER_CHECKPOINT 5
 +	MOV64   x0, SCTLR_EL1_DEFAULT				// restore what the checkpoint clobbered
 +1:
++
++#if HAS_ARM_FEAT_SSBS2
++	// Wave-50: enable PSTATE.SSBS=1 immediately on cold boot & PSCI wake when FEAT_SSBS2 is present.
++	// Use x1 (not x0) so x0 keeps SCTLR_EL1_DEFAULT for the read-back check directly below.
++	mrs		x1, ID_AA64PFR1_EL1
++	ubfx	x1, x1, #ID_AA64PFR1_EL1_SSBS_OFFSET, #4
++	cmp		x1, #2
++	b.lo	1f
++	mov		x1, #PSR64_SSBS_64
++	msr		S3_3_C4_C2_6, x1
++	isb		sy
++1:
++#endif /* HAS_ARM_FEAT_SSBS2 */
  
  #if !VMAPPLE
  	MOV64	x1, SCTLR_EL1_DEFAULT

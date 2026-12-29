@@ -14,7 +14,34 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#ifndef ANNIBALE_GUARD_HOST_TEST
 #include <sys/annibale_audio.h>
+#else
+#include <string.h>
+#define ANNIBALE_GUARD_SILENT    0xffffffffu
+#define ANNIBALE_GUARD_MAX_GAIN  (12 * 8)
+struct annibale_guard_report {
+	uint32_t blocks, rms_blocks, fast_blocks, slow_blocks;
+	uint32_t limited_frames;
+	uint32_t peak_in, peak_out;
+	uint32_t least_peak_gain;
+	uint64_t least_gain, gain;
+	uint64_t rms, fast, slow;
+};
+void annibale_guard_configure(bool hpf, uint32_t gain);
+void annibale_guard_pcm_volume(void);
+void annibale_guard_set_hpf_hz(uint32_t hz);
+void annibale_guard_set_gain(uint32_t gain);
+uint32_t annibale_guard_get_hpf_hz(void);
+uint32_t annibale_guard_get_gain_eighths(void);
+void annibale_guard_attenuation(uint32_t below);
+void annibale_guard_monitor(uint32_t below);
+void annibale_guard_process(int16_t *frames, uint32_t count);
+void annibale_guard_take_report(struct annibale_guard_report *report);
+void annibale_guard_peek_report(struct annibale_guard_report *report);
+int annibale_guard_decibels(uint64_t ratio);
+void annibale_guard_test_reset(void);
+#endif
 
 #define ONE                     (1ll << 30)
 #define FULL_SCALE              32768
@@ -41,22 +68,42 @@ static const uint32_t eighths[48] = {
 };
 #define SIX_DB                  538145694       /* 10^(-6/20) in Q30 */
 
-/* the high-pass filter, 200 Hz at 48 kHz, Q = 1/sqrt(2): b0, b1, b2, a1, a2 in Q30 (RBJ's cookbook) */
-static const int64_t hpf_b0 = 1054047540, hpf_b1 = -2108095079, hpf_b2 = 1054047540;
-static const int64_t hpf_a1 = -2107733822, hpf_a2 = 1034714513;
+/*
+ * Second-order Butterworth HPFs at 48 kHz, Q = 1/sqrt(2), Q30 (RBJ cookbook, Jury-stable):
+ *   - 200 Hz: legacy / VoLTE voice rumble cut (-3.01 dB @ 200 Hz, -12.31 dB @ 100 Hz)
+ *   - 120 Hz: stock-parity speaker protection (-3.01 dB @ 120 Hz, -0.78 dB @ 180 Hz, -19.14 dB @ 40 Hz)
+ */
+static const int64_t hpf200_b0 = 1054047540LL, hpf200_b1 = -2108095079LL, hpf200_b2 = 1054047540LL;
+static const int64_t hpf200_a1 = -2107733822LL, hpf200_a2 = 1034714513LL;
+static const int64_t hpf120_b0 = 1061881538LL, hpf120_b1 = -2123763076LL, hpf120_b2 = 1061881538LL;
+static const int64_t hpf120_a1 = -2123632067LL, hpf120_a2 = 1050152262LL;
 
 static struct {
-	bool hpf;
-	bool pcm_volume;                       /* selected before the feeder starts for TFA986x */
-	uint64_t gain;                          /* the gain before everything, Q30 (1 to 4) */
-	volatile uint32_t attenuation;          /* requested volume, eighths of a dB; ANNIBALE_GUARD_SILENT: off */
-	volatile uint32_t monitor;              /* the monitor's reduction, eighths of a dB */
-	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
+	uint32_t hpf;                           /* atomic 0/1 */
+	uint32_t hpf_hz_req;                    /* atomic requested cutoff: 120 or 200 */
+	uint32_t hpf_hz_active;                 /* feeder-owned applied cutoff */
+	bool pcm_volume;                        /* selected before the feeder starts for TFA986x */
+	uint32_t gain_eighths;                  /* atomic requested pre-guard gain (0..96) */
+	uint64_t gain;                          /* atomic pre-guard gain, Q30 (1 to 4) */
+	uint32_t attenuation;                   /* atomic requested volume, eighths of a dB; ANNIBALE_GUARD_SILENT: off */
+	uint32_t monitor;                       /* atomic monitor's reduction, eighths of a dB */
+	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample (feeder-owned) */
 	uint64_t rms[2], fast[2], slow[2];      /* average powers at each speaker, Q30 of a full-scale square wave at the configured amplifier gain */
 	uint64_t level;                         /* the power guard's and the monitor's gain at the end of the last block */
 	uint64_t envelope;                      /* the peak limiter's, 1/65536 of a sample */
-	struct annibale_guard_report report;
-} guard = { .hpf = true, .attenuation = ANNIBALE_GUARD_SILENT, .gain = ONE, .level = ONE, .report = { .least_gain = ONE, .least_peak_gain = 65536 } };
+	struct annibale_guard_report report;    /* feeder-owned report */
+	struct annibale_guard_report snap;      /* atomic-published non-destructive snapshot */
+} guard = {
+	.hpf = 1u,
+	.hpf_hz_req = 200u,
+	.hpf_hz_active = 200u,
+	.gain_eighths = 0u,
+	.gain = ONE,
+	.attenuation = ANNIBALE_GUARD_SILENT,
+	.level = ONE,
+	.report = { .least_gain = ONE, .least_peak_gain = 65536u },
+	.snap = { .least_gain = ONE, .least_peak_gain = 65536u },
+};
 
 static int32_t work[2 * MAX_FRAMES];
 
@@ -103,11 +150,41 @@ headroom(uint64_t power, uint64_t limit)
 }
 
 void
+annibale_guard_set_gain(uint32_t gain)
+{
+	uint32_t clamped = gain > ANNIBALE_GUARD_MAX_GAIN ? ANNIBALE_GUARD_MAX_GAIN : gain;
+	uint64_t q30 = (1ull << 60) / amplitude(clamped);
+
+	__atomic_store_n(&guard.gain_eighths, clamped, __ATOMIC_RELEASE);
+	__atomic_store_n(&guard.gain, q30, __ATOMIC_RELEASE);
+}
+
+void
+annibale_guard_set_hpf_hz(uint32_t hz)
+{
+	uint32_t norm = (hz == 120u) ? 120u : 200u;
+
+	__atomic_store_n(&guard.hpf_hz_req, norm, __ATOMIC_RELEASE);
+}
+
+uint32_t
+annibale_guard_get_hpf_hz(void)
+{
+	return __atomic_load_n(&guard.hpf_hz_req, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+annibale_guard_get_gain_eighths(void)
+{
+	return __atomic_load_n(&guard.gain_eighths, __ATOMIC_ACQUIRE);
+}
+
+void
 annibale_guard_configure(bool hpf, uint32_t gain)
 {
-	guard.hpf = hpf;
+	__atomic_store_n(&guard.hpf, hpf ? 1u : 0u, __ATOMIC_RELEASE);
 	/* 10^(gain/160): one over the attenuation by as much */
-	guard.gain = (1ull << 60) / amplitude(gain > ANNIBALE_GUARD_MAX_GAIN ? ANNIBALE_GUARD_MAX_GAIN : gain);
+	annibale_guard_set_gain(gain);
 }
 
 void
@@ -119,29 +196,49 @@ annibale_guard_pcm_volume(void)
 void
 annibale_guard_attenuation(uint32_t below)
 {
-	guard.attenuation = below;
+	__atomic_store_n(&guard.attenuation, below, __ATOMIC_RELEASE);
 }
 
 void
 annibale_guard_monitor(uint32_t below)
 {
-	guard.monitor = below;
+	__atomic_store_n(&guard.monitor, below, __ATOMIC_RELEASE);
 }
 
 static void
 block(int16_t *frames, uint32_t count)
 {
-	uint32_t attenuation = guard.attenuation;
+	uint32_t attenuation = __atomic_load_n(&guard.attenuation, __ATOMIC_ACQUIRE);
+	uint32_t mon_below = __atomic_load_n(&guard.monitor, __ATOMIC_ACQUIRE);
+	uint32_t hpf_en = __atomic_load_n(&guard.hpf, __ATOMIC_ACQUIRE);
+	uint32_t hpf_hz = __atomic_load_n(&guard.hpf_hz_req, __ATOMIC_ACQUIRE);
+	uint64_t pre_gain = __atomic_load_n(&guard.gain, __ATOMIC_ACQUIRE);
 	uint32_t hardware_attenuation = guard.pcm_volume ? 0 : attenuation;
 	bool pcm_muted = guard.pcm_volume && attenuation == ANNIBALE_GUARD_SILENT;
-	uint64_t input_gain = guard.gain;
+	uint64_t input_gain = pre_gain;
 	if (guard.pcm_volume) {
 		input_gain = pcm_muted ? 0 : input_gain * amplitude(attenuation) >> 30;
 	}
+	int64_t b0, b1, b2, a1, a2;
 	struct annibale_guard_report *r = &guard.report;
 	uint64_t to_speaker = hardware_attenuation == ANNIBALE_GUARD_SILENT ? 0 : amplitude(2 * hardware_attenuation);
 	uint64_t sum[2] = { 0, 0 }, g2 = ONE, g, start = guard.level, ceiling;
 	uint32_t binding = 0;
+
+	if (hpf_hz != guard.hpf_hz_active) {
+		guard.x1[0] = guard.x1[1] = 0;
+		guard.x2[0] = guard.x2[1] = 0;
+		guard.y1[0] = guard.y1[1] = 0;
+		guard.y2[0] = guard.y2[1] = 0;
+		guard.hpf_hz_active = hpf_hz;
+	}
+	if (hpf_hz == 120u) {
+		b0 = hpf120_b0; b1 = hpf120_b1; b2 = hpf120_b2;
+		a1 = hpf120_a1; a2 = hpf120_a2;
+	} else {
+		b0 = hpf200_b0; b1 = hpf200_b1; b2 = hpf200_b2;
+		a1 = hpf200_a1; a2 = hpf200_a2;
+	}
 
 	/* the high-pass filter, and what comes out of it: its power, per channel */
 	for (uint32_t i = 0; i < 2 * count; i++) {
@@ -152,8 +249,8 @@ block(int16_t *frames, uint32_t count)
 		if (level > r->peak_in) {
 			r->peak_in = level;
 		}
-		if (guard.hpf) {
-			y = (hpf_b0 * x + hpf_b1 * guard.x1[c] + hpf_b2 * guard.x2[c] - hpf_a1 * guard.y1[c] - hpf_a2 * guard.y2[c]) >> 30;
+		if (hpf_en != 0u) {
+			y = (b0 * x + b1 * guard.x1[c] + b2 * guard.x2[c] - a1 * guard.y1[c] - a2 * guard.y2[c]) >> 30;
 			guard.x2[c] = guard.x1[c];
 			guard.x1[c] = x;
 			guard.y2[c] = guard.y1[c];
@@ -186,7 +283,7 @@ block(int16_t *frames, uint32_t count)
 			binding = 3;
 		}
 	}
-	g = isqrt(g2 << 30) * amplitude(guard.monitor) >> 30;
+	g = isqrt(g2 << 30) * amplitude(mon_below) >> 30;
 	if (g > ONE) {
 		g = ONE;
 	}
@@ -248,6 +345,19 @@ block(int16_t *frames, uint32_t count)
 	r->rms = guard.rms[0] > guard.rms[1] ? guard.rms[0] : guard.rms[1];
 	r->fast = guard.fast[0] > guard.fast[1] ? guard.fast[0] : guard.fast[1];
 	r->slow = guard.slow[0] > guard.slow[1] ? guard.slow[0] : guard.slow[1];
+	__atomic_store_n(&guard.snap.blocks, r->blocks, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.rms_blocks, r->rms_blocks, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.fast_blocks, r->fast_blocks, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.slow_blocks, r->slow_blocks, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.limited_frames, r->limited_frames, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.peak_in, r->peak_in, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.peak_out, r->peak_out, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.least_peak_gain, r->least_peak_gain, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.least_gain, r->least_gain, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.gain, r->gain, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.rms, r->rms, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.fast, r->fast, __ATOMIC_RELAXED);
+	__atomic_store_n(&guard.snap.slow, r->slow, __ATOMIC_RELEASE);
 }
 
 void
@@ -269,6 +379,45 @@ annibale_guard_take_report(struct annibale_guard_report *report)
 	*report = guard.report;
 	guard.report = (struct annibale_guard_report){ .least_gain = ONE, .least_peak_gain = 65536 };
 }
+
+void
+annibale_guard_peek_report(struct annibale_guard_report *report)
+{
+	if (!report) {
+		return;
+	}
+	report->slow = __atomic_load_n(&guard.snap.slow, __ATOMIC_ACQUIRE);
+	report->fast = __atomic_load_n(&guard.snap.fast, __ATOMIC_RELAXED);
+	report->rms = __atomic_load_n(&guard.snap.rms, __ATOMIC_RELAXED);
+	report->gain = __atomic_load_n(&guard.snap.gain, __ATOMIC_RELAXED);
+	report->least_gain = __atomic_load_n(&guard.snap.least_gain, __ATOMIC_RELAXED);
+	report->least_peak_gain = __atomic_load_n(&guard.snap.least_peak_gain, __ATOMIC_RELAXED);
+	report->peak_out = __atomic_load_n(&guard.snap.peak_out, __ATOMIC_RELAXED);
+	report->peak_in = __atomic_load_n(&guard.snap.peak_in, __ATOMIC_RELAXED);
+	report->limited_frames = __atomic_load_n(&guard.snap.limited_frames, __ATOMIC_RELAXED);
+	report->slow_blocks = __atomic_load_n(&guard.snap.slow_blocks, __ATOMIC_RELAXED);
+	report->fast_blocks = __atomic_load_n(&guard.snap.fast_blocks, __ATOMIC_RELAXED);
+	report->rms_blocks = __atomic_load_n(&guard.snap.rms_blocks, __ATOMIC_RELAXED);
+	report->blocks = __atomic_load_n(&guard.snap.blocks, __ATOMIC_RELAXED);
+}
+
+#ifdef ANNIBALE_GUARD_HOST_TEST
+void
+annibale_guard_test_reset(void)
+{
+	memset(&guard, 0, sizeof(guard));
+	guard.hpf = 1u;
+	guard.hpf_hz_req = 200u;
+	guard.hpf_hz_active = 200u;
+	guard.gain = ONE;
+	guard.attenuation = ANNIBALE_GUARD_SILENT;
+	guard.level = ONE;
+	guard.report.least_gain = ONE;
+	guard.report.least_peak_gain = 65536u;
+	guard.snap.least_gain = ONE;
+	guard.snap.least_peak_gain = 65536u;
+}
+#endif
 
 /* 10 log10 of a Q30 ratio, in tenths of a dB (for what is said) */
 int

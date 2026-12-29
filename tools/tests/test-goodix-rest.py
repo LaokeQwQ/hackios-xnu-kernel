@@ -25,6 +25,11 @@ FIXTURE = r"""
 #include <sys/annibale_input.h>
 #include <sys/annibale_fp.h>
 #include <sys/annibale_wake_pin.h>
+#define HOST_TOUCH_TEST 1
+#define ANNIBALE_TOUCH_GSI_READY 0
+#include "dev/annibale/annibale_touch_gsi_dma.inc"
+static bool panel_dark;
+static bool annibale_panel_is_off(void) { return panel_dark; }
 #define GOODIX_MAX_TOUCHES 10
 #define GOODIX_STATUS_TOUCH 0x80
 #define GOODIX_STATUS_REQUEST 0x40
@@ -147,6 +152,41 @@ static void run(const char *what, const char *expected)
 
 static void lift(void) { goodix_report(NULL, 0); goodix_report(NULL, 0); }
 
+static void test_contact_edges(void)
+{
+    uint8_t finger[8] = { 0, 0, 70, 0, 80, 0 };
+    told[0] = 0;
+    goodix_report(finger, 1);
+    annibale_goodix_mode(0);
+    annibale_goodix_mode(2);
+    assert(mode_wanted() == ANNIBALE_TOUCH_MODE_ON && !goodix_mode_pending());
+    annibale_goodix_mode(ANNIBALE_TOUCH_MODE_TAP);
+    annibale_goodix_mode(ANNIBALE_TOUCH_MODE_ON);
+    finger[2]++;
+    goodix_report(finger, 1);             /* delayed frame from before the mode change */
+    assert(strcmp(told, "D") == 0);
+    goodix_rest();                         /* release once; no sleep, no reset */
+    goodix_report(finger, 1);             /* do not drop the first fresh frame */
+    lift();
+    assert(strcmp(told, "DUDU") == 0);
+
+    panel_dark = true;
+    told[0] = 0;
+    goodix_report(finger, 1);
+    assert(!annibale_touch_dark_contact_timed_out(&g_lock_guard, true, contact[0].down, micros_now()));
+    now_ms += 300;
+    assert(annibale_touch_dark_contact_timed_out(&g_lock_guard, true, contact[0].down, micros_now()));
+    goodix_release_all_contacts(true);
+    goodix_report(finger, 1);
+    goodix_report(finger, 1);
+    assert(strcmp(told, "DU") == 0);
+    lift();
+    goodix_report(finger, 1);
+    lift();
+    assert(strcmp(told, "DUDU") == 0);
+    panel_dark = false;
+}
+
 static void test_routing(void)
 {
     uint8_t both[] = {0,0,0x42,2,0x74,7,0,0, 0x10,0,42,0,42,0,0,0};
@@ -221,6 +261,7 @@ int main(void)
     contact[0].down = true; contact[0].x = contact[0].y = 32768;
     run("TO", "UGWRC");
     assert(!contact[0].down);
+    test_contact_edges();
     test_routing();
     test_fod_wake();
 }

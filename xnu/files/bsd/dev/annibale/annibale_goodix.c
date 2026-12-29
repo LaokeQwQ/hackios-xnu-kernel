@@ -42,7 +42,17 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 
+/* No channel quiesce path or THP frame producer yet. A boot argument alone
+ * must never start this backend, even on a request to probe it. */
+#define ANNIBALE_TOUCH_GSI_READY 0
+#if ANNIBALE_TOUCH_GSI_READY
+#include "annibale_apps_smmu_private.h"
+#endif
 #include "annibale_touch_bus_private.h"
+
+static uint64_t micros_now(void);
+static const char *g_spi_backend_name = "geni-fifo";
+#include "annibale_touch_gsi_dma.inc"
 
 /* ---- the Goodix chip ------------------------------------------------------------------------------- */
 
@@ -299,14 +309,16 @@ static struct {
 
 /* Which fingers were down in the last report, and where. */
 static struct {
-	bool down, seen;
+	bool down, seen, dark_held;
 	uint32_t missed;
 	uint32_t x, y;
+	uint64_t last_post_us;
 	enum annibale_contact_route route;
 } contact[GOODIX_MAX_TOUCHES];
 static uint32_t flip;           /* boot-arg touch_flip: 1 = mirror left-right, 2 = mirror top-bottom */
-static uint64_t micros_now(void);
 static uint64_t fod_resume_until;
+static struct annibale_touch_lock_guard g_lock_guard;
+static bool goodix_mode_pending(void);
 
 static void
 goodix_report(const uint8_t *touches, uint32_t count)
@@ -317,9 +329,16 @@ goodix_report(const uint8_t *touches, uint32_t count)
 	} pending[2 * GOODIX_MAX_TOUCHES];
 	unsigned npending = 0;
 	bool fod_down = false;
+	uint64_t now_us = micros_now();
+	bool panel_dark = annibale_panel_is_off();
+
+	/* The SPI read may have overlapped a request to stop scanning. */
+	if (goodix_mode_pending()) {
+		return;
+	}
 	/* Only the first coordinate frame after the reset can continue the
 	 * gesture. A delayed new touch must not inherit the old destination. */
-	bool resume = fod_resume_until != 0 && micros_now() < fod_resume_until;
+	bool resume = fod_resume_until != 0 && now_us < fod_resume_until;
 	fod_resume_until = 0;
 
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
@@ -348,6 +367,17 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		if (flip & 2) {
 			y = 65535 - y;
 		}
+		/* A dark timeout ended this contact. Do not synthesize a fresh DOWN
+		 * from the same held finger on every subsequent coordinate frame. */
+		if (panel_dark && contact[id].dark_held) {
+			contact[id].seen = true;
+			continue;
+		}
+		if (!contact[id].down &&
+		    (annibale_touch_lock_suppress_fade(&g_lock_guard, now_us) ||
+		    annibale_touch_dark_palm_edge_reject(&g_lock_guard, panel_dark, x))) {
+			continue;
+		}
 		contact[id].seen = true;
 		contact[id].missed = 0;
 		if (!contact[id].down) {
@@ -374,6 +404,9 @@ goodix_report(const uint8_t *touches, uint32_t count)
 	}
 	/* a finger that is no longer in the report has lifted; missed >= 2 triggers UP */
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (!panel_dark || !contact[id].seen) {
+			contact[id].dark_held = false;
+		}
 		if (contact[id].down && !contact[id].seen) {
 			if (++contact[id].missed >= 2) {
 				contact[id].down = false;
@@ -400,6 +433,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 	for (unsigned i = 0; i < npending; i++) {
 		uint32_t id = pending[i].id;
 		annibale_contact_post(pending[i].type, id, pending[i].x, pending[i].y, contact[id].route);
+		contact[id].last_post_us = now_us;
 	}
 }
 
@@ -520,14 +554,37 @@ bring_up(void)
 		printf("goodix: serial engine: firmware %#x, interface %#x, parameters %#x, source clock %u Hz (select %u)\n",
 		    rd(GENI_FW_REVISION_RO), rd(GENI_IF_DISABLE_RO), rd(SE_HW_PARAM_0), se_source_hz, se_clock_select);
 		if (touch_steps < 5) { return false; }
-		uint32_t spi_hz = 1000000;
-
-		/* boot-arg touch_spi_hz=N: the bus at N Hz (Android's device tree gives the chip 5 MHz) */
+		uint32_t spi_hz = 0, touch_gsi = 0;
 		PE_parse_boot_argn("touch_spi_hz", &spi_hz, sizeof(spi_hz));
-		if (spi_hz < 100000 || spi_hz > 10000000) {
-			spi_hz = 1000000;
+		PE_parse_boot_argn("touch_gsi", &touch_gsi, sizeof(touch_gsi));
+#if ANNIBALE_TOUCH_GSI_READY
+		if (touch_gsi == 1u) {
+			if (spi_hz < ANNIBALE_THP_SPI_MIN_HZ || spi_hz > ANNIBALE_THP_SPI_MAX_HZ) {
+				spi_hz = ANNIBALE_THP_SPI_MAX_HZ;
+			}
+			/* No FIFO/bitbang hand-off after a partial DMA start. */
+			if (!gsi_spi_init(spi_hz)) {
+				return false;
+			}
+			use_engine_pins();
+			spi_transfer = gsi_transfer;
+			show_state("powered, on GSI/GPI DMA");
+			if (chip_probe(true)) {
+				return true;
+			}
+			g_gsi.ready = false;
+			return false;
 		}
-		printf("goodix: the bus at %u Hz\n", spi_hz);
+#else
+		if (touch_gsi != 0u) {
+			printf("goodix: GSI unavailable in this build; using FIFO\n");
+		}
+#endif
+		/* The existing FIFO driver defaults to 1 MHz; never inherit the DMA rate. */
+		if (spi_hz < 100000u || spi_hz > 10000000u) {
+			spi_hz = 1000000u;
+		}
+		printf("goodix: the bus at %u Hz (FIFO)\n", spi_hz);
 		problem = geni_spi_init(spi_hz);
 	}
 	if (problem == NULL) {
@@ -541,6 +598,7 @@ bring_up(void)
 	} else {
 		printf("goodix: %s; driving the pins by hand\n", problem);
 	}
+	g_spi_backend_name = "bitbang";
 
 	/* by hand; which of the two data pins is the input is not written down anywhere, so try both */
 	spi_transfer = bitbang_transfer;
@@ -632,22 +690,92 @@ int_wake_on(void)
 	printf("goodix: %s\n", int_wakes ? "a report interrupts" : "no interrupt; looking at the pin");
 }
 
-static uint32_t mode_asked = ANNIBALE_TOUCH_MODE_ON;
+/* Zero means ON internally. The high bit survives a rapid TAP -> ON
+ * until the polling thread has released the old stroke. Only that thread
+ * owns contact[] and g_lock_guard; ioctl and close only publish requests. */
+static uint32_t mode_asked;
+#define GOODIX_RELEASE_PENDING (1u << 8)
 
 void
 annibale_goodix_mode(uint32_t mode)
 {
-	__atomic_store_n(&mode_asked, mode, __ATOMIC_RELEASE);
+	if (mode == ANNIBALE_TOUCH_MODE_TAP || mode == ANNIBALE_TOUCH_MODE_NONE) {
+		__atomic_store_n(&mode_asked, mode | GOODIX_RELEASE_PENDING, __ATOMIC_RELEASE);
+	} else {
+		/* All other detection modes mean display on (sys/annibale_input.h). */
+		__atomic_fetch_and(&mode_asked, GOODIX_RELEASE_PENDING, __ATOMIC_RELEASE);
+	}
 	thread_wakeup((event_t)(uintptr_t)&int_rung);
 }
+
+static bool
+goodix_mode_pending(void)
+{
+	return __atomic_load_n(&mode_asked, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static void
+goodix_release_all_contacts(bool dark_timeout)
+{
+	g_lock_guard.dark_contact_since_us = 0;
+	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (!dark_timeout || contact[id].down) {
+			contact[id].dark_held = dark_timeout;
+		}
+		if (contact[id].down) {
+			contact[id].down = false;
+			contact[id].missed = 0;
+			annibale_contact_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y, contact[id].route);
+		}
+	}
+	goodix_sync_fod_attn(false);
+}
+
+#if ANNIBALE_TOUCH_GSI_READY
+static void
+annibale_touch_stationary_keepalive(uint64_t now_us, bool panel_dark)
+{
+	if (panel_dark || goodix_mode_pending()) {
+		return;
+	}
+	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (contact[id].missed == 0 && annibale_thp_keepalive_due(contact[id].down,
+		    now_us, contact[id].last_post_us, ANNIBALE_THP_KEEPALIVE_US)) {
+			/* ANNIBALE_TOUCH_MOVE posts coordinates without triggering touch_feel launch boost. */
+			annibale_contact_post(ANNIBALE_TOUCH_MOVE, id, contact[id].x, contact[id].y,
+			    contact[id].route);
+			contact[id].last_post_us = now_us;
+			__atomic_add_fetch(&g_thp_keepalives, 1u, __ATOMIC_RELAXED);
+		}
+	}
+}
+#endif
 
 /* ANNIBALE_TOUCH_MODE_ON, _TAP or _NONE */
 static uint32_t
 mode_wanted(void)
 {
-	uint32_t mode = __atomic_load_n(&mode_asked, __ATOMIC_ACQUIRE);
+	uint32_t mode = __atomic_load_n(&mode_asked, __ATOMIC_ACQUIRE) & 0xffu;
 
-	return mode == ANNIBALE_TOUCH_MODE_TAP || mode == ANNIBALE_TOUCH_MODE_NONE ? mode : ANNIBALE_TOUCH_MODE_ON;
+	return mode == 0u ? ANNIBALE_TOUCH_MODE_ON : mode;
+}
+
+/* Consume the edge and the associated mode in the same atomic operation. */
+static uint32_t
+goodix_take_mode(void)
+{
+	uint32_t request = __atomic_fetch_and(&mode_asked, 0xffu, __ATOMIC_ACQ_REL);
+	uint32_t mode = request & 0xffu;
+
+	if ((request & GOODIX_RELEASE_PENDING) &&
+	    annibale_touch_lock_on_state(&g_lock_guard, true, micros_now())) {
+		goodix_release_all_contacts(false);
+	}
+	if (mode == 0u) {
+		(void)annibale_touch_lock_on_state(&g_lock_guard, false, micros_now());
+		return ANNIBALE_TOUCH_MODE_ON;
+	}
+	return mode;
 }
 
 /* Until another report than the `seen` ones is announced, another mode is asked for, or the deadline (0: none). */
@@ -655,7 +783,8 @@ static void
 int_wait(uint32_t seen, uint32_t mode, uint64_t deadline)
 {
 	assert_wait_deadline((event_t)(uintptr_t)&int_rung, THREAD_UNINT, deadline);
-	if (__atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != seen || mode_wanted() != mode) {
+	if (__atomic_load_n(&int_rung, __ATOMIC_ACQUIRE) != seen || mode_wanted() != mode ||
+	    (mode == ANNIBALE_TOUCH_MODE_ON && goodix_mode_pending())) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {
 		thread_block(THREAD_CONTINUE_NULL);
@@ -805,20 +934,16 @@ static void
 goodix_rest(void)
 {
 	static struct annibale_wake_pin int_pin = { .gpio = PIN_INT, .pdc = 109, .intid = 32 + 609 + 11, .fell = int_rang };
-	uint32_t mode, now = ANNIBALE_TOUCH_MODE_ON;
+	uint32_t mode = goodix_take_mode(), now = ANNIBALE_TOUCH_MODE_ON;
+	if (mode == ANNIBALE_TOUCH_MODE_ON) {
+		return; /* fast lock/wake: old stroke released, no chip reset needed */
+	}
 	bool wakes = annibale_wake_pin_setup(&int_pin);
 	bool fod = false;
 	uint64_t held_until = 0;
 	fod_resume_until = 0;
 
-	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
-		if (contact[id].down) {
-			contact[id].down = false;
-			annibale_contact_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y, contact[id].route);
-		}
-	}
-	goodix_sync_fod_attn(false);
-	while ((mode = mode_wanted()) != ANNIBALE_TOUCH_MODE_ON) {
+	do {
 		uint32_t rung = __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE);
 
 		if (mode != now) {
@@ -858,7 +983,7 @@ goodix_rest(void)
 				}
 			}
 		}
-	}
+	} while ((mode = goodix_take_mode()) != ANNIBALE_TOUCH_MODE_ON);
 	touch_reset();
 	if (!goodix_start()) {
 		printf("goodix: coordinate mode was not acknowledged after a rest\n");
@@ -915,15 +1040,22 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	int_latch_on();
 	int_wake_on();
-	printf("goodix: %s touch screen ready; polling active=%u us idle=%u us (hold=%u ms)\n",
-	    chip_name(), sched.active_us, sched.idle_us, sched.hold_us / 1000u);
+#if ANNIBALE_TOUCH_GSI_READY
+	if (g_gsi.ready) {
+		annibale_thp_register_dev();
+	}
+#endif
+	printf("goodix: %s touch screen ready; backend=%s polling active=%u us idle=%u us (hold=%u ms)\n",
+	    chip_name(), g_spi_backend_name, sched.active_us, sched.idle_us, sched.hold_us / 1000u);
 	last_poll_us = last_status_us = micros_now();
 	for (;;) {
-		if (mode_wanted() != ANNIBALE_TOUCH_MODE_ON) {
+		if (goodix_mode_pending()) {
 			goodix_rest();
 			sched.next_deadline_us = 0;
+			continue;
 		}
 		uint64_t looked = micros_now(), read_at = looked;
+		bool panel_dark = annibale_panel_is_off();
 
 		/* the interrupt line is low while a report waits, or an edge was latched since the last look.
 		 * read only when !gpio_get(PIN_INT) or interrupt status is set, falling back every 16 ms. */
@@ -945,7 +1077,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				annibale_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (!(int_latched && annibale_panel_is_off()) &&
+		} else if (!(int_latched && panel_dark) &&
 		    looked - last_poll_us >= (int_wakes && answered != 0 && !goodix_any_contact_down() ? GOODIX_RESTING_MS * 1000u : GOODIX_FALLBACK_US)) {
 			/* with the panel off, the latched edge stands in for the fallback read */
 			chip_poll();
@@ -953,6 +1085,15 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			last_poll_us = read_at;
 			reads++;
 			reading += read_at - looked;
+		}
+#if ANNIBALE_TOUCH_GSI_READY
+		if (g_gsi.ready) {
+			annibale_touch_stationary_keepalive(read_at, panel_dark);
+		}
+#endif
+		if (annibale_touch_dark_contact_timed_out(&g_lock_guard, panel_dark,
+		    goodix_any_contact_down(), read_at)) {
+			goodix_release_all_contacts(true);
 		}
 		before = looked;
 		if (read_at - last_status_us >= 60000000ULL) {

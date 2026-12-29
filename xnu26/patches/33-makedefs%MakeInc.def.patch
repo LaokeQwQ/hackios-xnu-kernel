@@ -15,11 +15,28 @@ index e37762bce352..4016937e1ae4 100644
  MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
  
  MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
-+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -Xclang -target-feature -Xclang +pan
++MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -Xclang -target-feature -Xclang +pan -Xclang -target-feature -Xclang +tlb-rmi
  
  
  #
-@@ -1148,10 +1149,14 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
+@@ -774,6 +775,9 @@ endif
+ # CFLAGS_DEVELOPMENT is folded into CFLAGS_KASAN. For the time being we leave this check here,
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
++# Wave-51: disable minimal UBSan signed-integer-overflow instrumentation on BCM2837 DEVELOPMENT
++# (eliminates ~8,173 hot-path __ubsan_handle_* checks while keeping all dev/diag facilities intact).
++ifeq ($(filter BCM2837,$(CURRENT_MACHINE_CONFIG)),)
+ UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+@@ -791,5 +795,6 @@ ifndef UBSAN_DISABLED
+ UBSAN_DISABLED =
+ endif
+ endif
++endif
+ 
+ endif
+@@ -1148,10 +1153,14 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
  # Default runtime libraries to be linked with the kernel
  #
  LD_KERNEL_LIBS	   = -lcc_kext

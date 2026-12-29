@@ -4,6 +4,13 @@
  * All events, including ISO completions, are serialized by that worker.
  */
 #include "annibale_usb_host.h"
+#include "annibale_dwc3_recover.h"
+
+#ifdef KERNEL
+ANNIBALE_DWC3_SYSCTLS_DEFINE();
+#else
+struct annibale_dwc3_recover_state g_annibale_dwc3_recover;
+#endif
 
 #define HOST_DMA_ALIGN 64u
 #define HOST_DMA_BYTES ((ANNIBALE_UAC1_MAX_BYTES + HOST_DMA_ALIGN - 1u) & ~(HOST_DMA_ALIGN - 1u))
@@ -221,7 +228,9 @@ annibale_usb_host_port_event(bool connected, uint32_t link_state)
 	}
 	host.attached = connected;
 	++host.port_epoch;
+	g_annibale_dwc3_recover.cable_online = connected;
 	if (!connected) {
+		g_annibale_dwc3_recover.configured = false;
 		(void)annibale_usb_host_stop_audio();
 	}
 }
