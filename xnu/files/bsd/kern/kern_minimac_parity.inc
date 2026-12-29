@@ -261,7 +261,7 @@ rw_minimac_should_hide_mount(proc_t p, const char *mnton, const char *mntfrom,
 
 static int
 minisandbox_system_check_sysctlbyname(__unused kauth_cred_t cred,
-    const char *namestring, __unused int *name, __unused u_int namelen,
+    const char *namestring, __unused int *name, __unused size_t namelen,
     __unused user_addr_t oldctl, __unused size_t oldlen,
     user_addr_t newctl, size_t newlen)
 {
@@ -475,23 +475,27 @@ minisandbox_socket_check_connect(__unused kauth_cred_t cred, __unused socket_t s
 	uint32_t fam = (uint32_t)addr->sa_family;
 	uint16_t port = 0u;
 	uint32_t ipv4 = 0u;
+	uint8_t ipv6_buf[16];
 	const uint8_t *ipv6 = NULL;
 	bool is_lo = false;
 	if (fam == AF_INET) {
 		if (addr->sa_len < sizeof(struct sockaddr_in)) {
 			return 0;
 		}
-		const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-		port = ntohs(sin->sin_port);
-		ipv4 = ntohl(sin->sin_addr.s_addr);
+		struct sockaddr_in sin;
+		memcpy(&sin, addr, sizeof(sin));
+		port = ntohs(sin.sin_port);
+		ipv4 = ntohl(sin.sin_addr.s_addr);
 		is_lo = rw_msbx_is_loopback_ipv4(ipv4);
 	} else if (fam == AF_INET6) {
 		if (addr->sa_len < sizeof(struct sockaddr_in6)) {
 			return 0;
 		}
-		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
-		port = ntohs(sin6->sin6_port);
-		ipv6 = (const uint8_t *)&sin6->sin6_addr;
+		struct sockaddr_in6 sin6;
+		memcpy(&sin6, addr, sizeof(sin6));
+		port = ntohs(sin6.sin6_port);
+		memcpy(ipv6_buf, &sin6.sin6_addr, sizeof(ipv6_buf));
+		ipv6 = ipv6_buf;
 		is_lo = rw_msbx_is_loopback_ipv6(ipv6);
 	} else {
 		return 0;

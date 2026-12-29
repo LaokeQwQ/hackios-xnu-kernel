@@ -2,8 +2,10 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 index b897c9c..2d8e6ff 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -422,4 +422,25 @@ namei(struct nameidata *ndp)
- 		}
+@@ -544,6 +544,27 @@ namei(struct nameidata *ndp)
+ 	if (*cnp->cn_pnbuf == '\0') {
+ 		error = ENOENT;
+ 		goto error_out;
  	}
  
 +	/* Hide jailbreak/bootstrap/non-stock paths from App Store third-party apps */
@@ -27,7 +29,7 @@ index b897c9c..2d8e6ff 100644
 +		}
 +	}
 +
- 	if (ndp->ni_pathlen == 0) {
+ 	if (ndp->ni_flag & NAMEI_ATFD && !(cnp->cn_flags & USEDVP)) {
 @@ -2008,6 +2029,14 @@ restart:
  		ndp->ni_vp = dp = tdp;
  		if (dp->v_type != VDIR) {

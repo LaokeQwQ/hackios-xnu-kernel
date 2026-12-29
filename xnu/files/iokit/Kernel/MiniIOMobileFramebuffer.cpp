@@ -913,7 +913,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
-	bool direct = (fSingleLayer || !unfinished) && showDirect(swap, surfaces, began, ready, copy_began);
+	bool direct = showDirect(swap, surfaces, began, ready, copy_began);
 	if (direct) {
 		layers = fSingleLayer ? 1 : 3;
 		recorded = fbd.current;

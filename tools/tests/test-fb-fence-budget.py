@@ -52,8 +52,10 @@ struct IOMobileFramebuffer {
     uint64_t fStatWaiting=0;
     bool fGPUStopSaid=false, fDrewNearest=false, copied=false;
     uint32_t fStatLost=0, fSwapFirst=0, fSwapsWaiting=2, notifications=0;
-    uint32_t fInFlight[SWAPS_IN_FLIGHT]={51,52,53}, fInFlightCount=3, fOnGlass=50;
+    uint32_t fInFlight[SWAPS_IN_FLIGHT]={51,52,53}, fInFlightCount=3, fOnGlass=50, fOnGlassUI=0;
 };
+static struct { struct { uint32_t uiSwap=0; } under; } fbd;
+static bool fbd_active() { return false; }
 static struct {
     bool pending, ready, taken_valid;
     uint32_t probe_auto, late, shown, flush;
