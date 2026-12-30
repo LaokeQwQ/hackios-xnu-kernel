@@ -5,7 +5,8 @@
  */
 #define USAGE_HOURS 24
 #define USAGE_HOUR_MS 3600000ULL
-#define USAGE_GAP_MS 7000
+/* Covers 30 s screen-off resting poll cadence (SAMPLE_REST_MS) plus jitter. */
+#define USAGE_GAP_MS 35000
 #define USAGE_TEXT_SIZE (128 + USAGE_HOURS * 80)
 
 struct battery_usage_hour {
@@ -31,12 +32,13 @@ battery_usage_ms(void)
 }
 
 /* Twice the integral from 0 to part, interpolating the endpoints of span.
- * At most 5000 mV * 32768 mA and 7000 ms: even before division < 2^54.
- * Avoid rounding a fraction of a microWh away at every sample. */
+ * Use 128-bit intermediate arithmetic so wide resting spans (up to USAGE_GAP_MS)
+ * at max gauge power never overflow before dividing by span. */
 static uint64_t
 battery_usage_prefix(uint64_t a, uint64_t b, uint64_t span, uint64_t part)
 {
-	return (2 * a * (span - part) + (a + b) * part) * part / span;
+	__uint128_t num = ((__uint128_t)2 * a * (span - part) + (__uint128_t)(a + b) * part) * part;
+	return (uint64_t)(num / span);
 }
 
 /* Called by the battery thread, including a break on a failed or partial read.

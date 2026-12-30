@@ -356,6 +356,7 @@ static uint64_t mach_absolute_time(void) { return clock_now; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 static bool annibale_gpu_temperature(int32_t *t) { *t = (int32_t)hot; return hot_read; }
 static int annibale_battery_temperature(void) { return batt_temp_c; }
+static uint32_t annibale_cpufreq_w66_gpu_cap(uint32_t max_speed) { (void)max_speed; return 0u; }
 static uint64_t adreno8_retired_total, touched_at;
 static uint64_t annibale_cpufreq_touched(void) { return touched_at; }
 static bool perfctl_interactive_mock, gpu_focal_mock;

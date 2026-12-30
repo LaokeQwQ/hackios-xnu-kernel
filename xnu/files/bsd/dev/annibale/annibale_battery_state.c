@@ -10,7 +10,8 @@
 #include <sys/systm.h>
 
 static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
-static int battery_temperature_c = -273, battery_present, battery_charger_present;
+static int battery_temperature_c = -273, battery_temperature_dc = -2730;
+static int battery_present, battery_charger_present;
 static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
 
 /* for others in the kernel (the flashlight's thermal guard): -273 while it is not known */
@@ -18,6 +19,13 @@ int
 annibale_battery_temperature(void)
 {
 	return battery_temperature_c;
+}
+
+/* Battery temperature in tenths of a degree Celsius (-2730 while not known). */
+int
+annibale_battery_temperature_dc(void)
+{
+	return __atomic_load_n(&battery_temperature_dc, __ATOMIC_RELAXED);
 }
 
 int
@@ -94,6 +102,9 @@ annibale_battery_report(const struct annibale_battery_state *b)
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
 	battery_temperature_c = (b->temperature_hundredths + (b->temperature_hundredths < 0 ? -50 : 50)) / 100;
+	__atomic_store_n(&battery_temperature_dc,
+	    (b->temperature_hundredths + (b->temperature_hundredths < 0 ? -5 : 5)) / 10,
+	    __ATOMIC_RELAXED);
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */

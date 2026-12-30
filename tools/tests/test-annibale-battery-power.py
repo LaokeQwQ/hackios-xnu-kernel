@@ -111,16 +111,17 @@ static void test_discharge(void)
     s.current_ua = INT32_MIN; discharge_at(6900, &s);
     s.current_ua = 0; s.voltage_uv = 0; discharge_at(7000, &s);
     s.voltage_uv = 4000000; discharge_at(7100, &s);
-    discharge_at(14101, &s); discharge_at(14101, &s);
+    discharge_at(7100 + USAGE_GAP_MS + 1, &s); discharge_at(7100 + USAGE_GAP_MS + 1, &s);
     assert(discharge.rows[0].covered_ms == 6000);
-    discharge_at(21101, &s);
-    assert(discharge.rows[0].covered_ms == 13000);
+    /* Screen-off resting poll cadence (30000 ms <= USAGE_GAP_MS) must be accumulated, not dropped. */
+    discharge_at(7100 + USAGE_GAP_MS + 1 + 30000, &s);
+    assert(discharge.rows[0].covered_ms == 36000);
     /* Two seconds on either side of the hour, ramp from 0 to 1440 mA. */
     discharge_at(USAGE_HOUR_MS - 2000, &s);
     s.current_ua = -1440000;
     discharge_at(USAGE_HOUR_MS + 2000, &s);
     assert(!battery_usage_sysctl(NULL, NULL, 0, &r));
-    assert(strstr(r.text, "\n0 15000 1300 5200\n1 2000 600 2400\n"));
+    assert(strstr(r.text, "\n0 38000 1300 5200\n1 2000 600 2400\n"));
     now = 24 * USAGE_HOUR_MS * NSEC_PER_MSEC;
     assert(!battery_usage_sysctl(NULL, NULL, 0, &r));
     assert(!strstr(r.text, "\n0 ") && strstr(r.text, "\n1 2000 600 2400\n"));

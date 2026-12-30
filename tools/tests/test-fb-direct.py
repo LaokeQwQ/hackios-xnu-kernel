@@ -735,11 +735,14 @@ static void test_split_input(void)
                 0, 0, PANEL_W, PANEL_H, PANEL_W, PANEL_H));
         }
         const uint32_t left = FLIP_MDP + flipPipe[0].base, right = FLIP_MDP + flipPipe[1].base;
-        /* The last sample at x=601.479 uses column 602, which also starts the right pipe. */
+        /* The last sample at x=601.479 uses column 602, which also starts the right pipe,
+         * plus 4-column cross-seam SW_PIX_EXT overfetch so QSEED3 never clamps at the split. */
         assert((flip_rd(left + FLIP_SSPP_SRC_SIZE) & 0xffff) == 603);
-        assert((flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == 603);
-        assert((flip_rd(left + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == 603);
+        assert(flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_LR) == (4u << 24));
+        assert((flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == 607);
+        assert((flip_rd(left + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == 607);
         assert((flip_rd(right + FLIP_SSPP_SRC_XY) & 0xffff) == 602);
+        assert(flip_rd(right + FLIP_SSPP_SW_PIX_EXT_C0_LR) == (4u << 8));
         assert((flip_rd(right + FLIP_SSPP_OUT_XY) & 0xffff) == 578);
     }
     puts("  [PASS] direct and cropped surfaces provide both source taps at the split");

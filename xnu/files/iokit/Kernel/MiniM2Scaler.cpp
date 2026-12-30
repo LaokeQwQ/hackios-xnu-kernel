@@ -481,9 +481,11 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 	return true;
 }
 
+#include "MiniM2ScalerFast.inc"
+
 /* Read one RGBA16 [0..65535] pixel from any supported single-plane or biplanar IOSurface. */
 static void
-m2SampleRGBA16(uint32_t fmt, const uint8_t * p0, uint32_t w0, uint32_t h0, uint32_t bpr0,
+m2SampleRGBA16(uint32_t fmt, uint32_t matrix, const uint8_t * p0, uint32_t w0, uint32_t h0, uint32_t bpr0,
     const uint8_t * p1, uint32_t w1, uint32_t h1, uint32_t bpr1,
     uint32_t x, uint32_t y, uint16_t out[4])
 {
@@ -506,18 +508,7 @@ m2SampleRGBA16(uint32_t fmt, const uint8_t * p0, uint32_t w0, uint32_t h0, uint3
 			cr8 = p1[(size_t) cy * bpr1 + cx * 2 + 1];
 		}
 		int32_t r8, g8, b8;
-		if (full) {
-			int32_t cb = cb8 - 128, cr = cr8 - 128;
-			r8 = clampS32(y8 + ((359 * cr + 128) >> 8), 0, 255);
-			g8 = clampS32(y8 - ((88 * cb + 183 * cr + 128) >> 8), 0, 255);
-			b8 = clampS32(y8 + ((454 * cb + 128) >> 8), 0, 255);
-		} else {
-			int32_t yy = 298 * (y8 - 16);
-			int32_t cb = cb8 - 128, cr = cr8 - 128;
-			r8 = clampS32((yy + 409 * cr + 128) >> 8, 0, 255);
-			g8 = clampS32((yy - 100 * cb - 208 * cr + 128) >> 8, 0, 255);
-			b8 = clampS32((yy + 516 * cb + 128) >> 8, 0, 255);
-		}
+		m2YuvToRgb8(y8, cb8, cr8, full, matrix, &r8, &g8, &b8);
 		out[0] = (uint16_t) (r8 << 8);
 		out[1] = (uint16_t) (g8 << 8);
 		out[2] = (uint16_t) (b8 << 8);
@@ -634,8 +625,6 @@ m2StoreSinglePlaneRGBA16(uint32_t fmt, uint8_t * p0, uint32_t bpr0, uint32_t x, 
 	}
 }
 
-#include "MiniM2ScalerFast.inc"
-
 static IOReturn
 m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSurface * dst,
     const volatile uint32_t * abortGen, uint32_t startGen)
@@ -692,23 +681,32 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 
 	bool nearest = (req->flags & kM2FlagNearestFilter) != 0;
 	uint32_t xform = (uint32_t) (req->flags & 7ULL);
+	uint32_t sMatrix = sbi ? m2SurfaceYCbCrMatrix(src) : kM2Matrix601;
+	uint32_t dMatrix = dbi ? m2SurfaceYCbCrMatrix(dst) : kM2Matrix601;
 
 	m2LogTransfer(req, sfmt, sw0, sh0, dfmt, dw0, dh0, dx0, dy0, dw, dh);
 
 	/* Full-frame BGRA -> 420f/420v writeback without per-pixel division. */
 	if (sfmt == FOURCC('B', 'G', 'R', 'A') &&
 	    (dfmt == FOURCC('4', '2', '0', 'f') || dfmt == FOURCC('4', '2', '0', 'v')) &&
+	    dMatrix != kM2Matrix2020 &&
 	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
 	    sw16 == maxSX && sh16 == maxSY && sbpe0 == 4 && dbpe0 == 1 && dbpe1 == 2 &&
 	    dw1p >= dw / 2 && dh1p >= dh / 2) {
+		if (dMatrix == kM2Matrix709) {
+			return dfull ?
+			    m2FastBgraTo420<true, kM2Matrix709>(sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dbpr1, dw, dh, abortGen, startGen) :
+			    m2FastBgraTo420<false, kM2Matrix709>(sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dbpr1, dw, dh, abortGen, startGen);
+		}
 		return dfull ?
-		    m2FastBgraTo420<true>(sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dbpr1, dw, dh, abortGen, startGen) :
-		    m2FastBgraTo420<false>(sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dbpr1, dw, dh, abortGen, startGen);
+		    m2FastBgraTo420<true, kM2Matrix601>(sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dbpr1, dw, dh, abortGen, startGen) :
+		    m2FastBgraTo420<false, kM2Matrix601>(sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dbpr1, dw, dh, abortGen, startGen);
 	}
 
-	/* Same-size 420f <-> 420v code-range remap via 256-byte LUT (zero RGB clipping). */
+	/* Same-size 420f <-> 420v code-range remap via 256-byte LUT (same YCbCr matrix only). */
 	if (((sfmt == FOURCC('4', '2', '0', 'f') && dfmt == FOURCC('4', '2', '0', 'v')) ||
 	    (sfmt == FOURCC('4', '2', '0', 'v') && dfmt == FOURCC('4', '2', '0', 'f'))) &&
+	    sMatrix == dMatrix &&
 	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
 	    sw16 == ((uint64_t)dw << 16) && sh16 == ((uint64_t)dh << 16) &&
 	    sbpe0 == 1 && dbpe0 == 1 && sbpe1 == 2 && dbpe1 == 2 &&
@@ -720,8 +718,8 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 		    kIOReturnSuccess : kIOReturnAborted;
 	}
 
-	/* Fast biplanar YUV -> YUV path (same range for 8/16-bit, or cross-range 8-bit via LUT). */
-	if (sbi && dbi && (sfull == dfull || (!swide && !dwide))) {
+	/* Fast biplanar YUV -> YUV path (same matrix; same range or cross-range 8-bit via LUT). */
+	if (sbi && dbi && sMatrix == dMatrix && (sfull == dfull || (!swide && !dwide))) {
 		if (!m2ScalePlane(sp0, sw0, sh0, sbpr0, swide, dp0, dw0, dh0, dbpr0, dwide, 1,
 		    sx16, sy16, sw16, sh16, dx0, dy0, dw, dh, nearest, xform, abortGen, startGen)) {
 			return kIOReturnAborted;
@@ -806,7 +804,7 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 			uint32_t iy = (uint32_t) (fy >> 16);
 			uint16_t rgba[4];
 
-			m2SampleRGBA16(sfmt, sp0, sw0, sh0, sbpr0, sp1, sw1p, sh1p, sbpr1, ix, iy, rgba);
+			m2SampleRGBA16(sfmt, sMatrix, sp0, sw0, sh0, sbpr0, sp1, sw1p, sh1p, sbpr1, ix, iy, rgba);
 			if (hasAlphaOv) {
 				rgba[3] = alphaOv;
 			}
@@ -817,15 +815,7 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 				int32_t g8 = m2RoundedByte(rgba[1]);
 				int32_t b8 = m2RoundedByte(rgba[2]);
 				int32_t y8, cb8, cr8;
-				if (dfull) {
-					y8 = clampS32((77 * r8 + 150 * g8 + 29 * b8 + 128) >> 8, 0, 255);
-					cb8 = clampS32(((-43 * r8 - 85 * g8 + 128 * b8 + 128) >> 8) + 128, 0, 255);
-					cr8 = clampS32(((128 * r8 - 107 * g8 - 21 * b8 + 128) >> 8) + 128, 0, 255);
-				} else {
-					y8 = clampS32(((66 * r8 + 129 * g8 + 25 * b8 + 128) >> 8) + 16, 16, 235);
-					cb8 = clampS32(((-38 * r8 - 74 * g8 + 112 * b8 + 128) >> 8) + 128, 16, 240);
-					cr8 = clampS32(((112 * r8 - 94 * g8 - 18 * b8 + 128) >> 8) + 128, 16, 240);
-				}
+				m2RgbToYuv8(r8, g8, b8, dfull, dMatrix, &y8, &cb8, &cr8);
 				uint32_t ox = dx0 + x, oy = dy0 + y;
 				if (dwide) {
 					((uint16_t *) (dp0 + (size_t) oy * dbpr0))[ox] = (uint16_t) ((y8 << 8) | y8);
@@ -895,7 +885,7 @@ m2ComputeHistogram(const struct m2scaler_req * req, MiniIOSurface * dst, uint32_
 				outHist[2][cr8 >> 1]++;
 			} else {
 				uint16_t rgba[4];
-				m2SampleRGBA16(dst->info.pixelFormat, dp0, dw0, dh0, dbpr0,
+				m2SampleRGBA16(dst->info.pixelFormat, kM2Matrix601, dp0, dw0, dh0, dbpr0,
 				    NULL, 0, 0, 0, x, y, rgba);
 				outHist[0][(rgba[0] >> 9) & 0x7fu]++;
 				outHist[1][(rgba[1] >> 9) & 0x7fu]++;

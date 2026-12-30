@@ -359,14 +359,23 @@ static void lck_mtx_lock(int *l) { (void)l; assert(!lock_held); lock_held = 1; }
 static void lck_mtx_unlock(int *l) { (void)l; assert(lock_held); lock_held = 0; }
 
 static int boot_arg_nfc = -1;
+static int boot_arg_defaults = -1;
 static int dev_nodes, dev_mode, dev_uid, dev_gid, removed_majors;
 static bool make_node_fail;
 static bool annibale_platform_is_annibale(void) { return true; }
 static bool PE_parse_boot_argn(const char *n, void *v, size_t s) {
-    assert(!strcmp(n, "nfc"));
-    if (boot_arg_nfc < 0) return false;
-    memcpy(v, &boot_arg_nfc, s);
-    return true;
+    if (!strcmp(n, "nfc")) {
+        if (boot_arg_nfc < 0) return false;
+        memcpy(v, &boot_arg_nfc, s);
+        return true;
+    }
+    if (!strcmp(n, "boot_defaults")) {
+        if (boot_arg_defaults < 0) return false;
+        uint32_t bd = (uint32_t)boot_arg_defaults;
+        memcpy(v, &bd, s);
+        return true;
+    }
+    abort();
 }
 static int cdevsw_add(int i, const struct cdevsw *d) { (void)i; (void)d; return 41; }
 static int cdevsw_remove(int i, const struct cdevsw *d) { (void)i; (void)d; removed_majors++; return 0; }
@@ -862,11 +871,11 @@ int main(void)
     tlmm_io[0] = 0u; tlmm_io[1] = 0u; tlmm_io[2] = 0u; tlmm_io[3] = 0u; tlmm_io[4] = 0u;
     i2c.prev_sda = false; i2c.prev_scl = false;
 
-    /* 1. Boot-arg opt-in (default 0) and devfs_make_node failure revokes major */
-    boot_arg_nfc = -1; annibale_nfc_init(); assert(dev_nodes == 0);
-    boot_arg_nfc = 0;  annibale_nfc_init(); assert(dev_nodes == 0);
-    boot_arg_nfc = 1; make_node_fail = true; annibale_nfc_init(); assert(dev_nodes == 0 && removed_majors == 1);
-    make_node_fail = false; annibale_nfc_init();
+    /* 1. Default enabled on normal boot, opt-out via nfc=0 or boot_defaults=0, devfs_make_node failure revokes major */
+    boot_arg_nfc = 0;  boot_arg_defaults = -1; annibale_nfc_init(); assert(dev_nodes == 0);
+    boot_arg_nfc = -1; boot_arg_defaults = 0;  annibale_nfc_init(); assert(dev_nodes == 0);
+    boot_arg_nfc = 1;  boot_arg_defaults = 0;  make_node_fail = true; annibale_nfc_init(); assert(dev_nodes == 0 && removed_majors == 1);
+    boot_arg_nfc = -1; boot_arg_defaults = -1; make_node_fail = false; annibale_nfc_init();
     assert(dev_nodes == 1 && dev_mode == 0600 && dev_uid == UID_ROOT && dev_gid == GID_WHEEL);
 
     /* 2. Exclusive open + strictly read-only GET_INFO cache */
@@ -1172,17 +1181,13 @@ def build_nfc_source():
 
 
 def main():
-    flags = [
-        "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
-        "-Wno-unused-function", "-Wno-unused-parameter",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        f"-I{BSD}", f"-I{DRIVERS}",
-    ]
+    flags = ["-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+             "-Wno-unused-parameter", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+             f"-I{BSD}", f"-I{DRIVERS}"]
     with tempfile.TemporaryDirectory(prefix="annibale-nfc-test-") as tmp:
         tmp = Path(tmp)
         for name, code in (("test_qtee_nfc", build_qtee_source()), ("test_nfc_driver", build_nfc_source())):
-            src_path = tmp / f"{name}.c"
-            bin_path = tmp / name
+            src_path, bin_path = tmp / f"{name}.c", tmp / name
             src_path.write_text(code)
             subprocess.run(["cc", *flags, "-o", str(bin_path), str(src_path)], check=True)
             subprocess.run([str(bin_path)], check=True, timeout=30)

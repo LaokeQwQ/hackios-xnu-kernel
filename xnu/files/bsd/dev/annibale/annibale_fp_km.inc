@@ -981,10 +981,15 @@ fp_run_touch_up(struct annibale_qtee_compat_app *ta, uint32_t touch_id, uint32_t
 	kfree_data(treq, 5136u);
 }
 
+static int fp_ta_diag_en = 0;
+
 /* Pull fingerpr_ann debug_lite TLV stream (cmd 367 v3: max_pay=65300 > 65280 ring cap, req+rsp <= 65536). */
 static void
 fp_log_ta_diag(struct annibale_qtee_compat_app *ta, const char *tag)
 {
+	if (!fp_ta_diag_en) {
+		return;
+	}
 	const size_t max_pay = 65300u;
 	const size_t rsp_sz = 20u + max_pay;
 	uint8_t *rsp = kalloc_data(rsp_sz, Z_WAITOK | Z_ZERO);

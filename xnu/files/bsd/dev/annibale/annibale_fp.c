@@ -13,6 +13,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
+#include <kern/thread_call.h>
 #include <libkern/crypto/sha2.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -53,6 +54,7 @@ extern void MiniAppleCredentialManagerClearAllBiometry(void);
 #define FP_ENROLLEE_ID_STR              "501"
 #define FP_ACTIVE_STORAGE_PATH          "/data/vendor/fingerprint_ios"
 #define FP_BIO_UNLOCK_TTL_SEC           30u
+#define FP_WARM_IDLE_MS                 6000u
 
 static LCK_GRP_DECLARE(fp_lck_grp, "annibale-fp");
 static LCK_MTX_DECLARE(fp_lock, &fp_lck_grp);
@@ -62,6 +64,11 @@ static bool fp_stopping;
 static bool fp_op_busy;
 static uint32_t fp_busy_wait_chan;
 static uint32_t fp_cancel_gen;
+static uint32_t fp_kernel_panel_on = 1u;
+static thread_call_t fp_idle_call;
+
+SYSCTL_INT(_kern_annibale, OID_AUTO, fp_ta_diag, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &fp_ta_diag_en, 0, "enable 65KB QTEE fingerpr_ann debug_lite dump");
 
 static struct annibale_qtee_compat_app fp_ta;
 static bool fp_fw_opened;
@@ -184,175 +191,35 @@ fp_ta_teardown(void)
 }
 
 #include "annibale_fp_ids.inc"
+#include "annibale_fp_session.inc"
 
-/* Bring up QFS4008 rails, fingerpr_ann framework, BGE bins, keymaster64 encapsulated key, and iOS SFS path. */
-static int
-fp_ensure_session_ready(struct annibale_fp_probe_res *probe_out)
+static void fp_release_op_locked(void);
+
+static void
+fp_arm_idle_timer_locked(void)
 {
-	int err = annibale_qtee_vfs_load_apfs();
-	if (err == 0) {
-		err = fp_ids_load_once();
+	if (fp_idle_call == NULL || fp_stopping || os_atomic_load(&fp_hw_powered, acquire) == 0) {
+		return;
 	}
-	if (err != 0) {
-		return err;
+	uint64_t dl = 0;
+	clock_interval_to_deadline(FP_WARM_IDLE_MS, NSEC_PER_MSEC, &dl);
+	(void)thread_call_enter_delayed(fp_idle_call, dl);
+}
+
+static void
+fp_idle_timer_fn(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	lck_mtx_lock(&fp_lock);
+	if (fp_stopping || fp_op_busy || fp_enroll.active || os_atomic_load(&fp_hw_powered, acquire) == 0) {
+		lck_mtx_unlock(&fp_lock);
+		return;
 	}
-	err = fp_hw_power_on();
-	if (err != 0) {
-		return err;
-	}
-
-	if (probe_out != NULL) {
-		/* Run fpapp cmd=4 (fp_read_chip_id_qcom) first when explicitly probing hardware. */
-		if (fp_fw_opened) {
-			fp_session_power_off();
-			err = fp_hw_power_on();
-			if (err != 0) {
-				return err;
-			}
-		}
-		struct annibale_qtee_compat_app fpapp = {};
-		if (annibale_qtee_compat_open_split_fw("fpapp", "fpapp", &fpapp) == 0) {
-			uint8_t freq[64] = { 0 }, frsp[64] = { 0 };
-			fp_put_le64(freq + 8u, 4ULL); /* cmd 4 = fp_read_chip_id_qcom */
-			fp_put_le32(freq + 16u, sizeof(freq));
-			if (annibale_qtee_compat_send(&fpapp, freq, sizeof(freq), frsp, sizeof(frsp)) == 0) {
-				probe_out->fpapp_chip_id = fp_le64(frsp + 24u);
-				probe_out->fpapp_ok = fp_le32(frsp + 32u);
-				if (probe_out->fpapp_ok != 0 && probe_out->fpapp_chip_id != 0) {
-					fp_chip_id = probe_out->fpapp_chip_id;
-				}
-			}
-			annibale_qtee_compat_close(&fpapp);
-		}
-	}
-
-	if (!fp_fw_opened) {
-		if (fp_ta.obj == 0) {
-			err = annibale_qtee_compat_open_split_fw("fingerpr_ann", "fingerpr_ann", &fp_ta);
-			if (err != 0) {
-				return err;
-			}
-		}
-
-		/* 1. Staged open_framework_ver (cmd 379 v2) + PANEL_ID="P11" (cmd 303 v1). */
-		uint8_t *oreq = kalloc_data(1036u, Z_WAITOK | Z_ZERO);
-		uint8_t *orsp = kalloc_data(160u, Z_WAITOK | Z_ZERO);
-		if (oreq == NULL || orsp == NULL) {
-			if (oreq != NULL) kfree_data(oreq, 1036u);
-			if (orsp != NULL) kfree_data(orsp, 160u);
-			return ENOMEM;
-		}
-		int32_t open_st = -1;
-		err = fp_open_framework_p11(&fp_ta, orsp, &open_st);
-		fp_last_ta_status = open_st;
-		if (probe_out != NULL) {
-			probe_out->open_fw_status = open_st;
-		}
-		if (err != 0) {
-			kfree_data(oreq, 1036u);
-			kfree_data(orsp, 160u);
-			fp_klog("open_framework failed (err=%d st=%d)\n", err, open_st);
-			annibale_qtee_compat_close(&fp_ta);
-			return err;
-		}
-		fp_fw_opened = true;
-
-		/* Query TA's configured TEAV ultrasonic AOI box ("enabled,x0,y0,x1,y1"). */
-		uint8_t *tcfg_req = oreq;
-		uint8_t *tcfg_rsp = kalloc_data(264u, Z_WAITOK | Z_ZERO);
-		if (tcfg_rsp != NULL) {
-			bzero(tcfg_req, 264u);
-			tcfg_req[4] = 1u;
-			memcpy(tcfg_req + 5u, "TEAV", 5u);
-			int32_t tc_st = -1;
-			if (fp_ta_cmd(QFP_CMD_GET_CONFIG_VALUE_VER, tcfg_req, 264u, tcfg_rsp, 264u, &tc_st) == 0 &&
-			    tc_st == 0) {
-				tcfg_rsp[260] = '\0';
-				(void)fp_parse_teav_aoi((const char *)(tcfg_rsp + 5u));
-				fp_klog("TEAV=%s aoi=(%u,%u)-(%u,%u)\n",
-				    (const char *)(tcfg_rsp + 5u), fp_aoi_x0, fp_aoi_y0, fp_aoi_x1, fp_aoi_y1);
-			}
-			kfree_data(tcfg_rsp, 264u);
-		}
-
-		/* 2. Load 20-basis-vector BGE matrices (auto-calibrate on bare glass if factory 13-vector bins unlinked). */
-		int32_t bge_st = 0;
-		bool had_bge_bins = annibale_qtee_vfs_has_bge_bins();
-		fp_ensure_bge_ready(&fp_ta, &fp_fod_down, &bge_st);
-		if (!had_bge_bins && annibale_qtee_vfs_has_bge_bins()) {
-			(void)annibale_qtee_vfs_flush_apfs();
-		}
-		fp_log_ta_diag(&fp_ta, "init");
-		if (probe_out != NULL) {
-			probe_out->bge_status = bge_st;
-		}
-
-		/* 3. Negotiate HMAC + fetch encapsulated inter-TA key now that "fingerprint" is loaded. */
-		int32_t hmac_st = 0, km_key_st = 0;
-		err = fp_km_ensure_shared_key(&hmac_st, &km_key_st);
-		if (err != 0) {
-			kfree_data(oreq, 1036u);
-			kfree_data(orsp, 160u);
-			fp_session_power_off();
-			return err;
-		}
-
-		/* 4. set_encapsulated_key_ver (cmd 342 v1: req=1036, rsp=12). */
-		bzero(oreq, 1036u);
-		bzero(orsp, 160u);
-		fp_put_le32(oreq + 4, 1u);
-		fp_put_le32(oreq + 8, fp_km_enc_key_len);
-		memcpy(oreq + 12, fp_km_enc_key, fp_km_enc_key_len);
-		int32_t ek_st = -1;
-		err = fp_ta_cmd(QFP_CMD_SET_ENC_KEY_VER, oreq, 1036u, orsp, 12u, &ek_st);
-		kfree_data(oreq, 1036u);
-		kfree_data(orsp, 160u);
-		if (probe_out != NULL) {
-			probe_out->enc_key_status = ek_st;
-		}
-		if (err != 0 || ek_st != 0) {
-			printf("annibale-fp: set_encapsulated_key_ver failed (err=%d st=%d)\n", err, ek_st);
-			fp_session_power_off();
-			return err != 0 ? err : EPROTO;
-		}
-
-		/* 5. set_active_storage_path_ver (cmd 340 v1: req=304, rsp=12). */
-		uint8_t sreq[304] = { 0 }, srsp[12] = { 0 };
-		int32_t sp_st = -1;
-		fp_put_le32(sreq + 4, 1u);
-		strlcpy((char *)(sreq + 8), FP_ENROLLEE_ID_STR, 37u);
-		strlcpy((char *)(sreq + 45), FP_ACTIVE_STORAGE_PATH, 259u);
-		err = fp_ta_cmd(QFP_CMD_SET_STORAGE_PATH_VER, sreq, sizeof(sreq), srsp, sizeof(srsp), &sp_st);
-		if (probe_out != NULL) {
-			probe_out->storage_status = sp_st;
-		}
-		if (err != 0 || !fp_ta_db_status_ok(sp_st)) {
-			printf("annibale-fp: set_active_storage_path_ver failed (err=%d st=%d)\n", err, sp_st);
-			fp_session_power_off();
-			return err != 0 ? err : EPROTO;
-		}
-
-		/* 6. set_finger_detect_mode_ver (cmd 350 v1: mode=0 selects active display-on scan mode). */
-		uint8_t fdreq[12] = { 0 }, fdrsp[12] = { 0 };
-		fp_put_le32(fdreq + 4, 1u);
-		(void)fp_ta_cmd(QFP_CMD_SET_FD_MODE_VER, fdreq, sizeof(fdreq), fdrsp, sizeof(fdrsp), NULL);
-	} else if (!annibale_qtee_vfs_has_bge_bins() && os_atomic_load(&fp_fod_down, acquire) == 0) {
-		fp_ensure_bge_ready(&fp_ta, &fp_fod_down, NULL);
-	}
-
-	uint32_t ta_cnt = 0;
-	int32_t ret_st = 0;
-	err = fp_verify_enrollee(&fp_ids, &ta_cnt, &ret_st);
-	if (probe_out != NULL) {
-		probe_out->retrieve_status = ret_st;
-		probe_out->authenticator_id = fp_authenticator_id;
-		probe_out->ta_finger_count = ta_cnt;
-		probe_out->synced_identities = fp_ids.count;
-	}
-	if (err != 0) {
-		fp_session_power_off();
-	}
-	return err;
+	fp_op_busy = true;
+	lck_mtx_unlock(&fp_lock);
+	fp_session_power_off();
+	lck_mtx_lock(&fp_lock);
+	fp_release_op_locked();
+	lck_mtx_unlock(&fp_lock);
 }
 
 static int
@@ -369,6 +236,9 @@ fp_acquire_op_locked(uint32_t op_kind, uint32_t *cancel_snap_out)
 	}
 	if (fp_stopping) {
 		return ENXIO;
+	}
+	if (fp_idle_call != NULL) {
+		(void)thread_call_cancel(fp_idle_call);
 	}
 	fp_op_busy = true;
 	fp_active_op = op_kind;
@@ -396,11 +266,14 @@ fp_wait_fod_state(bool want_down, uint32_t timeout_ms, uint32_t cancel_snap)
 
 /* ---- Panel power callback ---- */
 
-void
-annibale_fp_panel(bool on)
+static void
+fp_apply_panel_state(bool on, bool from_kernel)
 {
 	if (!fp_initialized) {
 		return;
+	}
+	if (from_kernel) {
+		os_atomic_store(&fp_kernel_panel_on, on ? 1u : 0u, release);
 	}
 	os_atomic_store(&fp_panel_state, on ? 1u : 0u, release);
 	if (!on) {
@@ -412,6 +285,9 @@ annibale_fp_panel(bool on)
 		wakeup(&fp_settle_chan);
 		MiniAppleKeyStoreDropBioUnlock();
 		MiniAppleCredentialManagerClearAllBiometry();
+		if (fp_idle_call != NULL) {
+			(void)thread_call_cancel(fp_idle_call);
+		}
 		if (os_atomic_load(&fp_hw_powered, acquire) != 0) {
 			lck_mtx_lock(&fp_lock);
 			if (!fp_op_busy) {
@@ -424,6 +300,12 @@ annibale_fp_panel(bool on)
 			lck_mtx_unlock(&fp_lock);
 		}
 	}
+}
+
+void
+annibale_fp_panel(bool on)
+{
+	fp_apply_panel_state(on, true);
 }
 
 /* ---- Character device operations ---- */
@@ -448,6 +330,9 @@ fp_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused s
 static int
 fp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	if (fp_idle_call != NULL) {
+		(void)thread_call_cancel(fp_idle_call);
+	}
 	os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 	wakeup(&fp_wait_chan);
 	wakeup(&fp_settle_chan);
@@ -756,9 +641,17 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 	if (fp_ids.count == 0 && !fp_fw_opened) {
 		return ENOENT;
 	}
+	if (os_atomic_load(&fp_cancel_gen, acquire) != cancel_snap ||
+	    os_atomic_load(&fp_panel_state, acquire) == 0) {
+		return ECANCELED;
+	}
 	err = fp_ensure_session_ready(NULL);
 	if (err != 0) {
 		return err;
+	}
+	if (os_atomic_load(&fp_cancel_gen, acquire) != cancel_snap ||
+	    os_atomic_load(&fp_panel_state, acquire) == 0) {
+		return ECANCELED;
 	}
 	if (fp_ids.count == 0) {
 		return ENOENT;
@@ -963,18 +856,36 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 		memcpy(data, &st, sizeof(st));
 		return 0;
 	}
+	if (command == ANNIBALE_FP_IOC_LIST) {
+		lck_mtx_lock(&fp_lock);
+		if (fp_ids_loaded) {
+			struct annibale_fp_list *lst = (struct annibale_fp_list *)raw;
+			bzero(lst, sizeof(*lst));
+			lst->count = fp_ids.count;
+			memcpy(lst->items, fp_ids.items, lst->count * sizeof(lst->items[0]));
+			lck_mtx_unlock(&fp_lock);
+			return 0;
+		}
+		lck_mtx_unlock(&fp_lock);
+	}
 	if (command == ANNIBALE_FP_IOC_CANCEL) {
 		fp_end_lock_target();
 		os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 		wakeup(&fp_wait_chan);
 		wakeup(&fp_settle_chan);
 		lck_mtx_lock(&fp_lock);
-		if (!fp_op_busy && (fp_enroll.active || os_atomic_load(&fp_hw_powered, acquire) != 0)) {
-			fp_op_busy = true;
-			lck_mtx_unlock(&fp_lock);
-			fp_session_power_off();
-			lck_mtx_lock(&fp_lock);
-			fp_release_op_locked();
+		if (!fp_op_busy && os_atomic_load(&fp_hw_powered, acquire) != 0) {
+			bool drop_now = fp_enroll.active || fp_stopping ||
+			    os_atomic_load(&fp_panel_state, acquire) == 0 || !fp_caller_is_biometrickitd();
+			if (drop_now) {
+				fp_op_busy = true;
+				lck_mtx_unlock(&fp_lock);
+				fp_session_power_off();
+				lck_mtx_lock(&fp_lock);
+				fp_release_op_locked();
+			} else {
+				fp_arm_idle_timer_locked();
+			}
 		}
 		lck_mtx_unlock(&fp_lock);
 		return 0;
@@ -986,7 +897,10 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 	}
 	if (command == ANNIBALE_FP_IOC_DISPLAY_STATE) {
 		uint32_t on = *(uint32_t *)raw;
-		annibale_fp_panel(on != 0);
+		if (on == 0 && os_atomic_load(&fp_kernel_panel_on, acquire) != 0) {
+			return 0; /* ignore stale userland DISPLAY_STATE(0) while kernel panel is ON */
+		}
+		fp_apply_panel_state(on != 0, false);
 		return 0;
 	}
 
@@ -1053,9 +967,14 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 			fp_pending_final_cmd = 0;
 		}
 		uint32_t timeout_ms = *(uint32_t *)raw;
+		/* Release fp_op_busy before sleeping up to 1s so LIST/MATCH queries never stall. */
+		lck_mtx_lock(&fp_lock);
+		fp_release_op_locked();
+		lck_mtx_unlock(&fp_lock);
 		err = fp_wait_fod_state(true, timeout_ms, cancel_snap);
 		*(uint32_t *)raw = (err == 0) ? 1u : 0u;
-		break;
+		fp_last_errno = err;
+		return err;
 	}
 	default:
 		err = ENOTTY;
@@ -1069,18 +988,26 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 	fp_last_errno = err;
 	bool match_done = (mreq != NULL) && mreq->wait_finger != 2u &&
 	    (!caller_is_bkd || (mreq->for_unlock != 0 && mreq->match_status == 1));
-	bool power_down_now = (err == ECANCELED) || (os_atomic_load(&fp_panel_state, acquire) == 0) ||
-	    (err != 0 && command == ANNIBALE_FP_IOC_ENROLL_BEGIN && !fp_enroll.active) ||
-	    (!fp_enroll.active && (command == ANNIBALE_FP_IOC_PROBE ||
-	    command == ANNIBALE_FP_IOC_TOKEN_TEST || match_done ||
-	    command == ANNIBALE_FP_IOC_DELETE || command == ANNIBALE_FP_IOC_ENROLL_STEP));
-	/* A cancellation received during warm-up leaves shutdown to the busy owner. */
+	bool panel_off = os_atomic_load(&fp_panel_state, acquire) == 0;
+	bool hard_err = (err != 0 && err != ECANCELED && err != ETIMEDOUT && err != EAGAIN && err != EINTR);
+	bool force_power_down = panel_off || fp_stopping || !caller_is_bkd ||
+	    (hard_err && command != ANNIBALE_FP_IOC_LIST) ||
+	    (command == ANNIBALE_FP_IOC_PROBE || command == ANNIBALE_FP_IOC_TOKEN_TEST ||
+	     command == ANNIBALE_FP_IOC_DELETE) ||
+	    (fp_enroll.active && err == ECANCELED) ||
+	    (!fp_enroll.active && command == ANNIBALE_FP_IOC_ENROLL_STEP);
 	lck_mtx_lock(&fp_lock);
-	power_down_now |= os_atomic_load(&fp_cancel_gen, acquire) != cancel_snap;
-	if (power_down_now && os_atomic_load(&fp_hw_powered, acquire) != 0) {
+	bool cancelled = (err == ECANCELED) || (os_atomic_load(&fp_cancel_gen, acquire) != cancel_snap);
+	if (cancelled && fp_enroll.active) {
+		force_power_down = true;
+	}
+	if (force_power_down && os_atomic_load(&fp_hw_powered, acquire) != 0) {
 		lck_mtx_unlock(&fp_lock);
 		fp_session_power_off();
 		lck_mtx_lock(&fp_lock);
+	} else if ((cancelled || match_done) && !fp_enroll.active &&
+	    os_atomic_load(&fp_hw_powered, acquire) != 0) {
+		fp_arm_idle_timer_locked();
 	}
 	fp_release_op_locked();
 	lck_mtx_unlock(&fp_lock);
@@ -1121,6 +1048,7 @@ annibale_fp_init(void)
 		return;
 	}
 	annibale_qtee_reserve_fp_firmware();
+	fp_idle_call = thread_call_allocate(fp_idle_timer_fn, NULL);
 	fp_initialized = true;
 	printf("annibale-fp: registered %s (mode 0600, rails passive until session)\n", ANNIBALE_FP_DEVICE);
 }
@@ -1132,6 +1060,9 @@ annibale_fp_stop(void)
 		return;
 	}
 	fp_stopping = true;
+	if (fp_idle_call != NULL) {
+		(void)thread_call_cancel_wait(fp_idle_call);
+	}
 	os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 	wakeup(&fp_wait_chan);
 	wakeup(&fp_settle_chan);

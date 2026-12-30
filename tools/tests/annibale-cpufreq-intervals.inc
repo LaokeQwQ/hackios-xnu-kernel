@@ -23,8 +23,10 @@ static void test_interval_wakes(void)
     annibale_cpufreq_init();
     audio_burst(1, 1);
 
-    /* Warm battery: an underclocked domain can still rise to boost. */
+    /* Warm battery (legacy cap w66=0): an underclocked domain can still rise to boost,
+       then suppresses further wakes once at cap. */
     reset(1);
+    cpufreq_thermal_w66 = 0;
     annibale_cpufreq_init();
     batt_temp_c = BATT_WARM_C;
     run(1);
@@ -55,6 +57,7 @@ static void test_interval_wakes(void)
     run(12);
     assert(!batt_thermal_state && !perf_domain[1].now);
     audio_burst(1, 1);
+    cpufreq_thermal_w66 = 1;
 
     /* A SET that timed out leaves the accepted level unknown. A late
        frame must not wake the thread for an upshift until readback. */

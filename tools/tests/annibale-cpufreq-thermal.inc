@@ -19,23 +19,28 @@ static void test_w66_rush(int temperature)
     batt_temp_c = temperature;
     wi_rush_until = now_ns + 5 * NSEC_PER_SEC;
     run(1);
-    assert(w66_therm_tier == 0 && pd->cap == (temperature == 40 ? 7u : 6u));
+    /* Wave-66 replaces the legacy 42 C boost cliff: no sudden drop on tick 1 before 500 ms confirm. */
+    assert(w66_therm_tier == 0 && pd->cap == 7u);
+    assert(annibale_cpufreq_w66_gpu_cap(14u) == 14u);
     run(124); /* 496 ms: neither extra wakes nor a second domain confirm the tier. */
     assert(w66_therm_tier == 0);
     run(1);
     assert(w66_therm_tier == (temperature == 40 ? 1u : 3u));
     assert(pd->cap == 6 && level_key[0] == 6 && (pd->cap_mask & CAP_SRC_BATT_WARM));
-    assert(perf_domain[1].cap == (temperature == 40 ? 14u : 6u));
-    run(3); /* 12 ms used to drive the 43 C cap straight down to 3. */
+    assert(perf_domain[1].cap == 14u);
+    assert(annibale_cpufreq_w66_gpu_cap(14u) == 13u);
+    run(3); /* 12 ms must not advance slew before the next 500 ms W66 tick. */
     assert(pd->cap == 6 && level_key[0] == 6 && w66_slew_steps == 2);
     run(122);
-    assert(pd->cap == 5 && level_key[0] == 5);
+    assert(pd->cap == 5 && level_key[0] == 5 && annibale_cpufreq_w66_gpu_cap(14u) == 12u);
     run(125);
     assert(pd->cap == 4 && level_key[0] == 4);
+    assert(annibale_cpufreq_w66_gpu_cap(14u) == (temperature == 40 ? 12u : 11u));
     run(125);
     uint32_t limit = temperature == 40 ? 4u : 3u;
     assert(pd->cap == limit && level_key[0] == limit);
-    assert(perf_domain[1].cap == (temperature == 40 ? 11u : 6u));
+    assert(perf_domain[1].cap == 11u);
+    assert(annibale_cpufreq_w66_gpu_cap(14u) == (temperature == 40 ? 12u : 10u));
     assert(w66_slew_steps == (temperature == 40 ? 7u : 8u));
 
     /* Missing samples cannot clear a previously active limit. Long gaps
@@ -90,11 +95,23 @@ static void test_w66_timebase(void)
     assert(w66_therm_tier == 1);
     batt_thermal_update(half);
     assert(w66_therm_tier == 0);
+    /* Deci-degree hysteresis: 43.5 C enters tier 4 (up[3]=434), cooling to 41.9 C (<= 434-15)
+     * releases tier 4 cleanly instead of latching at integer 42 C (420 > 419). */
+    batt_temp_c = 44;
+    batt_temp_dc = 435;
+    batt_thermal_update(half * 2);
+    batt_thermal_update(half * 3);
+    assert(w66_therm_tier == 4);
+    batt_temp_c = 42;
+    batt_temp_dc = 419;
+    batt_thermal_update(half * 4);
+    assert(w66_therm_tier == 3);
+    batt_temp_dc = -2730;
     ns_per_tick = 1;
     cpufreq_thermal_w66 = 0;
     batt_temp_c = BATT_HOT_C;
     run(1);
-    assert(!perf_domain[1].cap && !w66_therm_tier);
+    assert(!perf_domain[1].cap && !w66_therm_tier && annibale_cpufreq_w66_gpu_cap(14u) == 0u);
     cpufreq_thermal_w66 = 1;
 }
 
@@ -141,8 +158,37 @@ static void test_ddr_requests(void)
     assert(!ddr_asked_mhz);
 }
 
+static void test_legacy_batt_guardrail(void)
+{
+    /* Legacy battery temperature guardrail (w66=0): >= 42 C caps to boost (2438 MHz) until < 40 C;
+     * >= 45 C caps to level 0 until < 43 C. */
+    reset(1);
+    cpufreq_thermal_w66 = 0;
+    annibale_cpufreq_init();
+    busy_now = 1000;
+    run(8); assert(now_mhz() == 4320);
+    batt_temp_c = 42;
+    run(1); assert(now_mhz() == 2438 && (perf_domain[1].cap_mask & CAP_SRC_BATT_WARM));
+    batt_temp_c = 40;
+    run(2); assert(now_mhz() == 2438);
+    batt_temp_c = 45;
+    run(1); assert(now_mhz() == 1017 && (perf_domain[1].cap_mask & CAP_SRC_BATT_HOT));
+    batt_temp_c = 43;
+    run(2); assert(now_mhz() == 1017);
+    batt_temp_c = 42;
+    run(6); assert(now_mhz() == 2438);
+    batt_temp_c = 39;
+    run(6); assert(now_mhz() == 4320);
+    batt_temp_c = -273;
+    run(2); assert(now_mhz() == 4320);
+    batt_temp_c = 25;
+    batt_temp_dc = -2730;
+    cpufreq_thermal_w66 = 1;
+}
+
 static void test_battery_governor(void)
 {
+    test_legacy_batt_guardrail();
     test_w66_rush(40);
     test_w66_rush(43);
     test_w66_timebase();

@@ -304,12 +304,15 @@ static void
 batt_thermal_update(uint64_t now)
 {
 	int batt_c = annibale_battery_temperature();
+	int batt_dc = annibale_battery_temperature_dc();
 	uint8_t next = batt_thermal_state;
 
+	if (batt_dc <= -1000 && batt_c > -100) {
+		batt_dc = batt_c * 10;
+	}
 	if (batt_c > -100) {
-		/* The shared battery reading is in whole degrees. Hold the previous
-		 * thermal decision across an unavailable sample, just like the CPU. */
-		w73_ddr_hot = batt_c >= (ANN_GP_W73_DDR_COOL_DC + 9) / 10;
+		/* Hold the previous thermal decision across an unavailable sample. */
+		w73_ddr_hot = batt_dc >= ANN_GP_W73_DDR_COOL_DC;
 		if (batt_c >= BATT_HOT_C) {
 			next = 2;
 		} else if (batt_c >= BATT_WARM_C) {
@@ -321,18 +324,27 @@ batt_thermal_update(uint64_t now)
 		}
 		if (next != batt_thermal_state) {
 			batt_thermal_state = next;
-			tell("cpufreq: battery %d C -> thermal cap state %u\n", batt_c, next);
+			tell("cpufreq: battery %d.%d C -> thermal cap state %u\n",
+			    batt_dc / 10, batt_dc < 0 ? (-batt_dc % 10) : (batt_dc % 10), next);
 		}
 	}
-	cpufreq_w66_update(batt_c, now);
+	cpufreq_w66_update(batt_dc, now);
 }
 
 static uint32_t
 batt_thermal_cap(uint32_t d)
 {
 	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
-	uint32_t legacy = batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
-	return cpufreq_w66_refine_batt_cap(d, legacy);
+	/* Emergency 45 C battery hot latch always forces slowest OPP immediately. */
+	if (batt_thermal_state >= 2) {
+		return 0;
+	}
+	/* When Wave-66 is active, its 6-tier deci-degree +/-1 OPP slew envelope replaces
+	 * the legacy 42 C cliff (pd->boost = 1500 MHz) so warm usage stays smooth. */
+	if (cpufreq_thermal_w66) {
+		return cpufreq_w66_refine_batt_cap(d, pd->ceiling);
+	}
+	return batt_thermal_state == 1 ? pd->boost : pd->ceiling;
 }
 
 /* The level late frames ask for in domain d, 0 without any: up while they come, down once they stop. */
@@ -405,7 +417,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 		}
 	}
 	bcap = batt_thermal_cap(d);
-	if (batt_thermal_state != 0 || bcap < pd->ceiling) {
+	if (batt_thermal_state >= 2 || bcap < pd->ceiling) {
 		uint32_t bbits = batt_thermal_state >= 2 ? CAP_SRC_BATT_HOT : CAP_SRC_BATT_WARM;
 		if (bcap < cap) {
 			cap = bcap;

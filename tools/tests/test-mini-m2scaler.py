@@ -25,6 +25,9 @@ typedef uint32_t UInt32;
 typedef uint32_t mach_port_t;
 typedef uint32_t mach_port_name_t;
 typedef uint64_t mach_vm_address_t;
+#ifndef __APPLE__
+typedef uint64_t user_addr_t;
+#endif
 typedef uint64_t io_user_reference_t;
 typedef io_user_reference_t OSAsyncReference64[8];
 typedef struct task * task_t;
@@ -214,7 +217,8 @@ struct minisurf_shared {
 class MiniIOSurface : public OSObject {
 public:
     uint32_t sid = 0;
-    uint8_t sharedPage[4096] = {};
+    minisurf_abi sharedABI = MINISURF_ABI16;
+    alignas(8) uint8_t sharedPage[4096] = {};
     uint8_t * kbase = sharedPage;
     uint8_t * kpixels = nullptr;
     struct minisurf_result info = {};
@@ -222,6 +226,14 @@ public:
     virtual void free() override { free_buf(); OSObject::free(); }
     void free_buf() { if (kpixels) { ::free(kpixels); kpixels = nullptr; } }
     struct minisurf_shared * shared() const { return (struct minisurf_shared *)kbase; }
+    void setYCbCrMatrix(uint32_t m, minisurf_abi abi = MINISURF_ABI16) {
+        sharedABI = abi;
+        if (abi == MINISURF_ABI26) {
+            sharedPage[0x6e] = (uint8_t)m;
+        } else {
+            shared()->ycbcrMatrix = m;
+        }
+    }
 };
 
 static MiniIOSurface * gSurfs[32];
@@ -549,10 +561,42 @@ int main(void) {
         for (unsigned x = 0; x < 3; ++x) assert(uvOut[2 * x] == 16 && uvOut[2 * x + 1] == 240);
     }
 
+    // BT.709 IOSurfaceYCbCrMatrix (ABI16 + ABI26): verify saturated green / red round-trip and
+    // cross-matrix 420v(BT.709) -> 420f(BT.601) bypassing the same-matrix LUT fast path.
+    auto * bgra709 = makeSingle(20, FOURCC('B','G','R','A'), 4, 4, 4);
+    auto * nv709f = makeBiplanar(21, FOURCC('4','2','0','f'), 4, 4, false);
+    auto * nv709v = makeBiplanar(22, FOURCC('4','2','0','v'), 4, 4, false);
+    auto * rgbOut709 = makeSingle(23, FOURCC('B','G','R','A'), 4, 4, 4);
+    auto * nv601f = makeBiplanar(24, FOURCC('4','2','0','f'), 4, 4, false);
+    nv709f->setYCbCrMatrix(1u, MINISURF_ABI26);
+    nv709v->setYCbCrMatrix(1u, MINISURF_ABI16);
+    nv601f->setYCbCrMatrix(6u, MINISURF_ABI26);
+    // Pure bright green (R=0, G=255, B=0): BT.709 full Y=182 vs BT.601 full Y=149 (+33 difference!).
+    for (unsigned y = 0; y < 4; ++y) {
+        uint8_t *row = bgra709->kpixels + bgra709->info.offset + y * bgra709->info.bytesPerRow;
+        for (unsigned x = 0; x < 4; ++x) { row[4 * x] = 0; row[4 * x + 1] = 255; row[4 * x + 2] = 0; row[4 * x + 3] = 255; }
+    }
+    memset(rawReq, 0, sizeof(rawReq));
+    assert(m2ExecuteTransfer(req, bgra709, nv709f, &generation, 1) == kIOReturnSuccess);
+    assert(nv709f->kpixels[nv709f->planes[0].offset] == (uint8_t)((183 * 255 + 128) >> 8)); /* 182 */
+    assert(nv709f->kpixels[nv709f->planes[1].offset] == (uint8_t)(((-99 * 255 + 128) >> 8) + 128)); /* 30 */
+    assert(nv709f->kpixels[nv709f->planes[1].offset + 1] == (uint8_t)(((-116 * 255 + 128) >> 8) + 128)); /* 13 */
+    // Decode BT.709 420f back to BGRA using ABI26 matrix=1: must recover pure green without shift.
+    assert(m2ExecuteTransfer(req, nv709f, rgbOut709, &generation, 1) == kIOReturnSuccess);
+    const uint8_t *dec709 = rgbOut709->kpixels + rgbOut709->info.offset;
+    assert(dec709[0] <= 2 && dec709[1] >= 253 && dec709[2] <= 2);
+    // BT.709 video-range fast BGRA -> 420v (ABI16 matrix=1): Y = ((157*255+128)>>8)+16 = 172.
+    assert(m2ExecuteTransfer(req, bgra709, nv709v, &generation, 1) == kIOReturnSuccess);
+    assert(nv709v->kpixels[nv709v->planes[0].offset] == (uint8_t)(((157 * 255 + 128) >> 8) + 16));
+    // Cross-matrix 420v(BT.709) -> 420f(BT.601): must convert matrix (Y ~ 149, NOT LUT-remapped 182!).
+    assert(m2ExecuteTransfer(req, nv709v, nv601f, &generation, 1) == kIOReturnSuccess);
+    uint8_t y601 = nv601f->kpixels[nv601f->planes[0].offset];
+    assert(y601 >= 147 && y601 <= 152);
+
     assert(uc->clientClose() == kIOReturnSuccess);
     uc->release();
-    for (int i = 1; i <= 19; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
-    printf("MiniM2Scaler host test: P010->NV12, NV12->BGRA CSC, L00h half-float, ZeroFill, CW90, 444f->RGBA, "
+    for (int i = 1; i <= 24; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
+    printf("MiniM2Scaler host test: P010->NV12, NV12->BGRA CSC, BT.709 ABI16/ABI26 & cross-matrix, L00h half-float, ZeroFill, CW90, 444f->RGBA, "
            "unsupported refusal, BGRA->420f/420v, scaled 420f<->420v LUT, SharedEvent & AsyncCallback PASS\n");
     return 0;
 }

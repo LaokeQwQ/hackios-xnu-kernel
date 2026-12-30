@@ -33,10 +33,12 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 
 /* The same as struct annibale_battery_state in bsd/sys/annibale_input.h, which is not seen from here. */
@@ -55,6 +57,7 @@ struct annibale_battery_state {
 extern "C" void AnnibaleBatteryReport(const void * state, unsigned size);
 extern "C" bool AnnibaleBatteryStart(void);
 extern "C" bool annibale_battery_bypass_active(void);
+extern "C" int annibale_battery_soh(void);
 
 class AnnibaleBattery : public IOPMPowerSource
 {
@@ -69,8 +72,9 @@ private:
 	void number(const char * key, long long value);
 	void number64(const char * key, long long value);
 	void flag(const char * key, bool value);
+	void string(const char * key, const char * value);
 	void object(const char * key, OSObject * value);
-	void dicts(int32_t cycles, bool bypass, bool boot);
+	void dicts(const struct annibale_battery_state * b, int percent, long long nominal_mah, bool bypass, bool boot);
 };
 
 OSDefineMetaClassAndStructors(AnnibaleBattery, IOPMPowerSource);
@@ -111,6 +115,19 @@ AnnibaleBattery::flag(const char * key, bool value)
 	if (symbol != NULL) {
 		setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
 	}
+	OSSafeReleaseNULL(symbol);
+}
+
+void
+AnnibaleBattery::string(const char * key, const char * value)
+{
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+	OSString * s = value != NULL ? OSString::withCString(value) : NULL;
+
+	if (symbol != NULL && s != NULL) {
+		setPSProperty(symbol, s);
+	}
+	OSSafeReleaseNULL(s);
 	OSSafeReleaseNULL(symbol);
 }
 
@@ -164,6 +181,17 @@ set_data(OSDictionary * dict, const char * key, const void * bytes, unsigned len
 	}
 }
 
+static void
+set_str(OSDictionary * dict, const char * key, const char * text)
+{
+	OSString * s = text != NULL ? OSString::withCString(text) : NULL;
+
+	if (s != NULL) {
+		dict->setObject(key, s);
+		s->release();
+	}
+}
+
 /*
  * batteryintelligenced pulls BatteryData/ChargerData out of the registry
  * properties (IORegistryEntryCreateCFProperties on the first IOPMPowerSource
@@ -175,21 +203,51 @@ set_data(OSDictionary * dict, const char * key, const void * bytes, unsigned len
  * takes TimeAtHighSoc only as NSData.
  */
 void
-AnnibaleBattery::dicts(int32_t cycles, bool bypass, bool boot)
+AnnibaleBattery::dicts(const struct annibale_battery_state * b, int percent, long long nominal_mah, bool bypass, bool boot)
 {
-	OSDictionary * battData = OSDictionary::withCapacity(4);
+	OSDictionary * battData = OSDictionary::withCapacity(8);
 	OSDictionary * lifetime = OSDictionary::withCapacity(3);
-	OSDictionary * chargerData = OSDictionary::withCapacity(2);
+	OSDictionary * chargerData = OSDictionary::withCapacity(4);
 	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
+		int32_t cycles = b != NULL ? b->cycles : -1;
 		uint32_t cycleCount = cycles > 0 ? (uint32_t) cycles : 0u;
 		uint32_t teqZero = 0u;
+		uint64_t up_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
+		uint32_t op_mins = (uint32_t)(up_ns / (60ULL * NSEC_PER_SEC));
 		if (cycles >= 0) {
 			set_u32(battData, "CycleCount", cycleCount);
 		}
-		set_u32(lifetime, "TotalOperatingTime", 0u);
+		if (!boot && b != NULL) {
+			if (b->design_uah > 0) {
+				set_u32(battData, "DesignCapacity", (uint32_t)(b->design_uah / 1000));
+			}
+			if (b->voltage_uv > 0) {
+				set_u32(battData, "Voltage", (uint32_t)(b->voltage_uv / 1000));
+			}
+			if (b->present != 0) {
+				set_u32(battData, "StateOfCharge", (uint32_t) percent);
+			}
+			if (nominal_mah > 0) {
+				OSArray * qmax = OSArray::withCapacity(1);
+				OSNumber * qn = OSNumber::withNumber((unsigned long long) nominal_mah, 32);
+				if (qmax != NULL && qn != NULL) {
+					qmax->setObject(qn);
+					battData->setObject("Qmax", qmax);
+				}
+				OSSafeReleaseNULL(qn);
+				OSSafeReleaseNULL(qmax);
+			}
+		}
+		set_str(battData, "Serial", "ANNIBALE0001");
+		set_u32(lifetime, "TotalOperatingTime", op_mins);
 		set_u32(lifetime, "CycleCountLastQmax", cycleCount);
 		set_data(lifetime, "TimeAtHighSoc", &teqZero, sizeof(teqZero));
 		set_u32(chargerData, "VacVoltageLimit", 4400u);
+		set_u32(chargerData, "ChargingVoltage",
+		    (!boot && b != NULL && b->external && b->usb_voltage_uv > 0) ? (uint32_t)(b->usb_voltage_uv / 1000) : 0u);
+		set_u32(chargerData, "ChargingCurrent",
+		    (!boot && b != NULL && b->external && b->usb_current_ua > 0) ? (uint32_t)(b->usb_current_ua / 1000) : 0u);
 		chargerData->setObject("BypassCharging", bypass ? kOSBooleanTrue : kOSBooleanFalse);
 		battData->setObject("LifetimeData", lifetime);
 		if (boot || cycles >= 0) {
@@ -206,7 +264,7 @@ AnnibaleBattery::dicts(int32_t cycles, bool bypass, bool boot)
 void
 AnnibaleBattery::placeholders(void)
 {
-	dicts(-1, false, true);
+	dicts(NULL, 0, 0LL, false, true);
 	/* setPSProperty stages the dictionaries; publish them before clients match. */
 	updateStatus();
 }
@@ -234,14 +292,34 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 	flag("FullyCharged", b->status == 4); /* POWER_SUPPLY_STATUS_FULL */
 	flag("BypassCharging", bypass_active);
 	flag("AppleRawExternalConnected", b->external != 0);
+	flag("AtCriticalLevel", b->present != 0 && percent <= 5);
+	number("PermanentFailureStatus", 0);
+	string("Serial", "ANNIBALE0001");
 	if (b->present != 0) {
 		setCurrentCapacity((unsigned) percent);
 		setMaxCapacity(100);
 	}
 	setVoltage((unsigned) (b->voltage_uv / 1000));
-	setAmperage(b->current_ua / 1000);
-	number64("InstantAmperage", (long long)(b->current_ua / 1000));
+	number("AppleRawBatteryVoltage", b->voltage_uv / 1000);
+	/* Use 64-bit OSNumber for Amperage so signed discharge currents (-mA) never wrap to 2^32 - |mA|. */
+	long long current_ma = (long long)(b->current_ua / 1000);
+	number64(kIOPMPSAmperageKey, current_ma);
+	number64("InstantAmperage", current_ma);
 	number64("Temperature", (long long)b->temperature_hundredths);
+	if (b->external == 0 && b->current_ua < 0 && b->charge_uah >= 0) {
+		uint64_t drain_ua = (uint64_t)(-(int64_t)b->current_ua);
+		uint64_t mins = ((uint64_t)b->charge_uah * 60ULL) / drain_ua;
+		if (mins < 1ULL) {
+			mins = 1ULL;
+		} else if (mins > 65534ULL) {
+			mins = 65534ULL;
+		}
+		number("AvgTimeToEmpty", (long long)mins);
+		number("TimeRemaining", (long long)mins);
+	} else {
+		number("AvgTimeToEmpty", 65535);
+		number("TimeRemaining", 65535);
+	}
 	{
 		clock_sec_t secs = 0;
 		clock_usec_t usecs = 0;
@@ -250,16 +328,28 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 			number("UpdateTime", (long long)secs);
 		}
 	}
+	int soh = annibale_battery_soh();
+	long long full_mah = b->full_uah > 0 ? (long long)(b->full_uah / 1000) : 0LL;
+	long long design_mah = b->design_uah > 0 ? (long long)(b->design_uah / 1000) : 0LL;
+	long long nominal_mah = full_mah;
+	if (design_mah > 0 && soh > 0 && soh <= 100) {
+		long long soh_mah = (design_mah * (long long)soh + 50LL) / 100LL;
+		if (soh_mah > nominal_mah) {
+			nominal_mah = soh_mah;
+		}
+	}
 	if (b->charge_uah >= 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
 	if (b->full_uah > 0) {
-		number("AppleRawMaxCapacity", b->full_uah / 1000);
-		number("NominalChargeCapacity", b->full_uah / 1000);
+		number("AppleRawMaxCapacity", full_mah);
+		number("NominalChargeCapacity", nominal_mah > 0 ? nominal_mah : full_mah);
 	}
 	if (b->design_uah > 0) {
-		number("DesignCapacity", b->design_uah / 1000);
-		if (b->full_uah > 0) {
+		number("DesignCapacity", design_mah);
+		if (soh > 0 && soh <= 100) {
+			number("MaximumCapacityPercent", soh);
+		} else if (b->full_uah > 0) {
 			long long max_pct = ((long long)b->full_uah * 100LL + (long long)b->design_uah / 2LL) /
 			    (long long)b->design_uah;
 			/* An implausible near-zero ratio is missing data, not 1% health. */
@@ -272,7 +362,7 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 		setCycleCount((unsigned) b->cycles);
 	}
 	/* Update ChargerData even on a partial read; retain the last valid cycle history. */
-	dicts(b->cycles, bypass_active, false);
+	dicts(b, percent, nominal_mah, bypass_active, false);
 
 	if (b->external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);

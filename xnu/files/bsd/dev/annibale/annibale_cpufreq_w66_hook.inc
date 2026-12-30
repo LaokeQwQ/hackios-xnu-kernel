@@ -8,24 +8,29 @@ static uint32_t cpufreq_thermal_w66 = 1u;
 static struct ann_therm_smooth_state_w66 w66_therm_st;
 static uint32_t w66_therm_tier;
 static uint32_t w66_slew_steps;
+static uint32_t w66_gpu_cap_pub;                /* 0 = unthrottled; else 1..W66_GPU_MAX_SPEED */
 static uint64_t w66_last_eval_abs;
 static bool w66_sampled;
+
+#define W66_GPU_MAX_SPEED               14u
 
 static void
 cpufreq_w66_reset(void)
 {
 	w66_therm_st = (struct ann_therm_smooth_state_w66){ 0 };
 	w66_therm_tier = 0;
+	os_atomic_store(&w66_gpu_cap_pub, 0u, relaxed);
 	w66_sampled = false;
 }
 
 /*
- * One battery sample and one timebase for both domains. Advance each domain's
- * own slew slot exactly once per sample, never per wake or per cap lookup.
+ * One battery sample (in deci-degrees Celsius) and one timebase for both CPU
+ * domains and the GPU speed cap. Advance each domain's own slew slot exactly
+ * once per 500 ms sample, never per wake or per cap lookup.
  * A long sleep does not supply extra confirmations or catch-up steps.
  */
 static void
-cpufreq_w66_update(int batt_c, uint64_t now)
+cpufreq_w66_update(int batt_dc, uint64_t now)
 {
 	if (!cpufreq_thermal_w66) {
 		cpufreq_w66_reset();
@@ -38,7 +43,7 @@ cpufreq_w66_update(int batt_c, uint64_t now)
 	if (rewind) {
 		w66_last_eval_abs = now;
 	}
-	if (rewind || batt_c <= -100 || batt_thermal_state >= 2) {
+	if (rewind || batt_dc <= -1000 || batt_thermal_state >= 2) {
 		w66_therm_st.up_streak = 0;
 		w66_therm_st.pending_tier = 0;
 		return;
@@ -53,7 +58,7 @@ cpufreq_w66_update(int batt_c, uint64_t now)
 	absolutetime_to_nanoseconds(now, &uptime_ns);
 	int profile = (int)cpufreq_profile;
 	w66_therm_tier = ann_batt_therm_tier_w66(&w66_therm_st, true, profile,
-	    batt_c * 10, (uint32_t)(uptime_ns / NSEC_PER_SEC), w66_therm_tier);
+	    batt_dc, (uint32_t)(uptime_ns / NSEC_PER_SEC), w66_therm_tier);
 	struct ann_therm_caps_w66 caps;
 	ann_batt_therm_caps_w66(w66_therm_tier, profile, false, &caps);
 	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
@@ -70,13 +75,37 @@ cpufreq_w66_update(int batt_c, uint64_t now)
 			os_atomic_inc(&w66_slew_steps, relaxed);
 		}
 	}
+	/* Slew the GPU speed index on the same 500 ms W66 cadence and publish lock-free. */
+	uint32_t gpu_goal = (w66_therm_tier != 0 && caps.gpu_max_idx != 0) ?
+	    MIN(caps.gpu_max_idx, W66_GPU_MAX_SPEED) : W66_GPU_MAX_SPEED;
+	(void)ann_therm_cap_slew_w66(&w66_therm_st.slew_gpu_idx,
+	    w66_therm_tier != 0 && caps.gpu_max_idx != 0,
+	    gpu_goal, w66_therm_tier >= 6, 1u, W66_GPU_MAX_SPEED, NULL);
+	uint32_t gslot = w66_therm_st.slew_gpu_idx;
+	os_atomic_store(&w66_gpu_cap_pub, gslot ? (gslot - 1u) : 0u, relaxed);
 }
 
 static uint32_t
-cpufreq_w66_refine_batt_cap(uint32_t d, uint32_t legacy_cap)
+cpufreq_w66_refine_batt_cap(uint32_t d, uint32_t ceiling)
 {
 	uint32_t slot = d == 1 ? w66_therm_st.slew_p1_lvl : w66_therm_st.slew_p0_lvl;
-	return slot ? MIN(legacy_cap, slot - 1u) : legacy_cap;
+	return slot ? MIN(ceiling, slot - 1u) : ceiling;
+}
+
+/* Lock-free Wave-66 GPU thermal speed cap for adreno8_hfi_speed.inc.
+ * Returns 0 when W66 is disabled or governor is inactive (caller falls back to legacy),
+ * otherwise returns the slewed cap in [1, max_speed] (unthrottled => max_speed). */
+uint32_t
+annibale_cpufreq_w66_gpu_cap(uint32_t max_speed)
+{
+	if (!governing || !os_atomic_load(&cpufreq_thermal_w66, relaxed) || max_speed == 0u) {
+		return 0u;
+	}
+	uint32_t cap = os_atomic_load(&w66_gpu_cap_pub, relaxed);
+	if (cap == 0u || cap > max_speed) {
+		return max_speed;
+	}
+	return cap < 1u ? 1u : cap;
 }
 
 static bool w73_ddr_hot;

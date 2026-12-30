@@ -170,6 +170,32 @@ test_boundary_guards(void)
 	assert(!fp.active && fb_frame_phase_lead(&fp, ceil) == ceil);
 }
 
+static void
+test_period_ema_jitter(void)
+{
+	struct fb_frame_phase fp;
+	const uint64_t nominal = 159253ULL; /* K90 120.56 Hz at 19.2 MHz */
+	const uint64_t ceiling = (nominal * 9u) / 10u;
+	uint64_t now = 1000000000ULL;
+
+	fb_frame_phase_init(&fp);
+	/* Simulate live TE EMA jitter (+/- 50 ticks = +/- 2.6 us every frame): must NOT reset! */
+	for (int i = 0; i < 96; i++) {
+		int64_t jitter = ((i % 7) - 3) * 16; /* -48..+48 ticks */
+		uint64_t p = (uint64_t)((int64_t)nominal + jitter);
+		now += p;
+		int64_t slack = (int64_t)fb_frame_phase_lead(&fp, ceiling) - (int64_t)(nominal / 5u);
+		fb_frame_phase_observe(&fp, now, p, ceiling, slack, true);
+	}
+	assert(fp.resets == 0u && fp.active && fb_frame_phase_lead(&fp, ceiling) < ceiling);
+
+	/* Genuine 120 Hz -> 60 Hz mode switch (> 3.125% delta) still resets cleanly. */
+	uint64_t p60 = nominal * 2u;
+	now += p60;
+	fb_frame_phase_observe(&fp, now, p60, ceiling * 2u, 0, true);
+	assert(fp.resets == 1u && !fp.active);
+}
+
 int
 main(void)
 {
@@ -177,6 +203,7 @@ main(void)
 	test_closed_loop(1000000000ULL / 120ULL);
 	test_closed_loop(159253ULL); /* K90 19.2 MHz Mach ticks at 120.56 Hz */
 	test_boundary_guards();
+	test_period_ema_jitter();
 	printf("fb frame phase: ok\n");
 	return 0;
 }

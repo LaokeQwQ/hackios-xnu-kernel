@@ -394,8 +394,7 @@ setSPUProviderProperties(IOService *service)
 	OSDictionary *plugins = OSDictionary::withCapacity(3);
 	/* The bundle executable is a small shim that loads the cache image. */
 	OSString *path = OSString::withCString("/annibale/lib/AppleSPULib.plugin");
-	OSString *hidpath = OSString::withCString(
-	    "/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
+	OSString *hidpath = OSString::withCString("/annibale/lib/IOHIDLib.plugin");
 	if (plugins != nullptr && path != nullptr && hidpath != nullptr) {
 		plugins->setObject("3BC5CC87-845E-48AB-A9C2-9436001BA68A", path);
 		plugins->setObject("7ACF5332-1A35-4893-87CB-BA64E1887FAE", path);
@@ -587,7 +586,7 @@ createVirtualServiceChain(uint64_t value)
 		OSSafeReleaseNULL(service);
 		return found;
 	}
-	driver->registerService(kIOServiceAsynchronous);
+	driver->registerService(kIOServiceSynchronous);
 	return true;
 }
 

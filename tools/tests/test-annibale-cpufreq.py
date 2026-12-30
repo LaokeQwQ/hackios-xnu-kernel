@@ -216,8 +216,12 @@ static void thread_set_thread_name(thread_t t, const char *name) { (void)t; (voi
 static uint32_t ddr_asked_mhz, recommended, recommends;
 static bool annibale_ddr_request(uint32_t mhz) { ddr_asked_mhz = mhz; return true; }
 static void sched_perfcontrol_update_recommended_cores(uint32_t cores) { recommended = cores; recommends++; }
-static int batt_temp_c = 25;
+static int batt_temp_c = 25, batt_temp_dc = -2730;
 static int annibale_battery_temperature(void) { return batt_temp_c; }
+static int annibale_battery_temperature_dc(void) {
+    if (batt_temp_dc > -1000) return batt_temp_dc;
+    return batt_temp_c <= -100 ? -2730 : batt_temp_c * 10;
+}
 static uint64_t annibale_touch_last(void) { return 0; }
 static void annibale_freeze_check(uint64_t touched) { (void)touched; }
 static void AnnibaleGPUIdleSpeed(void) {
@@ -423,6 +427,7 @@ static void reset(uint32_t m)
     w66_slew_steps = w73_ddr_saves = 0;
     w73_ddr_hot = false;
     batt_temp_c = 25;
+    batt_temp_dc = -2730;
     for (unsigned g = 0; g < 3; g++)
         for (unsigned s = 0; s < 0x18; s++)
             own[g][s] = OWN_NONE;
@@ -538,26 +543,8 @@ int main(void)
     run(1);
     assert(perf_domain[1].limit == 12 && perf_domain[1].now == 12 && now_mhz() == 3801);
 
-    /* battery temperature guardrail: >= 42 C caps to boost (2438 MHz) until < 40 C; >= 45 C caps to level 0 until < 43 C */
-    reset(1);
-    annibale_cpufreq_init();
-    busy_now = 1000;
-    run(8); assert(now_mhz() == 4320);
-    batt_temp_c = 42;
-    run(1); assert(now_mhz() == 2438 && (perf_domain[1].cap_mask & CAP_SRC_BATT_WARM));
-    batt_temp_c = 40;
-    run(2); assert(now_mhz() == 2438);
-    batt_temp_c = 45;
-    run(1); assert(now_mhz() == 1017 && (perf_domain[1].cap_mask & CAP_SRC_BATT_HOT));
-    batt_temp_c = 43;
-    run(2); assert(now_mhz() == 1017);
-    batt_temp_c = 42;
-    run(6); assert(now_mhz() == 2438);
-    batt_temp_c = 39;
-    run(6); assert(now_mhz() == 4320);
-    batt_temp_c = -273;
-    run(2); assert(now_mhz() == 4320);
-    batt_temp_c = 25;
+    /* Legacy battery temperature guardrail is exercised in annibale-cpufreq-thermal.inc. */
+    reset(1); annibale_cpufreq_init(); busy_now = 1000; run(8); assert(now_mhz() == 4320);
 
     /* no reading of its own: the last one stands in for TSENS_STALE_MS, then the domain goes to its slowest */
     temp_now = -2000;
@@ -851,8 +838,9 @@ int main(void)
     run(12);
     assert(park_parked(1) && park.outs == 0 && perf_domain[1].now == 0);
 
-    /* BUG-3b: while battery == 42 C (warm cap = boost = level 6 = 2438 MHz), unparking fast cores must NOT exceed boost
-     * and must keep all medium cores recommended (fast | medium = 0x3f, zero medium-core eviction). */
+    /* BUG-3b: legacy warm cap (w66=0) at battery == 42 C bounds fast unpark to boost = level 6 (2438 MHz)
+     * and keeps all medium cores recommended (fast | medium = 0x3f, zero medium-core eviction). */
+    cpufreq_thermal_w66 = 0;
     batt_temp_c = 42;
     unsigned before_warm = sets;
     run(12);
@@ -862,7 +850,9 @@ int main(void)
             assert(set_key[i % 256] <= perf_domain[1].boost);
         }
     }
+    cpufreq_thermal_w66 = 1;
     batt_temp_c = 25;
+    batt_temp_dc = -2730;
     for (unsigned i = 0; i < 6; i++) busy_of[i] = 50;
     run(30); assert(park_parked(1));
 
@@ -951,15 +941,18 @@ int main(void)
     unsigned sets_before_lmh = sets;
     run(12); /* >= 500 ms -> triggers observation GET */
     assert(perf_domain[1].get_mismatch_low >= 1 && sets == sets_before_lmh);
-    /* Now cap at 6 (battery 42 C), hardware secretly jumps to 15 -> observation GET catches it and enforces 6! */
+    /* Now cap at 6 (legacy battery 42 C with w66=0), hardware secretly jumps to 15 -> observation GET catches it and enforces 6! */
+    cpufreq_thermal_w66 = 0;
     batt_temp_c = 42;
     run(1); assert(perf_domain[1].now == 6 && level_key[1] == 6);
     level_key[1] = 15;
     run(12);
     assert(perf_domain[1].get_mismatch_high >= 1 && level_key[1] == 6);
+    cpufreq_thermal_w66 = 1;
     /* Unknown GET key clears accepted_valid, blocks upscaling, paces retries (no tick hammering),
      * yet 95 C cut still enforces level 0! */
     batt_temp_c = 25;
+    batt_temp_dc = -2730;
     busy_now = 50;
     run(10); assert(perf_domain[1].now == 0);
     level_key[1] = 99;

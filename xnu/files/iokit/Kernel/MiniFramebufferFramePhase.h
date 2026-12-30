@@ -107,6 +107,18 @@ fb_frame_phase_lead(const struct fb_frame_phase *fp, uint64_t ceiling_lead)
 	return fp->lead < ceiling_lead ? fp->lead : ceiling_lead;
 }
 
+static inline bool
+fb_frame_phase_same_rate(uint64_t period, uint64_t ref_period)
+{
+	if (period == 0 || ref_period == 0) {
+		return false;
+	}
+	/* Tolerate +/- 3.125% EMA jitter on the hardware TE period estimate;
+	 * genuine refresh-rate transitions (e.g. 60 <-> 90 <-> 120 Hz) are >= 25%. */
+	uint64_t diff = period > ref_period ? period - ref_period : ref_period - period;
+	return diff <= (ref_period / 32u);
+}
+
 /*
  * Feed one completed swap's presentation timing into the adaptive phase window.
  *
@@ -120,8 +132,10 @@ static inline void
 fb_frame_phase_observe(struct fb_frame_phase *fp, uint64_t glass, uint64_t period,
     uint64_t ceiling_lead, int64_t slack, bool valid)
 {
+	bool same_rate = fb_frame_phase_same_rate(period, fp->period);
+
 	/* Duplicate or out-of-order swaps on the same refresh rate keep the learned phase. */
-	if (period != 0 && period == fp->period && fp->has_last && glass <= fp->last_glass) {
+	if (same_rate && fp->has_last && glass <= fp->last_glass) {
 		return;
 	}
 
@@ -132,7 +146,7 @@ fb_frame_phase_observe(struct fb_frame_phase *fp, uint64_t glass, uint64_t perio
 	     ((glass - fp->last_glass) / period == FB_FRAME_PHASE_RESET_IDLE_MULT &&
 	      (glass - fp->last_glass) % period != 0));
 
-	if (period == 0 || ceiling_lead == 0 || period != fp->period || long_idle) {
+	if (period == 0 || ceiling_lead == 0 || !same_rate || long_idle) {
 		bool had_state = fp->has_last || fp->active || fp->count != 0;
 		fb_frame_phase_reset(fp);
 		if (had_state) {

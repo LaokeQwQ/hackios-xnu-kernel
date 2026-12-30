@@ -198,11 +198,35 @@ rw_msbx_record_priv_refused(struct RwMiniSandboxState *st, int32_t priv)
 	return false;
 }
 
+RW_MSBX_INLINE unsigned char
+rw_msbx_ascii_tolower(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+RW_MSBX_INLINE bool
+rw_msbx_seg_ieq(const char *seg, size_t seg_len, const char *lit, size_t lit_len)
+{
+	if (seg_len != lit_len) {
+		return false;
+	}
+	for (size_t i = 0u; i < lit_len; i++) {
+		if (rw_msbx_ascii_tolower((unsigned char)seg[i]) !=
+		    rw_msbx_ascii_tolower((unsigned char)lit[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 RW_MSBX_INLINE bool
 rw_msbx_is_thirdparty_app_bundle_path(const char *path)
 {
 	if (path == NULL) {
 		return false;
+	}
+	while (path[0] == '/' && path[1] == '/') {
+		path++;
 	}
 	if (strncmp(path, RW_MSBX_APP_BUNDLE_PREFIX_PRIV,
 	    sizeof(RW_MSBX_APP_BUNDLE_PREFIX_PRIV) - 1u) == 0) {
@@ -211,6 +235,65 @@ rw_msbx_is_thirdparty_app_bundle_path(const char *path)
 	if (strncmp(path, RW_MSBX_APP_BUNDLE_PREFIX,
 	    sizeof(RW_MSBX_APP_BUNDLE_PREFIX) - 1u) == 0) {
 		return true;
+	}
+	return false;
+}
+
+/*
+ * Known jailbreak managers and system tools installed under
+ * /Bundle/Application/<UUID>/<Tool>.app/ must not be tagged as App Store
+ * binaries so hakios_hide_jb_apps does not hide /var/jb or block fork/write
+ * on the managers themselves.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_is_jb_tool_bundle_path(const char *path)
+{
+	if (path == NULL) {
+		return false;
+	}
+	while (path[0] == '/' && path[1] == '/') {
+		path++;
+	}
+	const char *rest = NULL;
+	if (strncmp(path, RW_MSBX_APP_BUNDLE_PREFIX_PRIV,
+	    sizeof(RW_MSBX_APP_BUNDLE_PREFIX_PRIV) - 1u) == 0) {
+		rest = path + (sizeof(RW_MSBX_APP_BUNDLE_PREFIX_PRIV) - 1u);
+	} else if (strncmp(path, RW_MSBX_APP_BUNDLE_PREFIX,
+	    sizeof(RW_MSBX_APP_BUNDLE_PREFIX) - 1u) == 0) {
+		rest = path + (sizeof(RW_MSBX_APP_BUNDLE_PREFIX) - 1u);
+	} else {
+		return false;
+	}
+	while (*rest == '/') {
+		rest++;
+	}
+	const char *uuid_end = strchr(rest, '/');
+	if (uuid_end == NULL || uuid_end == rest) {
+		return false;
+	}
+	const char *bundle = uuid_end + 1u;
+	while (*bundle == '/') {
+		bundle++;
+	}
+	const char *bundle_end = strchr(bundle, '/');
+	if (bundle_end == NULL || bundle_end == bundle) {
+		return false;
+	}
+	size_t blen = (size_t)(bundle_end - bundle);
+	static const char *const jb_bundles[] = {
+		"irisin.app",
+		"Sileo.app",
+		"TrollStore.app",
+		"Filza.app",
+		"Zebra.app",
+		"Cydia.app",
+		"NewTerm.app",
+		"AnnibaleControl.app",
+	};
+	for (size_t i = 0u; i < sizeof(jb_bundles) / sizeof(jb_bundles[0]); i++) {
+		if (rw_msbx_seg_ieq(bundle, blen, jb_bundles[i], strlen(jb_bundles[i]))) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -236,11 +319,14 @@ rw_msbx_should_grant_platform_binary(struct RwMiniSandboxState *st,
 }
 
 RW_MSBX_INLINE uint32_t
-rw_msbx_choose_validation_category(struct RwMiniSandboxState *st,
-    bool isPlatformBinary, const char *vnode_path)
+rw_msbx_choose_validation_category_ex(struct RwMiniSandboxState *st,
+    bool isPlatformBinary, const char *vnode_path, bool isJbToolExempt)
 {
 	if (isPlatformBinary) {
 		return RW_MSBX_VALCAT_PLATFORM;
+	}
+	if (isJbToolExempt || rw_msbx_is_jb_tool_bundle_path(vnode_path)) {
+		return RW_MSBX_VALCAT_INVALID;
 	}
 	if (rw_msbx_is_thirdparty_app_bundle_path(vnode_path)) {
 		if (st != NULL) {
@@ -249,6 +335,14 @@ rw_msbx_choose_validation_category(struct RwMiniSandboxState *st,
 		return RW_MSBX_VALCAT_APP_STORE;
 	}
 	return RW_MSBX_VALCAT_INVALID;
+}
+
+RW_MSBX_INLINE uint32_t
+rw_msbx_choose_validation_category(struct RwMiniSandboxState *st,
+    bool isPlatformBinary, const char *vnode_path)
+{
+	return rw_msbx_choose_validation_category_ex(st, isPlatformBinary,
+	    vnode_path, false);
 }
 
 RW_MSBX_INLINE bool

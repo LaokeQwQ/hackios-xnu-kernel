@@ -65,6 +65,9 @@ extern kern_return_t miniamfi_osent_boolean(const void *os_entitlements, const c
 #define MINIAMFI_INSTALLED_BUNDLES      "/private/var/containers/Bundle/"
 #define MINIAMFI_ROOTHIDE_PREFIX        "/private/var/containers/Bundle/Application/.jbroot-"
 #define MINIAMFI_PLATFORM_APPLICATION   "platform-application"
+#define MINIAMFI_NO_CONTAINER           "com.apple.private.security.no-container"
+#define MINIAMFI_NO_SANDBOX             "com.apple.private.security.no-sandbox"
+#define MINIAMFI_PERSONA_MGMT           "com.apple.private.persona-mgmt"
 
 static bool
 miniamfi_is_roothide_path(const char *path)
@@ -151,6 +154,10 @@ miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, _
 	void *entitlements = csblob_os_entitlements_get(cs_blob);
 	bool wants_platform = (entitlements != NULL &&
 	    miniamfi_osent_boolean(entitlements, MINIAMFI_PLATFORM_APPLICATION) == KERN_SUCCESS);
+	bool jb_ent_exempt = (entitlements != NULL && (
+	    miniamfi_osent_boolean(entitlements, MINIAMFI_NO_CONTAINER) == KERN_SUCCESS ||
+	    miniamfi_osent_boolean(entitlements, MINIAMFI_NO_SANDBOX) == KERN_SUCCESS ||
+	    miniamfi_osent_boolean(entitlements, MINIAMFI_PERSONA_MGMT) == KERN_SUCCESS));
 
 	if (wants_platform || roothide) {
 		*cs_flags |= CS_PLATFORM_BINARY;
@@ -163,8 +170,8 @@ miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, _
 			(void)__atomic_add_fetch(&minisandbox_state.appNoPlatformCount, 1ULL, __ATOMIC_RELAXED);
 		}
 	}
-	uint32_t valcat = rw_msbx_choose_validation_category(&minisandbox_state,
-	    (*cs_flags & CS_PLATFORM_BINARY) != 0u, vpath);
+	uint32_t valcat = rw_msbx_choose_validation_category_ex(&minisandbox_state,
+	    (*cs_flags & CS_PLATFORM_BINARY) != 0u, vpath, jb_ent_exempt);
 	if (valcat != RW_MSBX_VALCAT_INVALID) {
 		(void)csblob_set_validation_category(cs_blob, valcat);
 	}

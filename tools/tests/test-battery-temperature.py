@@ -110,100 +110,96 @@ def build(revision, work_dir):
 #endif
 ''' + struct + r'''
 static std::map<std::string, uint32_t> properties;
+static std::map<std::string, int64_t> properties64;
+static std::map<std::string, std::string> string_properties;
 static std::map<std::string, bool> flags;
 struct OSObject { virtual ~OSObject() {} void release() const { delete this; } };
-struct OSSymbol : OSObject {
-    std::string value;
-    static OSSymbol *withCString(const char *s) { auto p = new OSSymbol; p->value = s; return p; }
-};
+struct OSSymbol : OSObject { std::string value; static OSSymbol *withCString(const char *s) { auto p = new OSSymbol; p->value = s; return p; } };
+struct OSString : OSObject { std::string value; static OSString *withCString(const char *s) { auto p = new OSString; p->value = s ? s : ""; return p; } };
 struct OSNumber : OSObject {
-    uint32_t value;
+    uint32_t value; int64_t value64; unsigned width;
     static OSNumber *withNumber(unsigned long long n, unsigned bits) {
-        assert(bits == 32 || bits == 64); auto p = new OSNumber; p->value = (uint32_t)n; return p;
+        assert(bits == 32 || bits == 64); auto p = new OSNumber; p->value = (uint32_t)n; p->value64 = (int64_t)n; p->width = bits; return p;
     }
+};
+struct OSArray : OSObject {
+    std::vector<uint32_t> numbers;
+    static OSArray *withCapacity(unsigned) { return new OSArray; }
+    void setObject(OSObject *v) { if (auto *n = dynamic_cast<OSNumber *>(v)) numbers.push_back(n->value); }
 };
 struct OSData : OSObject {
     std::vector<uint8_t> bytes;
     static OSData *withBytes(const void *b, unsigned len) {
-        auto p = new OSData;
-        if (b && len) {
-            const uint8_t *u = (const uint8_t *)b;
-            p->bytes.assign(u, u + len);
-        }
-        return p;
+        auto p = new OSData; if (b && len) p->bytes.assign((const uint8_t *)b, (const uint8_t *)b + len); return p;
     }
 };
 static OSObject false_object, true_object;
 struct OSDictionary : OSObject {
-    std::map<std::string, uint32_t> numbers;
-    std::map<std::string, std::vector<uint8_t>> datas;
+    std::map<std::string, uint32_t> numbers; std::map<std::string, std::string> strings;
+    std::map<std::string, std::vector<uint32_t>> arrays; std::map<std::string, std::vector<uint8_t>> datas;
     std::map<std::string, OSDictionary> children;
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
     void setObject(const char *k, OSObject *v) {
-        if (v == &false_object || v == &true_object) {
-            numbers[k] = v == &true_object;
-        } else if (auto *n = dynamic_cast<OSNumber *>(v)) {
-            numbers[k] = n->value;
-        } else if (auto *data = dynamic_cast<OSData *>(v)) {
-            datas[k] = data->bytes;
-        } else if (auto *d = dynamic_cast<OSDictionary *>(v)) {
-            children[k] = *d;
-        }
+        if (v == &false_object || v == &true_object) numbers[k] = v == &true_object;
+        else if (auto *n = dynamic_cast<OSNumber *>(v)) numbers[k] = n->value;
+        else if (auto *s = dynamic_cast<OSString *>(v)) strings[k] = s->value;
+        else if (auto *a = dynamic_cast<OSArray *>(v)) arrays[k] = a->numbers;
+        else if (auto *data = dynamic_cast<OSData *>(v)) datas[k] = data->bytes;
+        else if (auto *d = dynamic_cast<OSDictionary *>(v)) children[k] = *d;
     }
-    size_t count() const { return numbers.size() + datas.size() + children.size(); }
+    size_t count() const { return numbers.size() + strings.size() + arrays.size() + datas.size() + children.size(); }
 };
 static std::map<std::string, OSDictionary> dict_properties;
 static bool published_dictionaries;
 #define kOSBooleanFalse (&false_object)
 #define kOSBooleanTrue (&true_object)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
+#define kIOPMPSAmperageKey "Amperage"
 #define kIOPMPSAdapterDetailsWattsKey "Watts"
 #define kIOPMPSAdapterDetailsAmperageKey "Current"
 #define kIOPMPSAdapterDetailsVoltage "AdapterVoltage"
 #define kIOPMPSAdapterDetailsFamilyKey "FamilyCode"
 #define kIOPMPSAdapterDetailsKey "AdapterDetails"
+#ifndef NSEC_PER_SEC
+#define NSEC_PER_SEC 1000000000ULL
+#endif
+static uint64_t mach_absolute_time();
+static void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns);
 class AnnibaleBattery {
 public:
-    void number(const char *, long long);
-    void number64(const char *, long long);
-    void dicts(int32_t);
-    void dicts(int32_t, bool, bool);
-    void placeholders(void);
-    void report(const annibale_battery_state *);
+    void number(const char *, long long); void number64(const char *, long long); void string(const char *, const char *);
+    void dicts(int32_t); void dicts(int32_t, bool, bool);
+    void dicts(const annibale_battery_state *, int, long long, bool, bool);
+    void placeholders(void); void report(const annibale_battery_state *);
     void flag(const char *key, bool value) { flags[key] = value; }
-    void object(const char *key, OSObject *value) {
-        if (auto *d = dynamic_cast<OSDictionary *>(value)) {
-            dict_properties[key] = *d;
-        }
+    void object(const char *key, OSObject *v) { if (auto *d = dynamic_cast<OSDictionary *>(v)) dict_properties[key] = *d; }
+    void setPSProperty(const OSSymbol *key, OSObject *v) {
+        if (auto *n = dynamic_cast<OSNumber *>(v)) { properties[key->value] = n->value; if (n->width == 64) properties64[key->value] = n->value64; }
+        else if (auto *s = dynamic_cast<OSString *>(v)) string_properties[key->value] = s->value;
     }
-    void setPSProperty(const OSSymbol *key, OSNumber *n) { properties[key->value] = n->value; }
     void setBatteryInstalled(bool v) { flags["BatteryInstalled"] = v; }
     void setExternalConnected(bool v) { flags["ExternalConnected"] = v; }
     void setExternalChargeCapable(bool) {} void setIsCharging(bool v) { flags["IsCharging"] = v; }
-    void setCurrentCapacity(unsigned value) { properties["CurrentCapacity"] = value; }
-    void setMaxCapacity(unsigned value) { properties["MaxCapacity"] = value; }
-    void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned value) {
-        properties["CycleCount"] = value;
-    }
-    void updateStatus() {
-        published_dictionaries = dict_properties.count("BatteryData") && dict_properties.count("ChargerData");
-    }
+    void setCurrentCapacity(unsigned v) { properties["CurrentCapacity"] = v; }
+    void setMaxCapacity(unsigned v) { properties["MaxCapacity"] = v; }
+    void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned v) { properties["CycleCount"] = v; }
+    void updateStatus() { published_dictionaries = dict_properties.count("BatteryData") && dict_properties.count("ChargerData"); }
 };
-typedef uint32_t clock_sec_t;
-typedef uint32_t clock_usec_t;
-static void clock_get_calendar_microtime(clock_sec_t *secs, clock_usec_t *usecs) {
-    *secs = 1700000000u;
-    *usecs = 0u;
-}
-bool annibale_battery_bypass_active(void);
+typedef uint32_t clock_sec_t; typedef uint32_t clock_usec_t;
+static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *u) { *s = 1700000000u; *u = 0u; }
+bool annibale_battery_bypass_active(void); int annibale_battery_soh(void);
 ''' + "\nvoid\n" + function(iokit, "AnnibaleBattery::number")
     if "AnnibaleBattery::number64(" in iokit:
         code += "\nvoid\n" + function(iokit, "AnnibaleBattery::number64")
+    if "AnnibaleBattery::string(" in iokit:
+        code += "\nvoid\n" + function(iokit, "AnnibaleBattery::string")
     code += "\nstatic unsigned\n" + function(iokit, "family_code")
     if "set_u32(" in iokit:
         code += "\nstatic void\n" + function(iokit, "set_u32")
     if "set_data(" in iokit:
         code += "\nstatic void\n" + function(iokit, "set_data")
+    if "set_str(" in iokit:
+        code += "\nstatic void\n" + function(iokit, "set_str")
     if "AnnibaleBattery::dicts(" in iokit:
         code += "\nvoid\n" + function(iokit, "AnnibaleBattery::dicts")
         code += "\nvoid\n" + function(iokit, "AnnibaleBattery::placeholders")
@@ -370,7 +366,7 @@ static int record_tx(const void *data, uint32_t len) {
         code += "\n#undef SYSCTL_INT\n#define SYSCTL_INT(...)\n"
         code += source("xnu/files/bsd/dev/annibale/annibale_battery_gauge.inc", revision)
     else:
-        code += "\nstatic int battery_soh_percent = -1;\nstatic bool\n" + function(battery, "gauge_word")
+        code += "\nstatic int battery_soh_percent = -1;\nint annibale_battery_soh(void) { return battery_soh_percent; }\nstatic bool\n" + function(battery, "gauge_word")
     if split_mode:
         code += "\nstatic void\n" + function(battery, "sample_note_invalid").replace(
             "pmic_glink_poll_and_control(", "stub_poll_and_control(")

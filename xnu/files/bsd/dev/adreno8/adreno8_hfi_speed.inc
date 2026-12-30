@@ -119,8 +119,16 @@ adreno8_speed_batt_limit(uint32_t step_floor)
 			next = 1;
 		adreno8_speed_batt_state = next;
 	}
-	return adreno8_speed_batt_state == 2 ? 1u :
-	    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
+	if (adreno8_speed_batt_state == 2) {
+		return 1u;
+	}
+	/* Prefer Wave-66's smooth slewed GPU speed cap when active instead of
+	 * cliff-dropping from 1100 MHz straight to step_floor (342 MHz) at 42 C. */
+	uint32_t w66_cap = annibale_cpufreq_w66_gpu_cap(adreno8_speed_asked);
+	if (w66_cap != 0u) {
+		return w66_cap;
+	}
+	return adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
 }
 
 static bool

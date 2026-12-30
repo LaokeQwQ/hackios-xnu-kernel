@@ -337,6 +337,11 @@ static const char *last_drain_what;
 
 static bool annibale_gpu_temperature(int32_t *t) { *t = gpu_temp_tenths; return gpu_temp_ok; }
 static int annibale_battery_temperature(void) { return batt_temp_c; }
+static uint32_t w66_gpu_cap_mock;
+static uint32_t annibale_cpufreq_w66_gpu_cap(uint32_t max_speed) {
+    if (!w66_gpu_cap_mock) return 0u;
+    return w66_gpu_cap_mock < max_speed ? w66_gpu_cap_mock : max_speed;
+}
 static uint64_t annibale_cpufreq_touched(void) { return touched_ticks; }
 bool annibale_perfctl_gpu_interactive_active(uint64_t now) { (void)now; return perfctl_interactive_mock; }
 bool annibale_gpu_focal_active(uint64_t now) { (void)now; return gpu_focal_mock; }
@@ -591,11 +596,20 @@ static void test_hfi_vote_fault_and_idle_batt_cap(void) {
     adreno8_speed_limit = 14u;
     adreno8_speed_floor = 4u;
     adreno8_speed_now = 6u;
+    /* At 42 C with W66 active (cap=10), GPU stays at 10 (832 MHz) instead of cliffing to 3 (342 MHz). */
+    batt_temp_c = 42;
+    w66_gpu_cap_mock = 10u;
+    clock_ticks += NS_TO_TICKS(150000000ull);
+    add_busy_ns(95000000ull);
+    adreno8_speed_tick();
+    assert(adreno8_speed_cap == 10u && adreno8_speed_now > 3u);
+    /* Emergency 45 C hot latch still overrides W66 and forces speed 1 immediately. */
     batt_temp_c = 45;
     adreno8_speed_ticked = clock_ticks;
     clock_ticks += NS_TO_TICKS(600000000ull);
     adreno8_speed_idle_tick();
     assert(adreno8_speed_now == 1u && adreno8_speed_cap == 1u);
+    w66_gpu_cap_mock = 0u;
 }
 
 static void test_hfi_voluntary_down_drain_and_backoff(void) {

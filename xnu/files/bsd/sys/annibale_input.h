@@ -83,6 +83,7 @@ void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's stora
 void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
 int annibale_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
+int annibale_battery_temperature_dc(void); /* the battery's temperature in 0.1 C, -2730 while not known */
 int annibale_battery_external(void);     /* 1 while a charger or a computer is on the USB port */
 /*
  * Gauge readings and charger state from bsd/dev/annibale/annibale_battery.c:
@@ -117,6 +118,7 @@ void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
 void annibale_cpufreq_fingerprint(bool active);
 void annibale_touch_stacks(void);       /* a touch-down: kern.annibale.touch_stacks (annibale_threads.c) */
 void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]); /* current cluster clocks and sensor maxima; 0/-10000 unknown */
+uint32_t annibale_cpufreq_w66_gpu_cap(uint32_t max_speed); /* Wave-66 slewed GPU speed cap (1..max_speed), or 0 when W66 inactive */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
 uint64_t annibale_cpufreq_touched(void);        /* mach_absolute_time() of the last touch, 0 for none */
 void AnnibaleGPUIdleSpeed(void);                /* iokit/Kernel/AnnibaleGPU.cpp: lowers an idle A830's speed vote */

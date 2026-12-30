@@ -280,12 +280,16 @@ static _Thread_local AnnibaleMetalCommandBuffer *rw_delivering_cb;
 		mesa.buffer_textures_writeback(device);
 		writeback_us = rw_now_us() - writeback_began;
 	}
-	/* Still-capture triage (A1 first-shot dark): after the fence, a compute work that
-	 * touched an IOSurface gets every internal texture it bound sampled at the centre
-	 * texel -- written-vs-unwritten separates "the fusion read an empty input" from
-	 * "the fusion read a populated input and still wrote zeros". */
+	/* Still-capture diagnostic probe (opt-in via ANNIBALE_METAL_COMPUTE_PROBE=1):
+	 * disabled by default so processes do not perform synchronous getBytes: readbacks
+	 * after every compute command buffer that touches an IOSurface. */
+	static int probe_enabled = -1;
+	if (probe_enabled < 0) {
+		const char *e = getenv("ANNIBALE_METAL_COMPUTE_PROBE");
+		probe_enabled = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+	}
 	static unsigned probe_budget;
-	if (!wait_failed && probe_budget < 128) {
+	if (probe_enabled && !wait_failed && probe_budget < 128) {
 		for (AnnibaleMetalWork *work in _work) {
 			if (work->pipeline == nil || work->textureCount == 0)
 				continue;

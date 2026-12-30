@@ -125,8 +125,14 @@ fp_ids_load_once(void)
 	    crc32(0u, &disk, offsetof(struct fp_id_store, crc)) != disk.crc || fp_ids_mask(&disk, &mask)) {
 		return EIO;
 	}
+#ifndef ANNIBALE_FP_HOST_TEST
+	lck_mtx_lock(&fp_lock);
+#endif
 	fp_ids = disk;
 	fp_ids_loaded = true;
+#ifndef ANNIBALE_FP_HOST_TEST
+	lck_mtx_unlock(&fp_lock);
+#endif
 	fp_ids_publish_bio_hash(&fp_ids);
 	return 0;
 }
@@ -206,7 +212,13 @@ fp_commit_ids(struct fp_id_store *next)
 	}
 	fp_klog("catalog commit before=%u expected=%u err=%d\n", fp_ids.count, next->count, err);
 	if (err == 0) {
+#ifndef ANNIBALE_FP_HOST_TEST
+		lck_mtx_lock(&fp_lock);
+#endif
 		fp_ids = *next;
+#ifndef ANNIBALE_FP_HOST_TEST
+		lck_mtx_unlock(&fp_lock);
+#endif
 		fp_ids_publish_bio_hash(&fp_ids);
 	}
 	return err;

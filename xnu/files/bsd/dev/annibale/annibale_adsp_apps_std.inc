@@ -116,9 +116,15 @@ static const struct {
 	bool        writable;
 } adsp_apps_std_trees[] = {
 	{ "/mnt/vendor/persist/", "/private/var/annibale/persist/", true },
+	{ "/persist/", "/private/var/annibale/persist/", true },
 	{ "/vendor/", "/private/var/annibale/vendor/", false },
 	{ "/odm/", "/private/var/annibale/odm/", false },
+	{ "/etc/sensors/", "/private/var/annibale/vendor/etc/sensors/", false },
 };
+
+#if !defined(ADSP_FASTRPC_HOST_TEST) || defined(ADSP_APPS_STD_PERSIST_HOST_TEST)
+#include "annibale_adsp_apps_std_persist.inc"
+#endif
 
 #ifndef ADSP_FASTRPC_HOST_TEST
 #include <sys/dirent.h>
@@ -130,26 +136,45 @@ static const struct {
 extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
 
 static struct vnode_attr adsp_apps_std_va;   /* service thread only, like adsp_apps_std_buf */
+static bool adsp_apps_std_use_persist;
 
-/* The data volume holds the tree; the root (system) volume does not. */
+/* Use APFS when the packaged sensor registry config is present; else fall back to UFS persist VFS. */
 static bool
-adsp_apps_std_store_ready(void)
+adsp_apps_std_apfs_ready(void)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	bool ready = false;
 
-	if (rootvnode == NULLVP || vnode_lookup("/private/var/annibale", 0, &vp, ctx) != 0) {
+	if (rootvnode == NULLVP ||
+	    vnode_lookup("/private/var/annibale/vendor/etc/sensors/sns_reg_config", 0, &vp, ctx) != 0) {
 		return false;
 	}
-	ready = vnode_isdir(vp) && vnode_mount(vp) != vnode_mount(rootvnode);
+	ready = vnode_isreg(vp) && vnode_mount(vp) != vnode_mount(rootvnode);
 	vnode_put(vp);
 	return ready;
+}
+
+static bool
+adsp_apps_std_store_ready(void)
+{
+	if (adsp_apps_std_apfs_ready()) {
+		adsp_apps_std_use_persist = false;
+		return true;
+	}
+	if (adsp_persist_vfs_ready()) {
+		adsp_apps_std_use_persist = true;
+		return true;
+	}
+	return false;
 }
 
 static int
 adsp_apps_std_vfs_load(const char *local, uint8_t **data_out, uint64_t *size_out)
 {
+	if (adsp_apps_std_use_persist) {
+		return adsp_persist_vfs_load(local, data_out, size_out);
+	}
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	struct vnode_attr *va = &adsp_apps_std_va;
@@ -193,6 +218,9 @@ static int
 adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len,
     uint64_t offset, bool append, bool create, bool truncate)
 {
+	if (adsp_apps_std_use_persist) {
+		return adsp_persist_vfs_write(local, data, len, offset, append, create, truncate);
+	}
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int fmode = FWRITE | (create ? O_CREAT : 0) | (truncate ? O_TRUNC : 0);
@@ -215,6 +243,9 @@ adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len,
 static int
 adsp_apps_std_vfs_stat(const char *local, struct apps_std_stat_wire *st)
 {
+	if (adsp_apps_std_use_persist) {
+		return adsp_persist_vfs_stat(local, st);
+	}
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	struct vnode_attr *va = &adsp_apps_std_va;
@@ -254,6 +285,9 @@ adsp_apps_std_vfs_stat(const char *local, struct apps_std_stat_wire *st)
 static int
 adsp_apps_std_vfs_listdir(const char *local, uint8_t **blob_out, uint32_t *len_out)
 {
+	if (adsp_apps_std_use_persist) {
+		return adsp_persist_vfs_listdir(local, blob_out, len_out);
+	}
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	uint8_t *dbuf = NULL, *blob = NULL;
@@ -345,7 +379,19 @@ adsp_apps_std_vfs_listdir(const char *local, uint8_t **blob_out, uint32_t *len_o
 static int
 adsp_apps_std_vfs_unlink(const char *local)
 {
+	if (adsp_apps_std_use_persist) {
+		return adsp_persist_vfs_unlink(local);
+	}
 	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(local), UIO_SYSSPACE, 0);
+}
+
+static int
+adsp_apps_std_vfs_mkdir(const char *local)
+{
+	if (adsp_apps_std_use_persist) {
+		return adsp_persist_vfs_mkdir(local);
+	}
+	return adsp_apps_std_vfs_stat(local, &adsp_apps_std_buf.st) == 0 ? EEXIST : ENOTSUP;
 }
 #endif /* !ADSP_FASTRPC_HOST_TEST */
 
@@ -368,6 +414,17 @@ adsp_apps_std_map(const char *name, char *local, size_t local_sz, bool *writable
 		size_t plen = strlen(adsp_apps_std_trees[i].android);
 		if (strncmp(abs, adsp_apps_std_trees[i].android, plen) == 0) {
 			n = snprintf(local, local_sz, "%s%s", adsp_apps_std_trees[i].local, abs + plen);
+			if (n <= 0 || (size_t)n >= local_sz) {
+				return ENAMETOOLONG;
+			}
+			*writable = adsp_apps_std_trees[i].writable;
+			return 0;
+		}
+		if (plen > 1u && strncmp(abs, adsp_apps_std_trees[i].android, plen - 1u) == 0 &&
+		    abs[plen - 1u] == '\0') {
+			size_t llen = strlen(adsp_apps_std_trees[i].local);
+			n = snprintf(local, local_sz, "%.*s", (int)(llen > 1u ? llen - 1u : llen),
+			    adsp_apps_std_trees[i].local);
 			if (n <= 0 || (size_t)n >= local_sz) {
 				return ENAMETOOLONG;
 			}
@@ -755,8 +812,12 @@ adsp_apps_std_name_op(uint32_t op, struct adsp_fastrpc_rev_arg *pra, uint32_t ni
 	if (err == 0 && op == APPS_STD_OP_FREMOVE) {
 		err = adsp_apps_std_vfs_unlink(local);
 	} else if (err == 0) {
+#if !defined(ADSP_FASTRPC_HOST_TEST) || defined(ADSP_APPS_STD_PERSIST_HOST_TEST)
+		err = adsp_apps_std_vfs_mkdir(local);
+#else
 		/* mkdir: the registry and calibration directories already exist on the data volume. */
 		err = adsp_apps_std_vfs_stat(local, &adsp_apps_std_buf.st) == 0 ? EEXIST : ENOTSUP;
+#endif
 	}
 	if (err != 0) {
 		adsp_fastrpc_log_missing(op == APPS_STD_OP_FREMOVE ? "fremove" : "mkdir", name, err);

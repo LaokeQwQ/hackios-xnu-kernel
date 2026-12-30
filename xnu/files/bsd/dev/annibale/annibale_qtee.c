@@ -91,6 +91,7 @@ extern int annibale_ufs_part_read(const char *part_name, uint64_t offset, void *
 	(((uint32_t)(oi) & 0xfu) << 8) | (((uint32_t)(oo) & 0xfu) << 12))
 
 #define QTEE_ALIGN8(x)          (((x) + 7u) & ~7u)
+#define QTEE_CACHELINE_SIZE     64u
 
 /* Page-aligned shared memory sizes (multiples of both 4 KB and 16 KB XNU pages). */
 #define QTEE_MSG_BUF_SIZE       131072u
@@ -281,6 +282,48 @@ SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_gpfs_ops, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_time_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
     &qtee_time_ops, "QTEE TIME listener operations");
 
+/* ---- Bounded cacheline flush & SMC interrupt backoff helpers ---- */
+
+#define QTEE_CB_HDR_BYTES       (sizeof(struct qtee_cb_req) + (size_t)QTEE_MAX_ARGS * sizeof(union qtee_tz_arg))
+
+static inline uint32_t
+qtee_intr_backoff_us(unsigned intr_tries)
+{
+	return intr_tries < 16u ? 0u : (intr_tries < 64u ? 25u : 100u);
+}
+
+static inline size_t
+qtee_bounded_flush_len(size_t used_len, size_t buf_size)
+{
+	if (buf_size == 0u || used_len >= buf_size) {
+		return buf_size;
+	}
+	size_t aligned = (used_len + (QTEE_CACHELINE_SIZE - 1u)) & ~(size_t)(QTEE_CACHELINE_SIZE - 1u);
+	if (aligned == 0u) {
+		aligned = QTEE_CACHELINE_SIZE;
+	}
+	return aligned > buf_size ? buf_size : aligned;
+}
+
+static size_t
+qtee_cb_flush_len(const struct qtee_cb_req *cb, size_t buf_size)
+{
+	uint32_t c = cb->hdr.counts;
+	uint32_t n_buf = (c & 0xfu) + ((c >> 4) & 0xfu);
+	uint32_t n_total = n_buf + ((c >> 8) & 0xfu) + ((c >> 12) & 0xfu);
+	if (n_total > QTEE_MAX_ARGS) {
+		return qtee_bounded_flush_len(QTEE_CB_HDR_BYTES, buf_size);
+	}
+	size_t span = sizeof(*cb) + (size_t)n_total * sizeof(cb->args[0]);
+	for (uint32_t i = 0; i < n_buf; i++) {
+		uint32_t boff = cb->args[i].b.offset, blen = cb->args[i].b.size;
+		if (boff <= buf_size && blen <= buf_size - boff && (size_t)boff + (size_t)blen > span) {
+			span = (size_t)boff + (size_t)blen;
+		}
+	}
+	return qtee_bounded_flush_len(span, buf_size);
+}
+
 /* ---- Low-level ARM SMCCC SMC64 transport ---- */
 
 extern bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function);
@@ -292,8 +335,9 @@ qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t
 	uint64_t x0 = smc_id;
 	uint64_t x1 = arginfo, x2 = a0, x3 = a1, x4 = a2, x5 = a3, x6 = 0;
 	unsigned busy_tries = 0;
+	unsigned intr_tries = 0;
 
-	for (unsigned tries = 0; tries < 2000u; tries++) {
+	for (unsigned tries = 0; tries < 10000u; tries++) {
 		register uint64_t rx0 __asm__("x0") = x0;
 		register uint64_t rx1 __asm__("x1") = x1;
 		register uint64_t rx2 __asm__("x2") = x2;
@@ -309,12 +353,20 @@ qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t
 		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 
 		if (rx0 == 1ULL) {
-			/* QCOM_SCM_INTERRUPTED: resume with session ID in x6. */
+			/* QCOM_SCM_INTERRUPTED: resume promptly with session ID in x6. */
 			x0 = 1ULL;
 			x6 = rx6;
-			delay_for_interval(1, NSEC_PER_MSEC);
+			uint32_t backoff_us = qtee_intr_backoff_us(intr_tries++);
+			if (intr_tries >= 256u && (intr_tries & 0xfu) == 0u) {
+				IOSleep(1);
+			} else if (backoff_us == 0u) {
+				__asm__ volatile("yield" ::: "memory");
+			} else {
+				delay_for_interval(backoff_us, NSEC_PER_USEC);
+			}
 			continue;
 		}
+		intr_tries = 0;
 		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
 		if (annibale_scm_waitq(sr0, rx1, &x0)) {
 			x1 = 1u;
@@ -324,25 +376,13 @@ qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t
 		}
 		if ((sr0 == -12 || sr0 == -3145800) && busy_tries < 200u) {
 			busy_tries++;
-			x0 = smc_id;
-			x1 = arginfo;
-			x2 = a0;
-			x3 = a1;
-			x4 = a2;
-			x5 = a3;
-			x6 = 0;
+			x0 = smc_id; x1 = arginfo; x2 = a0; x3 = a1; x4 = a2; x5 = a3; x6 = 0;
 			IOSleep(20);
 			continue;
 		}
-		if (r1_out != NULL) {
-			*r1_out = rx1;
-		}
-		if (r2_out != NULL) {
-			*r2_out = rx2;
-		}
-		if (r3_out != NULL) {
-			*r3_out = rx3;
-		}
+		if (r1_out != NULL) *r1_out = rx1;
+		if (r2_out != NULL) *r2_out = rx2;
+		if (r3_out != NULL) *r3_out = rx3;
 		return sr0;
 	}
 	return -ETIMEDOUT;
@@ -482,7 +522,9 @@ qtee_handle_inbound_cb(void)
 		switch (op) {
 		case 0u: { /* MAP_REGION */
 			if (counts != QTEE_COUNTS_PACK(0, 1, 1, 1) ||
-			    cb->args[0].b.offset + sizeof(struct qtee_map_info) > qtee_out_shm.size) {
+			    cb->args[0].b.size < sizeof(struct qtee_map_info) ||
+			    cb->args[0].b.offset > qtee_out_shm.size ||
+			    sizeof(struct qtee_map_info) > qtee_out_shm.size - cb->args[0].b.offset) {
 				cb->result = QTEE_OBJ_ERR_INVALID;
 				return;
 			}
@@ -598,48 +640,48 @@ qtee_invoke(uint32_t obj, uint32_t op,
 		return EINVAL;
 	}
 
-	bzero(qtee_in_shm.va, qtee_in_shm.size);
-	bzero(qtee_out_shm.va, qtee_out_shm.size);
-
 	struct qtee_msg_hdr *hdr = (struct qtee_msg_hdr *)qtee_in_shm.va;
 	union qtee_tz_arg *args = (union qtee_tz_arg *)(qtee_in_shm.va + sizeof(*hdr));
-	size_t off = QTEE_ALIGN8(sizeof(*hdr) + (size_t)n_total * sizeof(*args));
-	uint32_t idx = 0;
+	size_t hdr_end = QTEE_ALIGN8(sizeof(*hdr) + (size_t)n_total * sizeof(*args));
+	size_t req_len = hdr_end;
+	for (uint32_t i = 0; i < n_bi; i++) {
+		if (bi[i].size > qtee_in_shm.size || QTEE_ALIGN8(bi[i].size) > qtee_in_shm.size - req_len) return E2BIG;
+		req_len += QTEE_ALIGN8(bi[i].size);
+	}
+	for (uint32_t i = 0; i < n_bo; i++) {
+		if (bo[i].size > qtee_in_shm.size || QTEE_ALIGN8(bo[i].size) > qtee_in_shm.size - req_len) return E2BIG;
+		req_len += QTEE_ALIGN8(bo[i].size);
+	}
 
+	size_t in_flush_len = qtee_bounded_flush_len(req_len, qtee_in_shm.size);
+	size_t out_hdr_len = qtee_bounded_flush_len(QTEE_CB_HDR_BYTES, qtee_out_shm.size);
+	bzero(qtee_in_shm.va, in_flush_len);
+	bzero(qtee_out_shm.va, out_hdr_len);
+
+	size_t off = hdr_end;
+	uint32_t idx = 0;
 	hdr->tzhandle = obj;
 	hdr->op = op;
 	hdr->counts = QTEE_COUNTS_PACK(n_bi, n_bo, n_oi, n_oo);
 
 	for (uint32_t i = 0; i < n_bi; i++, idx++) {
-		if (off + bi[i].size > qtee_in_shm.size) {
-			return E2BIG;
-		}
 		args[idx].b.offset = (uint32_t)off;
 		args[idx].b.size = (uint32_t)bi[i].size;
-		if (bi[i].size > 0 && bi[i].ptr != NULL) {
-			memcpy(qtee_in_shm.va + off, bi[i].ptr, bi[i].size);
-		}
+		if (bi[i].size > 0 && bi[i].ptr != NULL) memcpy(qtee_in_shm.va + off, bi[i].ptr, bi[i].size);
 		off += QTEE_ALIGN8(bi[i].size);
 	}
 	for (uint32_t i = 0; i < n_bo; i++, idx++) {
-		if (off + bo[i].size > qtee_in_shm.size) {
-			return E2BIG;
-		}
 		bo[i].out_len = 0;
 		bo[i].raw_len = 0;
 		args[idx].b.offset = (uint32_t)off;
 		args[idx].b.size = (uint32_t)bo[i].size;
 		off += QTEE_ALIGN8(bo[i].size);
 	}
-	for (uint32_t i = 0; i < n_oi; i++, idx++) {
-		args[idx].handle = (int32_t)oi[i];
-	}
-	for (uint32_t i = 0; i < n_oo; i++, idx++) {
-		args[idx].handle = 0;
-	}
+	for (uint32_t i = 0; i < n_oi; i++, idx++) args[idx].handle = (int32_t)oi[i];
+	for (uint32_t i = 0; i < n_oo; i++, idx++) args[idx].handle = 0;
 
-	FlushPoC_DcacheRegion((vm_offset_t)qtee_in_shm.va, qtee_in_shm.size);
-	FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, qtee_out_shm.size);
+	FlushPoC_DcacheRegion((vm_offset_t)qtee_in_shm.va, in_flush_len);
+	FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, out_hdr_len);
 
 	uint64_t resp_type = 0, r2 = 0, r3 = 0;
 	int64_t sr = qtee_smc64(qtee_invoke_smc_id, QTEE_INVOKE_PARAM_ID,
@@ -662,9 +704,13 @@ qtee_invoke(uint32_t obj, uint32_t op,
 			printf("qtee: exceeded max inbound callbacks (%u)\n", QTEE_MAX_CALLBACKS);
 			return ELOOP;
 		}
-		FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, qtee_out_shm.size);
+		FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, out_hdr_len);
+		size_t cb_flush_len = qtee_cb_flush_len((const struct qtee_cb_req *)qtee_out_shm.va, qtee_out_shm.size);
+		if (cb_flush_len > out_hdr_len) {
+			FlushPoC_DcacheRegion((vm_offset_t)(qtee_out_shm.va + out_hdr_len), cb_flush_len - out_hdr_len);
+		}
 		qtee_handle_inbound_cb();
-		FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, qtee_out_shm.size);
+		FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, cb_flush_len);
 
 		sr = qtee_smc64(QTEE_SMC_CB_RSP, QTEE_CB_RSP_PARAM_ID,
 		    qtee_out_shm.pa, qtee_out_shm.size, 0, 0,
@@ -675,7 +721,7 @@ qtee_invoke(uint32_t obj, uint32_t op,
 		}
 	}
 
-	FlushPoC_DcacheRegion((vm_offset_t)qtee_in_shm.va, qtee_in_shm.size);
+	FlushPoC_DcacheRegion((vm_offset_t)qtee_in_shm.va, in_flush_len);
 	int32_t obj_res = (int32_t)r2;
 	if (obj_result_out != NULL) {
 		*obj_result_out = obj_res;
@@ -692,6 +738,12 @@ qtee_invoke(uint32_t obj, uint32_t op,
 		uint32_t rlen = args[ai].b.size;
 		if (roff > qtee_in_shm.size || rlen > qtee_in_shm.size - roff) {
 			return EPROTO;
+		}
+		size_t rend = (size_t)roff + (size_t)rlen;
+		if (rend > in_flush_len) {
+			size_t extra_end = qtee_bounded_flush_len(rend, qtee_in_shm.size);
+			FlushPoC_DcacheRegion((vm_offset_t)(qtee_in_shm.va + in_flush_len), extra_end - in_flush_len);
+			in_flush_len = extra_end;
 		}
 		bo[i].raw_len = (size_t)rlen;
 		size_t copy_len = MIN((size_t)rlen, bo[i].size);

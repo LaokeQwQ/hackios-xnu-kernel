@@ -670,7 +670,8 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				    s->planes[0].bytesPerRow, s->planes[1].bytesPerRow, fbSurfaceYCbCrMatrix(s), layers);
 			}
 			MiniIOSurface *ui = NULL;
-			if (layers == 0x6 && layer == 2 && fbValidOverlay(surfaces[1]) &&
+			if (((layers == 0x6 && layer == 2) || (layers == 0x3 && layer == 0)) &&
+			    fbValidOverlay(surfaces[1]) &&
 			    surfaces[1]->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') &&
 			    fbFullRect(swap + SWAP_SOURCE(1), surfaces[1]->info.width, surfaces[1]->info.height) &&
 			    fbFullRect(swap + SWAP_DEST(1), fWidth, fHeight)) {

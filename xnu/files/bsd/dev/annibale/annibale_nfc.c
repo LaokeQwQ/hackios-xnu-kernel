@@ -1,15 +1,15 @@
 /*
  * annibale_nfc.c - NXP SN220U NFC controller driver for REDMI K90 (annibale, SM8750):
- * /dev/annibale-nfc (mode 0600, root:wheel, opt-in via boot-arg nfc=1).
+ * /dev/annibale-nfc (mode 0600, root:wheel; enabled by default, opt-out via nfc=0 or boot_defaults=0).
  *
  * Implements Direction 3 (docs/analysis/2026-12-25-nfc-access-card-feasibility.md §4-6):
  *   - N0 read-only QTEE ownership check (UID 0x108, op 1, dev 0x506) + TLMM/CBCR snapshot
  *   - Dedicated open-drain bitbang I2C on GPIO32/33 with per-transaction pin save/restore
- *   - Raw NCI 2.x packet read/write + VEN cold-reset ioctl for userland diagnostics
+ *   - Raw NCI 2.x packet read/write + VEN cold-reset ioctl for userland diagnostics & CoreNFC
  *   - Kernel silent-tap eSE Listen routing engine + non-blocking panel screen-state hook
  *   - Graceful loader_stop_poll/timer shutdown and lockless loader_return() quiesce
  *
- *   nfc=1   registers /dev/annibale-nfc (default 0 during bring-up)
+ *   nfc=0   leaves /dev/annibale-nfc out (also omitted under boot_defaults=0 unless nfc=1)
  */
 
 #include <kern/clock.h>
@@ -328,9 +328,14 @@ static const struct cdevsw nfc_cdevsw = {
 void
 annibale_nfc_init(void)
 {
-	int wanted = 0;
+	int wanted = 1;
 
-	(void)PE_parse_boot_argn("nfc", &wanted, sizeof(wanted));
+	if (!PE_parse_boot_argn("nfc", &wanted, sizeof(wanted))) {
+		uint32_t boot_def = 1u;
+		if (PE_parse_boot_argn("boot_defaults", &boot_def, sizeof(boot_def)) && boot_def == 0u) {
+			wanted = 0;
+		}
+	}
 	if (!annibale_platform_is_annibale() || wanted == 0) {
 		return;
 	}

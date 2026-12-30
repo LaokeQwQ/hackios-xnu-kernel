@@ -2,10 +2,19 @@
 static void check_gauge_case(int which)
 {
     if (which == 44) {
-        /* A complete, genuinely zero word must replace an older positive value. */
+        /* A complete, genuinely zero word must replace an older positive value.
+         * When BQ27Z561 SOH is valid (92%), NominalChargeCapacity reflects Design * SOH
+         * while AppleRawMaxCapacity keeps raw FCC; Amperage is signed 64-bit (-200 mA). */
         readings[6] = 7100; readings[7] = 86; check_sample(2495, 25);
         assert(properties.at("DesignCapacity") == 7100 && properties.at("CycleCount") == 86);
-        assert(properties.at("AppleRawMaxCapacity") == 6000 && properties.at("NominalChargeCapacity") == 6000);
+        assert(properties.at("AppleRawMaxCapacity") == 6000 && properties.at("NominalChargeCapacity") == 6532);
+        assert(properties.at("MaximumCapacityPercent") == 92);
+        assert(properties64.at("Amperage") == -200 && properties64.at("InstantAmperage") == -200);
+        assert(properties.at("AppleRawBatteryVoltage") == 3900 && properties.at("PermanentFailureStatus") == 0);
+        assert(string_properties.at("Serial") == "ANNIBALE0001");
+        assert(dict_properties.at("BatteryData").numbers.at("DesignCapacity") == 7100);
+        assert(dict_properties.at("BatteryData").arrays.at("Qmax").size() == 1 &&
+               dict_properties.at("BatteryData").arrays.at("Qmax")[0] == 6532);
         assert(properties.at("AppleRawCurrentCapacity") == 3600 && battery_cycles == 86);
         readings[7] = 0; readings[4] = 0; readings[0] = 0; check_sample(2495, 25);
         assert(properties.at("CycleCount") == 0 && battery_cycles == 0);
@@ -248,6 +257,7 @@ static void check_gauge_case(int which)
 #endif
     } else if (which == 60) {
         /* No torn empty/full pair or impossibly small FCC may reach the UI. */
+        soh_ack = false; /* verify FCC/Design fallback when SOH is unavailable */
         gauge(0, -200, 6000, 0); check_failure();
         gauge(100, -200, 1, 6000); check_failure();
         gauge(100, -200, 3600, 1); check_failure();
