@@ -185,12 +185,10 @@ static void check_seam_pixels(unsigned peak) {
         unsigned dst = flip_rd(b + FLIP_SSPP_OUT_XY) & 0xffff;
         unsigned src_w = flip_rd(b + FLIP_SSPP_SRC_SIZE) & 0xffff;
         uint32_t pe_lr = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_LR);
-        unsigned left_ftch = (pe_lr >> 8) & 0xffu;
-        unsigned right_ftch = (pe_lr >> 24) & 0xffu;
+        assert(pe_lr == 0u);
         unsigned fetch_w = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff;
-        assert(fetch_w == src_w + left_ftch + right_ftch);
+        assert(fetch_w == src_w);
         assert((flip_rd(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == fetch_w);
-        assert(src >= left_ftch);
         assert(x >= dst && x - dst < (flip_rd(b + FLIP_SSPP_OUT_SIZE) & 0xffff));
         uint64_t local = ((uint64_t)flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H) << 6)
                        + (uint64_t)(x - dst) * flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H);
@@ -198,7 +196,7 @@ static void check_seam_pixels(unsigned peak) {
         /* Cross-seam guard: vig0 has >=4 columns right of col 602, vig1 has >=4 columns left of col 603 */
         if (x == 577) assert((local >> 21) + 4u < fetch_w);
         if (x == 578) assert(local >= 4ull * unit);
-        uint64_t pos = (uint64_t)(src - left_ftch) * unit + local;
+        uint64_t pos = (uint64_t)src * unit + local;
         if (x == 578) assert(pos == 603 * unit);
         for (unsigned column = 598; column <= 608; ++column) {
             unsigned got = marker(pos, unit, column, peak);
@@ -228,32 +226,30 @@ static void test_bgra_and_l10r_programming(void) {
     uint32_t expected_step_h = (uint32_t)(((uint64_t)1206 << 21) / 1156); /* 2187859 */
     uint32_t expected_step_v = (uint32_t)(((uint64_t)2622 << 21) / 2510); /* 2190730 */
 
-    /* Verify vig0 (603 + 4 right overfetch = 607 -> 578) and vig1 (4 left overfetch + 603 = 607 -> 578):
-     * cross-seam PE eliminates edge clamping, vig1 init_phase_x advances by +(4 << 15), uv_filter_cfg=BIL,
-     * dyn_exp_disabled=BIT(13), and DE registers are programmed cleanly. */
+    /* Verify vig0 (src_x=0, src_w=607 -> 578) and vig1 (src_x=599, src_w=607 -> 578):
+     * direct SSPP overlap across the seam with pe_lr=0, vig1 init_phase_x=(4 << 15),
+     * zero UV filter bits on RGB, dyn_exp_disabled=BIT(13), and clean DE defaults. */
     for (unsigned p = 0; p < 2; p++) {
         uint32_t b = FLIP_MDP + flipPipe[p].base;
         uint32_t q = b + FLIP_QSEED3_OFFSET;
-        uint32_t exp_src_sz = (2622u << 16) | 603u;
         uint32_t exp_fetch_sz = (2622u << 16) | 607u;
         uint32_t exp_dst_sz = (2510u << 16) | 578u;
-        uint32_t exp_pe_lr = (p == 0) ? (4u << 24) : (4u << 8);
         uint32_t exp_init_x = (p == 0) ? 0u : (4u << 15);
-        assert(flip_rd(b + FLIP_SSPP_SRC_SIZE) == exp_src_sz);
-        assert(flip_rd(b + FLIP_SSPP_SRC_XY) == (p == 0 ? 0u : 603u));
+        assert(flip_rd(b + FLIP_SSPP_SRC_SIZE) == exp_fetch_sz);
+        assert(flip_rd(b + FLIP_SSPP_SRC_XY) == (p == 0 ? 0u : 599u));
         assert(flip_rd(b + FLIP_SSPP_OUT_SIZE) == exp_dst_sz);
         assert(flip_rd(b + FLIP_SSPP_OUT_XY) == (p == 0 ? 0u : 578u));
         assert(flip_rd(b + FLIP_SSPP_YSTRIDE0) == stride);
         assert(flip_rd(b + FLIP_SSPP_SRC_FORMAT) == 0x000237ffu);
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
         assert(flip_rd(b + FLIP_SSPP_OP_MODE) == (p == 0 ? 0x80000000u : 0x80000010u));
-        assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_LR) == exp_pe_lr);
+        assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_LR) == 0u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_TB) == 0u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) == exp_fetch_sz);
-        assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR) == exp_pe_lr);
+        assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR) == 0u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB) == 0u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ) == exp_fetch_sz);
-        assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_LR) == exp_pe_lr);
+        assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_LR) == 0u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_TB) == 0u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ) == exp_fetch_sz);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H) == expected_step_h);
@@ -268,7 +264,7 @@ static void test_bgra_and_l10r_programming(void) {
         assert(flip_rd(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) == exp_fetch_sz);
         assert(flip_rd(q + FLIP_QSEED3_SRC_SIZE_UV) == exp_fetch_sz);
         assert(flip_rd(q + FLIP_QSEED3_DST_SIZE) == exp_dst_sz);
-        assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa3036401u);
+        assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0036401u);
     }
 
     /* Verify seam step continuity across x=577 -> x=578 within 1/1024 pixel and zero right-edge clamp */
@@ -292,7 +288,7 @@ static void test_bgra_and_l10r_programming(void) {
         uint32_t q = b + FLIP_QSEED3_OFFSET;
         assert(flip_rd(b + FLIP_SSPP_SRC_FORMAT) == 0x000277ffu);
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
-        assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa3032401u);
+        assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0032401u);
     }
 
     check_seam_pixels(1023);
@@ -466,10 +462,10 @@ static void test_center_sampling(void) {
                 assert(plan.op_mode[0] == 0x80000000u);
                 assert(plan.op_mode[1] == 0x80000010u);
                 uint32_t exp_ovf = (widths[i] != dw0 + dw1) ? FLIP_QSEED3_SEAM_OVERFETCH : 0u;
-                assert(plan.left_ftch[0] == 0u && plan.right_ftch[0] == exp_ovf);
-                assert(plan.left_ftch[1] == exp_ovf && plan.right_ftch[1] == 0u);
-                assert(plan.fetch_w[0] == plan.src_w[0] + plan.right_ftch[0] && plan.fetch_w[0] <= widths[i]);
-                assert(plan.fetch_w[1] == plan.src_w[1] + plan.left_ftch[1] && plan.fetch_w[1] <= widths[i]);
+                assert(plan.left_ftch[0] == 0u && plan.right_ftch[0] == 0u);
+                assert(plan.left_ftch[1] == 0u && plan.right_ftch[1] == 0u);
+                assert(plan.fetch_w[0] == plan.src_w[0] && plan.fetch_w[0] <= widths[i]);
+                assert(plan.fetch_w[1] == plan.src_w[1] && plan.src_x[1] + plan.fetch_w[1] <= widths[i]);
                 assert(plan.init_phase_x[0] == 0u && plan.init_phase_y == 0u);
                 assert((plan.init_phase_x[1] & 0x100000u) == 0u);
                 assert(plan.init_phase_x[1] >= (exp_ovf << FLIP_QSEED3_PHASE_INIT_SHIFT));
@@ -482,7 +478,7 @@ static void test_center_sampling(void) {
                     unsigned pipe = x >= dw0;
                     uint64_t init_q21 = (uint64_t)plan.init_phase_x[pipe] << FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT;
                     uint64_t local = init_q21 + (uint64_t)(x - plan.dst_x[pipe]) * plan.phase_step_h;
-                    uint64_t global = (uint64_t)(plan.src_x[pipe] - plan.left_ftch[pipe]) * unit + local;
+                    uint64_t global = (uint64_t)plan.src_x[pipe] * unit + local;
                     uint64_t ideal = (uint64_t)x * step;
                     int64_t diff = (int64_t)global - (int64_t)ideal;
                     assert(diff >= -2048 && diff <= 2048); /* <= 1/1024 pixel across all 1156 columns */

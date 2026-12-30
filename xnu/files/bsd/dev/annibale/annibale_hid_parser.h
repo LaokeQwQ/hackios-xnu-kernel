@@ -64,9 +64,10 @@ ANNIBALE_EXT_HID_STATIC_ASSERT(offsetof(struct annibale_iohid_resource_queue_hdr
 
 #define ANNIBALE_HID_MAX_DESC_BYTES     2048u
 #define ANNIBALE_HID_MAX_REPORT_BYTES   512u
-#define ANNIBALE_HID_MAX_FIELDS         64u
+#define ANNIBALE_HID_MAX_FIELDS         128u
 #define ANNIBALE_HID_MAX_LOCAL_USAGES   32u
 #define ANNIBALE_HID_MAX_STACK_DEPTH    8u
+#define ANNIBALE_HID_MAX_CURSORS        64u
 #define ANNIBALE_HID_MAX_REPORT_BITS    (ANNIBALE_HID_MAX_REPORT_BYTES * 8u)
 #define ANNIBALE_HID_MAX_TRACKED_EXT    16u
 
@@ -78,6 +79,7 @@ ANNIBALE_EXT_HID_STATIC_ASSERT(offsetof(struct annibale_iohid_resource_queue_hdr
 /* Additional HID usage pages / usages needed for report parsing. */
 #define ANNIBALE_HID_PAGE_SIMULATION    0x0002u
 #define ANNIBALE_HID_USAGE_GD_JOYSTICK  0x0004u
+#define ANNIBALE_HID_USAGE_GD_KEYPAD    0x0007u
 #define ANNIBALE_HID_USAGE_GD_X         0x0030u
 #define ANNIBALE_HID_USAGE_GD_Y         0x0031u
 #define ANNIBALE_HID_USAGE_GD_Z         0x0032u
@@ -178,6 +180,7 @@ struct annibale_hid_local_state {
 	bool     has_max;
 	uint16_t usage_min;
 	uint16_t usage_max;
+	uint16_t ext_usage_page;
 };
 
 struct annibale_hid_report_cursor {
@@ -213,7 +216,7 @@ static inline uint16_t
 annibale_hid_kind_from_app_usage(uint16_t page, uint16_t usage)
 {
 	if (page == ANNIBALE_HID_PAGE_GENERIC_DESKTOP) {
-		if (usage == ANNIBALE_HID_USAGE_GD_KEYBOARD) {
+		if (usage == ANNIBALE_HID_USAGE_GD_KEYBOARD || usage == ANNIBALE_HID_USAGE_GD_KEYPAD) {
 			return ANNIBALE_EXT_HID_KIND_KEYBOARD;
 		}
 		if (usage == ANNIBALE_HID_USAGE_GD_MOUSE || usage == ANNIBALE_HID_USAGE_GD_POINTER) {
@@ -286,12 +289,13 @@ annibale_hid_parse_descriptor(const uint8_t *desc, size_t len,
 	struct annibale_hid_global_state stack[ANNIBALE_HID_MAX_STACK_DEPTH];
 	uint32_t stack_depth = 0u;
 	struct annibale_hid_local_state loc;
-	struct annibale_hid_report_cursor cursors[32];
+	struct annibale_hid_report_cursor cursors[ANNIBALE_HID_MAX_CURSORS];
 	uint32_t cursor_count = 0u;
 	memset(&g, 0, sizeof(g));
 	memset(&loc, 0, sizeof(loc));
 
 	uint32_t collection_depth = 0u;
+	bool kind_from_consumer = false;
 	bool has_wheel_v = false;
 	bool has_wheel_h = false;
 	uint32_t pointer_buttons = 0u;
@@ -356,9 +360,12 @@ annibale_hid_parse_descriptor(const uint8_t *desc, size_t len,
 				break;
 			}
 		} else if (type == 2u) {
-			/* Local item */
+			/* Local item (USB HID 1.11 §6.2.2.8: 32-bit items carry extended usage page in upper 16 bits). */
 			uint32_t uval = annibale_hid_read_u32_le(data, dlen);
 			uint16_t usage16 = (uint16_t)(uval & 0xffffu);
+			if (dlen == 4u && (uval >> 16u) != 0u && (tag == 0x0u || tag == 0x1u || tag == 0x2u)) {
+				loc.ext_usage_page = (uint16_t)(uval >> 16u);
+			}
 			switch (tag) {
 			case 0x0u:
 				if (loc.usage_count < ANNIBALE_HID_MAX_LOCAL_USAGES) {
@@ -379,18 +386,22 @@ annibale_hid_parse_descriptor(const uint8_t *desc, size_t len,
 		} else if (type == 0u) {
 			/* Main item */
 			uint32_t flags = annibale_hid_read_u32_le(data, dlen);
+			uint16_t eff_page = loc.ext_usage_page != 0u ? loc.ext_usage_page : g.usage_page;
 			if (tag == 0xau) {
 				/* Collection */
 				if (collection_depth == 0u && flags == 0x01u) {
 					uint16_t app_usage = loc.usage_count > 0u ? loc.usages[0] : loc.usage_min;
-					uint16_t detected = annibale_hid_kind_from_app_usage(g.usage_page, app_usage);
-					if (detected != ANNIBALE_EXT_HID_KIND_NONE &&
-					    (out->kind == ANNIBALE_EXT_HID_KIND_NONE ||
-					    (out->kind == ANNIBALE_EXT_HID_KIND_KEYBOARD &&
-					    detected != ANNIBALE_EXT_HID_KIND_KEYBOARD))) {
-						/* Prefer primary specific kind over trailing consumer collection. */
+					uint16_t detected = annibale_hid_kind_from_app_usage(eff_page, app_usage);
+					if (detected != ANNIBALE_EXT_HID_KIND_NONE) {
+						/* Let a real Pointer/Gamepad/Stylus/Keyboard collection override a
+						 * leading Consumer Control collection, while keeping primary Keyboard
+						 * intact when a trailing Consumer collection follows it. */
 						if (out->kind == ANNIBALE_EXT_HID_KIND_NONE) {
 							out->kind = (uint8_t)detected;
+							kind_from_consumer = (eff_page == ANNIBALE_HID_PAGE_CONSUMER);
+						} else if (kind_from_consumer && eff_page != ANNIBALE_HID_PAGE_CONSUMER) {
+							out->kind = (uint8_t)detected;
+							kind_from_consumer = false;
 						}
 					}
 				}
@@ -411,8 +422,8 @@ annibale_hid_parse_descriptor(const uint8_t *desc, size_t len,
 					return false;
 				}
 				uint32_t total_bits = g.report_size * g.report_count;
-				uint16_t *bit_pos = annibale_hid_cursor_find(cursors, &cursor_count, 32u,
-				    g.report_id, is_output);
+				uint16_t *bit_pos = annibale_hid_cursor_find(cursors, &cursor_count,
+				    ANNIBALE_HID_MAX_CURSORS, g.report_id, is_output);
 				if (bit_pos == NULL || (uint32_t)(*bit_pos) + total_bits > ANNIBALE_HID_MAX_REPORT_BITS) {
 					return false;
 				}
@@ -462,7 +473,7 @@ annibale_hid_parse_descriptor(const uint8_t *desc, size_t len,
 						f->bit_size = (uint8_t)g.report_size;
 						f->bit_offset = start_bit;
 						f->report_count = (uint16_t)(g.report_count > 256u ? 256u : g.report_count);
-						f->usage_page = g.usage_page;
+						f->usage_page = eff_page;
 						f->logical_min = g.logical_min;
 						f->logical_max = g.logical_max;
 						if (loc.usage_count > 0u) {
@@ -892,6 +903,7 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 	if (parsed->kind == ANNIBALE_EXT_HID_KIND_POINTER) {
 		uint32_t buttons = st->has_last_ptr ? st->last_ptr_buttons : 0u;
 		bool saw_buttons = false;
+		bool saw_pointer = false;
 		int64_t dx = 0, dy = 0, sx = 0, sy = 0;
 
 		for (uint32_t fi = 0u; fi < parsed->field_count; fi++) {
@@ -900,6 +912,7 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 				continue;
 			}
 			if (f->usage_page == ANNIBALE_HID_PAGE_BUTTON && !f->is_array) {
+				saw_pointer = true;
 				if (!saw_buttons) {
 					buttons = 0u;
 					saw_buttons = true;
@@ -925,9 +938,9 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 						continue;
 					}
 					uint16_t usage = annibale_hid_field_usage_at(f, ci);
-					if (usage == ANNIBALE_HID_USAGE_GD_X) dx += val;
-					else if (usage == ANNIBALE_HID_USAGE_GD_Y) dy += val;
-					else if (usage == ANNIBALE_HID_USAGE_GD_WHEEL) sy += val;
+					if (usage == ANNIBALE_HID_USAGE_GD_X) { dx += val; saw_pointer = true; }
+					else if (usage == ANNIBALE_HID_USAGE_GD_Y) { dy += val; saw_pointer = true; }
+					else if (usage == ANNIBALE_HID_USAGE_GD_WHEEL) { sy += val; saw_pointer = true; }
 				}
 			} else if (f->usage_page == ANNIBALE_HID_PAGE_CONSUMER && !f->is_array) {
 				for (uint32_t ci = 0u; ci < f->report_count; ci++) {
@@ -937,11 +950,15 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 					    -1, &ok);
 					if (ok && annibale_hid_field_usage_at(f, ci) == ANNIBALE_HID_USAGE_CONS_AC_PAN) {
 						sx += val;
+						saw_pointer = true;
 					}
 				}
 			}
 		}
 
+		if (!saw_pointer) {
+			return false;
+		}
 		st->last_ptr_buttons = buttons;
 		st->has_last_ptr = true;
 		if (ops->on_pointer != NULL) {
@@ -959,6 +976,7 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 		int32_t axes[ANNIBALE_EXT_HID_MAX_GAMEPAD_AXES] = { 0 };
 		bool has_z = false;
 		bool has_rx = false;
+		bool saw_gamepad = false;
 
 		for (uint32_t fi = 0u; fi < parsed->field_count; fi++) {
 			const struct annibale_hid_field *f = &parsed->fields[fi];
@@ -966,6 +984,7 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 				continue;
 			}
 			if (f->usage_page == ANNIBALE_HID_PAGE_BUTTON) {
+				saw_gamepad = true;
 				for (uint32_t ci = 0u; ci < f->report_count; ci++) {
 					uint32_t u = 0u;
 					if (!annibale_hid_extract_bits(payload, plen,
@@ -977,12 +996,18 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 				}
 			} else if (f->usage_page == ANNIBALE_HID_PAGE_CONSUMER) {
 				for (uint32_t ci = 0u; ci < f->report_count; ci++) {
+					uint16_t usage = annibale_hid_field_usage_at(f, ci);
+					if (usage == ANNIBALE_HID_USAGE_CONS_AC_HOME ||
+					    usage == ANNIBALE_HID_USAGE_CONS_AC_BACK_OPTS ||
+					    usage == ANNIBALE_HID_USAGE_CONS_AC_EXIT_MENU ||
+					    usage == ANNIBALE_HID_USAGE_CONS_RECORD_SHARE) {
+						saw_gamepad = true;
+					}
 					uint32_t u = 0u;
 					if (!annibale_hid_extract_bits(payload, plen,
 					    (uint32_t)f->bit_offset + ci * f->bit_size, f->bit_size, &u) || u == 0u) {
 						continue;
 					}
-					uint16_t usage = annibale_hid_field_usage_at(f, ci);
 					if (usage == ANNIBALE_HID_USAGE_CONS_AC_HOME) buttons |= ANNIBALE_PAD_SYS_HOME;
 					else if (usage == ANNIBALE_HID_USAGE_CONS_AC_BACK_OPTS) buttons |= ANNIBALE_PAD_SYS_OPTIONS;
 					else if (usage == ANNIBALE_HID_USAGE_CONS_AC_EXIT_MENU) buttons |= ANNIBALE_PAD_SYS_MENU;
@@ -996,8 +1021,10 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 					if (!ok) continue;
 					uint16_t usage = annibale_hid_field_usage_at(f, ci);
 					if (usage == ANNIBALE_HID_USAGE_SIM_BRAKE) {
+						saw_gamepad = true;
 						axes[ANNIBALE_PAD_AXIS_L2] = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
 					} else if (usage == ANNIBALE_HID_USAGE_SIM_ACCEL) {
+						saw_gamepad = true;
 						axes[ANNIBALE_PAD_AXIS_R2] = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
 					}
 				}
@@ -1009,17 +1036,23 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 					if (!ok) continue;
 					uint16_t usage = annibale_hid_field_usage_at(f, ci);
 					if (usage == ANNIBALE_HID_USAGE_GD_HAT) {
+						saw_gamepad = true;
 						buttons |= annibale_hid_hat_to_dpad(val, f->logical_min);
 					} else if (usage == ANNIBALE_HID_USAGE_GD_X) {
+						saw_gamepad = true;
 						axes[ANNIBALE_PAD_AXIS_LX] = annibale_hid_norm_signed_q16(val, f->logical_min, f->logical_max);
 					} else if (usage == ANNIBALE_HID_USAGE_GD_Y) {
+						saw_gamepad = true;
 						axes[ANNIBALE_PAD_AXIS_LY] = annibale_hid_norm_signed_q16(val, f->logical_min, f->logical_max);
 					} else if (usage == ANNIBALE_HID_USAGE_GD_Z) {
+						saw_gamepad = true;
 						has_z = true;
 						axes[ANNIBALE_PAD_AXIS_RX] = annibale_hid_norm_signed_q16(val, f->logical_min, f->logical_max);
 					} else if (usage == ANNIBALE_HID_USAGE_GD_RZ) {
+						saw_gamepad = true;
 						axes[ANNIBALE_PAD_AXIS_RY] = annibale_hid_norm_signed_q16(val, f->logical_min, f->logical_max);
 					} else if (usage == ANNIBALE_HID_USAGE_GD_RX) {
+						saw_gamepad = true;
 						has_rx = true;
 						if (has_z) {
 							axes[ANNIBALE_PAD_AXIS_L2] = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
@@ -1027,6 +1060,7 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 							axes[ANNIBALE_PAD_AXIS_RX] = annibale_hid_norm_signed_q16(val, f->logical_min, f->logical_max);
 						}
 					} else if (usage == ANNIBALE_HID_USAGE_GD_RY) {
+						saw_gamepad = true;
 						if (has_z && has_rx) {
 							axes[ANNIBALE_PAD_AXIS_R2] = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
 						} else {
@@ -1037,6 +1071,9 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 			}
 		}
 
+		if (!saw_gamepad) {
+			return false;
+		}
 		if (ops->on_gamepad != NULL) {
 			ops->on_gamepad(ctx, buttons, axes);
 		}
@@ -1045,6 +1082,7 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 
 	if (parsed->kind == ANNIBALE_EXT_HID_KIND_STYLUS) {
 		struct annibale_ext_hid_stylus_data s;
+		bool saw_stylus = false;
 		memset(&s, 0, sizeof(s));
 		for (uint32_t fi = 0u; fi < parsed->field_count; fi++) {
 			const struct annibale_hid_field *f = &parsed->fields[fi];
@@ -1058,26 +1096,35 @@ annibale_hid_parse_report(const struct annibale_hid_parsed *parsed,
 				if (!ok) continue;
 				uint16_t usage = annibale_hid_field_usage_at(f, ci);
 				if (f->usage_page == ANNIBALE_HID_PAGE_DIGITIZER) {
-					if (usage == ANNIBALE_HID_USAGE_DIG_IN_RANGE) s.in_range = (val != 0) ? 1u : 0u;
-					else if (usage == ANNIBALE_HID_USAGE_DIG_TIP) s.touching = (val != 0) ? 1u : 0u;
+					if (usage == ANNIBALE_HID_USAGE_DIG_IN_RANGE) { s.in_range = (val != 0) ? 1u : 0u; saw_stylus = true; }
+					else if (usage == ANNIBALE_HID_USAGE_DIG_TIP) { s.touching = (val != 0) ? 1u : 0u; saw_stylus = true; }
 					else if (usage == ANNIBALE_HID_USAGE_DIG_BARREL) {
 						if (val != 0) s.button_mask |= 1u;
-					} else if (usage == ANNIBALE_HID_USAGE_DIG_ERASER) s.eraser = (val != 0) ? 1u : 0u;
+						saw_stylus = true;
+					} else if (usage == ANNIBALE_HID_USAGE_DIG_ERASER) { s.eraser = (val != 0) ? 1u : 0u; saw_stylus = true; }
 					else if (usage == ANNIBALE_HID_USAGE_DIG_PRESSURE) {
 						s.tip_pressure_q16 = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
+						saw_stylus = true;
 					} else if (usage == ANNIBALE_HID_USAGE_DIG_TILT_X) {
 						s.tilt_x_q16 = annibale_hid_sat_q16((int64_t)val * ANNIBALE_EXT_HID_Q16_ONE);
+						saw_stylus = true;
 					} else if (usage == ANNIBALE_HID_USAGE_DIG_TILT_Y) {
 						s.tilt_y_q16 = annibale_hid_sat_q16((int64_t)val * ANNIBALE_EXT_HID_Q16_ONE);
+						saw_stylus = true;
 					}
 				} else if (f->usage_page == ANNIBALE_HID_PAGE_GENERIC_DESKTOP) {
 					if (usage == ANNIBALE_HID_USAGE_GD_X) {
 						s.x_q16 = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
+						saw_stylus = true;
 					} else if (usage == ANNIBALE_HID_USAGE_GD_Y) {
 						s.y_q16 = annibale_hid_norm_unsigned_q16(val, f->logical_min, f->logical_max);
+						saw_stylus = true;
 					}
 				}
 			}
+		}
+		if (!saw_stylus) {
+			return false;
 		}
 		if (ops->on_stylus != NULL) {
 			ops->on_stylus(ctx, &s);

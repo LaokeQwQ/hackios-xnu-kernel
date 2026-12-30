@@ -13,6 +13,18 @@ rw_same_texture(id first, id second)
 	return a != NULL && a == b;
 }
 
+static NSUInteger
+rw_attachment_slice(id texture, id attachment, BOOL isResolve)
+{
+	if (texture != nil && [texture textureType] == MTLTextureType3D) {
+		SEL sel = sel_registerName(isResolve ? "resolveDepthPlane" : "depthPlane");
+		if ([attachment respondsToSelector:sel]) {
+			return ((NSUInteger (*)(id, SEL))objc_msgSend)(attachment, sel);
+		}
+	}
+	return isResolve ? [attachment resolveSlice] : [attachment slice];
+}
+
 static BOOL
 rw_texture_has_iosurface(id texture)
 {
@@ -122,16 +134,17 @@ rw_texture_has_iosurface(id texture)
 		BOOL yInvert = rw_descriptor_bool(attachment, "yInvert", NO);
 		if (yInvert) _resolveYInvertMask |= 1u << i;
 		if (yInvert && rw_texture_has_iosurface(texture)) _outputYInvertMask |= 1u << i;
-		_attachment[i] = rw_attachment_view(texture, [attachment level], [attachment slice]);
+		NSUInteger colorSlice = rw_attachment_slice(texture, attachment, NO);
+		_attachment[i] = rw_attachment_view(texture, [attachment level], colorSlice);
 		_color[i] = _attachment[i];
 		_colorCount = i + 1;
 		_colorLevel[i] = (unsigned)[attachment level];
-		_colorSlice[i] = (unsigned)[attachment slice];
+		_colorSlice[i] = (unsigned)colorSlice;
 		id resolveTexture = [attachment resolveTexture];
 		NSUInteger store = [attachment storeAction];
 		if (resolveTexture != nil) {
 			_resolveLevel[i] = (unsigned)[attachment resolveLevel];
-			_resolveSlice[i] = (unsigned)[attachment resolveSlice];
+			_resolveSlice[i] = (unsigned)rw_attachment_slice(resolveTexture, attachment, YES);
 			id resolveView = rw_attachment_view(resolveTexture, _resolveLevel[i],
 							   _resolveSlice[i]);
 			BOOL singleSample = [texture sampleCount] <= 1 || rw_one_sample();
@@ -218,8 +231,8 @@ rw_texture_has_iosurface(id texture)
 		 * actions, since a stencil that is always cleared and never stored costs
 		 * nothing to honour exactly inside the pass.
 		 */
-		_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
-		_stencil = [rw_attachment_view(stex, [sa level], [sa slice]) retain];
+		_depth = [rw_attachment_view(ztex, [za level], rw_attachment_slice(ztex, za, NO)) retain];
+		_stencil = [rw_attachment_view(stex, [sa level], rw_attachment_slice(stex, sa, NO)) retain];
 		_separateStencil = YES;
 		_stencilLoadAction = (uint8_t)[sa loadAction];
 		_stencilStoreAction = (uint8_t)[sa storeAction];
@@ -257,9 +270,9 @@ rw_texture_has_iosurface(id texture)
 		}
 	} else {
 		if (ztex != nil) {
-			_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
+			_depth = [rw_attachment_view(ztex, [za level], rw_attachment_slice(ztex, za, NO)) retain];
 		} else {
-			_depth = [rw_attachment_view(stex, [sa level], [sa slice]) retain];
+			_depth = [rw_attachment_view(stex, [sa level], rw_attachment_slice(stex, sa, NO)) retain];
 		}
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];

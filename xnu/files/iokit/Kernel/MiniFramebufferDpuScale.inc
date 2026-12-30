@@ -255,25 +255,26 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	if (left_w > src_w) {
 		left_w = src_w;
 	}
-	/* Cross-seam pixel extension (SW_PIX_EXT): with PE_OVERRIDE (BIT 31) and QSEED4 preload_x=4,
-	 * overfetch up to 4 real source columns across the split seam on horizontal scaling so neither
-	 * vig0's right edge nor vig1's left edge clamps against the split boundary. Advance vig1's
-	 * S5.15 init_phase_x by +left_ftch (in pixels) to match the shifted fetch origin (src_x - left_ftch). */
+	/* Overlap SSPP_SRC_XY / SSPP_SRC_SIZE directly across the split seam (4 columns on each
+	 * side, matching QSEED4_DEFAULT_PRELOAD_H=4) with zero SW_PIX_EXT left/right extension so
+	 * DPU 12.0 fetches real neighbor pixels across the seam without depending on PE sign
+	 * interpretation. Advance vig1's S5.15 init_phase_x by +left_ovf1 so x=dst_w0 still
+	 * samples the exact global seam coordinate (split_x + init_x1_s515). */
 	uint32_t seam_ovf = (src_w != dst_w) ? FLIP_QSEED3_SEAM_OVERFETCH : 0u;
 	uint32_t avail_r = src_w - left_w;
-	uint32_t right_ftch0 = seam_ovf <= avail_r ? seam_ovf : avail_r;
-	uint32_t left_ftch1 = seam_ovf <= split_x ? seam_ovf : split_x;
+	uint32_t right_ovf0 = seam_ovf <= avail_r ? seam_ovf : avail_r;
+	uint32_t left_ovf1 = seam_ovf <= split_x ? seam_ovf : split_x;
 
 	out->src_x[0] = 0;
-	out->src_w[0] = left_w;
-	out->src_x[1] = split_x;
-	out->src_w[1] = src_w - split_x;
+	out->src_w[0] = left_w + right_ovf0;
+	out->src_x[1] = split_x - left_ovf1;
+	out->src_w[1] = (src_w - split_x) + left_ovf1;
 	out->left_ftch[0] = 0u;
-	out->right_ftch[0] = right_ftch0;
-	out->left_ftch[1] = left_ftch1;
+	out->right_ftch[0] = 0u;
+	out->left_ftch[1] = 0u;
 	out->right_ftch[1] = 0u;
-	out->fetch_w[0] = left_w + right_ftch0;
-	out->fetch_w[1] = (src_w - split_x) + left_ftch1;
+	out->fetch_w[0] = out->src_w[0];
+	out->fetch_w[1] = out->src_w[1];
 	out->dst_x[0] = 0;
 	out->dst_w[0] = dst_w0;
 	out->dst_x[1] = dst_w0;
@@ -288,7 +289,7 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	out->phase_step_h = step_h & FLIP_QSEED3_PHASE_STEP_MASK;
 	out->phase_step_v = step_v & FLIP_QSEED3_PHASE_STEP_MASK;
 	out->init_phase_x[0] = 0u;
-	out->init_phase_x[1] = ((left_ftch1 << FLIP_QSEED3_PHASE_INIT_SHIFT) + init_x1_s515) &
+	out->init_phase_x[1] = ((left_ovf1 << FLIP_QSEED3_PHASE_INIT_SHIFT) + init_x1_s515) &
 	    FLIP_QSEED3_PHASE_INIT_MASK;
 	out->init_phase_y = 0u;
 	out->preload = FLIP_QSEED3_PRELOAD_QSEED4;
@@ -296,8 +297,9 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	out->qseed_op_mode = FLIP_QSEED3_OP_ALPHA_EN | FLIP_QSEED3_OP_ALPHA_BIL |
 	    (is_l10r ? 0u : FLIP_QSEED3_OP_8BIT);
 	if (out->scale_enable) {
+		/* RGB formats (BGRA8888/BGR10A2) must not set UV filter bits (sde_hw_util.c). */
 		out->qseed_op_mode |= FLIP_QSEED3_OP_ENABLE | FLIP_QSEED3_OP_DYN_EXP_DISABLE |
-		    FLIP_QSEED3_OP_FILTER_BIL | FLIP_QSEED3_OP_UV_FILTER_BIL | FLIP_QSEED3_OP_BLEND_CFG;
+		    FLIP_QSEED3_OP_FILTER_BIL | FLIP_QSEED3_OP_BLEND_CFG;
 	}
 	return true;
 }

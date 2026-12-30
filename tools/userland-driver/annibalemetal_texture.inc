@@ -422,8 +422,9 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	shape.width = MAX(shape.width >> first, 1u);
 	if (shape.height)
 		shape.height = MAX(shape.height >> first, 1u);
-	if (shape.depth)
-		shape.depth = MAX(shape.depth >> first, 1u);
+	if (shape.depth) {
+		shape.depth = (type == MTLTextureType3D) ? MAX(shape.depth >> first, 1u) : 1u;
+	}
 	shape.mip_levels = num_levels;
 	shape.array_length = (type == MTLTextureType1DArray || type == MTLTextureType2DArray)
 				? (unsigned)slices.length
@@ -447,8 +448,11 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 - (id)annibaleViewWithPixelFormat:(NSUInteger)format levels:(NSRange)levels
 {
-	NSUInteger layers = _shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray
-				? 6 * MAX(_shape.array_length, 1) : MAX(_shape.array_length, 1);
+	NSUInteger layers = (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)
+				? 6 * MAX(_shape.array_length, 1)
+				: (_shape.type == MTLTextureType3D
+					? MAX(_shape.depth >> levels.location, 1u)
+					: MAX(_shape.array_length, 1));
 	return [self annibaleViewWithPixelFormat:format levels:levels slices:NSMakeRange(0, layers)
 					   type:_shape.type
 					swizzle:[self swizzle]];
@@ -470,17 +474,29 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 			     slices:(NSRange)slices
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-	NSUInteger layers = _shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray
-				? 6 * MAX(_shape.array_length, 1) : MAX(_shape.array_length, 1);
+	NSUInteger max_mips = MAX(_shape.mip_levels, 1);
+	if (levels.location >= max_mips) {
+		rw_print("texture view: level location %lu >= mip levels %lu\n",
+			 (unsigned long)levels.location, (unsigned long)max_mips);
+		return nil;
+	}
+	NSUInteger valid_levels = MIN(MAX(levels.length, 1), max_mips - levels.location);
+	NSRange eff_levels = NSMakeRange(levels.location, valid_levels);
+
+	NSUInteger layers = (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)
+				? 6 * MAX(_shape.array_length, 1)
+				: (_shape.type == MTLTextureType3D
+					? MAX(_shape.depth >> eff_levels.location, 1u)
+					: MAX(_shape.array_length, 1));
 
 	/* The type pairs a view may cross, measured on an M5 with macOS Metal's own
 	 * validation layer (docs/analysis/2026-12-18-rca-g46-genshin-residual-rendering.md
 	 * in the workspace): a 2D or 2DArray view of a cube or a cube array is legal there,
 	 * slice by slice, and so are the array pairs of one dimension. A cube-typed view is
 	 * legal too but only in whole cubes -- six slices at a time -- which the slice count
-	 * below already constrains. Rendering a cube face on native Metal needs no view at
-	 * all (the pass descriptor's slice picks the face); the view is how this driver
-	 * carries that face to the compiler library.
+	 * below already constrains. Rendering a cube face or 3D depth plane on native Metal
+	 * needs no view at all (the pass descriptor's slice/depthPlane picks it); the 2D view
+	 * is how this driver carries that face or depth plane to the compiler library.
 	 */
 	BOOL type_ok = (type == _shape.type) ||
 		(type == MTLTextureType1D && _shape.type == MTLTextureType1DArray) ||
@@ -490,7 +506,8 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 		(type == MTLTextureTypeCube && _shape.type == MTLTextureTypeCubeArray) ||
 		(type == MTLTextureTypeCubeArray && _shape.type == MTLTextureTypeCube) ||
 		(type == MTLTextureType2D &&
-		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)) ||
+		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray ||
+		  _shape.type == MTLTextureType3D)) ||
 		(type == MTLTextureType2DArray &&
 		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)) ||
 		(type == MTLTextureType2DMultisample && _shape.type == MTLTextureType2DMultisampleArray) ||
@@ -510,15 +527,6 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	}
 	NSUInteger valid_slices = MIN(MAX(slices.length, 1), layers - slices.location);
 	NSRange eff_slices = NSMakeRange(slices.location, valid_slices);
-
-	NSUInteger max_mips = MAX(_shape.mip_levels, 1);
-	if (levels.location >= max_mips) {
-		rw_print("texture view: level location %lu >= mip levels %lu\n",
-			 (unsigned long)levels.location, (unsigned long)max_mips);
-		return nil;
-	}
-	NSUInteger valid_levels = MIN(MAX(levels.length, 1), max_mips - levels.location);
-	NSRange eff_levels = NSMakeRange(levels.location, valid_levels);
 
 	return [self annibaleViewWithPixelFormat:format levels:eff_levels slices:eff_slices
 					   type:type swizzle:swizzle];

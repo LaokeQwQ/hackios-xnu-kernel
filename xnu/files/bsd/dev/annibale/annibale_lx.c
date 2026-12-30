@@ -21,6 +21,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/errno.h>
 #include <sys/random.h>
 #include <sys/annibale_input.h>
@@ -102,6 +103,32 @@ annibale_wifi_option(const char *name)
 	return 0;
 }
 
+static bool
+annibale_wifi_mac_valid(const uint8_t bytes[6])
+{
+	return !(bytes[0] & 1) &&
+	    (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
+}
+
+static bool
+annibale_wifi_dt_address(uint8_t address[6])
+{
+	DTEntry entry;
+	const void *prop = NULL;
+	unsigned int prop_size = 0;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess ||
+	    SecureDTGetProperty(entry, "mac-address-wifi0", &prop, &prop_size) != kSuccess ||
+	    prop == NULL || prop_size != 6) {
+		return false;
+	}
+	if (!annibale_wifi_mac_valid((const uint8_t *)prop)) {
+		return false;
+	}
+	memcpy(address, prop, 6);
+	return true;
+}
+
 bool
 annibale_wifi_radio_address(uint8_t *address)
 {
@@ -111,7 +138,11 @@ annibale_wifi_radio_address(uint8_t *address)
 	bool good;
 
 	if (!PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) || text[0] == 0) {
-		say("wifi: the driver asks for the radio's address: none was given (wifi_mac)\n");
+		if (annibale_wifi_dt_address(address)) {
+			say("wifi: using DeviceTree /chosen/mac-address-wifi0 (wifi_mac boot-arg absent)\n");
+			return true;
+		}
+		say("wifi: the driver asks for the radio's address: none was given (wifi_mac / DT)\n");
 		return false;
 	}
 	good = true;
@@ -132,11 +163,16 @@ annibale_wifi_radio_address(uint8_t *address)
 			break;
 		}
 	}
-	good = good && count == 6 && !(bytes[0] & 1) && (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
+	good = good && count == 6 && annibale_wifi_mac_valid(bytes);
 	if (good) {
 		memcpy(address, bytes, sizeof(bytes));
+		return true;
 	}
-	return good;
+	if (annibale_wifi_dt_address(address)) {
+		say("wifi: wifi_mac boot-arg invalid; falling back to DeviceTree /chosen/mac-address-wifi0\n");
+		return true;
+	}
+	return false;
 }
 
 void

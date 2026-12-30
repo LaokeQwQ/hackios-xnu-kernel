@@ -736,13 +736,13 @@ static void test_split_input(void)
         }
         const uint32_t left = FLIP_MDP + flipPipe[0].base, right = FLIP_MDP + flipPipe[1].base;
         /* The last sample at x=601.479 uses column 602, which also starts the right pipe,
-         * plus 4-column cross-seam SW_PIX_EXT overfetch so QSEED3 never clamps at the split. */
-        assert((flip_rd(left + FLIP_SSPP_SRC_SIZE) & 0xffff) == 603);
-        assert(flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_LR) == (4u << 24));
+         * plus 4-column direct SSPP overlap across the split with pe_lr=0 so QSEED3 never clamps. */
+        assert((flip_rd(left + FLIP_SSPP_SRC_SIZE) & 0xffff) == 607);
+        assert(flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_LR) == 0u);
         assert((flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == 607);
         assert((flip_rd(left + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == 607);
-        assert((flip_rd(right + FLIP_SSPP_SRC_XY) & 0xffff) == 602);
-        assert(flip_rd(right + FLIP_SSPP_SW_PIX_EXT_C0_LR) == (4u << 8));
+        assert((flip_rd(right + FLIP_SSPP_SRC_XY) & 0xffff) == 598);
+        assert(flip_rd(right + FLIP_SSPP_SW_PIX_EXT_C0_LR) == 0u);
         assert((flip_rd(right + FLIP_SSPP_OUT_XY) & 0xffff) == 578);
     }
     puts("  [PASS] direct and cropped surfaces provide both source taps at the split");
@@ -765,7 +765,7 @@ static void test_flips(void)
     assert(flip_rd(FLIP_MDP + flipPipe[1].base + FLIP_SSPP_SRC0_ADDR) == base);
     /* the surface's own geometry drives the scaler, and its pixels are what the loader reads */
     assert(dpuScale.active && dpuScale.src_w == DISPLAY_W && dpuScale.src_h == DISPLAY_H);
-    assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC_SIZE) == ((DISPLAY_H << 16) | 603u));
+    assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC_SIZE) == ((DISPLAY_H << 16) | 607u));
     assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_YSTRIDE0) == a->info.bytesPerRow);
     /* the loader reads splash memory only: a still frame is copied there while something is on the USB port */
     unsigned waiting = 1;
